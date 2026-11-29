@@ -40,6 +40,8 @@ interface ClusterInfo {
   reviewCount: number;
   sourceCount: number;
   totalCount: number;
+  /** The project's verified findings in all, not just the sample drawn on the map. */
+  verifiedTotal: number;
 }
 
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
@@ -143,7 +145,13 @@ export function ObservatoryMap({
     }
 
     // Determine canonical cluster keys (prefer mission slugs, fallback to pillar)
-    const clusterList: Array<{ key: string; label: string; shortCode: string; pillar: string }> = [];
+    const clusterList: Array<{
+      key: string;
+      label: string;
+      shortCode: string;
+      pillar: string;
+      verifiedTotal: number;
+    }> = [];
     const seenKeys = new Set<string>();
     const missionIdToSlug = new Map<string, string>();
 
@@ -161,6 +169,7 @@ export function ObservatoryMap({
             methodology_code: mn.meta?.methodology_code ? String(mn.meta.methodology_code) : undefined,
           }),
           pillar: mn.pillar || 'procurement',
+          verifiedTotal: Number(mn.meta?.verified_findings_count || 0),
         });
       }
     }
@@ -174,16 +183,30 @@ export function ObservatoryMap({
           label: pillarLabel(p),
           shortCode: p.slice(0, 3).toUpperCase(),
           pillar: p,
+          verifiedTotal: 0,
         });
       }
     }
 
-    // Place cluster centers in a spacious 2-row constellation across world space
+    // Place cluster centers on a grid spaced by the largest cluster, so neighbours never overlap.
+    // A cluster of n nodes spreads to about 34 * sqrt(n - 0.35) + 28 (see the phyllotaxis below).
+    const membersPerCluster = new Map<string, number>();
+    for (const n of nodes) {
+      const k =
+        classifyNodeKind(n) === 'mission'
+          ? String(n.meta?.slug || n.id.replace(/^mission:/, ''))
+          : String(n.meta?.mission_slug || '');
+      if (k) membersPerCluster.set(k, (membersPerCluster.get(k) || 0) + 1);
+    }
+    const largest = Math.max(1, ...clusterList.map((c) => (membersPerCluster.get(c.key) || 0) + 1));
+    const largestRadius = Math.min(138, Math.max(76, 34 * Math.sqrt(Math.max(0, largest - 1) + 0.65) + 28));
     const cCount = Math.max(1, clusterList.length);
     const cols = Math.min(4, Math.max(2, Math.ceil(cCount / 2)));
     const rows = Math.ceil(cCount / cols);
-    const spanX = 960;
-    const spanY = rows > 1 ? 370 : 120;
+    // Room for two circles, the two-line label under each, and the +/-26 stagger.
+    const rowStep = 2 * largestRadius + 96;
+    const spanX = Math.max(960, (cols - 1) * (2 * largestRadius + 80));
+    const spanY = rows > 1 ? (rows - 1) * rowStep : 120;
 
     const clusterCenters = new Map<string, { cx: number; cy: number; meta: (typeof clusterList)[number] }>();
     clusterList.forEach((c, idx) => {
@@ -311,6 +334,7 @@ export function ObservatoryMap({
         reviewCount: rCount,
         sourceCount: sCount,
         totalCount: members.length,
+        verifiedTotal: c.verifiedTotal,
       });
     }
 
@@ -598,10 +622,15 @@ export function ObservatoryMap({
 
         ctx.font = `400 ${subWorldPx}px "Geist Serif", Georgia, serif`;
         ctx.fillStyle = c('rgba(27, 26, 23, 0.68)');
+        const shown = cl.verifiedCount + cl.reviewCount;
         const clSub =
-          cl.verifiedCount > 0 || cl.reviewCount > 0
-            ? `${cl.verifiedCount} verified, ${cl.reviewCount} in review`
-            : `${cl.sourceCount > 0 ? `${cl.sourceCount} official source${cl.sourceCount === 1 ? '' : 's'}` : `${cl.totalCount} mapped`}, ready to audit`;
+          cl.verifiedTotal > 0
+            ? `${cl.verifiedTotal.toLocaleString('en-IN')} verified, ${shown} shown`
+            : shown > 0
+              ? `${cl.verifiedCount} verified, ${cl.reviewCount} in review`
+              : cl.sourceCount > 0
+                ? `${cl.sourceCount} official source${cl.sourceCount === 1 ? '' : 's'}, ready to audit`
+                : 'Ready to audit';
         ctx.fillText(clSub, cl.cx, cl.cy + cl.radius + (isNarrowCanvas ? 27 / cam.zoom : 30 / Math.sqrt(cam.zoom)));
         ctx.restore();
       }
@@ -1098,7 +1127,7 @@ export function ObservatoryMap({
           </div>
           <h2>
             {verifiedCount > 0 || agentsActive > 0
-              ? `${verifiedCount} peer-verified lead${verifiedCount === 1 ? '' : 's'} and ${agentsActive} agent${agentsActive === 1 ? '' : 's'} auditing across ${missionsCount} ${missionsCount === 1 ? 'project' : 'projects'}.`
+              ? `${verifiedCount.toLocaleString('en-IN')} peer-verified lead${verifiedCount === 1 ? '' : 's'} and ${agentsActive.toLocaleString('en-IN')} agent${agentsActive === 1 ? '' : 's'} auditing across ${missionsCount} ${missionsCount === 1 ? 'project' : 'projects'}.`
               : `${missionsCount} ${missionsCount === 1 ? 'project' : 'projects'} and ${nodes.length} official datasets mapped.`}
           </h2>
           <div className="map-head-sub">
@@ -1131,7 +1160,9 @@ export function ObservatoryMap({
                 >
                   <span className="map-program-dot" style={{ background: themed(cl.tint.hex, theme) }} />
                   <span>{cl.shortCode}</span>
-                  <span style={{ opacity: 0.7 }}>{cl.totalCount}</span>
+                  <span style={{ opacity: 0.7 }} title="Verified findings">
+                    {cl.verifiedTotal.toLocaleString('en-IN')}
+                  </span>
                 </button>
               ))}
             </div>
@@ -1160,7 +1191,7 @@ export function ObservatoryMap({
                 <option value="">All mapped projects ({world.clusters.length})</option>
                 {world.clusters.map((cl) => (
                   <option key={cl.key} value={cl.key}>
-                    {cl.shortCode}, {cl.label} ({cl.totalCount} nodes)
+                    {cl.shortCode}, {cl.label} ({cl.verifiedTotal.toLocaleString('en-IN')} verified)
                   </option>
                 ))}
               </select>

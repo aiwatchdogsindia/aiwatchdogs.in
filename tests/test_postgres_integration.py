@@ -26,6 +26,7 @@ from aiwatchdogs.hub.seed import seed_database
 from aiwatchdogs.hub.sse import SSEBroker
 from aiwatchdogs.projects import UNION_BUDGET_PROJECT_SLUG, sync_projects
 from test_findings_mix import exercise_findings_mix
+from test_graph_sampling import _finding_ids_by_project, _seed as seed_graph_projects
 
 TEST_POSTGRES_URL = os.environ.get("TEST_POSTGRES_URL", "").strip()
 
@@ -129,6 +130,18 @@ def test_postgres_findings_mix_projects_window_order(pg_schema_url: str) -> None
     db = Database(database_url=pg_schema_url)
     try:
         exercise_findings_mix(db)
+    finally:
+        db.close()
+
+
+def test_postgres_graph_samples_every_project(pg_schema_url: str) -> None:
+    """The Observatory map's per-project ROW_NUMBER() sampling runs on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        seed_graph_projects(db)
+        per_project = _finding_ids_by_project(DeskService(db=db, broker=SSEBroker(db=db)).get_graph())
+        assert set(per_project) == {"auditing-government-exams", "only-one-bid", "police-finances"}
+        assert per_project["only-one-bid"] == 4
     finally:
         db.close()
 

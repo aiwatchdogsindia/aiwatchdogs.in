@@ -261,6 +261,10 @@ _TASK_LIST_COLUMNS_PG_COMPACT = (
 # Lightweight columns for finding list endpoints (/api/findings, /api/head, /api/missions/{slug}).
 # Heavy dossier blobs (citations_json, agent_trace_json, benign_explanations_json, source_locator_json,
 # editorial_interpretation) are fetched on demand by GET /api/findings/{finding_id}.
+# The Observatory map shows up to this many findings per live project, and this many in all.
+_GRAPH_FINDINGS_PER_PROJECT = 6
+_GRAPH_FINDINGS_LIMIT = 60
+
 _FINDING_SUMMARY_COLUMNS = (
     "id, mission_id, mission_slug, pillar, task_id, artifact_id, source_id, "
     "title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, "
@@ -8876,17 +8880,36 @@ class DeskService:
                 r["id"]: self._serialize_source(r)
                 for r in conn.execute("SELECT * FROM public_sources").fetchall()
             }
+            # Every project gets a place: take each live project's newest findings in turns (best
+            # status first), rather than the newest site-wide, which one fresh batch can fill.
+            finding_cols = (
+                "id, mission_id, mission_slug, pillar, artifact_id, source_id, "
+                "title, methodology_code, entity_name, monetary_exposure_inr, "
+                "severity, submitted_by, status, editorial_status, confirm_count, "
+                "is_demo_sample, provenance_json"
+            )
+            status_rank = (
+                "CASE status WHEN 'verified' THEN 0 WHEN 'peer_review' THEN 1 "
+                "WHEN 'cleared' THEN 2 WHEN 'under_review' THEN 3 ELSE 4 END"
+            )
             finding_rows = conn.execute(
-                """
-                SELECT id, mission_id, mission_slug, pillar, artifact_id, source_id,
-                       title, methodology_code, entity_name, monetary_exposure_inr,
-                       severity, submitted_by, status, editorial_status, confirm_count,
-                       is_demo_sample, provenance_json
-                FROM findings
-                WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined'
-                ORDER BY COALESCE(verified_at, created_at) DESC
-                LIMIT 40
-                """
+                f"""
+                SELECT {finding_cols} FROM (
+                    SELECT {finding_cols},
+                        COALESCE(verified_at, created_at) AS seen_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY mission_id
+                            ORDER BY {status_rank}, COALESCE(verified_at, created_at) DESC, id ASC
+                        ) AS project_rank
+                    FROM findings
+                    WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined'
+                      AND mission_id IN (SELECT id FROM missions WHERE status != 'archived')
+                ) ranked
+                WHERE project_rank <= ?
+                ORDER BY project_rank, seen_at DESC, id ASC
+                LIMIT ?
+                """,
+                [_GRAPH_FINDINGS_PER_PROJECT, _GRAPH_FINDINGS_LIMIT],
             ).fetchall()
             art_ids = sorted({str(r["artifact_id"]) for r in finding_rows if r["artifact_id"]})
             artifact_sources: dict[str, str | None] = {}

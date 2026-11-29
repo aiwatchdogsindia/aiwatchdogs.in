@@ -3,6 +3,17 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 98,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/98",
+      "mergedAt": "2026-11-29T12:00:00Z",
+      "title": "Observatory map shows every project",
+      "items": [
+        "The map on the home page drew only the 40 newest findings site-wide, so the two projects that published last (Auditing Government Exams and Innocent But Locked Up) filled it, and projects with thousands of verified findings, such as Only One Bid and Unspent Union Budget, showed as \"ready to audit\". It now shows up to six findings from every live project, verified ones first.",
+        "Each project's label and button now give its real number of verified findings (for example \"8,991 verified, 6 shown\") instead of a count of dots on the map, and the headline numbers use thousands separators.",
+        "Project clusters are now spaced by the largest one, so they no longer overlap (Parliament's To-Do List was hidden under Auditing Government Exams)."
+      ]
+    },
+    {
       "pr": 97,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/97",
       "mergedAt": "2026-11-29T12:00:00Z",
