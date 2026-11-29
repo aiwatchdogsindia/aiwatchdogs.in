@@ -35,6 +35,7 @@ from aiwatchdogs.core.safety import (
     scrub_pii_in_obj,
     validate_safe_http_url,
 )
+from aiwatchdogs.hub.database import strip_nul_chars
 from aiwatchdogs.engines.reading_verifier import (
     DEFAULT_ABS_TOLERANCE,
     DEFAULT_REL_TOLERANCE,
@@ -278,6 +279,9 @@ def verify_source_discovery(
         if not isinstance(item, dict):
             errors.append(f"{where} must be a JSON object.")
             continue
+
+        # Strip NUL characters BEFORE privacy/safety checks so split digits/terms cannot bypass DPDP/BNS lint
+        item = strip_nul_chars(item)
 
         # Privacy & neutrality check
         _, pii_cats = scrub_pii_in_obj(item)

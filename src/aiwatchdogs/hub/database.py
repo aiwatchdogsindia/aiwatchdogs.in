@@ -664,8 +664,7 @@ def strip_nul_chars(value: Any) -> Any:
 def dumps_json(value: Any) -> str:
     """Serialize a Python object to strict RFC-8259 compact JSON (disallowing NaN/Infinity & NUL)."""
     clean = strip_nul_chars(value)
-    raw = json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    return raw.replace("\\u0000", "") if "\\u0000" in raw else raw
+    return json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def is_transient_db_lock_error(exc: BaseException) -> bool:
@@ -2553,46 +2552,61 @@ def _migrate_v17_editorial_correction_cag_p168(conn: Any, *, is_postgres: bool) 
 
 
 def _migrate_v18_strip_nul_bytes_from_json(conn: Any, *, is_postgres: bool) -> None:
-    """Idempotently scrub escaped ``\\u0000`` (and SQLite literal NUL bytes) from stored JSON/text columns.
+    """Idempotently scrub real NUL bytes (and JSON ``\\u0000`` escapes) from stored JSON/text columns.
 
     PostgreSQL ``jsonb`` rejects ``\\u0000`` escapes with ``UntranslatableCharacter`` even when
     the underlying TEXT column accepted the JSON string (e.g. a CAG PDF title containing a NUL byte).
+    JSON columns are parsed and re-serialized via ``dumps_json`` so literal escaped backslashes
+    like ``\\\\u0000`` are preserved intact instead of corrupting valid JSON.
     """
-    targets: tuple[tuple[str, str], ...] = (
+    json_targets: tuple[tuple[str, str], ...] = (
         ("tasks", "payload_json"),
         ("tasks", "output_json"),
         ("tasks", "settlement_response_json"),
-        ("tasks", "title"),
-        ("tasks", "instructions"),
-        ("findings", "title"),
-        ("findings", "summary"),
         ("findings", "citations_json"),
         ("findings", "provenance_json"),
         ("findings", "source_locator_json"),
         ("findings", "anomaly_metrics_json"),
         ("findings", "agent_trace_json"),
-        ("whispers", "message"),
         ("events", "payload_json"),
     )
-    nul_escape = "\\u0000"
+    text_targets: tuple[tuple[str, str], ...] = (
+        ("tasks", "title"),
+        ("tasks", "instructions"),
+        ("findings", "title"),
+        ("findings", "summary"),
+        ("whispers", "message"),
+    )
     like_escape = "%\\u0000%"
-    for table, col in targets:
-        conn.execute(
-            f"UPDATE {table} SET {col} = REPLACE({col}, ?, '') WHERE {col} IS NOT NULL AND {col} LIKE ? ESCAPE '!'",
-            (nul_escape, like_escape),
-        )
-        if not is_postgres:
-            # SQLite's REPLACE/INSTR treat NUL as a C-string terminator; scan candidates via HEX() and clean in Python.
-            pk_col = "id"
+    for table, col in json_targets:
+        rows = conn.execute(
+            f"SELECT id, {col} FROM {table} WHERE {col} IS NOT NULL AND {col} LIKE ? ESCAPE '!'",
+            (like_escape,),
+        ).fetchall()
+        for r in rows:
+            raw_val = r[col]
+            if not isinstance(raw_val, str):
+                continue
+            try:
+                parsed = json.loads(raw_val)
+            except Exception:
+                continue
+            cleaned_json = dumps_json(parsed)
+            if cleaned_json != raw_val:
+                conn.execute(f"UPDATE {table} SET {col} = ? WHERE id = ?", (cleaned_json, r["id"]))
+
+    if not is_postgres:
+        # SQLite's REPLACE/INSTR treat NUL as a C-string terminator; scan candidates via HEX() and clean in Python.
+        for table, col in (*json_targets, *text_targets):
             cand_rows = conn.execute(
-                f"SELECT {pk_col}, {col} FROM {table} WHERE {col} IS NOT NULL AND INSTR(HEX({col}), '00') > 0"
+                f"SELECT id, {col} FROM {table} WHERE {col} IS NOT NULL AND INSTR(HEX({col}), '00') > 0"
             ).fetchall()
             for r in cand_rows:
                 raw_val = r[col]
                 if isinstance(raw_val, str) and "\x00" in raw_val:
                     conn.execute(
-                        f"UPDATE {table} SET {col} = ? WHERE {pk_col} = ?",
-                        (raw_val.replace("\x00", ""), r[pk_col]),
+                        f"UPDATE {table} SET {col} = ? WHERE id = ?",
+                        (raw_val.replace("\x00", ""), r["id"]),
                     )
 
 

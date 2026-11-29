@@ -268,7 +268,9 @@ _TASK_LIST_COLUMNS = (
 _TASK_LIST_COLUMNS_PG_COMPACT = (
     "t.id, t.task_type, t.methodology_code, t.title, t.status, t.claimed_by_handle, "
     "t.progress_pct, t.retry_count, t.available_at, t.target_finding_id, "
-    "CASE WHEN t.payload_json LIKE '{%' THEN (REPLACE(t.payload_json, chr(92) || 'u0000', '')::jsonb - 'context')::text ELSE t.payload_json END AS payload_json, "
+    "CASE WHEN t.payload_json LIKE '{%' THEN ("
+    r"regexp_replace(t.payload_json, '(^|[^\\])((\\\\)*)(\\u0000)+', '\1\2', 'g')::jsonb - 'context'"
+    ")::text ELSE t.payload_json END AS payload_json, "
     "t.created_at, t.completed_at, t.work_type, t.estimated_tokens, t.estimate_basis, "
     "t.usage_json, t.lease_started_at, t.attempt_count"
 )
@@ -12636,7 +12638,7 @@ class DeskService:
         envelopes: list[dict[str, Any]] = []
         now = utc_now_iso()
 
-        with self.db.transaction(lock_timeout_ms=10_000) as conn:
+        with self.db.transaction() as conn:
             agent, task, replay = self._lock_and_verify_lease(
                 conn,
                 lease_id=lease_id,

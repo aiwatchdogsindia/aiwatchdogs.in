@@ -2373,17 +2373,20 @@ def test_nul_byte_sanitization_migration_v18_and_transient_lock_handling(tmp_pat
     )
     from aiwatchdogs.hub.desk import _TASK_LIST_COLUMNS_PG_COMPACT
 
-    # 1. dumps_json never emits \u0000 or literal NUL bytes
-    serialized = dumps_json({"title": "Cleanliness and Sanita\x00tion", "nested": ["ok\x00row"]})
-    assert "\\u0000" not in serialized
+    # 1. dumps_json never emits \u0000 or literal NUL bytes, AND preserves literal r"\u0000" as valid JSON!
+    serialized = dumps_json({"title": "Cleanliness and Sanita\x00tion", "nested": ["ok\x00row"], "literal": r"\u0000"})
     assert "\x00" not in serialized
-    assert json.loads(serialized) == {"title": "Cleanliness and Sanitation", "nested": ["okrow"]}
+    assert json.loads(serialized) == {
+        "title": "Cleanliness and Sanitation",
+        "nested": ["okrow"],
+        "literal": r"\u0000",
+    }
 
-    # 2. PostgreSQL compact task-list projection defensively scrubs \u0000 before ::jsonb
-    assert "chr(92) || 'u0000'" in _TASK_LIST_COLUMNS_PG_COMPACT
+    # 2. PostgreSQL compact task-list projection defensively scrubs only unescaped \u0000 before ::jsonb
+    assert "regexp_replace(t.payload_json" in _TASK_LIST_COLUMNS_PG_COMPACT
     assert LATEST_SCHEMA_VERSION >= 18
 
-    # 3. verify_source_discovery scrubs NUL bytes in PDF titles/publishers/quotes
+    # 3. verify_source_discovery scrubs NUL bytes BEFORE PII check (cannot split a phone number with \x00!)
     res = verify_source_discovery(
         [
             {
@@ -2400,6 +2403,22 @@ def test_nul_byte_sanitization_migration_v18_and_transient_lock_handling(tmp_pat
     assert res.accepted, res.errors
     assert "\x00" not in res.verified_sources[0]["title"]
     assert res.verified_sources[0]["title"] == "CAG Report on Cleanliness and Sanitation"
+
+    res_pii_split = verify_source_discovery(
+        [
+            {
+                "url": "https://cag.gov.in/report-phone.pdf",
+                "sha256": "b" * 64,
+                "byte_length": 2048,
+                "content_type": "application/pdf",
+                "title": "CAG Report Contact 98765\x0043210 Office",
+                "official_publisher": "CAG of India",
+                "relevance_quote": "Table 2.1 documents Rs 12.50 crore unspent across municipalities.",
+            }
+        ],
+    )
+    assert not res_pii_split.accepted
+    assert any("personal data" in e.lower() for e in res_pii_split.errors)
 
     # 4. Migration v18 idempotently cleans existing \u0000 and literal NUL bytes in SQLite/PG rows
     monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
@@ -2422,14 +2441,14 @@ def test_nul_byte_sanitization_migration_v18_and_transient_lock_handling(tmp_pat
                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at)
                 VALUES ('t-v18', 'm-v18', 'v18-test', 'R1', 'anomaly_scan', ?, 'Check', ?, 'queued', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')
                 """,
-                ("Sanita\x00tion", '{"title":"Cleanliness and Sanita\\u0000tion"}'),
+                ("Sanita\x00tion", '{"title":"Cleanliness and Sanita\\u0000tion","literal":"\\\\u0000"}'),
             )
             _migrate_v18_strip_nul_bytes_from_json(conn, is_postgres=False)
             _migrate_v18_strip_nul_bytes_from_json(conn, is_postgres=False)
             row = conn.execute("SELECT title, payload_json FROM tasks WHERE id = 't-v18'").fetchone()
             assert row["title"] == "Sanitation"
-            assert "\\u0000" not in row["payload_json"]
-            assert json.loads(row["payload_json"])["title"] == "Cleanliness and Sanitation"
+            parsed_row = json.loads(row["payload_json"])
+            assert parsed_row == {"title": "Cleanliness and Sanitation", "literal": r"\u0000"}
 
         # 5. Transient DB lock classification + submit_task retry + 503 Retry-After middleware
         class _FakeLockNotAvailable(Exception):

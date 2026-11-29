@@ -863,19 +863,25 @@ def test_postgres_list_mission_tasks_and_migration_v18_handle_nul_json_escapes(p
                     ?, 'queued', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z'
                 )
                 """,
-                ('{"official_publisher":"CAG of India on Cleanliness and Sanita\\u0000tion","context":{"a":1}}',),
+                (
+                    '{"official_publisher":"CAG of India on Cleanliness and Sanita\\u0000\\u0000tion",'
+                    '"mirror_name":"literal \\\\u0000 and slash \\\\\\u0000end","context":{"a":1}}',
+                ),
             )
 
         # Even BEFORE running v18 again, _TASK_LIST_COLUMNS_PG_COMPACT must not 500 on ::jsonb
+        # AND must preserve valid escaped backslashes (\\u0000) without corrupting JSON!
         page = desk.list_mission_tasks("pg-nul-test", limit=10)
         assert page["total"] == 1
         assert page["tasks"][0]["official_publisher"] == "CAG of India on Cleanliness and Sanitation"
+        assert page["tasks"][0]["mirror_name"] == r"literal \u0000 and slash \end"
 
-        # And Migration v18 permanently removes the stored \u0000 escape on PostgreSQL
+        # And Migration v18 permanently removes the stored real \u0000 escape while preserving literal \\u0000
         with db.transaction() as conn:
             _migrate_v18_strip_nul_bytes_from_json(conn, is_postgres=True)
             row = conn.execute("SELECT payload_json FROM tasks WHERE id = 't-pg-nul'").fetchone()
-            assert "\\u0000" not in row["payload_json"]
-            assert "Sanitation" in row["payload_json"]
+            parsed = json.loads(row["payload_json"])
+            assert parsed["official_publisher"] == "CAG of India on Cleanliness and Sanitation"
+            assert parsed["mirror_name"] == r"literal \u0000 and slash \end"
     finally:
         db.close()
