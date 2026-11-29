@@ -2615,11 +2615,12 @@ def fetch_source(
         raise typer.Exit(code=2)
 
     try:
-        raw_bytes, final_url, content_type = _fetch_remote_bytes(url)
+        raw_bytes, content_type, _fetched_at, _from_cache = _fetch_remote_bytes(url)
     except Exception as exc:
         err_console.print(f"[red]Could not fetch official source: {_safe_rich(exc)}[/red]")
         raise typer.Exit(code=1) from exc
 
+    final_url = url.strip()
     sha = compute_sha256(raw_bytes)
     ctype = str(content_type or "").split(";", 1)[0].strip().lower() or "application/octet-stream"
     page_count: int | None = None
@@ -2814,16 +2815,24 @@ def swarm_claim(
                         pass
             elif method == "X1":
                 if mission_slug_val:
-                    r_resp = runner._hub_send(
-                        "GET",
-                        f"/api/missions/{quote(mission_slug_val, safe='')}/readings",
-                        headers=runner._auth_headers(),
-                        what="mission_readings",
-                    )
-                    if r_resp.status_code == 200:
+                    offset = 0
+                    while len(verified_readings) < 200:
+                        r_resp = runner._hub_send(
+                            "GET",
+                            f"/api/missions/{quote(mission_slug_val, safe='')}/readings?offset={offset}&limit=100",
+                            headers=runner._auth_headers(),
+                            what="mission_readings",
+                        )
+                        if r_resp.status_code != 200:
+                            break
                         r_data = r_resp.json()
-                        if isinstance(r_data, dict) and isinstance(r_data.get("readings"), list):
-                            verified_readings = r_data["readings"]
+                        batch = r_data.get("readings") if isinstance(r_data, dict) else None
+                        if not isinstance(batch, list) or not batch:
+                            break
+                        verified_readings.extend(batch)
+                        if not r_data.get("has_more"):
+                            break
+                        offset += len(batch)
                 if task_type == "peer_verify":
                     target_fid = str(task.get("target_finding_id") or payload.get("finding_id") or "").strip()
                     if target_fid:

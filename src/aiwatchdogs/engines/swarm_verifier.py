@@ -500,8 +500,8 @@ def verify_generalized_reading_agreement(
                 mismatches.append(f"{col}: reader1={v1:.2f} vs reader2={v2:.2f}")
         return len(mismatches) == 0, {"mode": "column_sums", "mismatches": mismatches}
 
-    rows_1 = first_submission.get("rows") if isinstance(first_submission.get("rows"), list) else []
-    rows_2 = second_submission.get("rows") if isinstance(second_submission.get("rows"), list) else []
+    rows_1 = [r for r in (first_submission.get("rows") or []) if isinstance(r, dict)]
+    rows_2 = [r for r in (second_submission.get("rows") or []) if isinstance(r, dict)]
     n1, n2 = len(rows_1), len(rows_2)
     mismatches = []
     if n1 == 0 or n2 == 0:
@@ -510,38 +510,114 @@ def verify_generalized_reading_agreement(
     if min(n1, n2) < max(1, int(0.75 * max(n1, n2))):
         mismatches.append(f"row counts diverge: {n1} vs {n2}")
 
-    labels_1 = {_norm_text(str(r.get("label") or "")) for r in rows_1 if isinstance(r, dict) and _norm_text(str(r.get("label") or ""))}
-    labels_2 = {_norm_text(str(r.get("label") or "")) for r in rows_2 if isinstance(r, dict) and _norm_text(str(r.get("label") or ""))}
-    quotes_1 = {_norm_text(str(r.get("verbatim_quote") or "")) for r in rows_1 if isinstance(r, dict) and _norm_text(str(r.get("verbatim_quote") or ""))}
-    quotes_2 = {_norm_text(str(r.get("verbatim_quote") or "")) for r in rows_2 if isinstance(r, dict) and _norm_text(str(r.get("verbatim_quote") or ""))}
+    # Require identical numeric column sets when either reader extracted numeric columns
+    first_cols = set(sums_1.keys())
+    second_cols = set(sums_2.keys())
+    missing_cols = sorted(first_cols - second_cols)
+    extra_cols = sorted(second_cols - first_cols)
+    if missing_cols:
+        mismatches.append(f"missing column(s) vs first reader: {', '.join(missing_cols)}")
+    if extra_cols:
+        mismatches.append(f"extra column(s) vs first reader: {', '.join(extra_cols)}")
 
-    def _overlap_score(s1: set[str], s2: set[str]) -> float:
-        if not s1 or not s2:
-            return 0.0
-        matched = 0
-        for a in s1:
-            if a in s2 or any((a in b or b in a) for b in s2 if min(len(a), len(b)) >= 6):
-                matched += 1
-        return matched / max(len(s1), len(s2))
-
-    label_overlap = _overlap_score(labels_1, labels_2)
-    quote_overlap = _overlap_score(quotes_1, quotes_2)
-    best_overlap = max(label_overlap, quote_overlap)
-    if best_overlap < 0.60:
-        mismatches.append(
-            f"row content overlap too low (label_overlap={label_overlap:.2f}, quote_overlap={quote_overlap:.2f}, required>=0.60)"
-        )
-
-    shared_num_cols = sorted(set(sums_1.keys()) & set(sums_2.keys()))
+    num_rel_tol = max(rel_tolerance, 0.01)
+    shared_num_cols = sorted(first_cols & second_cols)
     for col in shared_num_cols:
-        if not _within_tol(sums_1[col], sums_2[col], abs_tol=abs_tolerance, rel_tol=max(rel_tolerance, 0.01)):
+        if not _within_tol(sums_1[col], sums_2[col], abs_tol=abs_tolerance, rel_tol=num_rel_tol):
             mismatches.append(f"numeric total mismatch on '{col}': {sums_1[col]:.2f} vs {sums_2[col]:.2f}")
+
+    # Row-level matching and per-row field comparison so swapped amounts between rows cannot pass
+    _meta_skip = frozenset(
+        {"page", "line_number", "label", "verbatim_quote", "year", "fy", "financial_year", "id", "serial_no", "s_no"}
+    )
+
+    def _row_key(row: dict[str, Any]) -> tuple[str, str]:
+        return (_norm_text(str(row.get("label") or "")), _norm_text(str(row.get("verbatim_quote") or "")))
+
+    def _row_nums(row: dict[str, Any]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for k, v in row.items():
+            if k in _meta_skip:
+                continue
+            if k in first_cols or k in second_cols or (isinstance(v, (int, float)) and not isinstance(v, bool)):
+                fv = _to_float(v)
+                if fv is not None:
+                    out[str(k)] = fv
+        return out
+
+    used_r2: set[int] = set()
+    matched_rows = 0
+    consistent_rows = 0
+    row_field_mismatches: list[str] = []
+
+    for i1, r1 in enumerate(rows_1):
+        lbl1, q1 = _row_key(r1)
+        match_idx: int | None = None
+        # Exact normalized label match first, then substring label/quote match
+        for i2, r2 in enumerate(rows_2):
+            if i2 in used_r2:
+                continue
+            lbl2, q2 = _row_key(r2)
+            if lbl1 and lbl2 and lbl1 == lbl2:
+                match_idx = i2
+                break
+        if match_idx is None:
+            for i2, r2 in enumerate(rows_2):
+                if i2 in used_r2:
+                    continue
+                lbl2, q2 = _row_key(r2)
+                lbl_match = bool(lbl1 and lbl2 and min(len(lbl1), len(lbl2)) >= 6 and (lbl1 in lbl2 or lbl2 in lbl1))
+                q_match = bool(q1 and q2 and min(len(q1), len(q2)) >= 8 and (q1 in q2 or q2 in q1))
+                if lbl_match or q_match:
+                    match_idx = i2
+                    break
+        if match_idx is None:
+            continue
+        used_r2.add(match_idx)
+        matched_rows += 1
+        r2 = rows_2[match_idx]
+        nums1 = _row_nums(r1)
+        nums2 = _row_nums(r2)
+        row_ok = True
+        all_row_num_keys = sorted(set(nums1.keys()) | set(nums2.keys()))
+        for nk in all_row_num_keys:
+            if nk not in nums1 or nk not in nums2:
+                row_ok = False
+                row_field_mismatches.append(f"row '{lbl1[:30]}' missing numeric field '{nk}' on one reader")
+            elif not _within_tol(nums1[nk], nums2[nk], abs_tol=abs_tolerance, rel_tol=num_rel_tol):
+                row_ok = False
+                row_field_mismatches.append(
+                    f"row '{lbl1[:30]}'.{nk}: reader1={nums1[nk]:.2f} vs reader2={nums2[nk]:.2f}"
+                )
+        # Compare non-empty string fields present on both rows
+        for sk in sorted(set(r1.keys()) & set(r2.keys())):
+            if sk in _meta_skip or sk in nums1 or sk in nums2:
+                continue
+            if isinstance(r1.get(sk), str) and isinstance(r2.get(sk), str):
+                s1 = _norm_text(r1[sk])
+                s2 = _norm_text(r2[sk])
+                if s1 and s2 and s1 != s2 and not (min(len(s1), len(s2)) >= 4 and (s1 in s2 or s2 in s1)):
+                    row_ok = False
+                    row_field_mismatches.append(f"row '{lbl1[:30]}'.{sk} text diverges")
+        if row_ok:
+            consistent_rows += 1
+
+    match_ratio = matched_rows / max(n1, n2)
+    consistent_ratio = consistent_rows / max(n1, n2)
+    if row_field_mismatches:
+        mismatches.extend(row_field_mismatches[:5])
+    if consistent_ratio < 0.75:
+        mismatches.append(
+            f"per-row verified agreement too low ({consistent_rows}/{max(n1, n2)} = {consistent_ratio:.2f}, required>=0.75)"
+        )
 
     return len(mismatches) == 0, {
         "mode": "generalized",
         "row_counts": [n1, n2],
-        "label_overlap": round(label_overlap, 4),
-        "quote_overlap": round(quote_overlap, 4),
+        "matched_rows": matched_rows,
+        "consistent_rows": consistent_rows,
+        "match_ratio": round(match_ratio, 4),
+        "consistent_ratio": round(consistent_ratio, 4),
         "shared_numeric_columns": shared_num_cols,
         "mismatches": mismatches,
     }
@@ -830,6 +906,7 @@ def verify_cross_check_submission(
             sanitized["evidence_quotes"] = clean_quotes
             sanitized["artifact_sha256"] = f_doc_pairs[0][0]
             sanitized["source_url"] = f_doc_pairs[0][1]
+            sanitized["retrieval_url"] = f_doc_pairs[0][1]
             if len(f_doc_pairs) >= 2:
                 sanitized["secondary_sha256"] = f_doc_pairs[1][0]
                 sanitized["secondary_url"] = f_doc_pairs[1][1]

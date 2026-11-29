@@ -4336,21 +4336,49 @@ class DeskService:
         }
 
     @staticmethod
-    def _load_verified_mission_readings(conn: Any, mission_id: str, *, limit: int = 50) -> dict[str, dict[str, Any]]:
-        """Load verified Stage 2 R1 reading extractions for a mission keyed by primary reading task_id."""
-        rows = conn.execute(
-            """
-            SELECT id, title, payload_json, output_json, claimed_by_handle, completed_at
-            FROM tasks
-            WHERE mission_id = ?
-              AND methodology_code = 'R1'
-              AND status = 'completed'
-              AND COALESCE(work_type, '') != 'cross_check'
-            ORDER BY completed_at ASC, id ASC
-            LIMIT ?
-            """,
-            (mission_id, int(limit)),
-        ).fetchall()
+    def _load_verified_mission_readings(
+        conn: Any,
+        mission_id: str,
+        *,
+        task_id: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Load verified Stage 2 R1 reading extractions for a mission keyed by primary reading task_id.
+
+        When ``task_id`` is given, queries that exact task directly (never truncated by earlier rows).
+        Otherwise filters verified readings in SQL before applying any optional ``limit``.
+        """
+        if task_id:
+            rows = conn.execute(
+                """
+                SELECT id, title, payload_json, output_json, claimed_by_handle, completed_at
+                FROM tasks
+                WHERE mission_id = ?
+                  AND id = ?
+                  AND methodology_code = 'R1'
+                  AND status = 'completed'
+                  AND COALESCE(work_type, '') != 'cross_check'
+                """,
+                (mission_id, task_id),
+            ).fetchall()
+        else:
+            limit_sql = f" LIMIT {int(limit)}" if limit is not None else " LIMIT 1000"
+            rows = conn.execute(
+                f"""
+                SELECT id, title, payload_json, output_json, claimed_by_handle, completed_at
+                FROM tasks
+                WHERE mission_id = ?
+                  AND methodology_code = 'R1'
+                  AND status = 'completed'
+                  AND COALESCE(work_type, '') != 'cross_check'
+                  AND (
+                      COALESCE(output_json, '') LIKE '%"deterministic_verified"%'
+                      OR COALESCE(output_json, '') LIKE '%"two_model_verified"%'
+                  )
+                ORDER BY completed_at ASC, id ASC{limit_sql}
+                """,
+                (mission_id,),
+            ).fetchall()
         out: dict[str, dict[str, Any]] = {}
         for r in rows:
             stored = loads_json(r["output_json"], {})
@@ -4381,18 +4409,25 @@ class DeskService:
             }
         return out
 
-    def list_mission_readings(self, slug: str) -> dict[str, Any]:
-        """Return all verified Stage 2 R1 reading extractions for a mission."""
+    def list_mission_readings(self, slug: str, *, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Return paginated verified Stage 2 R1 reading extractions for a mission with true total."""
         slug = self.resolve_slug(slug)
+        eff_offset = max(0, int(offset))
+        eff_limit = max(1, min(int(limit), 100))
         with self.db.read() as conn:
             mission = conn.execute("SELECT id, slug, title FROM missions WHERE slug = ?", (slug,)).fetchone()
             if mission is None:
                 raise HTTPException(status_code=404, detail="Mission not found")
-            readings = self._load_verified_mission_readings(conn, str(mission["id"]), limit=50)
+            readings = self._load_verified_mission_readings(conn, str(mission["id"]))
+        all_items = list(readings.values())
+        page = all_items[eff_offset : eff_offset + eff_limit]
         return {
             "mission_slug": str(mission["slug"]),
-            "total": len(readings),
-            "readings": list(readings.values()),
+            "total": len(all_items),
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "has_more": (eff_offset + len(page)) < len(all_items),
+            "readings": page,
         }
 
     def _maybe_spawn_cross_check_task(
@@ -4416,13 +4451,20 @@ class DeskService:
         if existing_x1_cnt and int(existing_x1_cnt["c"] or 0) >= 25:
             return None
 
-        verified_readings = self._load_verified_mission_readings(conn, str(mission["id"]), limit=25)
-        if verified_reading_task_id not in verified_readings:
+        # Load the exact newly verified trigger reading directly (never affected by earlier rows)
+        trigger_map = self._load_verified_mission_readings(
+            conn, str(mission["id"]), task_id=verified_reading_task_id
+        )
+        if verified_reading_task_id not in trigger_map:
             return None
+        trigger_r = trigger_map[verified_reading_task_id]
+        verified_readings = self._load_verified_mission_readings(conn, str(mission["id"]))
+        verified_ids = list(verified_readings.keys())
+        if verified_reading_task_id not in verified_readings:
+            verified_ids.append(verified_reading_task_id)
 
         x1_hash = hashlib.sha256(f"{mission['id']}:{verified_reading_task_id}".encode("utf-8")).hexdigest()[:12]
         x1_task_id = f"tsk-sw-x1-{x1_hash}"
-        trigger_r = verified_readings[verified_reading_task_id]
         scope_obj = loads_json(_row_get(mission, "project_scope_json", "{}") or "{}", {})
         scope_list = scope_obj.get("scope") if isinstance(scope_obj, dict) and isinstance(scope_obj.get("scope"), list) else []
         out_of_scope_list = (
@@ -4454,7 +4496,7 @@ class DeskService:
                         or mission["description"]
                     )[:600],
                     "trigger_reading_task_id": verified_reading_task_id,
-                    "verified_reading_ids": list(verified_readings.keys()),
+                    "verified_reading_ids": verified_ids,
                     "mission_scope": scope_list[:10],
                     "out_of_scope": out_of_scope_list[:10],
                     "statutory_anchors": anchors[:10],
@@ -12560,7 +12602,8 @@ class DeskService:
 
                 spawned_r1_ids: list[str] = []
                 for src in s1_res.verified_sources:
-                    r1_id = f"tsk-sw-r1-{src['sha256'][:12]}"
+                    r1_hash = hashlib.sha256(f"{mission['id']}:{src['sha256']}".encode("utf-8")).hexdigest()[:12]
+                    r1_id = f"tsk-sw-r1-{r1_hash}"
                     r1_reading_ctx: dict[str, Any] = {
                         "document_type": src.get("document_type") or default_doc_type,
                         "extraction_goal": src.get("extraction_goal") or default_goal,
@@ -12586,7 +12629,7 @@ class DeskService:
                     r1_payload: dict[str, Any] = {
                         "methodology_code": "R1",
                         "project_slug": str(mission["slug"]),
-                        "dataset_key": f"r1-{src['sha256'][:12]}",
+                        "dataset_key": f"r1-{r1_hash}",
                         "financial_quantity_type": str(_row_get(task, "financial_quantity_type", "") or "not_applicable"),
                         "retrieval_url": src["url"],
                         "dataset_url": src["url"],
@@ -12619,7 +12662,7 @@ class DeskService:
                             ),
                             dumps_json(r1_payload),
                             dumps_json([str(agent["handle"])]),
-                            f"r1-{src['sha256'][:12]}",
+                            f"r1-{r1_hash}",
                             str(_row_get(task, "financial_quantity_type", "") or "not_applicable"),
                             250_000,
                             "Stage 2 AI reading task spawned from verified Stage 1 source discovery.",
@@ -13101,7 +13144,7 @@ class DeskService:
                         if isinstance(findings_arg, list)
                         else ([finding_arg] if isinstance(finding_arg, dict) else [])
                     )
-                    verified_readings = self._load_verified_mission_readings(conn, str(mission["id"]), limit=50)
+                    verified_readings = self._load_verified_mission_readings(conn, str(mission["id"]))
                     x1_res = verify_cross_check_submission(
                         outcome="finding",
                         findings_list=raw_x1_list,
@@ -13168,7 +13211,7 @@ class DeskService:
                 if str(task["methodology_code"] or "").upper() == "X1":
                     from aiwatchdogs.engines.swarm_verifier import verify_cross_check_submission
 
-                    verified_readings = self._load_verified_mission_readings(conn, str(mission["id"]), limit=50)
+                    verified_readings = self._load_verified_mission_readings(conn, str(mission["id"]))
                     x1_clr = verify_cross_check_submission(
                         outcome="cleared",
                         findings_list=None,
@@ -13601,8 +13644,15 @@ class DeskService:
         else:
             client_secondary_url = raw_client_secondary or None
 
-        retrieval_url = server_retrieval or (client_retrieval or "")
-        source_landing_page = server_landing or (client_landing or client_source_url or "")
+        is_x1_cross_check = server_method == "X1"
+        if is_x1_cross_check:
+            # Bind primary URL and SHA-256 strictly from the SAME verified Stage 2 reading
+            x1_primary_url = client_retrieval or client_source_url or server_retrieval
+            retrieval_url = x1_primary_url or ""
+            source_landing_page = x1_primary_url or server_landing or client_landing or ""
+        else:
+            retrieval_url = server_retrieval or (client_retrieval or "")
+            source_landing_page = server_landing or (client_landing or client_source_url or "")
 
         official_publisher, _ = scrub_pii(
             str(
@@ -13618,9 +13668,9 @@ class DeskService:
             task_payload.get("mirror_catalog_url") or client_mirror_catalog or ""
         ).strip()
         archive_url = str(task_payload.get("archive_url") or "").strip() or client_archive_url
-        source_url = source_landing_page or str(
-            task_payload.get("source_url") or client_source_url or retrieval_url or ""
-        ).strip()
+        source_url = (retrieval_url or source_landing_page) if is_x1_cross_check else (
+            source_landing_page or str(task_payload.get("source_url") or client_source_url or retrieval_url or "").strip()
+        )
         dataset_path = str(
             retrieval_url
             or task_payload.get("dataset_path")
@@ -13630,8 +13680,7 @@ class DeskService:
 
         # Primary SHA-256: Hub pinned expected_sha256 is authoritative; reject conflicting client digests!
         # For X1 multi-document cross-checks, verify_cross_check_submission() has already bound
-        # finding_in's digests strictly from the mission's verified Stage 2 readings.
-        is_x1_cross_check = server_method == "X1"
+        # finding_in's digests & URLs strictly from the mission's verified Stage 2 readings.
         server_sha = str(
             task_payload.get("expected_sha256") or task_payload.get("artifact_sha256") or ""
         ).strip().lower()
@@ -14110,7 +14159,11 @@ class DeskService:
                 "canonical_url": retrieval_url or source_url,
                 "artifact_id": artifact_id,
                 "artifact_sha256": artifact_sha256,
-                "expected_sha256": task_payload.get("expected_sha256") or artifact_sha256,
+                "expected_sha256": (
+                    artifact_sha256 or task_payload.get("expected_sha256")
+                    if method_code == "X1"
+                    else task_payload.get("expected_sha256") or artifact_sha256
+                ),
                 "engine_version": item["engine_version"],
                 "ruleset_version": item["ruleset_version"],
                 "as_of_date": item["as_of_date"],

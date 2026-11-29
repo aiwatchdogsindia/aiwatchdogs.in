@@ -903,17 +903,57 @@ def verify_document_extraction(
                     errors.append(f"rows[{idx}] verbatim_quote was not found on page {r_page}.")
                 else:
                     page_nums = page_num_tokens.get(r_page, set())
+                    quote_nums = _extract_numeric_tokens(quote)
                     nonzero_vals = [(c, v) for c, v in row_nums.items() if abs(v) > 1e-6]
                     if nonzero_vals:
                         grounded_checked += 1
                         missing_on_page = [
                             f"{c}={v:g}" for c, v in nonzero_vals if not _num_present_in_set(v, page_nums)
                         ]
+                        missing_in_quote = [
+                            f"{c}={v:g}" for c, v in nonzero_vals if not _num_present_in_set(v, quote_nums)
+                        ]
                         if missing_on_page:
                             grounded_failed += 1
                             errors.append(
                                 f"rows[{idx}] figure(s) not printed on page {r_page}: {', '.join(missing_on_page[:3])}."
                             )
+                        elif missing_in_quote:
+                            grounded_failed += 1
+                            errors.append(
+                                f"rows[{idx}] figure(s) not present in verbatim_quote: {', '.join(missing_in_quote[:3])}."
+                            )
+                    # Ground label and string required_fields against the cited quote / page so a reader
+                    # cannot pair a real quote with a fabricated entity or unrelated field value.
+                    str_fields_to_check: list[tuple[str, str]] = [("label", label)]
+                    for rf in req_fields:
+                        if rf == "label" or rf in row_nums or rf in num_fields_set:
+                            continue
+                        rv = row.get(rf)
+                        if isinstance(rv, str) and rv.strip():
+                            str_fields_to_check.append((rf, rv.strip()))
+                    row_str_unquoted = False
+                    for fname, fval in str_fields_to_check:
+                        nf = _norm_text(fval)
+                        if len(nf) < 3:
+                            continue
+                        if nf in norm_q:
+                            continue
+                        # Check meaningful words (>= 3 chars) against verbatim_quote and page text
+                        words = [w for w in nf.split() if len(w) >= 3]
+                        if not words:
+                            continue
+                        in_quote_ratio = sum(1 for w in words if w in norm_q) / len(words)
+                        in_page_ratio = sum(1 for w in words if w in norm_page_texts[r_page]) / len(words)
+                        if in_page_ratio < 0.5:
+                            grounded_failed += 1
+                            errors.append(
+                                f"rows[{idx}].{fname} ('{fval[:60]}') is not grounded in page {r_page} text."
+                            )
+                        elif in_quote_ratio < 0.6:
+                            row_str_unquoted = True
+                    if row_str_unquoted:
+                        unverified_scan_rows += 1
 
     if checks["schema_fields"] != "fail":
         checks["schema_fields"] = "pass" if not any("missing required field" in e or "must include a non-empty 'label'" in e for e in errors) else "fail"

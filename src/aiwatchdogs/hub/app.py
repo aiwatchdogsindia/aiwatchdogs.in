@@ -991,10 +991,15 @@ def create_app(
         return desk.website_observations(slug, task_id)
 
     @application.get("/api/missions/{slug}/readings")
-    def mission_reading_extractions(slug: str, response: Response) -> dict[str, Any]:
-        """List all verified Stage 2 AI document-reading extractions for a mission."""
+    def mission_reading_extractions(
+        slug: str,
+        response: Response,
+        offset: int = Query(default=0, ge=0, le=10_000),
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        """List verified Stage 2 AI document-reading extractions for a mission (paginated)."""
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
-        return desk.list_mission_readings(slug)
+        return desk.list_mission_readings(slug, offset=offset, limit=limit)
 
     @application.get("/api/missions/{slug}/readings/{task_id}")
     def mission_reading_extraction(slug: str, task_id: str, response: Response) -> dict[str, Any]:

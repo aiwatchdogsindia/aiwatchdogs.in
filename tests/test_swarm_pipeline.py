@@ -256,7 +256,37 @@ def test_generalized_r1_verifier_and_two_model_agreement() -> None:
     assert not res_bad.accepted
     assert any("not printed on page 1" in e for e in res_bad.errors)
 
-    # 2-model agreement passes on matching extraction, fails on diverging numbers
+    # Swapped figure from another row on the same page (printed on page, NOT in row's own quote) -> rejected!
+    swapped_quote_sub = json.loads(json.dumps(good_sub))
+    swapped_quote_sub["rows"][0]["spent_cr"] = 4.50  # printed on row 2, not in row 1's verbatim_quote
+    res_swapped_q = verify_document_extraction(
+        swapped_quote_sub,
+        document_type="public_record",
+        expected_sha256=doc_sha,
+        page_texts={1: page_text},
+        required_fields=["label", "sanctioned_cr", "spent_cr"],
+        numeric_fields=["sanctioned_cr", "spent_cr"],
+        min_rows=2,
+    )
+    assert not res_swapped_q.accepted
+    assert any("not present in verbatim_quote" in e for e in res_swapped_q.errors)
+
+    # Fabricated entity label paired with real quote -> rejected!
+    fake_label_sub = json.loads(json.dumps(good_sub))
+    fake_label_sub["rows"][0]["label"] = "Imaginary Express Highway Ranchi"
+    res_fake_lbl = verify_document_extraction(
+        fake_label_sub,
+        document_type="public_record",
+        expected_sha256=doc_sha,
+        page_texts={1: page_text},
+        required_fields=["label", "sanctioned_cr", "spent_cr"],
+        numeric_fields=["sanctioned_cr", "spent_cr"],
+        min_rows=2,
+    )
+    assert not res_fake_lbl.accepted
+    assert any("not grounded in page 1" in e for e in res_fake_lbl.errors)
+
+    # 2-model agreement passes on matching extraction, fails on diverging numbers OR swapped row amounts!
     agreed, details = verify_generalized_reading_agreement(
         good_sub,
         good_sub,
@@ -265,6 +295,32 @@ def test_generalized_r1_verifier_and_two_model_agreement() -> None:
         second_column_sums=res_text.column_sums,
     )
     assert agreed, details
+
+    swapped_rows_sub = json.loads(json.dumps(good_sub))
+    swapped_rows_sub["rows"][0]["sanctioned_cr"] = 18.00
+    swapped_rows_sub["rows"][1]["sanctioned_cr"] = 12.50
+    agreed_swapped, details_swapped = verify_generalized_reading_agreement(
+        good_sub,
+        swapped_rows_sub,
+        document_type="public_record",
+        first_column_sums=res_text.column_sums,
+        second_column_sums=res_text.column_sums,  # identical totals, swapped rows!
+    )
+    assert not agreed_swapped
+    assert details_swapped["mismatches"]
+
+    missing_col_sub = json.loads(json.dumps(good_sub))
+    for r in missing_col_sub["rows"]:
+        r.pop("spent_cr", None)
+    agreed_missing_col, details_missing_col = verify_generalized_reading_agreement(
+        good_sub,
+        missing_col_sub,
+        document_type="public_record",
+        first_column_sums=res_text.column_sums,
+        second_column_sums={"sanctioned_cr": 30.50},
+    )
+    assert not agreed_missing_col
+    assert any("missing column" in m.lower() for m in details_missing_col["mismatches"])
 
     disagreed, details_bad = verify_generalized_reading_agreement(
         good_sub,
@@ -868,12 +924,97 @@ def test_interrupted_parked_task_requeues_in_5_minutes_and_fetch_source_helper(
     monkeypatch.setattr(
         conn_loader,
         "_fetch_remote_bytes",
-        lambda url, **kw: (sample_csv, url, "text/csv; charset=utf-8"),
+        lambda url, **kw: (sample_csv, "text/csv; charset=utf-8", "2026-11-29T00:00:00Z", False),
     )
     ok_res = cli_runner.invoke(cli_main.app, ["fetch-source", "https://jamshedpur.nic.in/dmft-2025.csv"])
     assert ok_res.exit_code == 0, ok_res.output
     parsed = json.loads(ok_res.output)
+    assert parsed["url"] == "https://jamshedpur.nic.in/dmft-2025.csv"
     assert parsed["sha256"] == hashlib.sha256(sample_csv).hexdigest()
     assert parsed["byte_length"] == len(sample_csv)
     assert parsed["content_type"] == "text/csv"
+
+    # Verify generalized prompt uses task's extraction_goal & required_fields (not hardcoded Section A budget table)
+    from aiwatchdogs.cli.reading_runner import build_generalized_reading_prompt
+
+    _, gen_prompt = build_generalized_reading_prompt(
+        {
+            "id": "tsk-sw-r1-demo",
+            "title": "AI read · DMFT Ledger",
+            "payload": {
+                "context": {
+                    "reading": {
+                        "document_type": "public_record",
+                        "extraction_goal": "Extract sanctioned vs spent DMFT works",
+                        "required_fields": ["label", "sanctioned_cr", "spent_cr"],
+                        "numeric_fields": ["sanctioned_cr", "spent_cr"],
+                        "min_rows": 2,
+                    }
+                }
+            },
+        },
+        page_texts={1: "Potka PHC 12.50 Cr"},
+        expected_sha256="c" * 64,
+    )
+    assert "Extract sanctioned vs spent DMFT works" in gen_prompt
+    assert "sanctioned_cr" in gen_prompt
+    assert "Section A" not in gen_prompt
+
+
+def test_shared_report_across_two_projects_spawns_distinct_r1_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two different projects discovering the exact same official report must each get their own Stage 2 R1 task."""
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir()
+    p1 = _sample_s1_project("project-alpha-audit")
+    p2 = _sample_s1_project("project-beta-audit")
+    (proj_dir / "project-alpha-audit.json").write_text(json.dumps(p1), encoding="utf-8")
+    (proj_dir / "project-beta-audit.json").write_text(json.dumps(p2), encoding="utf-8")
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(proj_dir))
+
+    shared_sha = "d" * 64
+    app = create_app(db_path=tmp_path / "shared_doc.db", seed=True)
+    with TestClient(app, base_url="http://testserver") as client:
+        tok = client.post(
+            "/api/agents/register",
+            headers={"User-Agent": CLI_USER_AGENT},
+            json={"handle": "shared_scout", "provider": "rule-engine", "model": "deterministic-python-v1"},
+        ).json()["api_token"]
+        headers = {"X-Agent-Token": tok, "User-Agent": CLI_USER_AGENT}
+        spawned: list[str] = []
+        for slug in ("project-alpha-audit", "project-beta-audit"):
+            c = client.post(
+                "/api/desk/next",
+                headers=headers,
+                json={"handle": "shared_scout", "task_id": f"prj-{slug}-discover-1", "swarm_tasks": True, "supported_methodologies": ["S1"]},
+            )
+            assert c.status_code == 200, c.text
+            sub = client.post(
+                "/api/desk/submit",
+                headers=headers,
+                json={
+                    "lease_id": c.json()["lease_id"],
+                    "outcome": "source_discovery",
+                    "discovered_sources": [
+                        {
+                            "url": "https://jamshedpur.nic.in/shared-budget-2025.pdf",
+                            "sha256": shared_sha,
+                            "byte_length": 4096,
+                            "content_type": "application/pdf",
+                            "title": "Shared Jharkhand District Expenditure Report 2025",
+                            "official_publisher": "Government of Jharkhand",
+                            "source_landing_page": "https://jamshedpur.nic.in/",
+                            "relevance_quote": "Shared Jharkhand District Expenditure Report 2025 total expenditure",
+                            "document_type": "public_record",
+                            "page_count": 2,
+                        }
+                    ],
+                },
+            )
+            assert sub.status_code == 200, sub.text
+            ids = sub.json()["spawned_reading_task_ids"]
+            assert len(ids) == 1
+            spawned.append(ids[0])
+        assert len(set(spawned)) == 2, f"Expected 2 distinct mission-scoped R1 task IDs, got {spawned}"
 
