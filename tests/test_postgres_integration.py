@@ -833,3 +833,49 @@ def test_postgres_claim_plan_no_disk_sort_and_concurrent_clear_receipts(pg_schem
         assert int(final_cnt["cleared_count"]) == 12
     finally:
         bootstrap_db.close()
+
+
+def test_postgres_list_mission_tasks_and_migration_v18_handle_nul_json_escapes(pg_schema_url: str) -> None:
+    """Real PostgreSQL 16: escaped \\u0000 in tasks.payload_json does not 500 ::jsonb and is scrubbed by v18."""
+    from aiwatchdogs.hub.database import _migrate_v18_strip_nul_bytes_from_json
+
+    db = Database(database_url=pg_schema_url)
+    try:
+        desk = DeskService(db, SSEBroker(db))
+        with db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO missions (
+                    id, slug, title, description, pillar, methodology_code, jurisdiction,
+                    ministry_or_authority, status, priority, created_at
+                )
+                VALUES ('m-pg-nul', 'pg-nul-test', 'PG NUL Test', 'Test', 'audit', 'S1', 'Union', 'CAG', 'active', 1, '2026-11-29T00:00:00Z')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, mission_id, mission_slug, methodology_code, task_type, title, instructions,
+                    payload_json, status, created_at, updated_at
+                )
+                VALUES (
+                    't-pg-nul', 'm-pg-nul', 'pg-nul-test', 'R1', 'anomaly_scan', 'Cleanliness', 'Read',
+                    ?, 'queued', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z'
+                )
+                """,
+                ('{"official_publisher":"CAG of India on Cleanliness and Sanita\\u0000tion","context":{"a":1}}',),
+            )
+
+        # Even BEFORE running v18 again, _TASK_LIST_COLUMNS_PG_COMPACT must not 500 on ::jsonb
+        page = desk.list_mission_tasks("pg-nul-test", limit=10)
+        assert page["total"] == 1
+        assert page["tasks"][0]["official_publisher"] == "CAG of India on Cleanliness and Sanitation"
+
+        # And Migration v18 permanently removes the stored \u0000 escape on PostgreSQL
+        with db.transaction() as conn:
+            _migrate_v18_strip_nul_bytes_from_json(conn, is_postgres=True)
+            row = conn.execute("SELECT payload_json FROM tasks WHERE id = 't-pg-nul'").fetchone()
+            assert "\\u0000" not in row["payload_json"]
+            assert "Sanitation" in row["payload_json"]
+    finally:
+        db.close()

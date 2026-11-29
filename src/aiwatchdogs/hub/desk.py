@@ -47,7 +47,14 @@ from aiwatchdogs.engines.gigw_matrix import (
     compute_scoped_w1_counts,
     load_conformity_matrix,
 )
-from aiwatchdogs.hub.database import DB_INTEGRITY_ERRORS, Database, dumps_json, loads_json, utc_now_iso
+from aiwatchdogs.hub.database import (
+    DB_INTEGRITY_ERRORS,
+    Database,
+    dumps_json,
+    is_transient_db_lock_error,
+    loads_json,
+    utc_now_iso,
+)
 from aiwatchdogs.hub.quorum import (
     CANONICAL_CHECKS,
     DEFAULT_REQUIRED_QUORUM,
@@ -261,7 +268,7 @@ _TASK_LIST_COLUMNS = (
 _TASK_LIST_COLUMNS_PG_COMPACT = (
     "t.id, t.task_type, t.methodology_code, t.title, t.status, t.claimed_by_handle, "
     "t.progress_pct, t.retry_count, t.available_at, t.target_finding_id, "
-    "CASE WHEN t.payload_json LIKE '{%' THEN (t.payload_json::jsonb - 'context')::text ELSE t.payload_json END AS payload_json, "
+    "CASE WHEN t.payload_json LIKE '{%' THEN (REPLACE(t.payload_json, chr(92) || 'u0000', '')::jsonb - 'context')::text ELSE t.payload_json END AS payload_json, "
     "t.created_at, t.completed_at, t.work_type, t.estimated_tokens, t.estimate_basis, "
     "t.usage_json, t.lease_started_at, t.attempt_count"
 )
@@ -12601,6 +12608,23 @@ class DeskService:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        for attempt in range(2):
+            try:
+                return self._submit_task_once(payload, token=token, idempotency_key=idempotency_key)
+            except Exception as exc:
+                if attempt == 0 and is_transient_db_lock_error(exc):
+                    time.sleep(0.25)
+                    continue
+                raise
+        raise RuntimeError("unreachable")
+
+    def _submit_task_once(
+        self,
+        payload: dict[str, Any],
+        token: str | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
         lease_id = str(payload.get("lease_id") or "").strip()
         outcome = str(payload.get("outcome") or "").strip().lower()
         if outcome not in {"finding", "cleared", "verification", "observations", "reading_extraction", "source_discovery"}:
@@ -12612,7 +12636,7 @@ class DeskService:
         envelopes: list[dict[str, Any]] = []
         now = utc_now_iso()
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(lock_timeout_ms=10_000) as conn:
             agent, task, replay = self._lock_and_verify_lease(
                 conn,
                 lease_id=lease_id,

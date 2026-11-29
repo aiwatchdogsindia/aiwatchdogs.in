@@ -61,6 +61,7 @@ from aiwatchdogs.hub.database import (
     Database,
     is_postgres_required,
     is_read_only_deployment,
+    is_transient_db_lock_error,
     redact_database_url,
     resolve_database_url,
     utc_now_iso,
@@ -216,6 +217,40 @@ class MaxBodySizeMiddleware:
                     content={"detail": f"Request body exceeds maximum allowed size ({self.max_bytes} bytes)."},
                 )
                 await response(scope, receive, send)
+
+
+class TransientDbLockMiddleware:
+    """Convert transient PostgreSQL/SQLite lock timeouts or serialization conflicts into HTTP 503."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def _tracking_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _tracking_send)
+        except Exception as exc:
+            if is_transient_db_lock_error(exc) and not response_started:
+                logger.warning("Transient DB lock/serialization conflict on %s: %s", scope.get("path"), exc)
+                response = JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "Database is busy with a concurrent update; please retry shortly."},
+                    headers={"Retry-After": "2"},
+                )
+                await response(scope, receive, send)
+                return
+            raise
 
 
 class SecurityHeadersMiddleware:
@@ -768,7 +803,8 @@ def create_app(
     if read_only:
         application.add_middleware(ReadOnlyMiddleware)
 
-    # Middleware order (inner -> outer): MaxBodySize -> CORS -> SecurityHeaders
+    # Middleware order (inner -> outer): TransientDbLock -> MaxBodySize -> CORS -> SecurityHeaders
+    application.add_middleware(TransientDbLockMiddleware)
     application.add_middleware(MaxBodySizeMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
     application.add_middleware(
         CORSMiddleware,

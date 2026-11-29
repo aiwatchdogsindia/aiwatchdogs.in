@@ -314,15 +314,15 @@ def verify_source_discovery(
             )
             continue
 
-        title = str(item.get("title") or "").strip()
+        title = str(item.get("title") or "").replace("\x00", "").strip()
         if len(title) < 6 or len(title) > 220:
             errors.append(f"{where}.title must be 6..220 characters.")
             continue
-        publisher = str(item.get("official_publisher") or "").strip()
+        publisher = str(item.get("official_publisher") or "").replace("\x00", "").strip()
         if len(publisher) < 2 or len(publisher) > 200:
             errors.append(f"{where}.official_publisher must be 2..200 characters.")
             continue
-        rel_quote = str(item.get("relevance_quote") or "").strip()
+        rel_quote = str(item.get("relevance_quote") or "").replace("\x00", "").strip()
         if len(_norm_text(rel_quote)) < 10 or len(rel_quote) > 600:
             errors.append(f"{where}.relevance_quote must be a non-empty excerpt (10..600 chars) from the document.")
             continue

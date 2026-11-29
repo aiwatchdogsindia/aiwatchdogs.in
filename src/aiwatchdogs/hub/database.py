@@ -71,7 +71,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 17
+LATEST_SCHEMA_VERSION = 18
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -648,9 +648,38 @@ def loads_json(raw: str | None, default: Any) -> Any:
         return default
 
 
+def strip_nul_chars(value: Any) -> Any:
+    """Recursively remove NUL (0x00) characters that PostgreSQL TEXT/JSONB rejects."""
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {strip_nul_chars(k): strip_nul_chars(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [strip_nul_chars(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(strip_nul_chars(item) for item in value)
+    return value
+
+
 def dumps_json(value: Any) -> str:
-    """Serialize a Python object to strict RFC-8259 compact JSON (disallowing NaN/Infinity)."""
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    """Serialize a Python object to strict RFC-8259 compact JSON (disallowing NaN/Infinity & NUL)."""
+    clean = strip_nul_chars(value)
+    raw = json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return raw.replace("\\u0000", "") if "\\u0000" in raw else raw
+
+
+def is_transient_db_lock_error(exc: BaseException) -> bool:
+    """Return True for transient lock-timeout, deadlock, or serialization conflicts."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate in {"55P03", "40P01", "40001"}:
+        return True
+    if type(exc).__name__ in {"LockNotAvailable", "DeadlockDetected", "SerializationFailure"}:
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return True
+    return False
 
 
 def redact_database_url(dsn: str | None) -> str | None:
@@ -983,9 +1012,14 @@ class _PgConnectionAdapter:
             return _NoOpCursor()
 
         conn = self._active_conn()
+        clean_params = (
+            tuple(p.replace("\x00", "") if isinstance(p, str) and "\x00" in p else p for p in params)
+            if has_params
+            else ()
+        )
         try:
             if has_params:
-                cursor = conn.execute(translated, tuple(params))  # type: ignore[arg-type]
+                cursor = conn.execute(translated, clean_params)  # type: ignore[arg-type]
             else:
                 cursor = conn.execute(translated)
             self._stmt_count += 1
@@ -998,14 +1032,17 @@ class _PgConnectionAdapter:
             conn = self._db._replace_pg_connection(self._conn)
             self._conn = conn
             if has_params:
-                cursor = conn.execute(translated, tuple(params))  # type: ignore[arg-type]
+                cursor = conn.execute(translated, clean_params)  # type: ignore[arg-type]
             else:
                 cursor = conn.execute(translated)
             self._stmt_count += 1
             return cursor
 
     def executemany(self, sql: str, params_seq: Sequence[Sequence[Any]]) -> Any:
-        rows = [tuple(p) for p in params_seq]
+        rows = [
+            tuple(p.replace("\x00", "") if isinstance(p, str) and "\x00" in p else p for p in row)
+            for row in params_seq
+        ]
         if not rows:
             return _NoOpCursor()
         translated = translate_sql_for_postgres(sql, parameterized=True)
@@ -2515,6 +2552,50 @@ def _migrate_v17_editorial_correction_cag_p168(conn: Any, *, is_postgres: bool) 
     )
 
 
+def _migrate_v18_strip_nul_bytes_from_json(conn: Any, *, is_postgres: bool) -> None:
+    """Idempotently scrub escaped ``\\u0000`` (and SQLite literal NUL bytes) from stored JSON/text columns.
+
+    PostgreSQL ``jsonb`` rejects ``\\u0000`` escapes with ``UntranslatableCharacter`` even when
+    the underlying TEXT column accepted the JSON string (e.g. a CAG PDF title containing a NUL byte).
+    """
+    targets: tuple[tuple[str, str], ...] = (
+        ("tasks", "payload_json"),
+        ("tasks", "output_json"),
+        ("tasks", "settlement_response_json"),
+        ("tasks", "title"),
+        ("tasks", "instructions"),
+        ("findings", "title"),
+        ("findings", "summary"),
+        ("findings", "citations_json"),
+        ("findings", "provenance_json"),
+        ("findings", "source_locator_json"),
+        ("findings", "anomaly_metrics_json"),
+        ("findings", "agent_trace_json"),
+        ("whispers", "message"),
+        ("events", "payload_json"),
+    )
+    nul_escape = "\\u0000"
+    like_escape = "%\\u0000%"
+    for table, col in targets:
+        conn.execute(
+            f"UPDATE {table} SET {col} = REPLACE({col}, ?, '') WHERE {col} IS NOT NULL AND {col} LIKE ? ESCAPE '!'",
+            (nul_escape, like_escape),
+        )
+        if not is_postgres:
+            # SQLite's REPLACE/INSTR treat NUL as a C-string terminator; scan candidates via HEX() and clean in Python.
+            pk_col = "id"
+            cand_rows = conn.execute(
+                f"SELECT {pk_col}, {col} FROM {table} WHERE {col} IS NOT NULL AND INSTR(HEX({col}), '00') > 0"
+            ).fetchall()
+            for r in cand_rows:
+                raw_val = r[col]
+                if isinstance(raw_val, str) and "\x00" in raw_val:
+                    conn.execute(
+                        f"UPDATE {table} SET {col} = ? WHERE {pk_col} = ?",
+                        (raw_val.replace("\x00", ""), r[pk_col]),
+                    )
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2533,6 +2614,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (15, "015_peer_verify_claim_indexes", _migrate_v15_peer_verify_claim_indexes),
     (16, "016_github_identity_and_sybil_guard", _migrate_v16_github_identity_and_sybil_guard),
     (17, "017_editorial_correction_cag_p168", _migrate_v17_editorial_correction_cag_p168),
+    (18, "018_strip_nul_bytes_from_json", _migrate_v18_strip_nul_bytes_from_json),
 )
 
 
