@@ -1190,3 +1190,38 @@ def test_effective_max_page_honors_page_texts_and_rejects_above_limit() -> None:
     )
     assert not res_d_bad.accepted
     assert any("exceeds document page count (43)" in e for e in res_d_bad.errors)
+
+
+def test_generalized_reading_agreement_rejects_page_mismatch() -> None:
+    """Two readers citing different page numbers for the same row must not agree."""
+    from aiwatchdogs.engines.swarm_verifier import verify_generalized_reading_agreement
+
+    sub1 = {
+        "document_sha256": SAMPLE_SHA,
+        "page": 999,
+        "rows": [
+            {
+                "page": 999,
+                "label": "1 State Universities",
+                "entity_name": "State Universities",
+                "amount_printed": 403.01,
+                "unit": "crore",
+                "amount_inr": 4030100000.0,
+                "verbatim_quote": "1 State Universities 403.01 2.23",
+            }
+        ],
+    }
+    sub2 = {
+        "document_sha256": SAMPLE_SHA,
+        "page": 43,
+        "rows": [{**sub1["rows"][0], "page": 43}],
+    }
+    agreed, details = verify_generalized_reading_agreement(
+        sub1,
+        sub2,
+        document_type="ugc_grant_finance_table",
+        first_column_sums={"amount_printed": 403.01, "amount_inr": 4030100000.0},
+        second_column_sums={"amount_printed": 403.01, "amount_inr": 4030100000.0},
+    )
+    assert not agreed
+    assert any("reader1=999 vs reader2=43" in m for m in details["mismatches"])

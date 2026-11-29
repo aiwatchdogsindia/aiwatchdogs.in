@@ -652,6 +652,17 @@ def verify_generalized_reading_agreement(
         nums1 = _row_nums(r1)
         nums2 = _row_nums(r2)
         row_ok = True
+        p1 = r1.get("page", first_submission.get("page"))
+        p2 = r2.get("page", second_submission.get("page"))
+        if (
+            isinstance(p1, int)
+            and not isinstance(p1, bool)
+            and isinstance(p2, int)
+            and not isinstance(p2, bool)
+            and p1 != p2
+        ):
+            row_ok = False
+            row_field_mismatches.append(f"row '{lbl1[:30]}'.page: reader1={p1} vs reader2={p2}")
         all_row_num_keys = sorted(set(nums1.keys()) | set(nums2.keys()))
         for nk in all_row_num_keys:
             if nk not in nums1 or nk not in nums2:
