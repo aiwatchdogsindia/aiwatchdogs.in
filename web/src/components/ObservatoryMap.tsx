@@ -374,14 +374,32 @@ export function ObservatoryMap({
       const labelPadY = isNarrow ? 70 : 30;
       const bw = world.bounds.maxX - world.bounds.minX + labelPadX * 2;
       const bh = world.bounds.maxY - world.bounds.minY + labelPadY * 2;
+      // Fit into the open band between the header overlay (title, project buttons) and the
+      // minimap/legend at the bottom, measured from the page, so no cluster sits under either.
+      let bandTop = isNarrow ? 190 : h * 0.14;
+      let bandBottom = isNarrow ? h - 60 : h * 0.86;
+      if (el) {
+        const top = el.getBoundingClientRect().top;
+        const head = el.querySelector('.map-head');
+        if (head) bandTop = Math.max(0, head.getBoundingClientRect().bottom - top) + 16;
+        const lows = ['.map-legend', '.map-minimap-wrap']
+          .map((sel) => el.querySelector(sel))
+          .filter((x): x is Element => Boolean(x) && (x as HTMLElement).offsetParent !== null)
+          .map((x) => x.getBoundingClientRect().top - top);
+        if (lows.length > 0) bandBottom = Math.min(h, ...lows) - 12;
+        if (bandBottom - bandTop < 200) {
+          bandTop = isNarrow ? 190 : h * 0.14;
+          bandBottom = isNarrow ? h - 60 : h * 0.86;
+        }
+      }
       const availW = isNarrow ? Math.max(240, w - 24) : w * 0.88;
-      const availH = isNarrow ? Math.max(200, h - 250) : h * 0.72;
-      const minZoom = isNarrow ? 0.2 : 0.52;
+      const availH = Math.max(200, bandBottom - bandTop);
+      const minZoom = isNarrow ? 0.2 : 0.4;
       const z = Math.max(minZoom, Math.min(1.15, Math.min(availW / bw, availH / bh)));
       const cx = (world.bounds.minX + world.bounds.maxX) / 2;
-      // On mobile the header+search occupy top ~190px and legend occupies bottom ~60px, so shift graph down into the open middle band
-      const mobileShiftPx = isNarrow ? 54 : 0;
-      const cy = (world.bounds.minY + world.bounds.maxY) / 2 - (isNarrow ? mobileShiftPx / z : 14);
+      // The camera centres the canvas on (cx, cy); shift so the graph centres on the open band.
+      const shiftPx = (bandTop + bandBottom) / 2 - h / 2;
+      const cy = (world.bounds.minY + world.bounds.maxY) / 2 - shiftPx / z;
       camRef.current.targetX = cx;
       camRef.current.targetY = cy;
       camRef.current.targetZoom = z;
