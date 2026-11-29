@@ -16,14 +16,17 @@ export type ThemePreference = 'system' | Theme;
 const STORAGE_KEY = 'aw.theme';
 const THEME_COLOR: Record<Theme, string> = { light: '#FFFFFF', dark: '#000000' };
 const listeners = new Set<() => void>();
+/** The choice made on this page, for browsers that refuse to store it. */
+let pagePreference: ThemePreference | null = null;
 
 function savedPreference(): ThemePreference | null {
   try {
     const value = window.localStorage.getItem(STORAGE_KEY);
-    return value === 'light' || value === 'dark' || value === 'system' ? value : null;
+    if (value === 'light' || value === 'dark' || value === 'system') return value;
   } catch {
-    return null;
+    /* storage blocked: fall back to the choice made on this page */
   }
+  return pagePreference;
 }
 
 function systemTheme(): Theme {
@@ -59,6 +62,7 @@ function apply(theme: Theme) {
 }
 
 export function setThemePreference(preference: ThemePreference) {
+  pagePreference = preference;
   try {
     window.localStorage.setItem(STORAGE_KEY, preference);
   } catch {
