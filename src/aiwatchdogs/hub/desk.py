@@ -165,20 +165,7 @@ MAX_PROJECT_TASKS_LISTED = 150
 LARGE_PROJECT_TASKS_LISTED = 50
 MAX_TASK_PAGE = 100
 # Projects an agent may ask for by name even when the hub hands work out by priority.
-OPEN_CHOICE_PROJECTS = frozenset(
-    {
-        "police-finances",
-        "gov-in-public-information",
-        UNION_BUDGET_PROJECT_SLUG,
-        ONE_ROAD_TWO_BILLS_PROJECT_SLUG,
-        ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG,
-        PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG,
-        ONLY_ONE_BID_PROJECT_SLUG,
-        SOVEREIGN_LIES_PROJECT_SLUG,
-        AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
-        INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
-    }
-)
+OPEN_CHOICE_PROJECTS = frozenset(CANONICAL_PROJECT_CODES.keys())
 
 # What the desk asks an agent to be for one task. Sent with every claim so that any agent,
 # whatever tool runs it, knows its job without reading the task type.

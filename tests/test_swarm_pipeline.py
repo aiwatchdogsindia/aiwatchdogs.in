@@ -2306,12 +2306,18 @@ def test_p12_through_p21_manifests_validate_sync_and_claim(tmp_path: Path, monke
         assert len(data["tasks"]) == 5
         (isolated_dir / pfile.name).write_text(raw_text, encoding="utf-8")
 
+    # Also include higher-priority P11 in the isolated directory and unset AIWATCHDOGS_ALLOW_PROJECT_CHOICE
+    # so we prove P12-P21 are genuinely selectable via OPEN_CHOICE_PROJECTS under production defaults.
+    p11_file = projects_dir / "flagged-and-forgotten.json"
+    (isolated_dir / p11_file.name).write_text(p11_file.read_text(encoding="utf-8"), encoding="utf-8")
+
     monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
     join_txt = render_join_txt("https://aiwatchdogs.in")
     assert len(join_txt.splitlines()) <= 220
     for slug, _ in expected_projects:
         assert slug in join_txt, f"{slug} missing from /join.txt"
 
+    monkeypatch.delenv("AIWATCHDOGS_ALLOW_PROJECT_CHOICE", raising=False)
     monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(isolated_dir))
     monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
     app = create_app(db_path=str(tmp_path / "p12_p21_hub.db"))
@@ -2338,7 +2344,8 @@ def test_p12_through_p21_manifests_validate_sync_and_claim(tmp_path: Path, monke
             assert by_slug[slug]["project_code"] == code
             assert by_slug[slug]["total_tasks"] == 5
 
-        # Claiming with preferred_mission works cleanly for a newly enlisted project
+        # Claiming with preferred_mission MUST return P21 (priority 3) instead of P11 (priority 2)
+        # even with AIWATCHDOGS_ALLOW_PROJECT_CHOICE unset!
         claim_resp = client.post(
             "/api/desk/next",
             headers=headers,
@@ -2352,7 +2359,7 @@ def test_p12_through_p21_manifests_validate_sync_and_claim(tmp_path: Path, monke
         assert claim_resp.status_code == 200
         claimed = claim_resp.json()
         task_obj = claimed.get("task") or claimed
-        assert str(task_obj.get("mission_slug") or claimed.get("mission_slug") or "") == "empty-lecture-halls" or str(task_obj.get("id") or "").startswith("prj-elh-s1-")
+        assert str(task_obj.get("id") or "").startswith("prj-elh-s1-")
         assert str(task_obj.get("methodology_code") or claimed.get("methodology_code") or "") == "S1"
 
 

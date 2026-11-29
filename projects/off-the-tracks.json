@@ -106,7 +106,7 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Rail Safety Discover · CRS Accident Abstracts & Statutory Inquiry Summaries",
-      "instructions": "Visit the official CRS Accident Abstracts seed URL, locate up to 4 English official CRS Accident Abstract PDFs documenting statutory inquiry findings, recurring failure modes, and Railway Board recommendation acceptance vs. pendency. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "instructions": "Visit the official CRS Accident Abstracts seed URL, locate up to 4 English official CRS Accident Abstract PDFs documenting consequential train accidents, derailments, casualties, and statutory cause classifications by zone or circle. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
       "dataset_key": "ott-s1-crs-accident-abstracts",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
@@ -116,7 +116,7 @@
         "source_landing_page": "https://crs.gov.in/publications/annual-report-1/",
         "context": {
           "discovery": {
-            "audit_question": "What recurring systemic causes and unimplemented CRS safety recommendations appear across official CRS Accident Inquiry Abstracts?",
+            "audit_question": "Which Railway Zones, circles, and statutory failure modes account for the highest consequential accidents and casualties across official CRS Accident Inquiry Abstracts?",
             "seed_urls": [
               "https://crs.gov.in/publications/annual-report-1/"
             ],
@@ -126,7 +126,7 @@
             "max_sources": 4,
             "extraction_schema": {
               "document_type": "crs_inquiry_abstract_table",
-              "extraction_goal": "Extract accident inquiry counts, casualties, or CRS recommendation accepted/pending/rejected tallies from official CRS Accident Abstract PDFs. Attribute each row strictly to the exact Railway Zone, circle, or inquiry category printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and place exact wording only in verbatim_quote.",
+              "extraction_goal": "Extract consequential accident counts, fatalities, and injuries by Railway Zone, circle, or statutory cause from official CRS Accident Abstract PDFs (leave recommendation tallies to ott-s1-crs-recommendations). Attribute each row strictly to the exact Railway Zone, circle, or cause printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and place exact wording only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",
