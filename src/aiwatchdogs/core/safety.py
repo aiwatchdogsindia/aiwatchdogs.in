@@ -487,6 +487,9 @@ def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[t
                 orig_starts.append(pos)
             dropped = ("".join(parts), view_starts, orig_starts)
 
+    if dropped is None and _AADHAAR_CANDIDATE_RE.search(keep) is None:
+        return [], False  # nearly every string: no 12-digit candidate at all
+
     found: set[tuple[int, int]] = set()
 
     def _collect(view: str, to_orig: Any) -> None:
@@ -610,7 +613,10 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
     ]
 
     # 1. Aadhaar (12-digit Verhoeff-validated), skipping substrings inside whole hex digests
-    aadhaar_spans, kept_table_numbers = _aadhaar_spans(cleaned, hex_digest_spans)
+    if cleaned.isascii() and _AADHAAR_CANDIDATE_RE.search(cleaned) is None:
+        aadhaar_spans: list[tuple[int, int]] = []  # fast path: plain ASCII text with no 12-digit candidate
+    else:
+        aadhaar_spans, kept_table_numbers = _aadhaar_spans(cleaned, hex_digest_spans)
     if aadhaar_spans:
         _record_redaction(redactions, "aadhaar")
         pieces: list[str] = []
