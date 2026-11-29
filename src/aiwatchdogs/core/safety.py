@@ -8,7 +8,9 @@ import ipaddress
 import math
 import os
 import re
+import sys
 import unicodedata
+from bisect import bisect_left, bisect_right
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -103,16 +105,8 @@ def _is_statistical_table_digits(
     end: int,
     matched: str,
     cue_re: re.Pattern[str],
-    *,
-    cue_anywhere: bool = False,
-    need_both_sides: bool = False,
 ) -> bool:
-    """Return True only when whitespace-separated numbers sit inside an unlabelled >=5-column numeric table row.
-
-    ``cue_anywhere`` looks for the cue word in the whole text (a column header on an earlier line counts), and
-    ``need_both_sides`` requires numbers on both sides of the match, so a name followed by an identifier and a
-    few numbers ("Ram Kumar 2345 6789 0124 45 5000 12") is not mistaken for a statistics row.
-    """
+    """Return True only when whitespace-separated numbers sit inside an unlabelled >=5-column numeric table row."""
     if not any(ch.isspace() for ch in matched) or any(
         ch in "-\u2010\u2011\u2012\u2013\u2014\u2015" for ch in matched
     ):
@@ -121,13 +115,11 @@ def _is_statistical_table_digits(
     line_end = text.find("\n", end)
     end_idx = len(text) if line_end == -1 else line_end
     line = text[line_start:end_idx]
-    if cue_re.search(text if cue_anywhere else line):
+    if cue_re.search(line):
         return False
     before_on_line = text[line_start:start]
     after_on_line = text[end:end_idx]
-    number_before = bool(re.search(r"\b\d+\s+$", before_on_line))
-    number_after = bool(re.match(r"^\s+\d+\b", after_on_line))
-    adjacent_col = (number_before and number_after) if need_both_sides else (number_before or number_after)
+    adjacent_col = bool(re.search(r"\b\d+\s+$", before_on_line) or re.match(r"^\s+\d+\b", after_on_line))
     return adjacent_col and len(re.findall(r"\b\d+\b", line)) >= 5
 
 # Email addresses — linear-time anchored pattern (prevents O(N^2) backtracking ReDoS).
@@ -437,25 +429,140 @@ def _record_redaction(redactions: list[str], tag: str) -> None:
         redactions.append(tag)
 
 
-def _aadhaar_view(text: str) -> tuple[str, list[int] | None]:
-    """Return ``(view, index)`` for Aadhaar matching: non-ASCII decimal digits as ASCII, format characters dropped.
+_DIGIT_TRANSLATION: dict[int, str] | None = None
+_FORMAT_CHAR_RE: re.Pattern[str] | None = None
+_NUMBER_TOKEN_RE = re.compile(r"\b\d+\b")
+_DASH_CHARS = "-\u2010\u2011\u2012\u2013\u2014\u2015"
 
-    ``index[i]`` is the position in ``text`` of ``view[i]``; ``None`` means the view is ``text`` itself.
+
+def _unicode_digit_tables() -> tuple[dict[int, str], re.Pattern[str]]:
+    """Non-ASCII decimal digit -> ASCII digit table, and a pattern for invisible format characters (built once)."""
+    global _DIGIT_TRANSLATION, _FORMAT_CHAR_RE
+    if _DIGIT_TRANSLATION is None or _FORMAT_CHAR_RE is None:
+        digits: dict[int, str] = {}
+        formats: list[str] = []
+        for code_point in range(0x80, sys.maxunicode + 1):
+            ch = chr(code_point)
+            category = unicodedata.category(ch)
+            if category == "Nd":
+                digits[code_point] = str(unicodedata.decimal(ch))
+            elif category == "Cf":
+                formats.append(re.escape(ch))
+        _FORMAT_CHAR_RE = re.compile("[" + "".join(formats) + "]")
+        _DIGIT_TRANSLATION = digits
+    return _DIGIT_TRANSLATION, _FORMAT_CHAR_RE
+
+
+def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], bool]:
+    """Spans of ``text`` holding valid Aadhaar numbers to redact, and whether any was kept as a table column.
+
+    Matching runs on two views of the text with the same positions as ``text`` where possible: one with
+    non-ASCII digits read as ASCII (invisible format characters still separate numbers, as before), and one
+    that also drops those characters, so "2345\u00ad6789\u00ad0124" and "234567\u200b890124" are caught while
+    "1\u200b2345 6789 0124" still is. The numeric-table exemption is decided once, against neighbouring numbers
+    that are not themselves Aadhaar candidates, so the result does not depend on the order of redactions.
     """
     if text.isascii():
-        return text, None
-    chars: list[str] = []
-    index: list[int] = []
-    for pos, ch in enumerate(text):
-        if not ch.isascii():
-            category = unicodedata.category(ch)
-            if category == "Cf":
+        keep = text
+        dropped: tuple[str, list[int], list[int]] | None = None
+    else:
+        digit_table, format_re = _unicode_digit_tables()
+        keep = text.translate(digit_table)  # one ASCII digit per non-ASCII digit: positions are unchanged
+        dropped = None
+        if format_re.search(keep):
+            parts: list[str] = []
+            view_starts: list[int] = []
+            orig_starts: list[int] = []
+            pos = view_len = 0
+            for m in format_re.finditer(keep):
+                if m.start() > pos:
+                    parts.append(keep[pos : m.start()])
+                    view_starts.append(view_len)
+                    orig_starts.append(pos)
+                    view_len += m.start() - pos
+                pos = m.end()
+            if pos < len(keep):
+                parts.append(keep[pos:])
+                view_starts.append(view_len)
+                orig_starts.append(pos)
+            dropped = ("".join(parts), view_starts, orig_starts)
+
+    found: set[tuple[int, int]] = set()
+
+    def _collect(view: str, to_orig: Any) -> None:
+        for m in _AADHAAR_CANDIDATE_RE.finditer(view):
+            if not _is_valid_aadhaar(m.group(1)):
                 continue
-            if category == "Nd":
-                ch = str(unicodedata.decimal(ch))
-        chars.append(ch)
-        index.append(pos)
-    return "".join(chars), index
+            start, end = to_orig(*m.span(1))
+            if any(s0 <= start and end <= s1 for s0, s1 in skip_spans):
+                continue
+            found.add((start, end))
+
+    _collect(keep, lambda a, b: (a, b))
+    if dropped is not None:
+        view, view_starts, orig_starts = dropped
+
+        def _to_orig(a: int, b: int) -> tuple[int, int]:
+            def one(i: int) -> int:
+                seg = bisect_right(view_starts, i) - 1
+                return orig_starts[seg] + (i - view_starts[seg])
+
+            return one(a), one(b - 1) + 1
+
+        _collect(view, _to_orig)
+    if not found:
+        return [], False
+    candidates = sorted(found)
+    cue_present = bool(_AADHAAR_CONTEXT_CUE_RE.search(keep)) or (
+        dropped is not None and bool(_AADHAAR_CONTEXT_CUE_RE.search(dropped[0]))
+    )
+    if cue_present:  # an Aadhaar label anywhere (e.g. a column header) means no row is a plain statistics row
+        return candidates, False
+
+    tokens = [(m.start(), m.end()) for m in _NUMBER_TOKEN_RE.finditer(keep)]
+    token_starts = [t[0] for t in tokens]
+    owned = [False] * len(tokens)
+    for start, end in candidates:
+        for i in range(bisect_left(token_starts, start), bisect_left(token_starts, end)):
+            owned[i] = True
+    plain_prefix = [0]
+    for is_owned in owned:
+        plain_prefix.append(plain_prefix[-1] + (0 if is_owned else 1))
+    newlines = [m.start() for m in re.finditer("\n", keep)]
+
+    redact: list[tuple[int, int]] = []
+    kept_any = False
+    for start, end in candidates:
+        span_text = keep[start:end]
+        if not any(ch.isspace() for ch in span_text) or any(ch in _DASH_CHARS for ch in span_text):
+            redact.append((start, end))
+            continue
+        nl = bisect_left(newlines, start)
+        line_start = newlines[nl - 1] + 1 if nl > 0 else 0
+        nl_end = bisect_left(newlines, end)
+        line_end = newlines[nl_end] if nl_end < len(newlines) else len(keep)
+        first = bisect_left(token_starts, line_start)
+        last = bisect_left(token_starts, line_end)
+        own_first = bisect_left(token_starts, start)
+        own_last = bisect_left(token_starts, end)
+        numbers_on_line = (plain_prefix[last] - plain_prefix[first]) + (own_last - own_first)
+        before = own_first - 1
+        after = own_last
+        number_before = (
+            before >= first
+            and not owned[before]
+            and keep[tokens[before][1] : start].isspace()
+        )
+        number_after = (
+            after < last
+            and not owned[after]
+            and keep[end : tokens[after][0]].isspace()
+        )
+        if number_before and number_after and numbers_on_line >= 5:
+            kept_any = True
+            continue
+        redact.append((start, end))
+    return redact, kept_any
 
 
 def scrub_pii(text: str) -> tuple[str, list[str]]:
@@ -476,7 +583,9 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
     cleaned, redactions, kept_table_numbers = _scrub_pii_once(text)
     # A number kept as a table column can be exposed once its neighbour is redacted (e.g. a phone number
     # beside an Aadhaar number), so repeat until nothing changes: scrubbing twice must equal scrubbing once.
-    for _ in range(3):
+    # Aadhaar decisions are order-independent within a pass, so this rarely needs more than one extra pass;
+    # the bound keeps a crafted input from forcing many passes.
+    for _ in range(16):
         if not kept_table_numbers:
             break
         again, more, kept_table_numbers = _scrub_pii_once(cleaned)
@@ -500,29 +609,18 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
         if len(m.group(0)) in _HEX_DIGEST_LENGTHS and _HAS_HEX_ALPHA_RE.search(m.group(0))
     ]
 
-    # 1. Aadhaar (12-digit Verhoeff-validated), skipping substrings inside whole hex digests. Matched on a view
-    #    that reads Devanagari (and other) digits as ASCII and ignores soft hyphens / zero-width characters.
-    view, index = _aadhaar_view(cleaned)
-    pieces: list[str] = []
-    last = 0
-    for match in _AADHAAR_CANDIDATE_RE.finditer(view):
-        v_start, v_end = match.span(1)
-        start, end = (index[v_start], index[v_end - 1] + 1) if index is not None else (v_start, v_end)
-        if any(h_start <= start and end <= h_end for h_start, h_end in hex_digest_spans):
-            continue
-        raw = match.group(1)
-        if not _is_valid_aadhaar(raw):
-            continue
-        if _is_statistical_table_digits(
-            view, v_start, v_end, raw, _AADHAAR_CONTEXT_CUE_RE, cue_anywhere=True, need_both_sides=True
-        ):
-            kept_table_numbers = True
-            continue
+    # 1. Aadhaar (12-digit Verhoeff-validated), skipping substrings inside whole hex digests
+    aadhaar_spans, kept_table_numbers = _aadhaar_spans(cleaned, hex_digest_spans)
+    if aadhaar_spans:
         _record_redaction(redactions, "aadhaar")
-        pieces.append(cleaned[last:start])
-        pieces.append("[REDACTED_AADHAAR]")
-        last = end
-    if pieces:
+        pieces: list[str] = []
+        last = 0
+        for start, end in aadhaar_spans:
+            if start < last:  # overlapping matches from the two views: extend the redaction
+                continue
+            pieces.append(cleaned[last:start])
+            pieces.append("[REDACTED_AADHAAR]")
+            last = end
         pieces.append(cleaned[last:])
         cleaned = "".join(pieces)
 

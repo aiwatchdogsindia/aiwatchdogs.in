@@ -54,3 +54,49 @@ def test_scrubbing_twice_equals_scrubbing_once() -> None:
 )
 def test_statistics_rows_are_still_left_alone(row: str) -> None:
     assert scrub_pii(row) == (row, [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"1​{SPACED}",  # an outside digit behind a zero-width space must not join the number
+        f"{SPACED}​7",
+        f"1­{AADHAAR}",
+    ],
+)
+def test_invisible_characters_at_the_edge_still_separate_numbers(text: str) -> None:
+    cleaned, _ = scrub_pii(text)
+    assert "[REDACTED_AADHAAR]" in cleaned
+    assert AADHAAR[:4] not in cleaned.replace("[REDACTED_AADHAAR]", "")
+
+
+def test_a_chain_of_aadhaar_numbers_is_redacted_in_one_call() -> None:
+    text = " ".join([SPACED] * 6) + " 1"
+    once = scrub_pii(text)[0]
+    assert once.count("[REDACTED_AADHAAR]") == 6
+    assert scrub_pii(once)[0] == once
+
+
+def test_large_statistics_document_scrubs_quickly() -> None:
+    import time
+
+    rows = "\n".join(f"District {i} 12325 1309 5254 2805 8059 1804 1153 {i % 97}" for i in range(20_000))
+    t0 = time.perf_counter()
+    cleaned, tags = scrub_pii(rows)
+    assert time.perf_counter() - t0 < 10.0  # typically well under a second
+    assert cleaned == rows and tags == []
+
+
+from hypothesis import given, settings  # noqa: E402
+from hypothesis import strategies as st  # noqa: E402
+
+_PIECES = st.sampled_from(
+    [SPACED, AADHAAR, DEVANAGARI, "98765 43210", "9876543210", "12", "5000", "1309", "Ram", "Aadhaar", "​", "­", "-", "\n"]
+)
+
+
+@settings(max_examples=300, deadline=None, derandomize=True, database=None)
+@given(st.lists(_PIECES, max_size=14), st.sampled_from([" ", "  ", "", "\t"]))
+def test_scrubbing_is_idempotent_for_mixed_inputs(pieces: list[str], sep: str) -> None:
+    once = scrub_pii(sep.join(pieces))[0]
+    assert scrub_pii(once)[0] == once
