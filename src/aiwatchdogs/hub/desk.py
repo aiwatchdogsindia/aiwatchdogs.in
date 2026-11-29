@@ -7997,18 +7997,23 @@ class DeskService:
                 "WHEN 'cleared' THEN 2 WHEN 'under_review' THEN 3 ELSE 4 END"
             )
             if mix_projects:
+                # Rank and page over narrow columns only, then fetch the wide row for the page's ids:
+                # the window would otherwise copy every finding's full text into its sort.
                 list_sql = f"""
                 SELECT {_FINDING_SUMMARY_COLUMNS} FROM (
-                    SELECT {_FINDING_SUMMARY_COLUMNS},
+                    SELECT id AS rid,
                         {status_rank} AS status_rank,
                         ROW_NUMBER() OVER (
                             PARTITION BY {status_rank}, COALESCE(methodology_code, '')
                             ORDER BY COALESCE(verified_at, created_at) DESC, id ASC
-                        ) AS project_rank
+                        ) AS project_rank,
+                        COALESCE(verified_at, created_at) AS sort_ts
                     FROM findings {where_sql}
-                ) ranked
-                ORDER BY status_rank, project_rank, COALESCE(verified_at, created_at) DESC, id ASC
-                LIMIT ? OFFSET ?
+                    ORDER BY status_rank, project_rank, sort_ts DESC, rid ASC
+                    LIMIT ? OFFSET ?
+                ) page
+                JOIN findings ON findings.id = page.rid
+                ORDER BY page.status_rank, page.project_rank, page.sort_ts DESC, page.rid ASC
                 """
             else:
                 list_sql = f"""
