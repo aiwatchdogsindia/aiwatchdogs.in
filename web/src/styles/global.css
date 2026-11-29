@@ -5415,8 +5415,9 @@ code.font-mono {
   border-color: var(--ink);
 }
 
-.leaderboard--below-hero {
-  border-top: 1px solid var(--rule);
+.leaderboard--below-hero,
+.leaderboard.lb-peq.leaderboard--below-hero {
+  border-top: 0;
 }
 
 @media (max-width: 960px) {
