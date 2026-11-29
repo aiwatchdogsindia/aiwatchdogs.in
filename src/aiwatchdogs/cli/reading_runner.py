@@ -271,7 +271,12 @@ def run_llm_budget_extraction(
     min_rows_raw = reading_ctx.get("min_rows")
     min_rows_int = int(min_rows_raw) if isinstance(min_rows_raw, int) and not isinstance(min_rows_raw, bool) else 1
     max_page = reading_ctx.get("page_count")
-    max_page_int = int(max_page) if isinstance(max_page, int) and not isinstance(max_page, bool) else None
+    candidate_pages: list[int] = []
+    if isinstance(max_page, int) and not isinstance(max_page, bool) and max_page >= 1:
+        candidate_pages.append(max_page)
+    if page_texts:
+        candidate_pages.extend(int(k) for k in page_texts.keys() if (isinstance(k, int) or str(k).isdigit()) and int(k) >= 1)
+    max_page_int = max(candidate_pages) if candidate_pages else None
 
     total_input_tokens = 0
     total_output_tokens = 0

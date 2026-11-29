@@ -2462,6 +2462,15 @@ def read_submit(
         req_fields = reading_ctx.get("required_fields") if isinstance(reading_ctx, dict) and isinstance(reading_ctx.get("required_fields"), list) else None
         num_fields = reading_ctx.get("numeric_fields") if isinstance(reading_ctx, dict) and isinstance(reading_ctx.get("numeric_fields"), list) else None
         max_pg = reading_ctx.get("page_count") if isinstance(reading_ctx, dict) else None
+        candidate_pages: list[int] = []
+        if isinstance(max_pg, int) and not isinstance(max_pg, bool) and max_pg >= 1:
+            candidate_pages.append(max_pg)
+        if page_texts:
+            candidate_pages.extend(page_texts.keys())
+        tmpl_pages = (bundle_data.get("extraction_template") or {}).get("pages")
+        if isinstance(tmpl_pages, list):
+            candidate_pages.extend(p for p in tmpl_pages if isinstance(p, int) and not isinstance(p, bool) and p >= 1)
+        max_page_int = max(candidate_pages) if candidate_pages else None
         min_rows_val = reading_ctx.get("min_rows") if isinstance(reading_ctx, dict) else None
         min_rows = int(min_rows_val) if isinstance(min_rows_val, int) and not isinstance(min_rows_val, bool) else 1
         local_res = verify_document_extraction(
@@ -2472,7 +2481,7 @@ def read_submit(
             expected_grand_total=exp_gt if isinstance(exp_gt, dict) else None,
             required_fields=req_fields,
             numeric_fields=num_fields,
-            max_page=int(max_pg) if isinstance(max_pg, int) and not isinstance(max_pg, bool) else None,
+            max_page=max_page_int,
             min_rows=min_rows,
         )
         if not local_res.accepted:
@@ -3007,6 +3016,15 @@ def swarm_submit(
             req_fields = rctx.get("required_fields") if isinstance(rctx, dict) and isinstance(rctx.get("required_fields"), list) else None
             num_fields = rctx.get("numeric_fields") if isinstance(rctx, dict) and isinstance(rctx.get("numeric_fields"), list) else None
             max_pg = rctx.get("page_count") if isinstance(rctx, dict) else None
+            candidate_pages: list[int] = []
+            if isinstance(max_pg, int) and not isinstance(max_pg, bool) and max_pg >= 1:
+                candidate_pages.append(max_pg)
+            if page_texts:
+                candidate_pages.extend(page_texts.keys())
+            tmpl_pages = (bundle_data.get("extraction_template") or {}).get("pages")
+            if isinstance(tmpl_pages, list):
+                candidate_pages.extend(p for p in tmpl_pages if isinstance(p, int) and not isinstance(p, bool) and p >= 1)
+            max_page_int = max(candidate_pages) if candidate_pages else None
             min_rows_val = rctx.get("min_rows") if isinstance(rctx, dict) else None
             min_rows = int(min_rows_val) if isinstance(min_rows_val, int) and not isinstance(min_rows_val, bool) else 1
             local_r1 = verify_document_extraction(
@@ -3017,7 +3035,7 @@ def swarm_submit(
                 expected_grand_total=exp_gt if isinstance(exp_gt, dict) else None,
                 required_fields=req_fields,
                 numeric_fields=num_fields,
-                max_page=int(max_pg) if isinstance(max_pg, int) and not isinstance(max_pg, bool) else None,
+                max_page=max_page_int,
                 min_rows=min_rows,
             )
             if not local_r1.accepted:

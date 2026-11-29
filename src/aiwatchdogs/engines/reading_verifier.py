@@ -234,10 +234,17 @@ def verify_budget_extraction(
         first_p = pages_list[0]
         if isinstance(first_p, int) and not isinstance(first_p, bool) and first_p >= 1:
             page_no = first_p
+    effective_max_page = max_page
+    if page_texts:
+        known_pgs = [k for k in page_texts.keys() if isinstance(k, int) and not isinstance(k, bool) and k >= 1]
+        if known_pgs:
+            max_known = max(known_pgs)
+            if effective_max_page is None or max_known > effective_max_page:
+                effective_max_page = max_known
     if not isinstance(page_no, int) or isinstance(page_no, bool) or page_no < 1:
         errors.append("'page' must be a positive integer (>= 1).")
-    elif max_page is not None and page_no > max_page:
-        errors.append(f"'page' ({page_no}) exceeds document page count ({max_page}).")
+    elif effective_max_page is not None and page_no > effective_max_page:
+        errors.append(f"'page' ({page_no}) exceeds document page count ({effective_max_page}).")
 
     if exp_sha:
         if sub_sha == exp_sha:
@@ -382,8 +389,8 @@ def verify_budget_extraction(
         if not isinstance(row_page, int) or isinstance(row_page, bool) or row_page < 1:
             errors.append(f"rows[{idx}].page must be a positive integer (>= 1).")
             row_page = page_no if isinstance(page_no, int) else 1
-        elif max_page is not None and row_page > max_page:
-            errors.append(f"rows[{idx}].page ({row_page}) exceeds document page count ({max_page}).")
+        elif effective_max_page is not None and row_page > effective_max_page:
+            errors.append(f"rows[{idx}].page ({row_page}) exceeds document page count ({effective_max_page}).")
 
         # Accumulate vertical totals for every column declared in printed_grand_total
         row_nonzero_vals: list[tuple[str, float]] = []
@@ -749,14 +756,21 @@ def verify_document_extraction(
             checks["neutrality_privacy"] = "pass"
 
     # 2. Document digest and page bounds
+    effective_max_page = max_page
+    if page_texts:
+        known_pgs = [k for k in page_texts.keys() if isinstance(k, int) and not isinstance(k, bool) and k >= 1]
+        if known_pgs:
+            max_known = max(known_pgs)
+            if effective_max_page is None or max_known > effective_max_page:
+                effective_max_page = max_known
     raw_page = submission.get("page")
     if raw_page is None and isinstance(submission.get("pages"), list) and submission["pages"]:
         raw_page = submission["pages"][0]
     page_num = int(raw_page) if isinstance(raw_page, int) and not isinstance(raw_page, bool) else 0
     if page_num < 1:
         errors.append("Submission must include a positive integer 'page' (or non-empty 'pages' list).")
-    elif max_page is not None and page_num > max_page:
-        errors.append(f"Submission page {page_num} exceeds document page count ({max_page}).")
+    elif effective_max_page is not None and page_num > effective_max_page:
+        errors.append(f"Submission page {page_num} exceeds document page count ({effective_max_page}).")
 
     sub_sha = str(submission.get("document_sha256") or "").strip().lower()
     if expected_sha256:
@@ -862,7 +876,7 @@ def verify_document_extraction(
             continue
         r_page_raw = row.get("page", page_num)
         r_page = int(r_page_raw) if isinstance(r_page_raw, int) and not isinstance(r_page_raw, bool) else page_num
-        if r_page < 1 or (max_page is not None and r_page > max_page):
+        if r_page < 1 or (effective_max_page is not None and r_page > effective_max_page):
             errors.append(f"rows[{idx}].page={r_page_raw!r} is outside valid page bounds.")
 
         label = str(row.get("label") or "").strip()

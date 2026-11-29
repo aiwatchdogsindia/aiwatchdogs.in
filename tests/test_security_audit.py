@@ -244,6 +244,23 @@ def test_sec02_loader_dns_ssrf_and_redirect_hop_blocking(monkeypatch: pytest.Mon
     with pytest.raises(PermissionError, match="non-public|private|loopback|disallowed"):
         _validate_public_https_url("https://rebind.attacker.example/data.csv", resolve_dns=True)
 
+    # RFC 6052 NAT64 mapping to private IPv4 must also be rejected
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("64:ff9b::7f00:0001", 443, 0, 0))],
+    )
+    with pytest.raises(PermissionError, match="non-public"):
+        _validate_public_https_url("https://nat64-loopback.example/data.csv", resolve_dns=True)
+
+    # RFC 6052 NAT64 mapping to valid public IPv4 must be permitted
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("64:ff9b::12a4:f2d6", 443, 0, 0))],
+    )
+    _validate_public_https_url("https://nat64-public.example/data.csv", resolve_dns=True)
+
     # Hop-by-hop redirect validation must block redirect to internal IP BEFORE issuing request to internal IP
     monkeypatch.setattr(
         socket,
