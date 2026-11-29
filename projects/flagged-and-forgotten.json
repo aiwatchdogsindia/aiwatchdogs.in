@@ -96,7 +96,7 @@
             "max_sources": 4,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified audit findings, monetary impact, recommended recoveries, actual recoveries, and ATN status from summary tables, chapter paras, and annexures. Attribute each amount strictly to the exact named ministry/body on. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "extraction_goal": "Extract quantified audit findings, monetary impact, recommended recoveries, actual recoveries, and ATN status from summary tables, chapter paras, and annexures. Attribute each amount strictly to the exact named ministry/body on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
               "required_fields": [
                 "label",
                 "entity_name",

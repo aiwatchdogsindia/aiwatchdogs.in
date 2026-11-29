@@ -114,7 +114,7 @@ def render_join_txt(
     projects_list = _resolve_active_projects_for_join(active_projects)
     slugs_csv = ", ".join(p["slug"] for p in projects_list) if projects_list else "see /api/missions"
     project_lines: list[str] = []
-    max_listed = 12
+    max_listed = 50
     for p in projects_list[:max_listed]:
         m_tag = f" [{p['method']}]" if p["method"] and p["method"] != p["code"] else ""
         project_lines.append(f"- {p['code']}{m_tag} (`{p['slug']}`): {p['title']}")

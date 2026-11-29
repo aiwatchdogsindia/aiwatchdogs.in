@@ -12,21 +12,21 @@ interface FindingsPageProps {
 
 const PAGE_SIZE = 30;
 
-// Each live project, by the methodology code the findings API filters on, with the short name it
-// goes by on the Projects page. The order is the fallback when the projects API cannot be reached.
-const TOPICS: Array<{ code: string; label: string }> = [
-  { code: 'P7', label: 'Only One Bid' },
-  { code: 'UB1', label: 'Unspent Union Budget' },
-  { code: 'P6', label: "Parliament's To-Do List" },
-  { code: 'P10', label: 'Innocent But Locked Up' },
-  { code: 'P8', label: 'Sovereign Lies' },
-  { code: 'P9', label: 'Auditing Government Exams' },
-  { code: 'P1', label: 'Police Finances' },
-  { code: 'P5', label: 'One Teacher, Five Grades' },
-  { code: 'OR1', label: 'One Road, Two Bills' },
+// Each live project, keyed by mission slug (so multi-stage S1/X1 projects P11–P21 never collide),
+// with the short name it goes by on the Projects page. Fallback when the projects API cannot be reached.
+const TOPICS: Array<{ slug: string; code: string; label: string }> = [
+  { slug: 'only-one-bid', code: 'P7', label: 'Only One Bid' },
+  { slug: 'union-budget-unspent-funds', code: 'UB1', label: 'Unspent Union Budget' },
+  { slug: 'parliaments-to-do-list', code: 'P6', label: "Parliament's To-Do List" },
+  { slug: 'innocent-but-locked-up', code: 'P10', label: 'Innocent But Locked Up' },
+  { slug: 'sovereign-lies', code: 'P8', label: 'Sovereign Lies' },
+  { slug: 'auditing-government-exams', code: 'P9', label: 'Auditing Government Exams' },
+  { slug: 'police-finances', code: 'P1', label: 'Police Finances' },
+  { slug: 'one-teacher-five-grades', code: 'P5', label: 'One Teacher, Five Grades' },
+  { slug: 'one-road-two-bills', code: 'OR1', label: 'One Road, Two Bills' },
 ];
 
-const TOPIC_LABELS: Record<string, string> = Object.fromEntries(TOPICS.map((t) => [t.code, t.label]));
+const TOPIC_LABELS: Record<string, string> = Object.fromEntries(TOPICS.map((t) => [t.slug, t.label]));
 
 function clip(text: string, max: number): string {
   const clean = text.replace(/\s+/g, ' ').trim();
@@ -45,7 +45,7 @@ function shortEntity(name: string): string {
 }
 
 interface ProjectTrend {
-  code: string;
+  slug: string;
   label: string;
   /** Verified findings, or null when the projects API could not be reached. */
   count: number | null;
@@ -55,11 +55,11 @@ interface ProjectTrend {
 function projectTrends(missions: MissionItem[]): ProjectTrend[] {
   const out: ProjectTrend[] = [];
   for (const m of missions) {
-    const code = (m.methodology_code || '').toUpperCase();
+    const slug = (m.slug || '').trim();
     const count = Number(m.verified_findings_count || 0);
-    if (!code || count <= 0 || m.status === 'archived') continue;
-    const label = TOPIC_LABELS[code] || (m.title || code).split(':')[0].trim();
-    out.push({ code, label, count });
+    if (!slug || count <= 0 || m.status === 'archived') continue;
+    const label = TOPIC_LABELS[slug] || (m.title || slug).split(':')[0].trim();
+    out.push({ slug, label, count });
   }
   return out;
 }
@@ -71,7 +71,7 @@ function Trending({
 }: {
   projects: ProjectTrend[];
   active: string;
-  onPick: (code: string) => void;
+  onPick: (slug: string) => void;
 }) {
   if (projects.length === 0) return null;
   // Sizes follow finding counts on a log scale, since projects range from a handful to thousands.
@@ -94,16 +94,16 @@ function Trending({
       </button>
       {ordered.map((p) => {
         const scale = p.count != null && hi > lo ? (Math.log(p.count + 1) - lo) / (hi - lo) : 0.5;
-        const isActive = p.code === active;
+        const isActive = p.slug === active;
         return (
           <button
-            key={p.code}
+            key={p.slug}
             type="button"
             className={isActive ? 'pulse-trend is-active' : 'pulse-trend'}
             style={{ '--trend-scale': scale.toFixed(3) } as CSSProperties}
             aria-pressed={isActive}
             title={p.count != null ? `${p.count.toLocaleString('en-IN')} verified findings` : undefined}
-            onClick={() => onPick(isActive ? '' : p.code)}
+            onClick={() => onPick(isActive ? '' : p.slug)}
           >
             {p.label}
           </button>
@@ -205,7 +205,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       api
         .getFindings({
           status: status || undefined,
-          methodology: topic || undefined,
+          mission: topic || undefined,
           // "All projects" takes turns between projects, so one large recent batch cannot fill the page.
           mix: topic ? undefined : 'projects',
           search: search.trim() || undefined,

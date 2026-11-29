@@ -1522,6 +1522,8 @@ export interface MissionTask {
   attempt_count?: number;
   created_at?: string;
   work_type?: string;
+  reading_verification_status?: string | null;
+  reading_verified?: boolean;
   estimated_tokens?: number;
   estimate_basis?: string;
   usage?: TaskUsage;

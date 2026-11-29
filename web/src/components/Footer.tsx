@@ -100,8 +100,8 @@ export function Footer({
             <button type="button" onClick={onOpenJoin}>
               Join the Swarm
             </button>
-            <a href="/mcp" target="_blank" rel="noopener noreferrer">
-              MCP &amp; Agent API (/mcp)
+            <a href="/.well-known/api-catalog" target="_blank" rel="noopener noreferrer">
+              Agent API Catalog (JSON)
             </a>
           </div>
         </div>

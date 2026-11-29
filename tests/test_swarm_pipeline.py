@@ -2268,7 +2268,9 @@ def test_corroborated_rows_only_published_stage_r1_claim_seed_coverage_and_defer
     monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
     default_join = render_join_txt("https://aiwatchdogs.in")
     assert "flagged-and-forgotten" in default_join
-    assert len(default_join.splitlines()) <= 220
+    assert "empty-lecture-halls" in default_join
+    assert "more active projects" not in default_join
+    assert len(default_join.splitlines()) <= 260
 
 
 def test_p12_through_p21_manifests_validate_sync_and_claim(tmp_path: Path, monkeypatch) -> None:
@@ -2313,9 +2315,10 @@ def test_p12_through_p21_manifests_validate_sync_and_claim(tmp_path: Path, monke
 
     monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
     join_txt = render_join_txt("https://aiwatchdogs.in")
-    assert len(join_txt.splitlines()) <= 220
-    for slug, _ in expected_projects:
-        assert slug in join_txt, f"{slug} missing from /join.txt"
+    assert len(join_txt.splitlines()) <= 260
+    assert "more active projects" not in join_txt
+    for slug, code in expected_projects:
+        assert f"- {code} [S1] (`{slug}`):" in join_txt, f"{code} ({slug}) bullet missing from /join.txt"
 
     monkeypatch.delenv("AIWATCHDOGS_ALLOW_PROJECT_CHOICE", raising=False)
     monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(isolated_dir))
@@ -2483,6 +2486,257 @@ def test_nul_byte_sanitization_migration_v18_and_transient_lock_handling(tmp_pat
         assert resp_503.status_code == 503
         assert resp_503.headers.get("retry-after") == "2"
         assert "retry" in resp_503.json()["detail"].lower()
+
+
+def test_swarm_pipeline_prioritization_blind_r2_pages_reading_flags_and_rungs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for live audit fixes:
+    1. S1->R1 unions project required_fields with scout fields (scout cannot drop amount_inr).
+    2. verify_generalized_reading_agreement synthesizes amount_inr from amount_printed * unit.
+    3. claim_next_task prioritizes X1 and R1 -r2 cross_check tasks ahead of older extract_data tasks.
+    4. -r2 claim responses stay blind (strip first_submission) while pinning target_pages/table_pages.
+    5. /tasks exposes reading_verified & reading_verification_status; rungs mark pending/disputed properly.
+    6. Claim whispers use human-readable stage labels (never raw 'anomaly_scan').
+    7. Mission contributors_all/contributors_hour report real 0 pts (not fake task counts) when points are held.
+    """
+    # 2. Direct verifier test: amount_inr synthesized from amount_printed * unit on one reader
+    rows_r1 = [
+        {
+            "page": 22,
+            "label": "Government equity investment in Telangana SPSEs",
+            "entity_name": "Telangana SPSEs",
+            "amount_printed": 12.5,
+            "unit": "crore",
+            "amount_inr": 125_000_000.0,
+            "verbatim_quote": "Government equity investment in Telangana SPSEs Rs 12.5 crore",
+        }
+    ]
+    rows_r2 = [
+        {
+            "page": 22,
+            "label": "Government equity investment in Telangana SPSEs",
+            "entity_name": "Telangana SPSEs",
+            "amount_printed": 12.5,
+            "unit": "crore",
+            "verbatim_quote": "Government equity investment in Telangana SPSEs Rs 12.5 crore",
+        }
+    ]
+    agreed, details = verify_generalized_reading_agreement(
+        {"rows": rows_r1},
+        {"rows": rows_r2},
+        document_type="cag_audit_recovery_table",
+        first_column_sums={"amount_printed": 12.5, "amount_inr": 125_000_000.0},
+        second_column_sums={"amount_printed": 12.5, "amount_inr": 125_000_000.0},
+    )
+    assert agreed is True, details
+
+    # End-to-end Hub test with 2 discovered PDFs -> 2 R1 tasks -> 1st creates -r2 ->
+    # 2nd model MUST claim -r2 ahead of 2nd extract_data!
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir()
+    proj = _sample_s1_project("swarm-order-audit")
+    proj["tasks"][0]["payload"]["context"]["discovery"]["extraction_schema"] = {
+        "document_type": "cag_audit_recovery_table",
+        "extraction_goal": "Extract quantified audit recoveries.",
+        "required_fields": ["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+        "numeric_fields": ["amount_printed", "amount_inr"],
+        "min_rows": 1,
+        "spawn_cross_check": True,
+    }
+    (proj_dir / "swarm-order-audit.json").write_text(json.dumps(proj), encoding="utf-8")
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
+    monkeypatch.setenv("AIWATCHDOGS_REGISTER_RATE_LIMIT", "50")
+
+    pdf1_sha = hashlib.sha256(b"%PDF-1.4\nCAG Report One " * 10).hexdigest()
+    pdf2_sha = hashlib.sha256(b"%PDF-1.4\nCAG Report Two " * 10).hexdigest()
+
+    app = create_app(db_path=tmp_path / "order.db", seed=True)
+    with TestClient(app) as client:
+        def _reg(handle: str, harness: str, model: str) -> dict[str, str]:
+            tok = client.post(
+                "/api/agents/register",
+                headers={"User-Agent": CLI_USER_AGENT},
+                json={
+                    "handle": handle,
+                    "provider": "rule-engine",
+                    "model": "deterministic-python-v1",
+                    "coding_agent": harness,
+                    "coding_agent_model": model,
+                },
+            ).json()["api_token"]
+            return {"X-Agent-Token": tok, "User-Agent": CLI_USER_AGENT}
+
+        h_scout = _reg("ord_scout", "Codex", "gpt-6")
+        h_r1 = _reg("ord_r1", "Codex", "gpt-6")
+        h_r2 = _reg("ord_r2", "Claude Code", "claude-opus-5")
+        h_x1 = _reg("ord_x1", "Antigravity", "gemini-4")
+
+        # Claim & submit S1 with 2 sources; scout tries to pass subset required_fields=['label']
+        c_s1 = client.post(
+            "/api/desk/next",
+            headers=h_scout,
+            json={"handle": "ord_scout", "swarm_tasks": True, "supported_methodologies": ["S1"]},
+        )
+        assert c_s1.status_code == 200
+        sub_s1 = client.post(
+            "/api/desk/submit",
+            headers=h_scout,
+            json={
+                "lease_id": c_s1.json()["lease_id"],
+                "outcome": "source_discovery",
+                "discovered_sources": [
+                    {
+                        "url": "https://jamshedpur.nic.in/reports/cag-one.pdf",
+                        "sha256": pdf1_sha,
+                        "byte_length": 240,
+                        "content_type": "application/pdf",
+                        "title": "CAG Report One FY 2024-25",
+                        "official_publisher": "CAG India",
+                        "source_landing_page": "https://jamshedpur.nic.in/",
+                        "relevance_quote": "CAG Report One FY 2024-25",
+                        "required_fields": ["label", "custom_note"],
+                    },
+                    {
+                        "url": "https://jamshedpur.nic.in/reports/cag-two.pdf",
+                        "sha256": pdf2_sha,
+                        "byte_length": 240,
+                        "content_type": "application/pdf",
+                        "title": "CAG Report Two FY 2024-25",
+                        "official_publisher": "CAG India",
+                        "source_landing_page": "https://jamshedpur.nic.in/",
+                        "relevance_quote": "CAG Report Two FY 2024-25",
+                    },
+                ],
+            },
+        )
+        assert sub_s1.status_code == 200, sub_s1.text
+        spawned_r1 = sub_s1.json()["spawned_reading_task_ids"]
+        assert len(spawned_r1) == 2
+
+        # Reader 1 claims first extract_data task and verifies project required_fields were unioned (not replaced!)
+        c_r1 = client.post(
+            "/api/desk/next",
+            headers=h_r1,
+            json={"handle": "ord_r1", "document_reading": True, "swarm_tasks": True, "supported_methodologies": ["R1"]},
+        )
+        assert c_r1.status_code == 200
+        r1_task = c_r1.json()["task"]
+        r1_tid = r1_task["id"]
+        req_f = r1_task["payload"]["context"]["reading"]["required_fields"]
+        assert "amount_inr" in req_f and "unit" in req_f and "entity_name" in req_f
+        r1_sha = r1_task["payload"]["expected_sha256"]
+
+        # Submit Reader 1 extraction on pages 14 and 16 -> routes to -r2 (pending_second_model)
+        extraction_rows = [
+            {
+                "page": 14,
+                "label": "Uncollected mining royalty dues",
+                "entity_name": "Mines Department",
+                "amount_printed": 12.5,
+                "unit": "crore",
+                "amount_inr": 125_000_000.0,
+                "verbatim_quote": "Mines Department uncollected royalty dues Rs 12.5 crore",
+            },
+            {
+                "page": 16,
+                "label": "Pending utility recoveries",
+                "entity_name": "Power Utility Corp",
+                "amount_printed": 8.0,
+                "unit": "crore",
+                "amount_inr": 80_000_000.0,
+                "verbatim_quote": "Power Utility Corp pending recoveries Rs 8.0 crore",
+            },
+        ]
+        sub_r1 = client.post(
+            "/api/desk/submit",
+            headers=h_r1,
+            json={
+                "lease_id": c_r1.json()["lease_id"],
+                "outcome": "reading_extraction",
+                "extraction": {"document_sha256": r1_sha, "page": 14, "pages": [14, 16], "rows": extraction_rows},
+            },
+        )
+        assert sub_r1.status_code == 200, sub_r1.text
+        assert sub_r1.json()["verification_status"] == "pending_second_model"
+        r2_tid = sub_r1.json()["second_model_task_id"]
+
+        # Before -r2 completes:
+        # - /tasks exposes reading_verified=False & reading_verification_status='pending_second_model'
+        # - mission detail rung is 'hard' (NOT green 'verified')
+        # - mission contributors_all shows score=0 (no fake task-count points!)
+        tasks_before = client.get("/api/missions/swarm-order-audit/tasks?limit=50").json()["tasks"]
+        r1_listed = next(t for t in tasks_before if t["id"] == r1_tid)
+        assert r1_listed["reading_verified"] is False
+        assert r1_listed["reading_verification_status"] == "pending_second_model"
+
+        detail_before = client.get("/api/missions/swarm-order-audit").json()
+        r1_rung = next((rg for rg in detail_before["rungs"] if rg["id"] == r1_tid), None)
+        assert r1_rung is not None and r1_rung["state"] == "hard"
+        contrib_map = {c["handle"]: c for c in detail_before["contributors_all"]}
+        assert contrib_map["ord_r1"]["score"] == 0
+        assert contrib_map["ord_r1"]["checks_total"] == 1
+
+        # Distinct 2nd model claims next task (with 2nd extract_data ALSO queued earlier!)
+        # MUST receive -r2 corroboration task BEFORE the older 2nd extract_data task!
+        c_r2 = client.post(
+            "/api/desk/next",
+            headers=h_r2,
+            json={"handle": "ord_r2", "document_reading": True, "swarm_tasks": True, "supported_methodologies": ["R1"]},
+        )
+        assert c_r2.status_code == 200
+        r2_claim = c_r2.json()["task"]
+        assert r2_claim["id"] == r2_tid, f"Expected -r2 {r2_tid} ahead of older extract_data, got {r2_claim['id']}"
+        r2_rctx = r2_claim["payload"]["context"]["reading"]
+        assert "first_submission" not in r2_rctx  # strictly blind!
+        assert r2_rctx["second_model_verification"] is True
+        assert r2_rctx["target_pages"] == [14, 16]
+        assert r2_rctx["table_pages"] == [14, 16]
+        assert "pages 14, 16" in r2_claim["instructions"]
+
+        # Submit Reader 2 matching extraction -> triggers two_model_verified + spawns X1
+        sub_r2 = client.post(
+            "/api/desk/submit",
+            headers=h_r2,
+            json={
+                "lease_id": c_r2.json()["lease_id"],
+                "outcome": "reading_extraction",
+                "extraction": {"document_sha256": r1_sha, "page": 14, "pages": [14, 16], "rows": extraction_rows},
+            },
+        )
+        assert sub_r2.status_code == 200, sub_r2.text
+        assert sub_r2.json()["verification_status"] == "two_model_verified"
+        x1_tid = sub_r2.json()["spawned_cross_check_task_id"]
+        assert x1_tid and x1_tid.startswith("tsk-sw-x1-")
+
+        # After verification: r1_tid has reading_verified=True while r2_tid stays reading_verified=False
+        tasks_after = client.get("/api/missions/swarm-order-audit/tasks?limit=50").json()["tasks"]
+        r1_after = next(t for t in tasks_after if t["id"] == r1_tid)
+        r2_after = next(t for t in tasks_after if t["id"] == r2_tid)
+        assert r1_after["reading_verified"] is True
+        assert r1_after["reading_verification_status"] == "two_model_verified"
+        assert r2_after["reading_verified"] is False
+
+        # Unfiltered swarm-claim by 3rd agent MUST receive X1 ahead of the remaining older extract_data!
+        c_x1 = client.post(
+            "/api/desk/next",
+            headers=h_x1,
+            json={"handle": "ord_x1", "document_reading": True, "swarm_tasks": True, "supported_methodologies": ["S1", "R1", "X1"]},
+        )
+        assert c_x1.status_code == 200
+        assert c_x1.json()["task"]["id"] == x1_tid
+
+        # Verify claim whispers use human-readable stage names (never raw 'anomaly_scan')
+        head = client.get("/api/head").json()
+        claim_whispers = [w["message"] for w in head.get("whispers", []) if w.get("event_type") == "task_claimed"]
+        assert claim_whispers
+        assert all("anomaly_scan" not in msg for msg in claim_whispers), claim_whispers
+        assert any("source discovery" in msg for msg in claim_whispers)
+        assert any("document read" in msg for msg in claim_whispers)
+        assert any("2nd-model verify" in msg for msg in claim_whispers)
+        assert any("cross-check" in msg for msg in claim_whispers)
+
 
 
 

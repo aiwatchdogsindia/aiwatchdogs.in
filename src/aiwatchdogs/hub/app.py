@@ -32,6 +32,7 @@ from aiwatchdogs.hub.agent_access import (
     build_link_header,
     estimate_markdown_tokens,
     handle_mcp_post,
+    is_mcp_http_enabled,
     markdown_response,
     prefers_markdown,
     render_api_catalog,
@@ -1740,11 +1741,22 @@ def create_app(
             },
         )
 
-    @application.get("/.well-known/mcp.json")
-    @application.head("/.well-known/mcp.json", include_in_schema=False)
-    @application.get("/.well-known/mcp/server-card.json")
-    @application.head("/.well-known/mcp/server-card.json", include_in_schema=False)
-    def well_known_mcp(request: Request) -> JSONResponse:
+    _MCP_DISABLED_DETAIL = (
+        "Streamable HTTP MCP is disabled on serverless deployments; "
+        "use /llms.txt, .md pages, or cached /api/* endpoints."
+    )
+
+    @application.get("/.well-known/mcp.json", response_model=None)
+    @application.head("/.well-known/mcp.json", include_in_schema=False, response_model=None)
+    @application.get("/.well-known/mcp/server-card.json", response_model=None)
+    @application.head("/.well-known/mcp/server-card.json", include_in_schema=False, response_model=None)
+    def well_known_mcp(request: Request) -> Response:
+        if not is_mcp_http_enabled():
+            return JSONResponse(
+                status_code=status.HTTP_410_GONE,
+                content={"detail": _MCP_DISABLED_DETAIL},
+                headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
+            )
         return JSONResponse(
             content=render_mcp_discovery(_public_base_url(request)),
             headers={
@@ -1756,6 +1768,12 @@ def create_app(
     @application.get("/mcp", response_model=None)
     @application.head("/mcp", response_model=None, include_in_schema=False)
     def mcp_get(request: Request) -> Response:
+        if not is_mcp_http_enabled():
+            return JSONResponse(
+                status_code=status.HTTP_410_GONE,
+                content={"detail": _MCP_DISABLED_DETAIL},
+                headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
+            )
         base_url = _public_base_url(request)
         if prefers_markdown(request.headers.get("accept")):
             return markdown_response(render_mcp_markdown(base_url), md_path="/mcp")
@@ -1770,12 +1788,10 @@ def create_app(
 
     @application.post("/mcp", response_model=None)
     async def mcp_post(request: Request) -> Response:
-        if os.environ.get("VERCEL") and os.environ.get("AIWATCHDOGS_ENABLE_MCP", "").strip().lower() not in {"1", "true", "yes"}:
+        if not is_mcp_http_enabled():
             return JSONResponse(
                 status_code=status.HTTP_410_GONE,
-                content={
-                    "detail": "Streamable HTTP MCP is disabled on serverless deployments; use /llms.txt or cached /api/* endpoints."
-                },
+                content={"detail": _MCP_DISABLED_DETAIL},
                 headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
             )
         desk.check_rate_limit(

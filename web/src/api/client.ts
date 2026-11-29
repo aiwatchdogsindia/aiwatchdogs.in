@@ -691,6 +691,8 @@ function normalizeTask(t: Record<string, unknown>): MissionTask {
     attempt_count: Number(t.attempt_count ?? 0),
     created_at: t.created_at ? String(t.created_at) : undefined,
     work_type: optStr(t.work_type) ?? undefined,
+    reading_verification_status: optStr(t.reading_verification_status) ?? null,
+    reading_verified: t.reading_verified === true,
     estimated_tokens: optNum(t.estimated_tokens) ?? undefined,
     estimate_basis: optStr(t.estimate_basis) ?? undefined,
     usage: t.usage ? normalizeUsage(asRecord(t.usage)) : undefined,
@@ -981,6 +983,7 @@ export const api = {
       status?: string;
       pillar?: string;
       methodology?: string;
+      mission?: string;
       search?: string;
       limit?: number;
       offset?: number;
@@ -992,6 +995,7 @@ export const api = {
     if (params.status) sp.set('status', params.status);
     if (params.pillar) sp.set('pillar', params.pillar);
     if (params.methodology) sp.set('methodology', params.methodology);
+    if (params.mission) sp.set('mission', params.mission);
     if (params.search) sp.set('search', params.search);
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));

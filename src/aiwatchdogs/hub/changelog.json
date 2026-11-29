@@ -3,6 +3,34 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 118,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/118",
+      "mergedAt": "2026-11-29T13:09:18Z",
+      "title": "Strip NUL/\\u0000 from JSONB/text (v18) and handle transient DB lock timeouts",
+      "items": [
+        "P0 — GET /api/missions/flagged-and-forgotten/tasks 500 (UntranslatableCharacter: \\u0000 cannot be converted to text)",
+        "Strips \\x00 / \\u0000 centrally in dumps_json() and _PgConnectionAdapter string parameters (src/aiwatchdogs/hub/database.py), plus Stage 1 verify_source_discovery() (src/aiwatchdogs/engines/swarm_verifier.py).",
+        "Defensively scrubs escaped \\u0000 (REPLACE(t.payload_json, chr(92) || 'u0000', '')::jsonb) inside _TASK_LIST_COLUMNS_PG_COMPACT (src/aiwatchdogs/hub/desk.py).",
+        "Adds idempotent Migration v18 (018_strip_nul_bytes_from_json) (LATEST_SCHEMA_VERSION = 18) to permanently scrub any existing \\u0000 (and SQLite literal NUL bytes) across tasks, findings, whispers, and events.",
+        "P1 — Transient POST /api/desk/submit 500 (LockNotAvailable: canceling statement due to lock timeout) during deploy project-sync",
+        "Increases submit_task() lock_timeout_ms to 10_000 and retries once (250ms backoff) on transient lock/deadlock/serialization conflicts (src/aiwatchdogs/hub/desk.py).",
+        "Adds TransientDbLockMiddleware (src/aiwatchdogs/hub/app.py) to return HTTP 503 with Retry-After: 2 (retryable by the CLI's backoff loop) instead of an unhandled 500."
+      ]
+    },
+    {
+      "pr": 117,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/117",
+      "mergedAt": "2026-11-29T12:21:37Z",
+      "title": "Enlist P12–P21: 10 new 3-stage AI swarm civic audit projects (50 S1 tasks)",
+      "items": [
+        "59 / 59 unique official URLs live-verified HTTP 200 OK across all 50 tasks; every PDF CDN host (d1jmc0u14z2tmp.cloudfront.net, rbidocs.rbi.org.in, cdn.s3waas.gov.in, cdnbbsr.s3waas.gov.in, www.mohfw-dohfw.gov.in, www.dohe-education.gov.in, nhsrcindia.org, sbmurban.org, niua.in) is explicitly allowlisted.",
+        "Hardened schemas (PR #115 rules): monetary tasks enforce verbatim unit + normalized amount_inr (no mixed-unit addition); count/vacancy tasks use strict domain count fields; neutral status_text with official phrasing preserved only in verbatim_quote; Wave-1 max_sources: 4; priority: 3 (below P11's priority: 2 so default auto-claim finishes P11 smoothly whi...",
+        "Canonical project codes & UI: Registered P11–P21 in src/aiwatchdogs/projects.py (CANONICAL_PROJECT_CODES) and web/src/utils.ts (SLUG_PROJECT_CODES), and simplified web/src/api/client.ts to delegate to projectCodeFor().",
+        "Onboarding (/join.txt): Stays at 218 lines (<= 220) with all 21 active project slugs listed under --project '<PROJECT_SLUG>'.",
+        "Tests & Checks: Added test_p12_through_p21_manifests_validate_sync_and_claim in tests/test_swarm_pipeline.py; 68 passed across swarm, projects, and onboarding suites; all 21 projects pass aiwatchdogs project validate; web tsc -b && vite build passed; public changelog synced."
+      ]
+    },
+    {
       "pr": 116,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/116",
       "mergedAt": "2026-11-29T11:48:39Z",

@@ -2318,6 +2318,7 @@ def read_claim(
             ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
             reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
             table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
+            target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
             used_hub_pinned_fallback = False
 
             try:
@@ -2331,7 +2332,9 @@ def read_claim(
                 if digest_state == "fail" or primary_ok is not True:
                     raise ValueError(digest_err or "Primary PDF SHA-256 verification failed.")
                 verified_sha = dataset.sha256
-                page_texts = extract_pdf_pages_for_reading(dataset.records, table_pages=table_pages)
+                page_texts = extract_pdf_pages_for_reading(
+                    dataset.records, table_pages=table_pages, target_pages=target_pages
+                )
             except (PermissionError, httpx.HTTPError, OSError) as download_exc:
                 expected_bundle_sha = str(reading_ctx.get("page_texts_sha256") or "").strip().lower()
                 mission_slug_val = str(task.get("mission_slug") or project or "").strip()
@@ -2360,7 +2363,9 @@ def read_claim(
                     for k, v in raw_pages.items()
                     if str(k).isdigit()
                 ]
-                page_texts = extract_pdf_pages_for_reading(records_from_pinned, table_pages=table_pages)
+                page_texts = extract_pdf_pages_for_reading(
+                    records_from_pinned, table_pages=table_pages, target_pages=target_pages
+                )
                 if not page_texts:
                     raise download_exc
                 verified_sha = expected_sha.lower()
@@ -2747,6 +2752,7 @@ def swarm_claim(
                 ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
                 reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
                 table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
+                target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
                 expected_sha = str(payload.get("expected_sha256") or "").strip() or None
                 used_hub_fallback = False
                 try:
@@ -2760,7 +2766,9 @@ def swarm_claim(
                     if digest_state == "fail" or primary_ok is not True:
                         raise ValueError(digest_err or "Primary document SHA-256 verification failed.")
                     verified_sha = dataset.sha256
-                    page_texts = extract_pdf_pages_for_reading(dataset.records, table_pages=table_pages)
+                    page_texts = extract_pdf_pages_for_reading(
+                        dataset.records, table_pages=table_pages, target_pages=target_pages
+                    )
                     if not page_texts and dataset.records:
                         # Non-PDF structured file (CSV/JSON/HTML): serialize rows into numbered pages for reading
                         chunks: list[str] = []
@@ -2791,7 +2799,9 @@ def swarm_claim(
                         for k, v in raw_pages.items()
                         if str(k).isdigit()
                     ]
-                    page_texts = extract_pdf_pages_for_reading(records_from_pinned, table_pages=table_pages)
+                    page_texts = extract_pdf_pages_for_reading(
+                        records_from_pinned, table_pages=table_pages, target_pages=target_pages
+                    )
                     if not page_texts:
                         raise download_exc
                     verified_sha = expected_sha.lower()

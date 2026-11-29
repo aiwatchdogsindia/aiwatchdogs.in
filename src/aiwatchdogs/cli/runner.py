@@ -2136,7 +2136,10 @@ class AgentRunner:
             ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
             reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
             table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
-            page_texts = extract_pdf_pages_for_reading(dataset.records, table_pages=table_pages)
+            target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
+            page_texts = extract_pdf_pages_for_reading(
+                dataset.records, table_pages=table_pages, target_pages=target_pages
+            )
             if not page_texts and dataset.records:
                 # Non-PDF structured files (CSV/JSON/HTML): serialize records into numbered page text for reading
                 chunks = [
