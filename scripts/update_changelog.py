@@ -42,8 +42,11 @@ _CONVENTIONAL_PREFIX_RE = re.compile(
 )
 _AUTO_CHANGELOG_TITLE_RE = re.compile(r"^chore\(changelog\)\s*:", re.IGNORECASE)
 _AUTO_CHANGELOG_BRANCHES = frozenset({"chore/auto-changelog-sync", "auto/changelog-sync"})
-# PRs merged and reverted within minutes (already summarized under their revert PR #72).
+# PRs merged and reverted within minutes. Revert PRs found on GitHub add themselves and the PRs they name
+# to the document's "excludedPrs", so the changelog lists only merged pull requests whose changes are live.
 SUPPRESSED_PR_NUMBERS: frozenset[int] = frozenset({65, 66, 67, 68})
+_REVERT_TITLE_RE = re.compile(r"^\s*(?:revert\b|Revert\s+\")", re.IGNORECASE)
+_PR_REF_RE = re.compile(r"#(\d+)(?:\s*[\u2013\u2014-]\s*#?(\d+))?")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _SKIP_SECTION_RE = re.compile(
     r"^\s*#{1,6}\s*(?:test(?:ing|s|\s+plan)?|verification|qa|screenshots?|checklist|how\s+to\s+test|ci|notes?\s+for\s+reviewers?)\b",
@@ -130,6 +133,29 @@ def extract_pr_bullets(body: str | None, fallback_title: str, *, max_items: int 
     return items
 
 
+def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
+    """For a revert PR, the PRs named in its title (``#75``, ``#65, #66``, ``#65-#68``) plus the revert itself."""
+    title = str(pr_obj.get("title") or "")
+    if not _REVERT_TITLE_RE.match(title):
+        return set()
+    numbers: set[int] = set()
+    for match in _PR_REF_RE.finditer(title):
+        first = int(match.group(1))
+        last = int(match.group(2)) if match.group(2) else first
+        numbers.update(range(first, last + 1) if first <= last <= first + 50 else (first,))
+    revert_number = pr_obj.get("number")
+    if numbers and isinstance(revert_number, int) and not isinstance(revert_number, bool):
+        numbers.add(revert_number)
+    return numbers
+
+
+def _excluded_prs(doc: dict[str, Any]) -> set[int]:
+    raw = doc.get("excludedPrs") or []
+    if not isinstance(raw, list) or not all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in raw):
+        raise ValueError("changelog.json 'excludedPrs' must be a list of positive PR numbers")
+    return set(raw) | set(SUPPRESSED_PR_NUMBERS)
+
+
 def is_automated_changelog_pr(pr_obj: dict[str, Any]) -> bool:
     """Return True if *pr_obj* is an automated changelog-sync PR (or suppressed reverted stub) that should not self-log."""
     raw_num = pr_obj.get("number")
@@ -154,50 +180,43 @@ def _sort_key(entry: dict[str, Any]) -> tuple[str, int, str]:
 
 
 def normalize_document(doc: dict[str, Any], *, repository: str = DEFAULT_REPO) -> dict[str, Any]:
-    """Normalize, deduplicate, and sort a changelog JSON document newest-first."""
+    """Normalize, deduplicate, and sort a changelog JSON document newest-first.
+
+    Only merged pull requests whose changes are live are kept: entries without a PR number (bare commits)
+    are dropped, and so are PRs listed in ``excludedPrs`` (reverted PRs and the reverts themselves).
+    """
     repo = str(doc.get("repository") or repository).strip() or repository
     raw_entries = doc.get("entries")
     if not isinstance(raw_entries, list):
         raise ValueError("changelog.json 'entries' must be a list")
+    excluded = _excluded_prs(doc)
 
     deduped: list[dict[str, Any]] = []
     seen_prs: set[int] = set()
-    seen_commits: set[str] = set()
 
     for raw in raw_entries:
         if not isinstance(raw, dict):
             raise ValueError("Each changelog entry must be a JSON object")
-        entry: dict[str, Any] = {}
         pr = raw.get("pr")
-        commit = raw.get("commit")
-        if pr is not None:
-            if isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0:
-                raise ValueError(f"Invalid PR number: {pr!r}")
-            if pr in seen_prs:
-                continue
-            seen_prs.add(pr)
-            entry["pr"] = pr
-            entry["prUrl"] = str(raw.get("prUrl") or f"https://github.com/{repo}/pull/{pr}")
-        elif commit is not None:
-            cstr = str(commit).strip()
-            if not re.fullmatch(r"[0-9a-f]{7,40}", cstr):
-                raise ValueError(f"Invalid commit SHA: {commit!r}")
-            if cstr in seen_commits:
-                continue
-            seen_commits.add(cstr)
-            entry["commit"] = cstr
-            entry["commitUrl"] = str(raw.get("commitUrl") or f"https://github.com/{repo}/commit/{cstr}")
-        else:
-            raise ValueError("Every changelog entry must specify either 'pr' or 'commit'")
-
-        entry["mergedAt"] = normalize_utc_iso(str(raw.get("mergedAt") or ""))
+        if pr is None:
+            continue  # a bare commit, not a pull request
+        if isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0:
+            raise ValueError(f"Invalid PR number: {pr!r}")
+        if pr in seen_prs or pr in excluded:
+            continue
+        seen_prs.add(pr)
+        entry: dict[str, Any] = {
+            "pr": pr,
+            "prUrl": str(raw.get("prUrl") or f"https://github.com/{repo}/pull/{pr}"),
+            "mergedAt": normalize_utc_iso(str(raw.get("mergedAt") or "")),
+        }
         title = str(raw.get("title") or "").strip()
         if not title:
-            raise ValueError(f"Changelog entry {pr or commit} is missing 'title'")
+            raise ValueError(f"Changelog entry #{pr} is missing 'title'")
         entry["title"] = title
         items = raw.get("items")
         if not isinstance(items, list) or not items or not all(isinstance(x, str) and x.strip() for x in items):
-            raise ValueError(f"Changelog entry {pr or commit} must have a non-empty list of string 'items'")
+            raise ValueError(f"Changelog entry #{pr} must have a non-empty list of string 'items'")
         entry["items"] = [x.strip() for x in items]
         deduped.append(entry)
 
@@ -205,18 +224,20 @@ def normalize_document(doc: dict[str, Any], *, repository: str = DEFAULT_REPO) -
     return {
         "schemaVersion": SCHEMA_VERSION,
         "repository": repo,
+        "excludedPrs": sorted(excluded),
         "entries": deduped,
     }
 
 
 def merge_github_prs(doc: dict[str, Any], prs: list[dict[str, Any]], *, repository: str = DEFAULT_REPO) -> dict[str, Any]:
     """Merge closed/merged GitHub PR records into *doc*, preserving curated copy on existing PRs."""
-    normalized = normalize_document(doc, repository=repository)
+    excluded = _excluded_prs(doc)
+    for pr_obj in prs:
+        if isinstance(pr_obj, dict) and pr_obj.get("merged_at"):
+            excluded |= reverted_pr_numbers(pr_obj)
+    normalized = normalize_document({**doc, "excludedPrs": sorted(excluded)}, repository=repository)
     repo = normalized["repository"]
-    by_pr: dict[int, dict[str, Any]] = {
-        int(e["pr"]): dict(e) for e in normalized["entries"] if isinstance(e.get("pr"), int)
-    }
-    non_pr_entries = [dict(e) for e in normalized["entries"] if not isinstance(e.get("pr"), int)]
+    by_pr: dict[int, dict[str, Any]] = {int(e["pr"]): dict(e) for e in normalized["entries"]}
 
     for pr_obj in prs:
         if not isinstance(pr_obj, dict):
@@ -230,7 +251,7 @@ def merge_github_prs(doc: dict[str, Any], prs: list[dict[str, Any]], *, reposito
         if is_automated_changelog_pr(pr_obj):
             continue
         num = pr_obj.get("number")
-        if isinstance(num, bool) or not isinstance(num, int) or num <= 0:
+        if isinstance(num, bool) or not isinstance(num, int) or num <= 0 or num in excluded:
             continue
         norm_ts = normalize_utc_iso(str(merged_at))
         pr_url = str(pr_obj.get("html_url") or f"https://github.com/{repo}/pull/{num}")
@@ -252,7 +273,8 @@ def merge_github_prs(doc: dict[str, Any], prs: list[dict[str, Any]], *, reposito
     combined = {
         "schemaVersion": SCHEMA_VERSION,
         "repository": repo,
-        "entries": [*by_pr.values(), *non_pr_entries],
+        "excludedPrs": sorted(excluded),
+        "entries": list(by_pr.values()),
     }
     return normalize_document(combined, repository=repo)
 
@@ -335,32 +357,27 @@ def validate_changelog_files(backend_path: Path, web_path: Path) -> list[str]:
         errors.append("changelog.json must contain a non-empty 'entries' array")
         return errors
 
+    try:
+        excluded = _excluded_prs(backend_doc)
+    except ValueError as exc:
+        errors.append(str(exc))
+        excluded = set(SUPPRESSED_PR_NUMBERS)
     seen_prs: set[int] = set()
-    seen_commits: set[str] = set()
     prev_ts: str | None = None
     for idx, entry in enumerate(entries):
         where = f"entries[{idx}]"
         if not isinstance(entry, dict):
             errors.append(f"{where} must be a JSON object")
             continue
-        has_pr = "pr" in entry and entry["pr"] is not None
-        has_commit = "commit" in entry and entry["commit"] is not None
-        if has_pr == has_commit:
-            errors.append(f"{where} must set exactly one of 'pr' or 'commit'")
-        if has_pr:
-            pr = entry["pr"]
-            if isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0:
-                errors.append(f"{where}.pr must be a positive integer")
-            elif pr in seen_prs:
-                errors.append(f"Duplicate PR number #{pr} at {where}")
-            else:
-                seen_prs.add(pr)
-        if has_commit:
-            commit = str(entry["commit"])
-            if commit in seen_commits:
-                errors.append(f"Duplicate commit {commit} at {where}")
-            else:
-                seen_commits.add(commit)
+        pr = entry.get("pr")
+        if pr is None or isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0:
+            errors.append(f"{where} must be a merged pull request with a positive 'pr' number (no bare commits)")
+        elif pr in seen_prs:
+            errors.append(f"Duplicate PR number #{pr} at {where}")
+        elif pr in excluded:
+            errors.append(f"{where} lists #{pr}, which was reverted or is a revert (see 'excludedPrs')")
+        else:
+            seen_prs.add(pr)
         ts = entry.get("mergedAt")
         if not isinstance(ts, str) or not _ISO_UTC_RE.fullmatch(ts):
             errors.append(f"{where}.mergedAt must be UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ), got {ts!r}")

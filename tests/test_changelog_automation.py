@@ -126,7 +126,8 @@ def test_merge_github_prs_preserves_curated_updates_timestamps_and_avoids_loops(
 
     merged = mod.merge_github_prs(base_doc, prs)
     entries = merged["entries"]
-    assert [e.get("pr") or e.get("commit") for e in entries] == [32, 31, "8303cf6"]
+    # Bare commits are not pull requests, so they never appear in the changelog.
+    assert [e.get("pr") or e.get("commit") for e in entries] == [32, 31]
     # PR #31 preserved curated copy + refreshed exact mergedAt
     assert entries[1]["title"] == "Curated PR 31 heading"
     assert entries[1]["items"] == ["Curated human-reviewed bullet one."]
@@ -256,3 +257,33 @@ def test_min_new_prs_batches_updates_every_10_merged_prs(tmp_path: Path, monkeyp
     updated_doc = json.loads(backend.read_text(encoding="utf-8"))
     assert len(updated_doc["entries"]) == 11
     assert backend.read_text(encoding="utf-8") == web.read_text(encoding="utf-8")
+
+
+def test_reverted_prs_and_their_reverts_are_left_out(tmp_path: Path) -> None:
+    mod = _load_script()
+    merge_github_prs, normalize_document, reverted_pr_numbers = (
+        mod.merge_github_prs, mod.normalize_document, mod.reverted_pr_numbers
+    )
+
+    def pr(num: int, title: str, merged: str = "2026-11-28T10:00:00Z") -> dict[str, Any]:
+        return {"number": num, "title": title, "merged_at": merged, "base": {"ref": "main"}, "body": "- change"}
+
+    assert reverted_pr_numbers(pr(86, "revert: take down the Karnataka listing (#75)")) == {75, 86}
+    assert reverted_pr_numbers(pr(72, "revert: roll back Chhattisgarh project PRs (#65, #66, #67, #68)")) == {65, 66, 67, 68, 72}
+    assert reverted_pr_numbers(pr(9, 'Revert "feat: x (#7-#8)"')) == {7, 8, 9}
+    assert reverted_pr_numbers(pr(10, "fix: mention #3 in passing")) == set()
+
+    doc = {"schemaVersion": 1, "repository": "o/r", "entries": [
+        {"commit": "8303cf6", "mergedAt": "2026-11-23T00:00:00Z", "title": "Launch", "items": ["x"]},
+        {"pr": 75, "mergedAt": "2026-11-28T09:00:00Z", "title": "Karnataka listing", "items": ["x"]},
+    ]}
+    merged = merge_github_prs(doc, [
+        pr(75, "Add Karnataka listing"),
+        pr(86, "revert: take down the Karnataka listing (#75)", "2026-11-28T11:00:00Z"),
+        pr(89, "docs: listings need tasks", "2026-11-28T12:00:00Z"),
+    ], repository="o/r")
+    assert [e["pr"] for e in merged["entries"]] == [89]
+    assert {75, 86} <= set(merged["excludedPrs"])
+    # The exclusions are stored, so an offline --sync-only keeps them out even if someone re-adds an entry.
+    readded = {**merged, "entries": [*merged["entries"], {"pr": 86, "mergedAt": "2026-11-28T11:00:00Z", "title": "Revert", "items": ["x"]}]}
+    assert [e["pr"] for e in normalize_document(readded)["entries"]] == [89]
