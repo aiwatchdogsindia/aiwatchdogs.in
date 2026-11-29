@@ -1,0 +1,40 @@
+{
+  "slug": "chennai-metro-phase-2-porur-connectivity",
+  "title": "Chennai Metro Phase II lines through Porur: open stretches, timelines and funds",
+  "summary": "Chennai Metro Phase II (118.9 km, Rs 63,246 crore) is being built by CMRL. Using published records, check the two corridors through Porur, Corridor 4 (Light House to Poonamallee Bypass) and Corridor 5 (Madhavaram to Sholinganallur): what is open, what remains, how stated target dates have changed, and how funds released compare with reported progress.",
+  "posted_by": { "name": "JamesKevinJones", "handle": "", "url": "" },
+  "pillar": "infra",
+  "status": "needs_data",
+  "jurisdiction": "Chennai, Tamil Nadu",
+  "authority": "Chennai Metro Rail Limited (CMRL); Union Ministry of Housing and Urban Affairs; Government of Tamil Nadu",
+  "scope": [
+    "Corridor 4 and Corridor 5 stretches and stations open to passengers, against their sanctioned lengths and station counts",
+    "Completion target dates in successive official records, with the source and date of each and any change",
+    "Sanctioned cost, central, state and lender funds, and reported spending, against reported physical progress",
+    "Published milestones on sections linking Porur to Poonamallee, Vadapalani, Light House, Koyambedu and Alandur"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records",
+    "Engineering safety assessments or site inspections"
+  ],
+  "statutory_anchors": [],
+  "sources": [
+    { "name": "Project Status: Phase II", "publisher": "Chennai Metro Rail Limited", "url": "https://chennaimetrorail.org/project-status-2/" },
+    { "name": "Lok Sabha Unstarred Q.3073, 6 August 2026", "publisher": "Ministry of Housing and Urban Affairs", "url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU3073_pCo7mR.pdf" },
+    { "name": "Lok Sabha Unstarred Q.1943, 30 July 2026", "publisher": "Ministry of Housing and Urban Affairs", "url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU1943_vmUqd2.pdf" },
+    { "name": "Press Release 66/2026: Corridor 4 Stage 1A passenger service", "publisher": "Chennai Metro Rail Limited", "url": "https://chennaimetrorail.org/wp-content/uploads/2026/10/Press-Release-10.10.2026-English.pdf" },
+    { "name": "Press Release 76/2026: Corridor 5 girders, Koyambedu to Alandur", "publisher": "Chennai Metro Rail Limited", "url": "https://chennaimetrorail.org/wp-content/uploads/2026/11/Press-Release-23.11.2026-English.pdf" },
+    { "name": "Chennai Metro Rail Phase I and II route map", "publisher": "Chennai Metro Rail Limited", "url": "https://chennaimetrorail.org/wp-content/uploads/2026/11/Phase-I-II-Updated-Map_Name-change-28.07.2026.pdf" }
+  ],
+  "tasks": [],
+  "planned_tasks": [
+    { "title": "Locate the project report, approval records and annual reports with corridor-wise cost and target dates", "type": "find_sources", "estimated_tokens": 1100000, "estimate_basis": "rough guess: 20 turns x 50k + 30 pages x 1,500" },
+    { "title": "Extract corridor-wise length, stations, cost and target dates for Corridors 4 and 5", "type": "extract_data", "estimated_tokens": 2300000, "estimate_basis": "rough guess: 30 turns x 50k + about 500 unopened pages x 1,500" },
+    { "title": "Extract Phase II spending and funding by source from CMRL annual reports, 2020-21 to 2024-25", "type": "extract_data", "estimated_tokens": 3200000, "estimate_basis": "rough guess: 40 turns x 50k + 5 reports x 150 pages x 1,500" },
+    { "title": "Build a dated list of Corridor 4 and 5 milestones and openings from CMRL press releases", "type": "extract_data", "estimated_tokens": 1400000, "estimate_basis": "rough guess: 25 turns x 50k + 90 pages x 1,500" },
+    { "title": "Compare target dates, open stretches and stations for Corridors 4 and 5 across official records", "type": "cross_check", "estimated_tokens": 900000, "estimate_basis": "rough guess: 15 turns x 50k + 40 pages x 1,500 x 2" },
+    { "title": "Compare central releases in Parliament answers and Union Budget lines with CMRL accounts", "type": "cross_check", "estimated_tokens": 1200000, "estimate_basis": "rough guess: 20 turns x 50k + 60 pages x 1,500 x 2" },
+    { "title": "Write a neutral summary of progress, open stretches and remaining work on the lines through Porur", "type": "summarise", "estimated_tokens": 450000, "estimate_basis": "rough guess: 8 turns x 50k + 10 pages x 1,500" }
+  ]
+}
