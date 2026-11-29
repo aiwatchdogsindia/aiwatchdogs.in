@@ -1106,8 +1106,11 @@ def files_already_accepted(db: Any, directory: Path | None = None) -> bool:
 _HEADERS: dict[str, tuple[str, list[dict[str, Any]]]] = {}
 
 
+_HEADER_KEYS = ("slug", "formerly", "project_code", "title", "status", "methodology_code")
+
+
 def _read_header_fields(path: Path) -> dict[str, Any]:
-    """Read top-level ``slug``, ``formerly`` and ``project_code`` without parsing 19 MB ``tasks`` arrays."""
+    """Read top-level header metadata without parsing 19 MB ``tasks`` arrays."""
     try:
         size = path.stat().st_size
     except OSError:
@@ -1122,11 +1125,33 @@ def _read_header_fields(path: Path) -> dict[str, Any]:
                 prefix = head[: marker.start()].rstrip() + "\n}"
                 parsed = json.loads(prefix)
                 if isinstance(parsed, dict) and "slug" in parsed:
-                    return {k: parsed.get(k) for k in ("slug", "formerly", "project_code")}
+                    return {k: parsed.get(k) for k in _HEADER_KEYS}
         except (OSError, ValueError):
             pass
     data = json.loads(path.read_text(encoding="utf-8"))
-    return {k: data.get(k) for k in ("slug", "formerly", "project_code")} if isinstance(data, dict) else {}
+    return {k: data.get(k) for k in _HEADER_KEYS} if isinstance(data, dict) else {}
+
+
+def list_active_project_headers(directory: Path | None = None) -> list[dict[str, Any]]:
+    """Return lightweight header dicts for all active enlisted projects sorted by sequential code (P1, P2, ...)."""
+    root = directory or default_projects_dir()
+    headers = _accepted_headers(root)
+    active = [
+        h
+        for h in headers
+        if isinstance(h, dict)
+        and str(h.get("slug") or "").strip()
+        and str(h.get("status") or "active").strip().lower() not in {"archived", "needs_data"}
+    ]
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+        raw_code = str(item.get("project_code") or "").strip().upper()
+        m = PROJECT_CODE_RE.fullmatch(raw_code)
+        if m:
+            return (0, int(raw_code[1:]), str(item.get("slug") or ""))
+        return (1, 999_999, str(item.get("slug") or ""))
+
+    return sorted(active, key=_sort_key)
 
 
 def _accepted_headers(root: Path) -> list[dict[str, Any]]:

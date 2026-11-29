@@ -2256,5 +2256,19 @@ def test_corroborated_rows_only_published_stage_r1_claim_seed_coverage_and_defer
             ).fetchone()
             assert int(snap_cnt["c"]) == 1
 
+        # 6. Dynamic /join.txt MUST list live enlisted projects (including custom S1 projects & P11!)
+        join_resp = client.get("/join.txt")
+        assert join_resp.status_code == 200
+        assert "cag-hardening-test" in join_resp.text
+        assert "append `--project '<PROJECT_SLUG>'`" in join_resp.text
+        assert len(join_resp.text.splitlines()) <= 220
+
+    from aiwatchdogs.hub.templates import render_join_txt
+
+    monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
+    default_join = render_join_txt("https://aiwatchdogs.in")
+    assert "flagged-and-forgotten" in default_join
+    assert len(default_join.splitlines()) <= 220
+
 
 

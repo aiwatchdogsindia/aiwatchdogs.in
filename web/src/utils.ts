@@ -170,6 +170,7 @@ const SLUG_PROJECT_CODES: Record<string, string> = {
   'sovereign-lies': 'P8',
   'auditing-government-exams': 'P9',
   'innocent-but-locked-up': 'P10',
+  'flagged-and-forgotten': 'P11',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {

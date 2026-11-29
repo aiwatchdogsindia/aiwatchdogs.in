@@ -591,7 +591,9 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
                       ? 'P9'
                       : slug === 'innocent-but-locked-up' || methodologyCode.toUpperCase() === 'P10'
                         ? 'P10'
-                        : methodologyCode;
+                        : slug === 'flagged-and-forgotten'
+                          ? 'P11'
+                          : methodologyCode;
   return {
     id: raw.id as string | number | undefined,
     slug,
