@@ -986,6 +986,16 @@ def create_app(
         response.headers["Cache-Control"] = _OBSERVATIONS_CACHE
         return desk.mission_reading_extraction(slug, task_id)
 
+    @application.get("/api/missions/{slug}/reading-pages/{task_id}")
+    def mission_reading_pages(slug: str, task_id: str) -> Response:
+        """Return the SHA-256-pinned page-text JSON bundle for an R1 reading task."""
+        raw_bytes = desk.mission_reading_pages_bytes(slug, task_id)
+        return Response(
+            content=raw_bytes,
+            media_type="application/json; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=86400, immutable"},
+        )
+
     @application.get("/api/missions/{slug}/matrix")
     def api_mission_matrix(slug: str, response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _MATRIX_CACHE

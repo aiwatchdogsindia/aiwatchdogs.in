@@ -4207,6 +4207,67 @@ class DeskService:
                 continue
         return out or None
 
+    def mission_reading_pages_bytes(self, slug: str, task_id: str) -> bytes:
+        """Return the SHA-256-verified pinned page-text JSON bundle for an R1 task.
+
+        Allows sandboxed or geo-restricted coding agents to fall back to the exact
+        cryptographically pinned page text already committed in ``projects/`` when
+        direct government-portal PDF downloads fail.
+        """
+        slug = self.resolve_slug(slug)
+        raw_tid = str(task_id or "").strip()
+        if not raw_tid:
+            raise HTTPException(status_code=404, detail="Reading task not found")
+        alt_tid = raw_tid[4:] if raw_tid.startswith("prj-") else f"prj-{raw_tid}"
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT id, payload_json FROM tasks "
+                "WHERE mission_slug = ? AND id IN (?, ?) "
+                "AND methodology_code = 'R1' AND status != 'retired' LIMIT 1",
+                (slug, raw_tid, alt_tid),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Reading task not found")
+        manifest = loads_json(row["payload_json"], {})
+        ctx = manifest.get("context") if isinstance(manifest, dict) else {}
+        reading_ctx = ctx.get("reading") if isinstance(ctx, dict) else {}
+        if not isinstance(reading_ctx, dict):
+            raise HTTPException(status_code=404, detail="No pinned reading page bundle for this task")
+
+        rel_path = str(reading_ctx.get("page_texts_path") or "").strip()
+        if rel_path:
+            if ".." in rel_path or rel_path.startswith("/"):
+                raise HTTPException(status_code=500, detail="Invalid pinned page_texts_path in reading task.")
+            from aiwatchdogs.projects import default_projects_dir
+
+            root = default_projects_dir().resolve()
+            target = (root / rel_path).resolve()
+            if root not in target.parents or not target.is_file():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Pinned PDF page text bundle is unavailable in this deployment.",
+                )
+            raw_bytes = target.read_bytes()
+            expected_bundle_sha = str(reading_ctx.get("page_texts_sha256") or "").strip().lower()
+            if expected_bundle_sha and compute_sha256(raw_bytes) != expected_bundle_sha:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Pinned PDF page text bundle failed SHA-256 integrity check.",
+                )
+            return raw_bytes
+
+        inline = reading_ctx.get("page_texts")
+        if isinstance(inline, dict) and inline:
+            doc = {
+                "task_id": str(row["id"]),
+                "document_sha256": str(manifest.get("expected_sha256") or ""),
+                "source_url": str(manifest.get("retrieval_url") or ""),
+                "pages": {str(k): str(v or "") for k, v in inline.items()},
+            }
+            return dumps_json(doc).encode("utf-8")
+
+        raise HTTPException(status_code=404, detail="No pinned reading page bundle for this task")
+
     def mission_reading_extraction(self, slug: str, task_id: str) -> dict[str, Any]:
         """Return the deterministically or two-model verified AI document-reading extraction for an R1 task."""
         slug = self.resolve_slug(slug)

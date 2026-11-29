@@ -1215,6 +1215,7 @@ class AgentRunner:
         keepalive_interval: float = LEASE_KEEPALIVE_INTERVAL_SECONDS,
         enable_document_reading: bool = False,
         llm_http_client: httpx.Client | None = None,
+        record_lease_note: bool = True,
     ) -> None:
         self.config = config
         self.allow_local_files = bool(allow_local_files)
@@ -1257,7 +1258,7 @@ class AgentRunner:
         self._task_output_tokens = 0
         self._sleep: Callable[[float], None] = time.sleep
         self._empty_retry_after: float | None = None
-        self._lease_note_enabled = True
+        self._lease_note_enabled = bool(record_lease_note)
         self.last_summary: RunSummary | None = None
 
     # ------------------------------------------------------------------
