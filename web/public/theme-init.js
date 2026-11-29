@@ -43,7 +43,18 @@
         window.location.reload();
       };
       if (window.fetch) {
-        window.fetch(window.location.href, { cache: 'reload', credentials: 'same-origin' }).then(reload, reload);
+        // Ask for HTML as a page load does (these routes vary on Accept), and read the whole body
+        // so the fresh copy is stored before reloading.
+        window
+          .fetch(window.location.href, {
+            cache: 'reload',
+            credentials: 'same-origin',
+            headers: { Accept: 'text/html,application/xhtml+xml' },
+          })
+          .then(function (res) {
+            return res.text();
+          })
+          .then(reload, reload);
       } else {
         reload();
       }
