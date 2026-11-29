@@ -1,12 +1,16 @@
 // Sets the theme before first paint so a dark-mode visitor never sees a white
 // flash. Loaded as a file because the site's CSP allows no inline scripts.
-// Keep the storage key and colours in step with src/lib/theme.ts.
+// The site is light unless the visitor chose dark, or chose "Match device" on a
+// dark device. Keep the storage key and logic in step with src/lib/theme.ts.
 (function () {
-  var theme = null;
+  var saved = null;
   try {
-    theme = window.localStorage.getItem('aw.theme');
+    saved = window.localStorage.getItem('aw.theme');
   } catch (e) {}
-  if (theme !== 'light' && theme !== 'dark') {
+  var theme = 'light';
+  if (saved === 'dark') {
+    theme = 'dark';
+  } else if (saved === 'system') {
     theme =
       window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
         ? 'dark'

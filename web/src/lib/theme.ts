@@ -6,20 +6,21 @@ import { toDark, toDarkTriplet } from './themeColor';
  *
  * `public/theme-init.js` sets `<html data-theme>` before first paint (it has to
  * be an external file: the site's CSP allows no inline scripts). This module
- * owns it afterwards. With no saved choice the site follows the system setting.
+ * owns it afterwards. With no saved choice the site is light; dark mode, or following
+ * the device's setting ("Match device"), is something a visitor opts into.
  */
 export type Theme = 'light' | 'dark';
-/** What the visitor picked. `system` means no saved choice: follow the device. */
+/** What the visitor picked. `system` follows the device; it is saved like the others. */
 export type ThemePreference = 'system' | Theme;
 
 const STORAGE_KEY = 'aw.theme';
 const THEME_COLOR: Record<Theme, string> = { light: '#FFFFFF', dark: '#000000' };
 const listeners = new Set<() => void>();
 
-function savedTheme(): Theme | null {
+function savedPreference(): ThemePreference | null {
   try {
     const value = window.localStorage.getItem(STORAGE_KEY);
-    return value === 'light' || value === 'dark' ? value : null;
+    return value === 'light' || value === 'dark' || value === 'system' ? value : null;
   } catch {
     return null;
   }
@@ -32,14 +33,21 @@ function systemTheme(): Theme {
     : 'light';
 }
 
+/** The theme to show: light unless the visitor chose dark, or chose to match a dark device. */
+function resolve(preference: ThemePreference | null): Theme {
+  if (preference === 'dark') return 'dark';
+  if (preference === 'system') return systemTheme();
+  return 'light';
+}
+
 export function getTheme(): Theme {
   if (typeof document === 'undefined') return 'light';
   return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
 }
 
 export function getThemePreference(): ThemePreference {
-  if (typeof window === 'undefined') return 'system';
-  return savedTheme() ?? 'system';
+  if (typeof window === 'undefined') return 'light';
+  return savedPreference() ?? 'light';
 }
 
 function apply(theme: Theme) {
@@ -52,12 +60,11 @@ function apply(theme: Theme) {
 
 export function setThemePreference(preference: ThemePreference) {
   try {
-    if (preference === 'system') window.localStorage.removeItem(STORAGE_KEY);
-    else window.localStorage.setItem(STORAGE_KEY, preference);
+    window.localStorage.setItem(STORAGE_KEY, preference);
   } catch {
     /* private mode: the choice lasts for this page only */
   }
-  apply(preference === 'system' ? systemTheme() : preference);
+  apply(resolve(preference));
 }
 
 export function setTheme(theme: Theme) {
@@ -69,17 +76,17 @@ export function toggleTheme() {
 }
 
 if (typeof window !== 'undefined') {
-  apply(savedTheme() ?? systemTheme());
+  apply(resolve(savedPreference()));
   if (typeof window.matchMedia === 'function') {
     window
       .matchMedia('(prefers-color-scheme: dark)')
       .addEventListener('change', () => {
-        if (!savedTheme()) apply(systemTheme());
+        if (savedPreference() === 'system') apply(systemTheme());
       });
   }
   // Keep other open tabs in step.
   window.addEventListener('storage', (event) => {
-    if (event.key === STORAGE_KEY) apply(savedTheme() ?? systemTheme());
+    if (event.key === STORAGE_KEY) apply(resolve(savedPreference()));
   });
 }
 

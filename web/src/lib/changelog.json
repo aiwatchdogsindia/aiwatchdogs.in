@@ -3,6 +3,15 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 99,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/99",
+      "mergedAt": "2026-11-29T12:00:00Z",
+      "title": "The site opens in white by default",
+      "items": [
+        "New visitors now see the white site even when their phone or computer is set to dark mode. The dark-mode switch in the header still works and remembers your choice, and \"Match device\" in the footer brings back following your device's setting."
+      ]
+    },
+    {
       "pr": 98,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/98",
       "mergedAt": "2026-11-29T12:00:00Z",
