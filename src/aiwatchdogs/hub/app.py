@@ -1780,9 +1780,13 @@ def create_app(
     # Built Frontend SPA Serving (web/dist) + Accept: text/markdown Negotiation
     # ------------------------------------------------------------------
 
-    # Hashed /assets/* never change; other dist files (logos, fonts, og cards) change rarely.
+    # Hashed /assets/* never change; images and fonts (logos, og cards) change rarely.
     _HASHED_ASSET_CACHE = "public, max-age=31536000, s-maxage=31536000, immutable"
     _STATIC_FILE_CACHE = "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400"
+    # Unhashed scripts and text (theme-init.js, ...) must change in step with index.html after a deploy:
+    # browsers and any proxy in front revalidate every time; only Vercel's CDN (purged per deploy) keeps them.
+    _UNHASHED_TEXT_CACHE = "public, max-age=0, s-maxage=86400, must-revalidate"
+    _UNHASHED_TEXT_SUFFIXES = {".js", ".mjs", ".css", ".json", ".webmanifest", ".txt", ".xml", ".md", ".map"}
 
     def _current_dist() -> Path:
         configured = application.state.web_dist
@@ -1817,9 +1821,11 @@ def create_app(
         if full_path:
             static_candidate = (dist / full_path).resolve()
             if dist.is_dir() and static_candidate.is_file() and static_candidate.is_relative_to(dist):
-                if static_candidate.suffix.lower() in {".html", ".htm"}:
+                suffix = static_candidate.suffix.lower()
+                if suffix in {".html", ".htm"}:
                     return FileResponse(static_candidate)
-                return FileResponse(static_candidate, headers={"Cache-Control": _STATIC_FILE_CACHE})
+                cache = _UNHASHED_TEXT_CACHE if suffix in _UNHASHED_TEXT_SUFFIXES else _STATIC_FILE_CACHE
+                return FileResponse(static_candidate, headers={"Cache-Control": cache})
 
         discovery_headers = {
             "Vary": "Accept",

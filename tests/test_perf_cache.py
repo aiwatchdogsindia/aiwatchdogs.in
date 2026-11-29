@@ -19,6 +19,7 @@ def _dist(tmp_path: Path) -> Path:
     (dist / "index.html").write_text("<!doctype html><title>x</title>", encoding="utf-8")
     (dist / "assets" / "index-abc123.js").write_text("console.log(1)", encoding="utf-8")
     (dist / "logo.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+    (dist / "theme-init.js").write_text("document.documentElement.dataset.theme='light'", encoding="utf-8")
     return dist
 
 
@@ -32,6 +33,10 @@ def test_static_files_carry_cdn_cache_headers(tmp_path: Path) -> None:
     logo = client.get("/logo.svg")
     assert logo.status_code == 200
     assert logo.headers["cache-control"] == "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400"
+    # Unhashed scripts must not outlive a deploy in browsers (theme-init.js changes with index.html).
+    theme = client.get("/theme-init.js")
+    assert theme.status_code == 200
+    assert theme.headers["cache-control"] == "public, max-age=0, s-maxage=86400, must-revalidate"
 
     for path in ("/", "/index.html", "/projects"):
         page = client.get(path)
