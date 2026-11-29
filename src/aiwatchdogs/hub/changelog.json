@@ -3,6 +3,16 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 97,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/97",
+      "mergedAt": "2026-11-29T12:00:00Z",
+      "title": "Easier-to-read text, especially in dark mode",
+      "items": [
+        "Headlines no longer use a fake bold. Geist Serif comes in one weight, so the browser had been thickening it by smearing the letters, which glowed on the black background. Headings, titles and large numbers now use the typeface's real weight.",
+        "Running text, summaries, meta lines, navigation, buttons and labels are now set in Geist Sans, which has real weights and stays crisp at small sizes. Geist Serif stays for headings and display text."
+      ]
+    },
+    {
       "pr": 96,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/96",
       "mergedAt": "2026-11-29T12:00:00Z",
