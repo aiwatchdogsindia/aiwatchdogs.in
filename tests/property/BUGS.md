@@ -1,6 +1,6 @@
 # Bugs fixed on main, as property tests
 
-Catalogue of bugs fixed on `main` (177 commits, 8303cf6..bcae93e) and the property-based test that pins each rule. Python tests live in `tests/property/` (Hypothesis; profiles in `conftest.py`: `ci` default, `HYPOTHESIS_PROFILE=thorough` for deep runs); web tests in `web/tests/property-*.test.mjs` (fast-check + node:test).
+Catalogue of bugs fixed on `main` (177 commits, 8303cf6..bcae93e) and the property-based test that pins each rule. Python tests live in `tests/property/` (Hypothesis; profiles in `conftest.py`: `ci` default, `HYPOTHESIS_PROFILE=thorough` for deep runs); web property tests (fast-check + node:test, as `web/tests/property-*.test.mjs`) are planned; none exist yet.
 
 "fails before fix?" was checked by running the test against the parent of the fix commit (`git archive <sha>^` into a scratch dir, test run with `PYTHONPATH=<old>/src`).
 
