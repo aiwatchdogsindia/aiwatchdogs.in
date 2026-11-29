@@ -141,7 +141,7 @@ def test_postgres_graph_samples_every_project(pg_schema_url: str) -> None:
         seed_graph_projects(db)
         per_project = _finding_ids_by_project(DeskService(db=db, broker=SSEBroker(db=db)).get_graph())
         assert set(per_project) == {"auditing-government-exams", "only-one-bid", "police-finances"}
-        assert per_project["only-one-bid"] == 4
+        assert per_project["only-one-bid"] == 5
     finally:
         db.close()
 

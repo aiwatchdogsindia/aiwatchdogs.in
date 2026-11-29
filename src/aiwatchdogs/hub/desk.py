@@ -8889,7 +8889,7 @@ class DeskService:
                 "is_demo_sample, provenance_json"
             )
             status_rank = (
-                "CASE status WHEN 'verified' THEN 0 WHEN 'peer_review' THEN 1 "
+                "CASE status WHEN 'verified' THEN 0 WHEN 'rti_filed' THEN 0 WHEN 'peer_review' THEN 1 "
                 "WHEN 'cleared' THEN 2 WHEN 'under_review' THEN 3 ELSE 4 END"
             )
             finding_rows = conn.execute(

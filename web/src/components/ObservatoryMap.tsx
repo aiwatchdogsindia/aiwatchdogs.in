@@ -42,6 +42,8 @@ interface ClusterInfo {
   totalCount: number;
   /** The project's verified findings in all, not just the sample drawn on the map. */
   verifiedTotal: number;
+  /** Findings of any status drawn in this cluster. */
+  findingCount: number;
 }
 
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
@@ -275,12 +277,14 @@ export function ObservatoryMap({
       let vCount = 0;
       let rCount = 0;
       let sCount = 0;
+      let fCount = 0;
 
       members.forEach((node, i) => {
         const kind = classifyNodeKind(node);
         if (kind === 'verified') vCount += 1;
         if (kind === 'review') rCount += 1;
         if (kind === 'source') sCount += 1;
+        if (node.type === 'finding') fCount += 1;
 
         let x = center.cx;
         let y = center.cy;
@@ -335,6 +339,7 @@ export function ObservatoryMap({
         sourceCount: sCount,
         totalCount: members.length,
         verifiedTotal: c.verifiedTotal,
+        findingCount: fCount,
       });
     }
 
@@ -640,7 +645,7 @@ export function ObservatoryMap({
 
         ctx.font = `400 ${subWorldPx}px "Geist Serif", Georgia, serif`;
         ctx.fillStyle = c('rgba(27, 26, 23, 0.68)');
-        const shown = cl.verifiedCount + cl.reviewCount;
+        const shown = cl.findingCount;
         const clSub =
           cl.verifiedTotal > 0
             ? `${cl.verifiedTotal.toLocaleString('en-IN')} verified, ${shown} shown`

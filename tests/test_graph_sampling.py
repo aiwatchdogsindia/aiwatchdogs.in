@@ -28,6 +28,8 @@ def _seed(db: Database) -> None:
     for i in range(3):
         rows.append((f"fnd-p7-{i}", "m-p7", "only-one-bid", "verified", (_BASE + timedelta(days=2, minutes=i)).isoformat()))
     rows.append(("fnd-p7-review", "m-p7", "only-one-bid", "peer_review", (_BASE + timedelta(days=25)).isoformat()))
+    # An RTI-filed finding counts as verified, so it ranks ahead of the newer one in review.
+    rows.append(("fnd-p7-rti", "m-p7", "only-one-bid", "rti_filed", _BASE.isoformat()))
     rows.append(("fnd-p1-0", "m-p1", "police-finances", "verified", (_BASE + timedelta(days=1)).isoformat()))
     rows.append(("fnd-old-0", "m-old", "retired-project", "verified", (_BASE + timedelta(days=30)).isoformat()))
     with db.transaction() as conn:
@@ -67,7 +69,7 @@ def test_graph_gives_every_live_project_a_place(tmp_path: Path) -> None:
         per_project = _finding_ids_by_project(graph)
         assert per_project == {
             "auditing-government-exams": desk_module._GRAPH_FINDINGS_PER_PROJECT,
-            "only-one-bid": 4,  # all three verified, then the one in review
+            "only-one-bid": 5,  # three verified and one RTI-filed, then the one in review
             "police-finances": 1,
         }
         # Archived projects stay off the live map even with the newest finding.
