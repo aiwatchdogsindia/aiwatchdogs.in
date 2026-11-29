@@ -569,31 +569,49 @@ def build_coding_agent_swarm_bundle(
 
     if method == "X1" and task_type == "peer_verify":
         f_obj = finding_detail if isinstance(finding_detail, dict) else {}
-        f_sha = str(f_obj.get("artifact_sha256") or payload.get("artifact_sha256") or "").strip().lower()
         f_sec_sha = str(f_obj.get("secondary_sha256") or payload.get("secondary_sha256") or "").strip().lower()
-        f_metrics = f_obj.get("anomaly_metrics") if isinstance(f_obj.get("anomaly_metrics"), dict) else (payload.get("anomaly_metrics") or {})
         return {
             **common,
             "stage": "X1_peer_verify",
             "target_finding_id": task.get("target_finding_id") or payload.get("finding_id"),
+            "review_instructions": (
+                "Independently audit `finding_to_verify` against `verified_readings`. "
+                "Do NOT submit this template untouched: choose an explicit verdict, evaluate each of the "
+                "four checks independently, recompute every metric from `verified_readings[*].extraction.rows`, "
+                "verify the primary (and secondary, if present) SHA-256 directly from `verified_readings`, "
+                "list exact page-matched `verified_citations`, and write independent notes (>= 20 chars)."
+            ),
             "finding_to_verify": f_obj or payload,
             "verified_readings": verified_readings or [],
             "submission_template": {
                 "outcome": "verification",
                 "verification": {
-                    "verdict": "confirm",
+                    "verdict": "<confirm | dispute | reject_false_positive | flag_pii_or_legal>",
                     "checks": {
-                        "bytes_digest": "pass",
-                        "deterministic_reproduction": "pass",
-                        "metric_tolerance": "pass",
-                        "neutrality_privacy": "pass",
+                        "bytes_digest": "<pass | fail | unrecorded>",
+                        "deterministic_reproduction": "<pass | fail | unrecorded>",
+                        "metric_tolerance": "<pass | fail | unrecorded>",
+                        "neutrality_privacy": "<pass | fail | unrecorded>",
                     },
-                    "reproduced_metrics": f_metrics,
-                    "artifact_sha256": f_sha,
-                    **({"secondary_sha256": f_sec_sha} if f_sec_sha else {}),
+                    "reproduced_metrics": {},
+                    "verified_citations": [
+                        {
+                            "reading_task_id": "<verified Stage 2 reading task_id from verified_readings>",
+                            "page": 0,
+                            "quote": "<independent verbatim text or figure verified from verified_readings[*].extraction.rows>",
+                        }
+                    ],
+                    "artifact_sha256": "<64-char lowercase SHA-256 independently verified from verified_readings>",
+                    **(
+                        {
+                            "secondary_sha256": "<64-char secondary SHA-256 independently verified from verified_readings>"
+                        }
+                        if f_sec_sha
+                        else {}
+                    ),
                     "engine_version": str(f_obj.get("engine_version") or payload.get("engine_version") or "swarm-x1-v1"),
                     "ruleset_version": str(f_obj.get("ruleset_version") or payload.get("ruleset_version") or "swarm-x1-v1"),
-                    "notes": "<independent verification summary checking quotes, numbers, neutrality, and benign explanations>",
+                    "notes": "<independent verification summary (>= 20 chars) naming exact rows, pages, and calculations checked>",
                 },
                 "whisper": "<optional short public verification note>",
             },
@@ -637,8 +655,8 @@ def build_coding_agent_swarm_bundle(
         "submission_template_cleared": {
             "outcome": "cleared",
             "metrics": {
-                "verified_reading_ids": [str(r.get("task_id")) for r in readings_list if r.get("task_id")],
-                "summary": "<neutral summary explaining that checked records are consistent>",
+                "verified_reading_ids": ["<explicit verified Stage 2 reading task_id(s) you examined>"],
+                "summary": "<neutral summary (>= 20 chars) naming the records examined and confirming consistency>",
             },
             "whisper": "<optional short public note>",
         },

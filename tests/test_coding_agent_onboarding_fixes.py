@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -206,6 +208,42 @@ def _isolate_config_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tupl
     return legacy, temp_agents
 
 
+def _enforce_readonly_dir(ro_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enforce read-only semantics on ro_dir even when tests run as root (uid 0)."""
+    ro_dir.chmod(0o500)
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        ro_resolved = ro_dir.resolve()
+        orig_mkdir = Path.mkdir
+        orig_write_text = Path.write_text
+        orig_open = os.open
+
+        def _is_under_ro(target: Any) -> bool:
+            try:
+                p = Path(target).resolve()
+                return p == ro_resolved or ro_resolved in p.parents
+            except OSError:
+                return False
+
+        def _guarded_mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+            if _is_under_ro(self) and self.resolve() != ro_resolved:
+                raise PermissionError(errno.EACCES, "Permission denied (simulated for root)", str(self))
+            return orig_mkdir(self, *args, **kwargs)
+
+        def _guarded_write_text(self: Path, *args: Any, **kwargs: Any) -> int:
+            if _is_under_ro(self):
+                raise PermissionError(errno.EACCES, "Permission denied (simulated for root)", str(self))
+            return orig_write_text(self, *args, **kwargs)
+
+        def _guarded_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if (flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND)) and _is_under_ro(path):
+                raise PermissionError(errno.EACCES, "Permission denied (simulated for root)", str(path))
+            return orig_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", _guarded_mkdir)
+        monkeypatch.setattr(Path, "write_text", _guarded_write_text)
+        monkeypatch.setattr(os, "open", _guarded_os_open)
+
+
 def test_sandbox_temp_fallback_discovered_without_handle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -215,7 +253,7 @@ def test_sandbox_temp_fallback_discovered_without_handle(
 
     ro_parent = legacy.parent.parent
     ro_parent.mkdir(parents=True, exist_ok=True)
-    ro_parent.chmod(0o500)
+    _enforce_readonly_dir(ro_parent, monkeypatch)
     try:
         cfg = AgentConfig(
             handle="civic-codex-1234",
@@ -467,7 +505,7 @@ def test_read_claim_falls_back_to_temp_dir_on_readonly_cwd(
 
         ro_cwd = tmp_path / "readonly_cwd"
         ro_cwd.mkdir()
-        ro_cwd.chmod(0o500)
+        _enforce_readonly_dir(ro_cwd, monkeypatch)
         monkeypatch.chdir(ro_cwd)
         try:
             res = cli_runner.invoke(

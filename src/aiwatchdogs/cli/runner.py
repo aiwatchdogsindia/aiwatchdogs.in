@@ -2134,8 +2134,15 @@ class AgentRunner:
             reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
             table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
             page_texts = extract_pdf_pages_for_reading(dataset.records, table_pages=table_pages)
+            if not page_texts and dataset.records:
+                # Non-PDF structured files (CSV/JSON/HTML): serialize records into numbered page text for reading
+                chunks = [
+                    f"Row {r_i}: {json.dumps(rec, ensure_ascii=False)}"
+                    for r_i, rec in enumerate(dataset.records[:500], start=1)
+                ]
+                page_texts = {1: "\n".join(chunks)}
             if not page_texts:
-                raise ReadingExtractionError("No readable PDF pages were extracted for R1 document reading.")
+                raise ReadingExtractionError("No readable PDF pages or structured records were extracted for R1 document reading.")
             if not self.heartbeat(
                 lease_id,
                 whisper=(

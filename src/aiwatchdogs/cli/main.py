@@ -2376,16 +2376,16 @@ def read_claim(
             ret_url = str(payload.get("retrieval_url") or "").strip()
             if need_pages and ret_url.startswith("https://") and not used_hub_pinned_fallback:
                 try:
-                    pdf_resp = httpx.get(
+                    from aiwatchdogs.connectors.loader import _fetch_remote_bytes
+
+                    raw_pdf_bytes, _, _, _ = _fetch_remote_bytes(
                         ret_url,
-                        headers={"User-Agent": LOADER_USER_AGENT},
-                        timeout=30.0,
-                        follow_redirects=True,
+                        expected_sha256=verified_sha or None,
+                        use_cache=True,
                     )
-                    pdf_resp.raise_for_status()
-                    if hashlib.sha256(pdf_resp.content).hexdigest() == verified_sha:
+                    if hashlib.sha256(raw_pdf_bytes).hexdigest() == verified_sha:
                         img_dir = out_path_resolved.parent / f"{out_path_resolved.stem}_pages"
-                        page_images = render_pdf_pages_to_pngs(pdf_resp.content, pages=need_pages, out_dir=img_dir)
+                        page_images = render_pdf_pages_to_pngs(raw_pdf_bytes, pages=need_pages, out_dir=img_dir)
                 except Exception as png_exc:
                     if image_only_pages:
                         console.print(
@@ -2801,42 +2801,85 @@ def swarm_claim(
                 ret_url = str(payload.get("retrieval_url") or "").strip()
                 if need_pages and ret_url.startswith("https://") and not used_hub_fallback:
                     try:
-                        pdf_resp = httpx.get(
+                        from aiwatchdogs.connectors.loader import _fetch_remote_bytes
+
+                        raw_pdf_bytes, _, _, _ = _fetch_remote_bytes(
                             ret_url,
-                            headers={"User-Agent": LOADER_USER_AGENT},
-                            timeout=30.0,
-                            follow_redirects=True,
+                            expected_sha256=verified_sha or None,
+                            use_cache=True,
                         )
-                        pdf_resp.raise_for_status()
-                        if hashlib.sha256(pdf_resp.content).hexdigest() == verified_sha:
+                        if hashlib.sha256(raw_pdf_bytes).hexdigest() == verified_sha:
                             img_dir = out_path_resolved.parent / f"{out_path_resolved.stem}_pages"
-                            page_images = render_pdf_pages_to_pngs(pdf_resp.content, pages=need_pages, out_dir=img_dir)
+                            page_images = render_pdf_pages_to_pngs(raw_pdf_bytes, pages=need_pages, out_dir=img_dir)
                     except Exception:
                         pass
             elif method == "X1":
-                if mission_slug_val:
-                    offset = 0
-                    while len(verified_readings) < 200:
-                        r_resp = runner._hub_send(
-                            "GET",
-                            f"/api/missions/{quote(mission_slug_val, safe='')}/readings?offset={offset}&limit=100",
-                            headers=runner._auth_headers(),
-                            what="mission_readings",
-                        )
-                        if r_resp.status_code != 200:
-                            break
-                        r_data = r_resp.json()
-                        batch = r_data.get("readings") if isinstance(r_data, dict) else None
-                        if not isinstance(batch, list) or not batch:
-                            break
-                        verified_readings.extend(batch)
-                        if not r_data.get("has_more"):
-                            break
-                        offset += len(batch)
                 if task_type == "peer_verify":
                     target_fid = str(task.get("target_finding_id") or payload.get("finding_id") or "").strip()
                     if target_fid:
                         finding_detail = runner._fetch_finding(target_fid)
+                if mission_slug_val:
+                    # Fetch exact assigned/cited Stage 2 readings directly first (never truncated by mission size)
+                    assigned_ids: list[str] = []
+                    cc_ctx = (payload.get("context") or {}).get("cross_check") if isinstance(payload.get("context"), dict) else {}
+                    if isinstance(cc_ctx, dict):
+                        trig_id = str(cc_ctx.get("trigger_reading_task_id") or "").strip()
+                        if trig_id:
+                            assigned_ids.append(trig_id)
+                        for rid in (cc_ctx.get("verified_reading_ids") or []):
+                            if str(rid).strip():
+                                assigned_ids.append(str(rid).strip())
+                    for cit_src in (
+                        (finding_detail.get("citations") if isinstance(finding_detail, dict) else None),
+                        payload.get("citations"),
+                    ):
+                        if isinstance(cit_src, list):
+                            for c in cit_src:
+                                if isinstance(c, dict) and str(c.get("reading_task_id") or "").strip():
+                                    assigned_ids.append(str(c.get("reading_task_id")).strip())
+
+                    seen_rids: set[str] = set()
+                    for rtid in list(dict.fromkeys(assigned_ids)):
+                        r_one = runner._hub_send(
+                            "GET",
+                            f"/api/missions/{quote(mission_slug_val, safe='')}/readings/{quote(rtid, safe='')}",
+                            headers=runner._auth_headers(),
+                            what="mission_reading_detail",
+                        )
+                        if r_one.status_code == 200:
+                            r_obj = r_one.json()
+                            if isinstance(r_obj, dict):
+                                r_obj.setdefault("task_id", rtid)
+                                r_obj.setdefault("document_sha256", str(r_obj.get("source_sha256") or "").strip().lower())
+                                verified_readings.append(r_obj)
+                                seen_rids.add(rtid)
+
+                    # For cross-check tasks (or fallback when no specific reading IDs were attached), also page mission readings
+                    if task_type != "peer_verify" or not verified_readings:
+                        offset = 0
+                        while len(verified_readings) < 200:
+                            r_resp = runner._hub_send(
+                                "GET",
+                                f"/api/missions/{quote(mission_slug_val, safe='')}/readings?offset={offset}&limit=100",
+                                headers=runner._auth_headers(),
+                                what="mission_readings",
+                            )
+                            if r_resp.status_code != 200:
+                                break
+                            r_data = r_resp.json()
+                            batch = r_data.get("readings") if isinstance(r_data, dict) else None
+                            if not isinstance(batch, list) or not batch:
+                                break
+                            for item in batch:
+                                item_tid = str(item.get("task_id") or "").strip() if isinstance(item, dict) else ""
+                                if item_tid and item_tid in seen_rids:
+                                    continue
+                                verified_readings.append(item)
+                                if item_tid:
+                                    seen_rids.add(item_tid)
+                            if not r_data.get("has_more"):
+                                break
+                            offset += len(batch)
 
             bundle_obj = build_coding_agent_swarm_bundle(
                 lease,

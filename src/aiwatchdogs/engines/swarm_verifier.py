@@ -68,14 +68,11 @@ ALLOWED_SOURCE_CONTENT_TYPES: frozenset[str] = frozenset(
     }
 )
 
-# Built-in Indian official public-record domain suffixes & exact hosts.
+# Built-in Indian official government public-record domain suffixes & exact statutory hosts.
+# Non-government academic/research domains must be explicitly approved in project sources/allowed_domains.
 OFFICIAL_PUBLIC_RECORD_SUFFIXES: tuple[str, ...] = (
     ".gov.in",
     ".nic.in",
-    ".gov",
-    ".ac.in",
-    ".res.in",
-    ".edu.in",
     ".parliament.in",
     ".sansad.in",
 )
@@ -463,12 +460,11 @@ def verify_generalized_reading_agreement(
 ) -> tuple[bool, dict[str, Any]]:
     """Compare two independent AI models' extractions for a Stage 2 R1 task.
 
-    - For ``union_budget_sbe`` or when both extractions provide ``printed_grand_total``,
-      enforces strict exact column-key match + tolerance on ``column_sums``.
-    - For generalized documents without ``printed_grand_total``, requires:
-      1. Similar row counts (``min(n1, n2) >= max(1, floor(0.75 * max(n1, n2)))``),
-      2. Overlap coefficient >= 0.60 on normalized row labels or verbatim quotes, and
-      3. Agreement within ``max(0.05, 1%)`` on every shared numeric column sum.
+    Always verifies:
+    1. Exact numeric column sets and column-sum totals within tolerance, AND
+    2. Whenever both extractions supply ``rows``, row-by-row matching and per-row numeric/text
+       field agreement — even when ``printed_grand_total`` is present — so swapping figures
+       between two entities on a balanced ledger is caught as a disagreement.
     """
     clean_type = str(document_type or "public_record").strip().lower()
     sums_1 = {str(k): float(v) for k, v in (first_column_sums or {}).items() if _to_float(v) is not None}
@@ -479,38 +475,14 @@ def verify_generalized_reading_agreement(
         and isinstance(second_submission.get("printed_grand_total"), dict)
         and second_submission.get("printed_grand_total")
     )
-
-    if clean_type == "union_budget_sbe" or both_have_gt:
-        mismatches: list[str] = []
-        first_cols = set(sums_1.keys())
-        second_cols = set(sums_2.keys())
-        missing_cols = sorted(first_cols - second_cols)
-        extra_cols = sorted(second_cols - first_cols)
-        if missing_cols:
-            mismatches.append(f"missing column(s) vs first reader: {', '.join(missing_cols)}")
-        if extra_cols:
-            mismatches.append(f"extra column(s) vs first reader: {', '.join(extra_cols)}")
-        shared_cols = sorted(first_cols & second_cols)
-        if not shared_cols:
-            mismatches.append("no overlapping numeric columns with first reader")
-        for col in shared_cols:
-            v1 = sums_1[col]
-            v2 = sums_2[col]
-            if not _within_tol(v2, v1, abs_tol=abs_tolerance, rel_tol=rel_tolerance):
-                mismatches.append(f"{col}: reader1={v1:.2f} vs reader2={v2:.2f}")
-        return len(mismatches) == 0, {"mode": "column_sums", "mismatches": mismatches}
+    is_budget_totals_mode = clean_type == "union_budget_sbe" or both_have_gt
 
     rows_1 = [r for r in (first_submission.get("rows") or []) if isinstance(r, dict)]
     rows_2 = [r for r in (second_submission.get("rows") or []) if isinstance(r, dict)]
     n1, n2 = len(rows_1), len(rows_2)
-    mismatches = []
-    if n1 == 0 or n2 == 0:
-        return False, {"mode": "generalized", "mismatches": [f"empty rows: {n1} vs {n2}"]}
+    mismatches: list[str] = []
 
-    if min(n1, n2) < max(1, int(0.75 * max(n1, n2))):
-        mismatches.append(f"row counts diverge: {n1} vs {n2}")
-
-    # Require identical numeric column sets when either reader extracted numeric columns
+    # 1. Column-set and column-sum agreement
     first_cols = set(sums_1.keys())
     second_cols = set(sums_2.keys())
     missing_cols = sorted(first_cols - second_cols)
@@ -520,13 +492,28 @@ def verify_generalized_reading_agreement(
     if extra_cols:
         mismatches.append(f"extra column(s) vs first reader: {', '.join(extra_cols)}")
 
-    num_rel_tol = max(rel_tolerance, 0.01)
     shared_num_cols = sorted(first_cols & second_cols)
-    for col in shared_num_cols:
-        if not _within_tol(sums_1[col], sums_2[col], abs_tol=abs_tolerance, rel_tol=num_rel_tol):
-            mismatches.append(f"numeric total mismatch on '{col}': {sums_1[col]:.2f} vs {sums_2[col]:.2f}")
+    if is_budget_totals_mode and not shared_num_cols:
+        mismatches.append("no overlapping numeric columns with first reader")
 
-    # Row-level matching and per-row field comparison so swapped amounts between rows cannot pass
+    num_rel_tol = rel_tolerance if is_budget_totals_mode else max(rel_tolerance, 0.01)
+    for col in shared_num_cols:
+        v1 = sums_1[col]
+        v2 = sums_2[col]
+        if not _within_tol(v2, v1, abs_tol=abs_tolerance, rel_tol=num_rel_tol):
+            mismatches.append(f"{col}: reader1={v1:.2f} vs reader2={v2:.2f}")
+
+    # Legacy budget-only synthetic payloads without rows fall back to column_sums result
+    if is_budget_totals_mode and (n1 == 0 or n2 == 0):
+        return len(mismatches) == 0, {"mode": "column_sums", "mismatches": mismatches}
+
+    if n1 == 0 or n2 == 0:
+        return False, {"mode": "generalized", "mismatches": [f"empty rows: {n1} vs {n2}"]}
+
+    if min(n1, n2) < max(1, int(0.75 * max(n1, n2))):
+        mismatches.append(f"row counts diverge: {n1} vs {n2}")
+
+    # 2. Row-level matching and per-row field comparison (runs even when printed_grand_total exists!)
     _meta_skip = frozenset(
         {"page", "line_number", "label", "verbatim_quote", "year", "fy", "financial_year", "id", "serial_no", "s_no"}
     )
@@ -550,14 +537,14 @@ def verify_generalized_reading_agreement(
     consistent_rows = 0
     row_field_mismatches: list[str] = []
 
-    for i1, r1 in enumerate(rows_1):
+    for r1 in rows_1:
         lbl1, q1 = _row_key(r1)
         match_idx: int | None = None
         # Exact normalized label match first, then substring label/quote match
         for i2, r2 in enumerate(rows_2):
             if i2 in used_r2:
                 continue
-            lbl2, q2 = _row_key(r2)
+            lbl2, _ = _row_key(r2)
             if lbl1 and lbl2 and lbl1 == lbl2:
                 match_idx = i2
                 break
@@ -612,7 +599,7 @@ def verify_generalized_reading_agreement(
         )
 
     return len(mismatches) == 0, {
-        "mode": "generalized",
+        "mode": "column_sums_and_rows" if is_budget_totals_mode else "generalized",
         "row_counts": [n1, n2],
         "matched_rows": matched_rows,
         "consistent_rows": consistent_rows,
@@ -647,20 +634,114 @@ class CrossCheckVerificationResult:
         }
 
 
-def _reading_corpus_text(reading_entry: dict[str, Any]) -> str:
-    """Flatten verified Stage 2 reading rows and quotes into a normalized search corpus."""
-    parts: list[str] = []
+_X1_ROW_META_KEYS = frozenset(
+    {"page", "line_number", "label", "verbatim_quote", "year", "fy", "financial_year", "id", "serial_no", "s_no"}
+)
+_X1_METRIC_SKIP_KEYS = frozenset({"page", "pages", "fiscal_year_start", "fiscal_year_end", "year"})
+_X1_ALLOWED_FINDING_FIELDS = frozenset(
+    {
+        "title",
+        "summary",
+        "severity",
+        "entity_name",
+        "jurisdiction",
+        "fiscal_year",
+        "fiscal_year_start",
+        "fiscal_year_end",
+        "monetary_exposure_inr",
+        "suggested_authority",
+        "editorial_interpretation",
+        "source_locator",
+        "rule_triggered",
+        "engine_version",
+        "ruleset_version",
+        "as_of_date",
+        "methodology_code",
+    }
+)
+
+
+def _reading_rows_by_page(reading_entry: dict[str, Any]) -> dict[int, list[tuple[int, dict[str, Any], str]]]:
+    """Index verified Stage 2 reading rows strictly by their page number (never including summary text)."""
     extraction = reading_entry.get("extraction") if isinstance(reading_entry.get("extraction"), dict) else {}
+    default_page_raw = extraction.get("page")
+    default_page = int(default_page_raw) if isinstance(default_page_raw, int) and not isinstance(default_page_raw, bool) and default_page_raw >= 1 else 1
     rows = extraction.get("rows") if isinstance(extraction.get("rows"), list) else []
-    for row in rows:
+    by_page: dict[int, list[tuple[int, dict[str, Any], str]]] = {}
+    for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
+        rp_raw = row.get("page", default_page)
+        rp = int(rp_raw) if isinstance(rp_raw, int) and not isinstance(rp_raw, bool) and rp_raw >= 1 else default_page
+        parts = [str(v) for v in row.values() if v is not None and str(v).strip()]
+        by_page.setdefault(rp, []).append((idx, row, _norm_text(" ".join(parts))))
+    return by_page
+
+
+def _derive_grounded_metric_pool(matched_rows: list[dict[str, Any]]) -> list[float]:
+    """Compute all deterministically grounded numbers and standard arithmetic derivations from cited rows."""
+    from aiwatchdogs.engines.reading_verifier import _extract_numeric_tokens
+
+    pool: list[float] = [float(len(matched_rows))]
+    col_sums: dict[str, float] = {}
+    row_num_lists: list[list[float]] = []
+
+    for row in matched_rows:
+        r_vals: list[float] = []
         for k, v in row.items():
-            if v is not None and str(v).strip():
-                parts.append(str(v))
-    if isinstance(extraction.get("summary"), str):
-        parts.append(extraction["summary"])
-    return _norm_text(" ".join(parts))
+            if k in _X1_ROW_META_KEYS:
+                continue
+            fv = _to_float(v)
+            if fv is not None:
+                pool.append(fv)
+                r_vals.append(fv)
+                col_sums[k] = col_sums.get(k, 0.0) + fv
+        # Also include numeric tokens printed inside the row's verbatim_quote
+        for tok in _extract_numeric_tokens(str(row.get("verbatim_quote") or "")):
+            pool.append(tok)
+        if r_vals:
+            row_num_lists.append(r_vals)
+
+    sum_vals = list(col_sums.values())
+    pool.extend(sum_vals)
+
+    # Pairwise arithmetic derivations over column sums and within each cited row
+    def _add_pair_derivations(vals: list[float]) -> None:
+        capped = vals[:16]
+        for i, a in enumerate(capped):
+            for j, b in enumerate(capped):
+                if i == j:
+                    continue
+                pool.append(a + b)
+                pool.append(a - b)
+                pool.append(abs(a - b))
+                if abs(a) > 1e-6:
+                    pool.append(b / a)
+                    pool.append(100.0 * b / a)
+                    pool.append(100.0 * (a - b) / a)
+                    pool.append(100.0 * abs(a - b) / abs(a))
+
+    _add_pair_derivations(sum_vals)
+    for r_vals in row_num_lists:
+        _add_pair_derivations(r_vals)
+
+    # Include crore/lakh INR scale conversions for base figures, column sums, and direct diffs
+    scalable = list(pool[:120])
+    for v in scalable:
+        if 0 < abs(v) < 1e9:
+            pool.append(v * 1e7)  # crore -> INR
+            pool.append(v * 1e5)  # lakh -> INR
+        if abs(v) >= 1e5:
+            pool.append(v / 1e7)  # INR -> crore
+            pool.append(v / 1e5)  # INR -> lakh
+    return pool
+
+
+def _metric_grounded_in_pool(val: float, pool: list[float]) -> bool:
+    for gv in pool:
+        if _within_tol(val, gv, abs_tol=0.05, rel_tol=0.01):
+            return True
+    return False
 
 
 def verify_cross_check_submission(
@@ -688,7 +769,7 @@ def verify_cross_check_submission(
             checks=checks,
         )
 
-    corpus_by_tid = {tid: _reading_corpus_text(entry) for tid, entry in verified_readings.items()}
+    rows_by_tid_page = {tid: _reading_rows_by_page(entry) for tid, entry in verified_readings.items()}
 
     if clean_outcome == "cleared":
         clean_metrics = metrics if isinstance(metrics, dict) else {}
@@ -701,7 +782,17 @@ def verify_cross_check_submission(
                 errors=[f"Cleared report contains personal data (DPDP Act 2023): {', '.join(sorted(set(pii_cats)))}."],
                 checks=checks,
             )
-        summary_str = str(clean_metrics.get("summary") or clean_metrics.get("notes") or "")
+        summary_str = str(clean_metrics.get("summary") or clean_metrics.get("notes") or "").strip()
+        if len(summary_str) < 20 or ("<" in summary_str and ">" in summary_str):
+            checks["metrics_present"] = "fail"
+            return CrossCheckVerificationResult(
+                accepted=False,
+                outcome="cleared",
+                errors=[
+                    "X1 cleared report must include a concrete metrics.summary (>= 20 chars) describing what was checked."
+                ],
+                checks=checks,
+            )
         bad_terms = scan_forbidden_terms(summary_str)
         if bad_terms:
             checks["neutrality_privacy"] = "fail"
@@ -712,19 +803,34 @@ def verify_cross_check_submission(
                 checks=checks,
             )
         cited_raw = clean_metrics.get("verified_reading_ids")
-        if isinstance(cited_raw, list) and cited_raw:
-            cited = [str(x).strip() for x in cited_raw if str(x).strip()]
-            unknown = [x for x in cited if x not in verified_readings]
-            if unknown:
-                checks["evidence_grounding"] = "fail"
-                return CrossCheckVerificationResult(
-                    accepted=False,
-                    outcome="cleared",
-                    errors=[f"Unknown or unverified reading_task_id(s): {', '.join(unknown[:5])}."],
-                    checks=checks,
-                )
-        else:
-            cited = sorted(verified_readings.keys())
+        if not isinstance(cited_raw, list) or not cited_raw:
+            checks["evidence_grounding"] = "fail"
+            return CrossCheckVerificationResult(
+                accepted=False,
+                outcome="cleared",
+                errors=[
+                    "X1 cleared report must explicitly list the non-empty metrics.verified_reading_ids examined."
+                ],
+                checks=checks,
+            )
+        cited = [str(x).strip() for x in cited_raw if str(x).strip()]
+        if not cited:
+            checks["evidence_grounding"] = "fail"
+            return CrossCheckVerificationResult(
+                accepted=False,
+                outcome="cleared",
+                errors=["metrics.verified_reading_ids must contain at least one valid reading_task_id."],
+                checks=checks,
+            )
+        unknown = [x for x in cited if x not in verified_readings]
+        if unknown:
+            checks["evidence_grounding"] = "fail"
+            return CrossCheckVerificationResult(
+                accepted=False,
+                outcome="cleared",
+                errors=[f"Unknown or unverified reading_task_id(s): {', '.join(unknown[:5])}."],
+                checks=checks,
+            )
 
         first_r = verified_readings[cited[0]]
         checks["evidence_grounding"] = "pass"
@@ -839,6 +945,7 @@ def verify_cross_check_submission(
 
         clean_quotes: list[dict[str, Any]] = []
         f_doc_pairs: list[tuple[str, str]] = []
+        matched_rows_by_key: dict[tuple[str, int], dict[str, Any]] = {}
         for q_idx, qobj in enumerate(raw_quotes):
             q_where = f"{where}.evidence_quotes[{q_idx}]"
             if not isinstance(qobj, dict):
@@ -872,13 +979,17 @@ def verify_cross_check_submission(
                 grounding_failed = True
                 errors.append(f"{q_where}.verbatim_quote must be >= 8 normalized characters.")
                 continue
-            corpus = corpus_by_tid.get(rtid, "")
-            if norm_vq not in corpus:
+            # Page-exact matching strictly against verified rows on q_page (never summary or wrong page!)
+            page_rows = rows_by_tid_page.get(rtid, {}).get(q_page, [])
+            quote_hits = [(r_idx, r_dict) for r_idx, r_dict, r_norm in page_rows if norm_vq in r_norm]
+            if not quote_hits:
                 grounding_failed = True
                 errors.append(
-                    f"{q_where}.verbatim_quote was not found in verified Stage 2 reading '{rtid}'."
+                    f"{q_where}.verbatim_quote was not found on page {q_page} of verified Stage 2 reading '{rtid}'."
                 )
                 continue
+            for r_idx, r_dict in quote_hits:
+                matched_rows_by_key[(rtid, r_idx)] = r_dict
             clean_quotes.append(
                 {
                     "reading_task_id": rtid,
@@ -896,20 +1007,50 @@ def verify_cross_check_submission(
             if doc_pair not in cited_docs:
                 cited_docs.append(doc_pair)
 
+        # Verify every numeric anomaly_metric is deterministically grounded in / derivable from matched cited rows
+        if clean_quotes and matched_rows_by_key and clean_metrics:
+            grounded_pool = _derive_grounded_metric_pool(list(matched_rows_by_key.values()))
+            for mk, mv in clean_metrics.items():
+                if mk.lower() in _X1_METRIC_SKIP_KEYS:
+                    continue
+                if isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                    if abs(float(mv)) > 1e-6 and not _metric_grounded_in_pool(float(mv), grounded_pool):
+                        metrics_failed = True
+                        errors.append(
+                            f"{where}.anomaly_metrics['{mk}']={mv} is not grounded in or arithmetically derivable "
+                            "from the cited verified Stage 2 rows."
+                        )
+
         if clean_quotes:
-            sanitized = dict(fobj)
+            # Build strictly from allowlisted fields + Hub-verified Stage 2 provenance (never trust client secondary_url or citations!)
+            sanitized: dict[str, Any] = {
+                k: fobj[k] for k in _X1_ALLOWED_FINDING_FIELDS if k in fobj
+            }
             sanitized["title"], _ = scrub_pii(title)
             sanitized["summary"], _ = scrub_pii(summary)
             sanitized["severity"] = severity
             sanitized["benign_explanations"] = benign_clean
             sanitized["anomaly_metrics"] = clean_metrics
             sanitized["evidence_quotes"] = clean_quotes
+            sanitized["citations"] = [
+                {
+                    "source": q["source_url"],
+                    "reading_task_id": q["reading_task_id"],
+                    "page": q["page"],
+                    "quote": q["verbatim_quote"],
+                    "sha256": q["document_sha256"],
+                }
+                for q in clean_quotes
+            ]
             sanitized["artifact_sha256"] = f_doc_pairs[0][0]
             sanitized["source_url"] = f_doc_pairs[0][1]
             sanitized["retrieval_url"] = f_doc_pairs[0][1]
             if len(f_doc_pairs) >= 2:
                 sanitized["secondary_sha256"] = f_doc_pairs[1][0]
                 sanitized["secondary_url"] = f_doc_pairs[1][1]
+            else:
+                sanitized["secondary_sha256"] = None
+                sanitized["secondary_url"] = None
             sanitized_findings.append(sanitized)
 
     checks["evidence_grounding"] = "fail" if grounding_failed else "pass"

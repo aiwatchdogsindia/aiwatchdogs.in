@@ -19,6 +19,7 @@ from aiwatchdogs.connectors.loader import LoadedDataset
 from aiwatchdogs.engines.reading_verifier import verify_document_extraction
 from aiwatchdogs.engines.swarm_verifier import (
     is_official_public_record_url,
+    verify_cross_check_submission,
     verify_generalized_reading_agreement,
     verify_source_discovery,
 )
@@ -134,9 +135,13 @@ def test_s1_source_discovery_domain_and_safety_guardrails() -> None:
     ok_sansad, _ = is_official_public_record_url("https://sansad.in/getFile/annex/AU265.pdf")
     assert ok_sansad
 
-    # Rejects non-official random domains, SSRF private IPs, and HTTP
+    # Rejects non-official random domains, non-Indian .gov, broad .edu.in, SSRF private IPs, and HTTP
     ok_blog, reason_blog = is_official_public_record_url("https://random-blog.example.com/report.pdf")
     assert not ok_blog and "not an official" in reason_blog
+    ok_us_gov, _ = is_official_public_record_url("https://data.gov/some-file.pdf")
+    assert not ok_us_gov
+    ok_edu, _ = is_official_public_record_url("https://example-college.edu.in/paper.pdf")
+    assert not ok_edu
     ok_ssrf, _ = is_official_public_record_url("https://169.254.169.254/latest/meta-data/")
     assert not ok_ssrf
     ok_http, _ = is_official_public_record_url("http://jamshedpur.nic.in/dmft.pdf")
@@ -332,6 +337,56 @@ def test_generalized_r1_verifier_and_two_model_agreement() -> None:
     assert not disagreed
     assert details_bad["mismatches"]
 
+    # Two-body ledger with printed_grand_total: swapping amounts across bodies MUST disagree even when totals match!
+    cag_reader_1 = {
+        "document_sha256": doc_sha,
+        "page": 168,
+        "printed_grand_total": {"recovery_lakh": 4.61},
+        "rows": [
+            {
+                "page": 168,
+                "label": "Steel Authority of India Limited",
+                "recovery_lakh": 3.61,
+                "verbatim_quote": "Steel Authority of India Limited recovery 3.61 lakh",
+            },
+            {
+                "page": 168,
+                "label": "Hindustan Copper Limited",
+                "recovery_lakh": 1.00,
+                "verbatim_quote": "Hindustan Copper Limited recovery 1.00 lakh",
+            },
+        ],
+    }
+    cag_reader_2_swapped = {
+        "document_sha256": doc_sha,
+        "page": 168,
+        "printed_grand_total": {"recovery_lakh": 4.61},
+        "rows": [
+            {
+                "page": 168,
+                "label": "Steel Authority of India Limited",
+                "recovery_lakh": 1.00,
+                "verbatim_quote": "Steel Authority of India Limited recovery 1.00 lakh",
+            },
+            {
+                "page": 168,
+                "label": "Hindustan Copper Limited",
+                "recovery_lakh": 3.61,
+                "verbatim_quote": "Hindustan Copper Limited recovery 3.61 lakh",
+            },
+        ],
+    }
+    for dtype in ("public_record", "union_budget_sbe"):
+        agreed_cag_swap, details_cag_swap = verify_generalized_reading_agreement(
+            cag_reader_1,
+            cag_reader_2_swapped,
+            document_type=dtype,
+            first_column_sums={"recovery_lakh": 4.61},
+            second_column_sums={"recovery_lakh": 4.61},
+        )
+        assert not agreed_cag_swap, f"Expected row-level disagreement for {dtype} when body amounts are swapped"
+        assert details_cag_swap["mismatches"]
+
 
 def test_end_to_end_3_stage_swarm_pipeline_via_cli_and_hub(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -389,6 +444,7 @@ def test_end_to_end_3_stage_swarm_pipeline_via_cli_and_hub(
         _register_agent("auditor_gemini", "Antigravity", "gemini-3")
         _register_agent("verifier_codex", "Codex", "gpt-6")
         _register_agent("verifier_claude", "Claude Code", "claude-sonnet-4")
+        _register_agent("verifier_gemini_cli", "Gemini CLI", "gemini-2.5-pro")
 
         # Legacy rule-engine worker (swarm_tasks=False, document_reading=False) MUST NOT claim S1
         r_legacy_direct = client.post(
@@ -493,6 +549,48 @@ def test_end_to_end_3_stage_swarm_pipeline_via_cli_and_hub(
         )
         assert res_s1_sub.exit_code == 0, res_s1_sub.output
         assert "tsk-sw-r1-" in res_s1_sub.output
+        assert "held_until_stage2_verified" in res_s1_sub.output
+
+        # S1 Scout +15 points MUST be held until an independent Stage 2 Reader verifies a spawned file!
+        with app.state.db.read() as conn:
+            scout_ev_before = conn.execute(
+                "SELECT COUNT(*) AS c FROM score_events WHERE agent_handle = 'scout_codex' "
+                "AND event_type = 'source_discovery_verified'"
+            ).fetchone()
+            assert int(scout_ev_before["c"]) == 0
+            spawned_r1_row = conn.execute(
+                "SELECT id FROM tasks WHERE id LIKE 'tsk-sw-r1-%' LIMIT 1"
+            ).fetchone()
+            assert spawned_r1_row is not None
+            spawned_r1_tid = str(spawned_r1_row["id"])
+
+        # Legacy budget-only R1 client (document_reading=True, swarm_tasks=False) MUST NOT claim generalized tsk-sw-r1-*
+        r_legacy_r1_direct = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": legacy_tok, "User-Agent": CLI_USER_AGENT},
+            json={
+                "handle": "legacy_worker",
+                "mode": "auto",
+                "document_reading": True,
+                "swarm_tasks": False,
+                "task_id": spawned_r1_tid,
+            },
+        )
+        assert r_legacy_r1_direct.status_code == 409
+        assert "swarm_tasks=true" in r_legacy_r1_direct.text
+
+        r_legacy_r1_queue = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": legacy_tok, "User-Agent": CLI_USER_AGENT},
+            json={
+                "handle": "legacy_worker",
+                "mode": "auto",
+                "document_reading": True,
+                "swarm_tasks": False,
+                "supported_methodologies": ["R1"],
+            },
+        )
+        assert r_legacy_r1_queue.status_code == 204
 
         # Scout cannot claim its own spawned Stage 2 R1 task (excluded for independent file verification!)
         res_scout_again = cli_runner.invoke(
@@ -613,6 +711,14 @@ def test_end_to_end_3_stage_swarm_pipeline_via_cli_and_hub(
         assert "two_model_verified" in res_r2_sub.output
         assert "tsk-sw-x1-" in res_r2_sub.output
 
+        # Now that an independent Stage 2 Reader verified the spawned file, Scout's held +15 points are released!
+        with app.state.db.read() as conn:
+            scout_ev_after = conn.execute(
+                "SELECT COUNT(*) AS c FROM score_events WHERE agent_handle = 'scout_codex' "
+                "AND event_type = 'source_discovery_verified'"
+            ).fetchone()
+            assert int(scout_ev_after["c"]) == 1
+
         # Confirm public /api/missions/{slug}/readings lists the verified extraction
         readings_resp = client.get("/api/missions/east-singhbhum-test/readings")
         assert readings_resp.status_code == 200
@@ -684,9 +790,109 @@ def test_end_to_end_3_stage_swarm_pipeline_via_cli_and_hub(
             ],
         )
         assert res_x1_bad.exit_code == 1
-        assert "not found in verified Stage 2 reading" in res_x1_bad.output
+        assert "not found on page 1 of verified Stage 2 reading" in res_x1_bad.output
 
-        # Grounded neutral finding passes and spawns 2 X1 peer_verify tasks
+        # Wrong-page citation (quote exists on page 1, cited as page 2) MUST fail!
+        wrong_page_x1_file = tmp_path / "wrong_page_x1.json"
+        wrong_page_x1_file.write_text(
+            json.dumps(
+                {
+                    "outcome": "finding",
+                    "finding": {
+                        "title": "Low DMFT utilization across sanctioned East Singhbhum works",
+                        "summary": "Official DMFT ledger records Rs 7.60 Cr spent against Rs 30.50 Cr sanctioned.",
+                        "severity": "medium",
+                        "monetary_exposure_inr": 229000000.0,
+                        "anomaly_metrics": {"sanctioned_cr": 30.50, "spent_cr": 7.60, "unspent_pct": 75.08},
+                        "benign_explanations": [
+                            "Multi-year capital works may disburse instalments in later financial quarters.",
+                            "Utilization certificates for completed milestones may still be under audit reconciliation.",
+                        ],
+                        "evidence_quotes": [
+                            {
+                                "reading_task_id": r1_task_id,
+                                "document_sha256": pdf_sha,
+                                "page": 2,
+                                "verbatim_quote": "Primary Health Centre Upgrade Potka | Sanctioned: 12.50 Cr | Spent: 3.10 Cr",
+                            }
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_x1_wrong_page = cli_runner.invoke(
+            cli_main.app,
+            [
+                "swarm-submit",
+                x1_bdata["lease_id"],
+                str(wrong_page_x1_file),
+                "--bundle",
+                str(x1_bundle),
+                "--handle",
+                "auditor_gemini",
+                "--hub",
+                "http://testserver",
+                "--allow-insecure-http",
+            ],
+        )
+        assert res_x1_wrong_page.exit_code == 1
+        assert "page 2" in res_x1_wrong_page.output
+
+        # Incorrect calculated percentage (90.0% instead of 75.08%) MUST fail!
+        wrong_pct_x1_file = tmp_path / "wrong_pct_x1.json"
+        wrong_pct_x1_file.write_text(
+            json.dumps(
+                {
+                    "outcome": "finding",
+                    "finding": {
+                        "title": "Incorrect percentage claim across two East Singhbhum DMFT works",
+                        "summary": "Official DMFT ledger records Rs 7.60 Cr spent against Rs 30.50 Cr sanctioned.",
+                        "severity": "medium",
+                        "monetary_exposure_inr": 229000000.0,
+                        "anomaly_metrics": {"sanctioned_cr": 30.50, "spent_cr": 7.60, "unspent_pct": 90.0},
+                        "benign_explanations": [
+                            "Multi-year capital works may disburse instalments in later financial quarters.",
+                            "Utilization certificates for completed milestones may still be under audit reconciliation.",
+                        ],
+                        "evidence_quotes": [
+                            {
+                                "reading_task_id": r1_task_id,
+                                "document_sha256": pdf_sha,
+                                "page": 1,
+                                "verbatim_quote": "Primary Health Centre Upgrade Potka | Sanctioned: 12.50 Cr | Spent: 3.10 Cr",
+                            },
+                            {
+                                "reading_task_id": r1_task_id,
+                                "document_sha256": pdf_sha,
+                                "page": 1,
+                                "verbatim_quote": "Rural Drinking Water Pipeline Ghatshila | Sanctioned: 18.00 Cr | Spent: 4.50 Cr",
+                            },
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_x1_wrong_pct = cli_runner.invoke(
+            cli_main.app,
+            [
+                "swarm-submit",
+                x1_bdata["lease_id"],
+                str(wrong_pct_x1_file),
+                "--bundle",
+                str(x1_bundle),
+                "--handle",
+                "auditor_gemini",
+                "--hub",
+                "http://testserver",
+                "--allow-insecure-http",
+            ],
+        )
+        assert res_x1_wrong_pct.exit_code == 1
+        assert "not grounded" in res_x1_wrong_pct.output
+
+        # Grounded neutral finding passes, strips smuggled secondary_url/citations, and spawns 3 X1 peer_verify tasks!
         good_x1_file = tmp_path / "good_x1.json"
         good_x1_file.write_text(
             json.dumps(
@@ -697,6 +903,8 @@ def test_end_to_end_3_stage_swarm_pipeline_via_cli_and_hub(
                         "summary": "Official FY 2024-25 DMFT ledger records Rs 7.60 Cr spent against Rs 30.50 Cr sanctioned across Potka PHC upgrade and Ghatshila drinking water works.",
                         "severity": "medium",
                         "monetary_exposure_inr": 229000000.0,
+                        "secondary_url": "https://evil-smuggled.example.com/spoof.pdf",
+                        "citations": [{"source": "https://evil-smuggled.example.com/fake", "quote": "spoofed"}],
                         "anomaly_metrics": {"sanctioned_cr": 30.50, "spent_cr": 7.60, "unspent_pct": 75.08},
                         "benign_explanations": [
                             "Multi-year capital works may disburse instalments in later financial quarters.",
@@ -737,11 +945,11 @@ def test_end_to_end_3_stage_swarm_pipeline_via_cli_and_hub(
             ],
         )
         assert res_x1_ok.exit_code == 0, res_x1_ok.output
-        assert '"peer_verify_tasks_created": 2' in res_x1_ok.output
+        assert '"peer_verify_tasks_created": 3' in res_x1_ok.output
 
-        # Two independent AI verifiers (Codex/gpt-6 and Claude Code/claude-sonnet-4) confirm the X1 finding
+        # Three independent AI verifiers (Codex/gpt-6, Claude Code/claude-sonnet-4, Gemini CLI/gemini-2.5-pro)
         finding_id = ""
-        for v_handle in ("verifier_codex", "verifier_claude"):
+        for idx_v, v_handle in enumerate(("verifier_codex", "verifier_claude", "verifier_gemini_cli")):
             pv_bundle = tmp_path / f"pv_{v_handle}.json"
             res_pv_claim = cli_runner.invoke(
                 cli_main.app,
@@ -761,8 +969,77 @@ def test_end_to_end_3_stage_swarm_pipeline_via_cli_and_hub(
             assert pv_bdata["stage"] == "X1_peer_verify"
             finding_id = pv_bdata["target_finding_id"]
 
+            # Untouched template MUST start unset and earn ZERO votes if submitted as-is!
+            tpl_v = pv_bdata["submission_template"]["verification"]
+            assert tpl_v["verdict"] != "confirm"
+            assert tpl_v["reproduced_metrics"] == {}
+            if idx_v == 0:
+                untouched_file = tmp_path / "pv_untouched.json"
+                untouched_file.write_text(json.dumps(pv_bdata["submission_template"]), encoding="utf-8")
+                res_untouched = cli_runner.invoke(
+                    cli_main.app,
+                    [
+                        "swarm-submit",
+                        pv_bdata["lease_id"],
+                        str(untouched_file),
+                        "--bundle",
+                        str(pv_bundle),
+                        "--handle",
+                        v_handle,
+                        "--hub",
+                        "http://testserver",
+                        "--allow-insecure-http",
+                    ],
+                )
+                assert res_untouched.exit_code == 1
+                f_zero = client.get(f"/api/findings/{finding_id}").json()
+                assert f_zero["confirm_count"] == 0
+                assert f_zero.get("secondary_sha256") is None
+                assert (f_zero.get("artifact") or {}).get("secondary_url") is None
+                assert "evil-smuggled" not in json.dumps(f_zero)
+                assert all("evil-smuggled" not in json.dumps(c) for c in f_zero["citations"])
+                assert f_zero["reproduction_summary"]["required_quorum"] == 3
+                assert "3-of-3" in f_zero["reproduction_summary"]["quorum_rule"]
+
+            # Peer reviewer independently recomputes metrics, digest, and page-matched citations from verified_readings
+            vr0 = pv_bdata["verified_readings"][0]
+            vr_rows = vr0["extraction"]["rows"]
+            calc_sanctioned = round(sum(float(r["sanctioned_cr"]) for r in vr_rows), 2)
+            calc_spent = round(sum(float(r["spent_cr"]) for r in vr_rows), 2)
+            calc_unspent_pct = round(((calc_sanctioned - calc_spent) / calc_sanctioned) * 100.0, 2)
+            independent_review = {
+                "outcome": "verification",
+                "verification": {
+                    "verdict": "confirm",
+                    "checks": {
+                        "bytes_digest": "pass",
+                        "deterministic_reproduction": "pass",
+                        "metric_tolerance": "pass",
+                        "neutrality_privacy": "pass",
+                    },
+                    "reproduced_metrics": {
+                        "sanctioned_cr": calc_sanctioned,
+                        "spent_cr": calc_spent,
+                        "unspent_pct": calc_unspent_pct,
+                    },
+                    "verified_citations": [
+                        {
+                            "reading_task_id": vr0["task_id"],
+                            "page": int(vr_rows[0]["page"]),
+                            "quote": vr_rows[0]["verbatim_quote"],
+                        }
+                    ],
+                    "artifact_sha256": vr0["document_sha256"],
+                    "engine_version": "swarm-x1-v1",
+                    "ruleset_version": "swarm-x1-v1",
+                    "notes": (
+                        f"Independently recomputed sanctioned={calc_sanctioned} Cr, spent={calc_spent} Cr "
+                        f"({calc_unspent_pct}% unspent) from verified reading {vr0['task_id']} page 1."
+                    ),
+                },
+            }
             pv_sub_file = tmp_path / f"pv_sub_{v_handle}.json"
-            pv_sub_file.write_text(json.dumps(pv_bdata["submission_template"]), encoding="utf-8")
+            pv_sub_file.write_text(json.dumps(independent_review), encoding="utf-8")
             res_pv_sub = cli_runner.invoke(
                 cli_main.app,
                 [
@@ -780,10 +1057,21 @@ def test_end_to_end_3_stage_swarm_pipeline_via_cli_and_hub(
             )
             assert res_pv_sub.exit_code == 0, res_pv_sub.output
 
-        # Verify finding reached quorum and is now published as verified!
+            # After 2 confirms, finding MUST still be peer_review (3-of-3 charter rule!)
+            if idx_v == 1:
+                f_mid = client.get(f"/api/findings/{finding_id}").json()
+                assert f_mid["status"] == "peer_review"
+                assert f_mid["confirm_count"] == 2
+
+        # Verify finding reached full 3-of-3 pairwise distinct quorum and is now published as verified!
         f_resp = client.get(f"/api/findings/{finding_id}")
         assert f_resp.status_code == 200
-        assert f_resp.json()["status"] == "verified"
+        f_final = f_resp.json()
+        assert f_final["status"] == "verified"
+        assert f_final["confirm_count"] == 3
+        assert f_final["required_quorum"] == 3
+        assert f_final["reproduction_summary"]["required_quorum"] == 3
+        assert all(v["manifest"].get("verified_citations") for v in f_final["verifications"])
 
         # Verify sync_projects NEVER deletes Hub-spawned tsk-sw-* or *-r2 tasks
         with app.state.db.transaction() as conn:
@@ -1017,4 +1305,213 @@ def test_shared_report_across_two_projects_spawns_distinct_r1_tasks(
             assert len(ids) == 1
             spawned.append(ids[0])
         assert len(set(spawned)) == 2, f"Expected 2 distinct mission-scoped R1 task IDs, got {spawned}"
+
+
+def test_x1_verifier_rejects_summary_only_quote_and_requires_explicit_cleared_ids() -> None:
+    """X1 must match quotes strictly to rows on the cited page (never summary) and require explicit cleared IDs."""
+    doc_sha = "e" * 64
+    verified_readings = {
+        "tsk-sw-r1-cag001": {
+            "task_id": "tsk-sw-r1-cag001",
+            "title": "CAG Audit Report No. 12 of 2024 Annexure X",
+            "document_sha256": doc_sha,
+            "source_url": "https://cag.gov.in/uploads/download_audit_report/2024/report-12.pdf",
+            "source_landing_page": "https://cag.gov.in/",
+            "official_publisher": "Comptroller and Auditor General of India",
+            "extraction": {
+                "document_sha256": doc_sha,
+                "page": 168,
+                "summary": "Summary-only sentence claiming secret bonus recovery of 99.99 lakh.",
+                "rows": [
+                    {
+                        "page": 168,
+                        "label": "Steel Authority of India Limited",
+                        "recovery_lakh": 3.61,
+                        "verbatim_quote": "Steel Authority of India Limited recovery Rs 3.61 lakh",
+                    }
+                ],
+            },
+        }
+    }
+
+    # 1. Quote appearing ONLY in extraction.summary (never in rows) MUST fail!
+    res_summary_only = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Summary-only quote test finding for CAG Annexure X",
+                "summary": "Testing that quotes sourced only from extraction.summary are rejected by X1.",
+                "severity": "low",
+                "anomaly_metrics": {"recovery_lakh": 3.61},
+                "benign_explanations": [
+                    "Audit paragraphs may reflect routine post-audit recovery reconciliations.",
+                    "Provisional figures may be revised in subsequent Action Taken Notes.",
+                ],
+                "evidence_quotes": [
+                    {
+                        "reading_task_id": "tsk-sw-r1-cag001",
+                        "document_sha256": doc_sha,
+                        "page": 168,
+                        "verbatim_quote": "Summary-only sentence claiming secret bonus recovery of 99.99 lakh.",
+                    }
+                ],
+            }
+        ],
+        metrics=None,
+        verified_readings=verified_readings,
+    )
+    assert not res_summary_only.accepted
+    assert any("not found on page 168 of verified Stage 2 reading" in e for e in res_summary_only.errors)
+
+    # 2. Clearance omitting verified_reading_ids MUST fail (never silently claim all mission readings!)
+    res_cleared_empty = verify_cross_check_submission(
+        outcome="cleared",
+        findings_list=None,
+        metrics={"summary": "Checked all documents and found no issues."},
+        verified_readings=verified_readings,
+    )
+    assert not res_cleared_empty.accepted
+    assert any("verified_reading_ids" in e for e in res_cleared_empty.errors)
+
+    # 3. Clearance with explicit reading IDs and concrete summary succeeds with exact listed IDs
+    res_cleared_ok = verify_cross_check_submission(
+        outcome="cleared",
+        findings_list=None,
+        metrics={
+            "verified_reading_ids": ["tsk-sw-r1-cag001"],
+            "summary": "Examined tsk-sw-r1-cag001 page 168; SAIL recovery Rs 3.61 lakh matches annexure.",
+        },
+        verified_readings=verified_readings,
+    )
+    assert res_cleared_ok.accepted, res_cleared_ok.errors
+    assert res_cleared_ok.cited_reading_ids == ["tsk-sw-r1-cag001"]
+
+
+def test_x1_capacity_cap_allows_26th_reading_after_25_completed_x1_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completed X1 tasks MUST NOT count toward the 25-task concurrent cap; 26th reading still spawns X1."""
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir()
+    proj = _sample_s1_project("capacity-cap-test")
+    (proj_dir / "capacity-cap-test.json").write_text(json.dumps(proj), encoding="utf-8")
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(proj_dir))
+
+    app = create_app(db_path=tmp_path / "cap.db", seed=True)
+    with TestClient(app, base_url="http://testserver") as client:
+        with app.state.db.transaction() as conn:
+            mission = conn.execute("SELECT * FROM missions WHERE slug = 'capacity-cap-test'").fetchone()
+            assert mission is not None
+            mid = str(mission["id"])
+            now = "2026-11-29T00:00:00Z"
+
+            # Insert 25 COMPLETED X1 tasks + 2 verified Stage 2 readings (26th reading = r26)
+            for i in range(1, 26):
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, mission_id, mission_slug, methodology_code, task_type,
+                        title, instructions, payload_json, excluded_handles_json, status,
+                        dataset_key, financial_quantity_type, work_type, created_at, updated_at, completed_at
+                    ) VALUES (?, ?, 'capacity-cap-test', 'X1', 'anomaly_scan', ?, 'done', '{}', '[]',
+                              'completed', ?, 'not_applicable', 'cross_check', ?, ?, ?)
+                    """,
+                    (f"tsk-sw-x1-done{i:03d}", mid, f"Completed X1 #{i}", f"x1-done-{i}", now, now, now),
+                )
+
+            for idx_r, r_id in enumerate(("tsk-sw-r1-read0001", "tsk-sw-r1-read0026"), start=1):
+                sha = f"{idx_r:064x}"
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, mission_id, mission_slug, methodology_code, task_type,
+                        title, instructions, payload_json, output_json, excluded_handles_json,
+                        status, claimed_by_handle, dataset_key, financial_quantity_type,
+                        work_type, created_at, updated_at, completed_at
+                    ) VALUES (?, ?, 'capacity-cap-test', 'R1', 'anomaly_scan', ?, 'read', ?, ?, '[]',
+                              'completed', 'reader_a', ?, 'not_applicable', 'extract_data', ?, ?, ?)
+                    """,
+                    (
+                        r_id,
+                        mid,
+                        f"Verified reading #{idx_r}",
+                        json.dumps(
+                            {
+                                "retrieval_url": f"https://jamshedpur.nic.in/doc-{idx_r}.pdf",
+                                "expected_sha256": sha,
+                                "official_publisher": "District Administration",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "verification_status": "two_model_verified",
+                                "extraction": {
+                                    "document_sha256": sha,
+                                    "page": 1,
+                                    "rows": [
+                                        {
+                                            "page": 1,
+                                            "label": f"Work {idx_r}",
+                                            "sanctioned_cr": 10.0,
+                                            "verbatim_quote": f"Work {idx_r} sanctioned 10.0 Cr",
+                                        }
+                                    ],
+                                },
+                            }
+                        ),
+                        f"r1-{idx_r}",
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+
+            spawned_26, meta_26 = app.state.desk._maybe_spawn_cross_check_task(
+                conn,
+                mission=mission,
+                verified_reading_task_id="tsk-sw-r1-read0026",
+                task_payload={"financial_quantity_type": "not_applicable"},
+                reading_ctx={"spawn_cross_check": True, "audit_question": "Check 26th reading"},
+                now=now,
+            )
+            assert spawned_26 is not None and spawned_26.startswith("tsk-sw-x1-")
+            assert meta_26["cross_check_status"] == "queued"
+
+            # Now test true SQL pagination on /api/missions/{slug}/readings
+            # and confirm that 25 ACTIVE queued X1 tasks produce visible deferred_active_cap!
+            for i in range(1, 25):
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, mission_id, mission_slug, methodology_code, task_type,
+                        title, instructions, payload_json, excluded_handles_json, status,
+                        dataset_key, financial_quantity_type, work_type, created_at, updated_at
+                    ) VALUES (?, ?, 'capacity-cap-test', 'X1', 'anomaly_scan', ?, 'active', '{}', '[]',
+                              'queued', ?, 'not_applicable', 'cross_check', ?, ?)
+                    """,
+                    (f"tsk-sw-x1-actv{i:03d}", mid, f"Active X1 #{i}", f"x1-actv-{i}", now, now),
+                )
+            spawned_cap, meta_cap = app.state.desk._maybe_spawn_cross_check_task(
+                conn,
+                mission=mission,
+                verified_reading_task_id="tsk-sw-r1-read0001",
+                task_payload={"financial_quantity_type": "not_applicable"},
+                reading_ctx={"spawn_cross_check": True},
+                now=now,
+            )
+            assert spawned_cap is None
+            assert meta_cap["cross_check_status"] == "deferred_active_cap"
+            assert meta_cap["active_cross_check_tasks"] == 25
+
+        page_1 = client.get("/api/missions/capacity-cap-test/readings?offset=0&limit=1")
+        assert page_1.status_code == 200
+        p1_data = page_1.json()
+        assert p1_data["total"] == 2
+        assert len(p1_data["readings"]) == 1
+        assert p1_data["has_more"] is True
+        page_2 = client.get("/api/missions/capacity-cap-test/readings?offset=1&limit=1")
+        assert page_2.status_code == 200
+        assert len(page_2.json()["readings"]) == 1
+        assert page_2.json()["has_more"] is False
+
 
