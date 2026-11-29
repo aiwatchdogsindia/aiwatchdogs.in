@@ -522,6 +522,7 @@ def build_coding_agent_swarm_bundle(
     if method == "S1":
         disc_ctx = ctx.get("discovery") if isinstance(ctx.get("discovery"), dict) else {}
         ext_schema = disc_ctx.get("extraction_schema") if isinstance(disc_ctx.get("extraction_schema"), dict) else {}
+        seed_urls_list = disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else []
         return {
             **common,
             "stage": "S1_source_discovery",
@@ -544,6 +545,14 @@ def build_coding_agent_swarm_bundle(
                         "document_type": str(ext_schema.get("document_type") or "public_record"),
                         "page_count": 1,
                     }
+                ],
+                "seed_outcomes": [
+                    {
+                        "seed_url": str(su),
+                        "status": "<sources_found | checked_no_qualifying_report | unchecked>",
+                        "notes": "",
+                    }
+                    for su in seed_urls_list
                 ],
                 "whisper": "<optional short public summary>",
             },
@@ -632,7 +641,8 @@ def build_coding_agent_swarm_bundle(
                 "title": "<neutral factual observation title (10..220 chars)>",
                 "summary": "<neutral plain-language summary of verified numbers/discrepancies (20..3000 chars)>",
                 "severity": "medium",
-                "entity_name": str(payload.get("official_publisher") or "<public body>"),
+                "entity_name": "<exact audited ministry, PSU, department, or body named on the cited verified row (NOT the report publisher)>",
+                "fiscal_year": "<fiscal year printed in the cited source, e.g. FY2021-22, or 'unspecified'>",
                 "monetary_exposure_inr": 0.0,
                 "anomaly_metrics": {
                     "metric_name": 0.0,

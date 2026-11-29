@@ -4338,6 +4338,9 @@ class DeskService:
             "completed_at": row["completed_at"],
             "extraction": stored.get("extraction"),
             "verification": stored.get("verification"),
+            "corroboration_summary": stored.get("corroboration_summary"),
+            "uncorroborated_rows": stored.get("uncorroborated_rows"),
+            "table_coverage": stored.get("table_coverage"),
         }
 
     _VERIFIED_READING_SQL_WHERE = (
@@ -4445,6 +4448,8 @@ class DeskService:
                 "verification_status": v_status,
                 "completed_at": r["completed_at"],
                 "extraction": ext,
+                "corroboration_summary": stored.get("corroboration_summary"),
+                "table_coverage": stored.get("table_coverage"),
             }
         return out
 
@@ -4544,6 +4549,18 @@ class DeskService:
         ).fetchone()
         active_cnt = int(active_x1_row["c"] or 0) if active_x1_row is not None else 0
         if active_cnt >= self.MAX_CONCURRENT_X1_TASKS:
+            # Persist deferral directly on the verified Stage 2 reading so _drain_deferred_cross_checks()
+            # automatically spawns its X1 task as soon as an active cross-check finishes.
+            r_row = conn.execute("SELECT output_json FROM tasks WHERE id = ?", (verified_reading_task_id,)).fetchone()
+            if r_row is not None:
+                r_out = loads_json(r_row["output_json"], {})
+                if isinstance(r_out, dict):
+                    r_out["cross_check_deferred"] = True
+                    r_out["cross_check_deferred_at"] = now
+                    conn.execute(
+                        "UPDATE tasks SET output_json = ?, updated_at = ? WHERE id = ?",
+                        (dumps_json(r_out), now, verified_reading_task_id),
+                    )
             return None, {
                 "cross_check_status": "deferred_active_cap",
                 "active_cross_check_tasks": active_cnt,
@@ -4637,12 +4654,79 @@ class DeskService:
         )
         if cur_x1.rowcount == 1:
             conn.execute("UPDATE missions SET total_tasks = total_tasks + 1 WHERE id = ?", (mission["id"],))
+            r_row = conn.execute("SELECT output_json FROM tasks WHERE id = ?", (verified_reading_task_id,)).fetchone()
+            if r_row is not None:
+                r_out = loads_json(r_row["output_json"], {})
+                if isinstance(r_out, dict):
+                    r_out["cross_check_deferred"] = False
+                    r_out["spawned_cross_check_task_id"] = x1_task_id
+                    conn.execute(
+                        "UPDATE tasks SET output_json = ?, updated_at = ? WHERE id = ?",
+                        (dumps_json(r_out), now, verified_reading_task_id),
+                    )
             return x1_task_id, {
                 "cross_check_status": "queued",
                 "active_cross_check_tasks": active_cnt + 1,
                 "max_concurrent_cross_check_tasks": self.MAX_CONCURRENT_X1_TASKS,
             }
         return None, {}
+
+    def _drain_deferred_cross_checks(
+        self,
+        conn: Any,
+        *,
+        mission: Any,
+        now: str,
+        max_spawn: int = 3,
+    ) -> list[str]:
+        """Automatically spawn X1 cross-checks for verified Stage 2 readings deferred when active slots were full."""
+        deferred_rows = conn.execute(
+            """
+            SELECT id, payload_json, output_json
+            FROM tasks
+            WHERE mission_id = ?
+              AND methodology_code = 'R1'
+              AND status = 'completed'
+              AND COALESCE(work_type, '') != 'cross_check'
+              AND (
+                  COALESCE(output_json, '') LIKE '%"cross_check_deferred": true%'
+                  OR COALESCE(output_json, '') LIKE '%"cross_check_deferred":true%'
+              )
+            ORDER BY completed_at ASC, id ASC
+            LIMIT ?
+            """,
+            (mission["id"], max(1, int(max_spawn))),
+        ).fetchall()
+        spawned: list[str] = []
+        for dr in deferred_rows:
+            d_out = loads_json(dr["output_json"], {})
+            if not isinstance(d_out, dict) or not d_out.get("cross_check_deferred"):
+                continue
+            d_payload = loads_json(dr["payload_json"], {})
+            if not isinstance(d_payload, dict):
+                d_payload = {}
+            d_ctx = d_payload.get("context") if isinstance(d_payload.get("context"), dict) else {}
+            d_rctx = d_ctx.get("reading") if isinstance(d_ctx.get("reading"), dict) else {}
+            x1_id, meta = self._maybe_spawn_cross_check_task(
+                conn,
+                mission=mission,
+                verified_reading_task_id=str(dr["id"]),
+                task_payload=d_payload,
+                reading_ctx=d_rctx if d_rctx else {"spawn_cross_check": True},
+                now=now,
+            )
+            if x1_id:
+                spawned.append(x1_id)
+            elif meta.get("cross_check_status") == "deferred_active_cap":
+                break
+            else:
+                # Already had an X1 task spawned earlier; clear stale deferral flag
+                d_out["cross_check_deferred"] = False
+                conn.execute(
+                    "UPDATE tasks SET output_json = ?, updated_at = ? WHERE id = ?",
+                    (dumps_json(d_out), now, str(dr["id"])),
+                )
+        return spawned
 
     def list_live_reading_tasks(self) -> dict[str, Any]:
         """Summarize live claimable R1 document-reading tasks across active projects."""
@@ -12689,12 +12773,19 @@ class DeskService:
                         if es:
                             existing_shas.add(es)
 
+                seed_urls_list = disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else []
+                raw_seed_outcomes = payload.get("seed_outcomes")
+                if raw_seed_outcomes is not None and not isinstance(raw_seed_outcomes, list):
+                    raw_seed_outcomes = None
+
                 s1_res = verify_source_discovery(
                     raw_discovered,
                     allowed_domains=allowed_domains,
                     max_sources=max_src,
                     existing_urls=existing_urls,
                     existing_sha256s=existing_shas,
+                    seed_urls=seed_urls_list,
+                    seed_outcomes=raw_seed_outcomes,
                 )
                 if not s1_res.accepted:
                     raise HTTPException(
@@ -12801,6 +12892,7 @@ class DeskService:
                     "sources_verified": len(s1_res.verified_sources),
                     "skipped_duplicates": s1_res.skipped_duplicates,
                     "spawned_reading_task_ids": spawned_r1_ids,
+                    "seed_coverage": s1_res.seed_coverage,
                     "checks": dict(s1_res.checks),
                 }
                 self._settle_task_atomically(
@@ -12814,6 +12906,7 @@ class DeskService:
                         "points_status": "held_until_stage2_verified",
                         "discovered_sources": s1_res.verified_sources,
                         "spawned_reading_task_ids": spawned_r1_ids,
+                        "seed_coverage": s1_res.seed_coverage,
                         "verification": s1_res.to_dict(),
                     },
                     idempotency_key=eff_idem,
@@ -12993,12 +13086,49 @@ class DeskService:
                         monetary_audited_inr=0,
                         now=now,
                     )
-                    # Update the original 1st-reader task's stored status
+                    # Update the original 1st-reader task's stored status — publish ONLY rows corroborated by BOTH readers!
                     if first_row is not None and isinstance(first_out, dict):
                         first_out["verification_status"] = v_status
                         first_out["corroborated_by_task_id"] = task["id"]
                         first_out["corroborated_by_handle"] = str(agent["handle"])
                         first_out["disagreement_details"] = mismatches
+                        if agreed:
+                            corr_rows = agree_details.get("corroborated_rows")
+                            uncorr_r1 = agree_details.get("uncorroborated_rows_r1") or []
+                            uncorr_r2 = agree_details.get("uncorroborated_rows_r2") or []
+                            if isinstance(corr_rows, list) and corr_rows and isinstance(first_out.get("extraction"), dict):
+                                first_out["extraction"]["rows"] = corr_rows
+                            first_out["uncorroborated_rows"] = {
+                                "reader_1": uncorr_r1,
+                                "reader_2": uncorr_r2,
+                            }
+                            pub_rows = (
+                                first_out.get("extraction", {}).get("rows")
+                                if isinstance(first_out.get("extraction"), dict)
+                                else []
+                            ) or []
+                            first_out["corroboration_summary"] = {
+                                "corroborated_count": len(pub_rows),
+                                "uncorroborated_r1_count": len(uncorr_r1),
+                                "uncorroborated_r2_count": len(uncorr_r2),
+                                "partial_corroboration": bool(agree_details.get("partial_corroboration")),
+                            }
+                            first_out["table_coverage"] = {
+                                "rows_published": len(pub_rows),
+                                "pages_covered": sorted(
+                                    {
+                                        int(r.get("page") or first_out.get("extraction", {}).get("page") or 1)
+                                        for r in pub_rows
+                                        if isinstance(r, dict)
+                                    }
+                                ),
+                                "has_printed_grand_total": bool(
+                                    isinstance(first_out.get("extraction"), dict)
+                                    and first_out["extraction"].get("printed_grand_total")
+                                ),
+                            }
+                            result["corroborated_rows_count"] = len(pub_rows)
+                            result["uncorroborated_rows_count"] = len(uncorr_r1) + len(uncorr_r2)
                         conn.execute(
                             "UPDATE tasks SET output_json = ?, updated_at = ? WHERE id = ?",
                             (dumps_json(first_out), now, second_for_tid),
@@ -13205,6 +13335,21 @@ class DeskService:
                             "outcome": outcome,
                             "verification_status": "deterministic_verified",
                             "extraction": clean_extraction,
+                            "table_coverage": {
+                                "rows_published": rows_count,
+                                "pages_covered": sorted(
+                                    {
+                                        int(r.get("page") or clean_extraction.get("page") or 1)
+                                        for r in (clean_extraction.get("rows") or [])
+                                        if isinstance(r, dict)
+                                    }
+                                )
+                                if isinstance(clean_extraction, dict)
+                                else [],
+                                "has_printed_grand_total": bool(
+                                    isinstance(clean_extraction, dict) and clean_extraction.get("printed_grand_total")
+                                ),
+                            },
                             "verification": vres.to_dict(),
                         },
                         idempotency_key=eff_idem,
@@ -13275,15 +13420,32 @@ class DeskService:
                 finding_arg = payload.get("finding")
                 findings_arg = payload.get("findings")
                 req_quorum_override: int | None = None
+                is_x1_cross_check = (
+                    str(task["methodology_code"] or "").upper() == "X1"
+                    and str(task["task_type"] or "").lower() != "peer_verify"
+                )
                 if str(task["methodology_code"] or "").upper() == "X1":
                     from aiwatchdogs.engines.swarm_verifier import verify_cross_check_submission
 
+                    x1_task_payload = loads_json(task["payload_json"], {})
+                    x1_cc_ctx = (
+                        (x1_task_payload.get("context") or {}).get("cross_check")
+                        if isinstance(x1_task_payload, dict) and isinstance(x1_task_payload.get("context"), dict)
+                        else {}
+                    )
+                    x1_trigger_rid = (
+                        str(x1_cc_ctx.get("trigger_reading_task_id") or "").strip() or None
+                        if isinstance(x1_cc_ctx, dict)
+                        else None
+                    )
                     raw_x1_list = (
                         findings_arg
                         if isinstance(findings_arg, list)
                         else ([finding_arg] if isinstance(finding_arg, dict) else [])
                     )
                     cited_rids: list[str] = []
+                    if x1_trigger_rid:
+                        cited_rids.append(x1_trigger_rid)
                     for rf in raw_x1_list:
                         if not isinstance(rf, dict):
                             continue
@@ -13292,6 +13454,10 @@ class DeskService:
                             for q in raw_eq:
                                 if isinstance(q, dict) and str(q.get("reading_task_id") or "").strip():
                                     cited_rids.append(str(q.get("reading_task_id")).strip())
+                    if isinstance(metrics, dict) and isinstance(metrics.get("verified_reading_ids"), list):
+                        for m_rid in metrics["verified_reading_ids"]:
+                            if str(m_rid).strip():
+                                cited_rids.append(str(m_rid).strip())
                     verified_readings = (
                         self._load_verified_mission_readings(conn, str(mission["id"]), task_ids=cited_rids)
                         if cited_rids
@@ -13302,6 +13468,7 @@ class DeskService:
                         findings_list=raw_x1_list,
                         metrics=metrics,
                         verified_readings=verified_readings,
+                        required_reading_id=x1_trigger_rid,
                     )
                     if not x1_res.accepted:
                         raise HTTPException(
@@ -13334,6 +13501,10 @@ class DeskService:
                     envelopes=envelopes,
                     required_quorum_override=req_quorum_override,
                 )
+                if is_x1_cross_check:
+                    drained = self._drain_deferred_cross_checks(conn, mission=mission, now=now)
+                    if drained:
+                        result["drained_cross_check_task_ids"] = drained
             elif outcome == "verification":
                 result = self._handle_submit_verification(
                     conn=conn,
@@ -13348,18 +13519,36 @@ class DeskService:
                     envelopes=envelopes,
                 )
             else:
+                is_x1_cross_check = (
+                    str(task["methodology_code"] or "").upper() == "X1"
+                    and str(task["task_type"] or "").lower() != "peer_verify"
+                )
                 if str(task["methodology_code"] or "").upper() == "X1":
                     from aiwatchdogs.engines.swarm_verifier import verify_cross_check_submission
 
+                    x1_task_payload = loads_json(task["payload_json"], {})
+                    x1_cc_ctx = (
+                        (x1_task_payload.get("context") or {}).get("cross_check")
+                        if isinstance(x1_task_payload, dict) and isinstance(x1_task_payload.get("context"), dict)
+                        else {}
+                    )
+                    x1_trigger_rid = (
+                        str(x1_cc_ctx.get("trigger_reading_task_id") or "").strip() or None
+                        if isinstance(x1_cc_ctx, dict)
+                        else None
+                    )
                     raw_clr_ids = metrics.get("verified_reading_ids") if isinstance(metrics, dict) else None
                     clr_rids = (
                         [str(x).strip() for x in raw_clr_ids if str(x).strip()]
                         if isinstance(raw_clr_ids, list)
                         else []
                     )
+                    load_ids = list(clr_rids)
+                    if x1_trigger_rid and x1_trigger_rid not in load_ids:
+                        load_ids.append(x1_trigger_rid)
                     verified_readings = (
-                        self._load_verified_mission_readings(conn, str(mission["id"]), task_ids=clr_rids)
-                        if clr_rids
+                        self._load_verified_mission_readings(conn, str(mission["id"]), task_ids=load_ids)
+                        if load_ids
                         else {}
                     )
                     x1_clr = verify_cross_check_submission(
@@ -13367,6 +13556,7 @@ class DeskService:
                         findings_list=None,
                         metrics=metrics,
                         verified_readings=verified_readings,
+                        required_reading_id=x1_trigger_rid,
                     )
                     if not x1_clr.accepted:
                         raise HTTPException(
@@ -13386,6 +13576,10 @@ class DeskService:
                     now=now,
                     envelopes=envelopes,
                 )
+                if is_x1_cross_check:
+                    drained = self._drain_deferred_cross_checks(conn, mission=mission, now=now)
+                    if drained:
+                        result["drained_cross_check_task_ids"] = drained
 
             # Peer checks repeat the original check on the same dataset, so they carry its estimate.
             if task["estimated_tokens"] is not None and task["dataset_key"]:
@@ -13703,7 +13897,8 @@ class DeskService:
             )
         method_code = server_method or client_method
         jurisdiction, _ = scrub_pii(str(finding_in.get("jurisdiction") or mission["jurisdiction"]).strip()[:160])
-        fiscal_year, _ = scrub_pii(str(finding_in.get("fiscal_year") or task_payload.get("fiscal_year") or "FY2024-25").strip()[:100])
+        default_fy = "unspecified" if method_code == "X1" else "FY2024-25"
+        fiscal_year, _ = scrub_pii(str(finding_in.get("fiscal_year") or task_payload.get("fiscal_year") or default_fy).strip()[:100])
         fiscal_year_start = str(finding_in.get("fiscal_year_start") or "").strip()[:32] or None
         fiscal_year_end = str(finding_in.get("fiscal_year_end") or "").strip()[:32] or None
         exposure_inr = _parse_float_422(

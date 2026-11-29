@@ -349,6 +349,7 @@ class DeskSubmitRequest(BaseModel):
     observations: list[dict[str, Any]] | None = Field(default=None, max_length=126)
     extraction: dict[str, Any] | None = None
     discovered_sources: list[dict[str, Any]] | None = Field(default=None, max_length=25)
+    seed_outcomes: list[dict[str, Any]] | None = Field(default=None, max_length=30)
     whisper: str | None = Field(default=None, max_length=1500)
     finding: dict[str, Any] | None = None
     findings: list[dict[str, Any]] | None = Field(default=None, max_length=25)

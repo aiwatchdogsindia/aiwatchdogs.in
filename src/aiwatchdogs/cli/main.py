@@ -2701,7 +2701,7 @@ def swarm_claim(
         config_path=saved_path,
         allow_insecure_http=allow_insecure_http,
         enable_document_reading="R1" in stage_methods,
-        enable_swarm_tasks=any(m in stage_methods for m in ("S1", "X1")),
+        enable_swarm_tasks=True,
         record_lease_note=False,
     ) as runner:
         try:
@@ -2709,7 +2709,7 @@ def swarm_claim(
                 preferred_mission=project,
                 task_id=task_id,
                 document_reading="R1" in stage_methods,
-                swarm_tasks=any(m in stage_methods for m in ("S1", "X1")),
+                swarm_tasks=True,
                 supported_methodologies=stage_methods,
             )
         except httpx.HTTPStatusError as exc:
@@ -2980,8 +2980,9 @@ def swarm_submit(
     if isinstance(bundle_data, dict) and bundle_data:
         if outcome == "source_discovery":
             disc_ctx = bundle_data.get("discovery_context") if isinstance(bundle_data.get("discovery_context"), dict) else {}
+            seed_list = disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else []
             allowed_doms = extract_allowed_domains(
-                seed_urls=disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else [],
+                seed_urls=seed_list,
                 explicit_domains=disc_ctx.get("allowed_domains") if isinstance(disc_ctx.get("allowed_domains"), list) else [],
             )
             max_src = int(disc_ctx.get("max_sources") or 10)
@@ -2989,6 +2990,8 @@ def swarm_submit(
                 raw_sub.get("discovered_sources") or [],
                 allowed_domains=allowed_doms,
                 max_sources=max_src,
+                seed_urls=seed_list,
+                seed_outcomes=raw_sub.get("seed_outcomes") if isinstance(raw_sub.get("seed_outcomes"), list) else None,
             )
             if not local_s1.accepted:
                 err_console.print("[red]Local S1 source-discovery verification failed (not submitted):[/red]")
@@ -3029,11 +3032,14 @@ def swarm_submit(
                 if isinstance(raw_sub.get("findings"), list)
                 else ([raw_sub["finding"]] if isinstance(raw_sub.get("finding"), dict) else None)
             )
+            cc_ctx = bundle_data.get("cross_check_context") if isinstance(bundle_data.get("cross_check_context"), dict) else {}
+            req_rid = str(cc_ctx.get("trigger_reading_task_id") or "").strip() or None
             local_x1 = verify_cross_check_submission(
                 outcome=outcome,
                 findings_list=flist,
                 metrics=raw_sub.get("metrics") if isinstance(raw_sub.get("metrics"), dict) else None,
                 verified_readings=vr_map,
+                required_reading_id=req_rid,
             )
             if not local_x1.accepted:
                 err_console.print("[red]Local X1 cross-check verification failed (not submitted):[/red]")
@@ -3062,6 +3068,7 @@ def swarm_submit(
                 lease_id,
                 outcome=outcome,
                 discovered_sources=raw_sub.get("discovered_sources"),
+                seed_outcomes=raw_sub.get("seed_outcomes"),
                 extraction=raw_sub.get("extraction"),
                 finding=raw_sub.get("finding"),
                 findings=raw_sub.get("findings"),

@@ -71,7 +71,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 16
+LATEST_SCHEMA_VERSION = 17
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -2406,6 +2406,78 @@ def _migrate_v16_github_identity_and_sybil_guard(conn: Any, *, is_postgres: bool
         conn.execute(stmt)
 
 
+def _migrate_v17_editorial_correction_cag_p168(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v17: Record editorial correction for misattributed CAG Report No. 12 of 2024 p. 168 dossier."""
+    _ = is_postgres
+    fid = "fnd-89b429474c4a"
+    finding = conn.execute("SELECT id, mission_id, status FROM findings WHERE id = ?", (fid,)).fetchone()
+    if finding is None:
+        return
+    now = utc_now_iso()
+    prev_status = str(finding["status"] or "")
+    cor_id = "cor-audit-2026-11-29-fnd-89b429474c4a"
+    summary = (
+        "Retracted from verified due to entity misattribution: on CAG Report No. 12 of 2024 "
+        "Annexure X (PDF p. 168), New India Assurance Company Limited is ₹1.75 lakh excess "
+        "insurance claim recovery; the ₹3.61 lakh hospital double-payment recovery belongs to "
+        "Steel Authority of India Limited."
+    )
+    details = (
+        "Independent audit of CAG Compliance Audit Report No. 12 of 2024 (Commercial, Union "
+        "Government, year ended 31 March 2022, Annexure X, PDF page 168) confirmed that the "
+        "legacy OR1 text window blended adjacent table rows. The row for The New India Assurance "
+        "Company Limited records ₹1.75 lakh recovered for excess payment of a claim under a "
+        "Contractors Plant and Machinery Policy, while the ₹3.61 lakh recovery for double payment "
+        "of hospital medical bills belongs to Steel Authority of India Limited (both FY 2021-22 "
+        "recoveries already effected at the instance of audit, not outstanding exposure)."
+    )
+    evidence_url = (
+        "https://d1jmc0u14z2tmp.cloudfront.net/uploads/download_audit_report/2024/"
+        "Final-Report-No.12-English%2805.11.2024%29-signed-067615b308aac13.57331340.pdf#page=168"
+    )
+    conn.execute(
+        """
+        INSERT INTO finding_corrections (
+            id, finding_id, correction_type, previous_status, new_status,
+            summary, details, source_evidence_url, reviewed_by, created_at
+        ) VALUES (?, ?, 'retraction', ?, 'retracted', ?, ?, ?, 'editorial-audit-2026-11-29', ?)
+        ON CONFLICT(id) DO NOTHING
+        """,
+        (cor_id, fid, prev_status, summary, details, evidence_url, now),
+    )
+    conn.execute(
+        "UPDATE findings SET status = 'retracted', editorial_status = 'retracted' WHERE id = ?",
+        (fid,),
+    )
+    conn.execute(
+        """
+        UPDATE rti_drafts
+        SET status = 'editorial_hold',
+            editorial_notice = ?,
+            updated_at = ?
+        WHERE finding_id = ?
+        """,
+        (
+            "EDITORIAL HOLD (2026-11-29): Retracted due to row misattribution on CAG Report No. 12 of 2024 "
+            "Annexure X (p. 168). New India Assurance is ₹1.75 lakh excess claim recovery; Steel Authority "
+            "of India Limited is ₹3.61 lakh hospital double-payment recovery.",
+            now,
+            fid,
+        ),
+    )
+    cnt_row = conn.execute(
+        """
+        SELECT COUNT(*) AS c FROM findings
+        WHERE mission_id = ? AND status IN ('verified', 'rti_filed') AND COALESCE(quarantined, 0) = 0
+        """,
+        (finding["mission_id"],),
+    ).fetchone()
+    conn.execute(
+        "UPDATE missions SET verified_findings_count = ? WHERE id = ?",
+        (int(cnt_row["c"] or 0) if cnt_row is not None else 0, finding["mission_id"]),
+    )
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2423,6 +2495,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (14, "014_quorum3_cross_harness_backfill", _migrate_v14_quorum3_cross_harness_backfill),
     (15, "015_peer_verify_claim_indexes", _migrate_v15_peer_verify_claim_indexes),
     (16, "016_github_identity_and_sybil_guard", _migrate_v16_github_identity_and_sybil_guard),
+    (17, "017_editorial_correction_cag_p168", _migrate_v17_editorial_correction_cag_p168),
 )
 
 

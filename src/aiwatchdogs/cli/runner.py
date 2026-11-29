@@ -1808,6 +1808,7 @@ class AgentRunner:
         observations: list[dict[str, Any]] | None = None,
         extraction: dict[str, Any] | None = None,
         discovered_sources: list[dict[str, Any]] | None = None,
+        seed_outcomes: list[dict[str, Any]] | None = None,
         verification: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
@@ -1833,6 +1834,8 @@ class AgentRunner:
             body["extraction"] = extraction
         if discovered_sources is not None:
             body["discovered_sources"] = discovered_sources
+        if seed_outcomes is not None:
+            body["seed_outcomes"] = seed_outcomes
         if finding is not None:
             body["finding"] = finding
         if findings is not None:

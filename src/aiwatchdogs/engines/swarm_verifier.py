@@ -202,11 +202,17 @@ def _normalize_content_type(raw: str) -> str:
     return str(raw or "").split(";", 1)[0].strip().lower()
 
 
+VALID_SEED_OUTCOME_STATUSES = frozenset(
+    {"sources_found", "checked_no_qualifying_report", "unreachable_or_error", "unchecked"}
+)
+
+
 @dataclass
 class SourceDiscoveryVerificationResult:
     accepted: bool
     verified_sources: list[dict[str, Any]] = field(default_factory=list)
     skipped_duplicates: list[str] = field(default_factory=list)
+    seed_coverage: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     checks: dict[str, str] = field(default_factory=dict)
 
@@ -215,6 +221,7 @@ class SourceDiscoveryVerificationResult:
             "accepted": self.accepted,
             "verified_count": len(self.verified_sources),
             "skipped_duplicates": self.skipped_duplicates,
+            "seed_coverage": self.seed_coverage,
             "errors": self.errors,
             "checks": self.checks,
         }
@@ -227,6 +234,8 @@ def verify_source_discovery(
     max_sources: int = 10,
     existing_urls: set[str] | None = None,
     existing_sha256s: set[str] | None = None,
+    seed_urls: list[str] | None = None,
+    seed_outcomes: list[dict[str, Any]] | None = None,
 ) -> SourceDiscoveryVerificationResult:
     """Deterministically verify a Stage 1 (S1) scout submission of official public-record files."""
     checks: dict[str, str] = {
@@ -439,10 +448,80 @@ def verify_source_discovery(
     else:
         checks["deduplication"] = "pass"
 
+    # Record explicit per-seed archive coverage so multi-state/multi-portal S1 tasks keep unreviewed
+    # archives visibly marked 'unchecked' instead of silently implying every archive was searched.
+    reported_outcomes: dict[str, dict[str, Any]] = {}
+    if isinstance(seed_outcomes, list):
+        for o_idx, o_entry in enumerate(seed_outcomes[:30]):
+            if not isinstance(o_entry, dict):
+                continue
+            s_url = str(o_entry.get("seed_url") or o_entry.get("url") or "").strip()
+            s_status = str(o_entry.get("status") or "").strip().lower()
+            s_notes = str(o_entry.get("notes") or "").strip()[:300]
+            if not s_url or ("<" in s_url and ">" in s_url):
+                continue
+            if s_status not in VALID_SEED_OUTCOME_STATUSES:
+                s_status = "unchecked"
+            if s_notes:
+                _, pii_note = scrub_pii(s_notes)
+                if pii_note:
+                    safety_failed = True
+                    errors.append(f"seed_outcomes[{o_idx}] contains personal data (DPDP Act 2023).")
+                    continue
+                if scan_forbidden_terms(s_notes):
+                    safety_failed = True
+                    errors.append(f"seed_outcomes[{o_idx}] violates neutral wording (BNS Sec 356).")
+                    continue
+            reported_outcomes[s_url] = {"seed_url": s_url, "status": s_status, "notes": s_notes}
+
+    seed_coverage: list[dict[str, Any]] = []
+    for raw_seed in (seed_urls or []):
+        s_url = str(raw_seed or "").strip()
+        if not s_url:
+            continue
+        matched_cnt = sum(
+            1
+            for src in verified
+            if str(src.get("source_landing_page") or "").strip() == s_url
+            or str(src.get("url") or "").strip() == s_url
+        )
+        rep = reported_outcomes.get(s_url)
+        if matched_cnt > 0:
+            seed_coverage.append(
+                {
+                    "seed_url": s_url,
+                    "status": "sources_found",
+                    "sources_count": matched_cnt,
+                    "notes": rep["notes"] if rep and rep.get("notes") else "",
+                }
+            )
+        elif rep is not None:
+            seed_coverage.append(
+                {
+                    "seed_url": s_url,
+                    "status": rep["status"],
+                    "sources_count": 0,
+                    "notes": rep.get("notes") or "",
+                }
+            )
+        else:
+            seed_coverage.append(
+                {
+                    "seed_url": s_url,
+                    "status": "unchecked",
+                    "sources_count": 0,
+                    "notes": "",
+                }
+            )
+
+    if safety_failed:
+        checks["neutrality_privacy"] = "fail"
+
     return SourceDiscoveryVerificationResult(
         accepted=len(errors) == 0 and len(verified) > 0,
         verified_sources=verified,
         skipped_duplicates=skipped_dups,
+        seed_coverage=seed_coverage,
         errors=errors,
         checks=checks,
     )
@@ -535,6 +614,8 @@ def verify_generalized_reading_agreement(
     used_r2: set[int] = set()
     matched_rows = 0
     consistent_rows = 0
+    corroborated_rows: list[dict[str, Any]] = []
+    uncorroborated_rows_r1: list[dict[str, Any]] = []
     row_field_mismatches: list[str] = []
 
     for r1 in rows_1:
@@ -559,6 +640,7 @@ def verify_generalized_reading_agreement(
                     match_idx = i2
                     break
         if match_idx is None:
+            uncorroborated_rows_r1.append(r1)
             continue
         used_r2.add(match_idx)
         matched_rows += 1
@@ -588,6 +670,11 @@ def verify_generalized_reading_agreement(
                     row_field_mismatches.append(f"row '{lbl1[:30]}'.{sk} text diverges")
         if row_ok:
             consistent_rows += 1
+            corroborated_rows.append(r1)
+        else:
+            uncorroborated_rows_r1.append(r1)
+
+    uncorroborated_rows_r2 = [r2 for i2, r2 in enumerate(rows_2) if i2 not in used_r2]
 
     match_ratio = matched_rows / max(n1, n2)
     consistent_ratio = consistent_rows / max(n1, n2)
@@ -598,11 +685,16 @@ def verify_generalized_reading_agreement(
             f"per-row verified agreement too low ({consistent_rows}/{max(n1, n2)} = {consistent_ratio:.2f}, required>=0.75)"
         )
 
+    partial_corroboration = bool(corroborated_rows and (uncorroborated_rows_r1 or uncorroborated_rows_r2))
     return len(mismatches) == 0, {
         "mode": "column_sums_and_rows" if is_budget_totals_mode else "generalized",
         "row_counts": [n1, n2],
         "matched_rows": matched_rows,
         "consistent_rows": consistent_rows,
+        "corroborated_rows": corroborated_rows,
+        "uncorroborated_rows_r1": uncorroborated_rows_r1,
+        "uncorroborated_rows_r2": uncorroborated_rows_r2,
+        "partial_corroboration": partial_corroboration,
         "match_ratio": round(match_ratio, 4),
         "consistent_ratio": round(consistent_ratio, 4),
         "shared_numeric_columns": shared_num_cols,
@@ -678,63 +770,213 @@ def _reading_rows_by_page(reading_entry: dict[str, Any]) -> dict[int, list[tuple
     return by_page
 
 
-def _derive_grounded_metric_pool(matched_rows: list[dict[str, Any]]) -> list[float]:
-    """Compute all deterministically grounded numbers and standard arithmetic derivations from cited rows."""
-    from aiwatchdogs.engines.reading_verifier import _extract_numeric_tokens
+_ENTITY_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "ltd",
+        "limited",
+        "dept",
+        "department",
+        "ministry",
+        "office",
+        "govt",
+        "government",
+        "state",
+        "union",
+        "india",
+        "corp",
+        "corporation",
+        "company",
+        "board",
+        "authority",
+        "commission",
+    }
+)
+_RECOVERED_POSITIVE_RE = re.compile(r"\b(?:recovered|recovery\s+effected|recoveries\s+effected|realised|realized)\b", re.IGNORECASE)
+_OUTSTANDING_SIGNAL_RE = re.compile(
+    r"\b(?:unrecovered|not\s+recovered|pending|outstanding|overdue|unspent|unadjusted|short\s+levy|short\s+collection|balance|sanctioned|budget|avoidable|excess\s+expenditure|irregular|loss|recoverable)\b",
+    re.IGNORECASE,
+)
 
-    pool: list[float] = [float(len(matched_rows))]
+
+def _col_name_inr_multiplier(col_key: str) -> float | None:
+    ck = str(col_key or "").strip().lower()
+    if ck.endswith(("_cr", "_crore", "_crores")):
+        return 10_000_000.0
+    if ck.endswith(("_lakh", "_lakhs", "_lac", "_lacs")):
+        return 100_000.0
+    if ck.endswith(("_inr", "_rs", "_rupees")):
+        return 1.0
+    return None
+
+
+def _row_is_purely_recovered(row: dict[str, Any]) -> bool:
+    """True when a cited row indicates an already-recovered amount with no outstanding/unrecovered balance."""
+    text_parts = [
+        str(row.get("status_text") or ""),
+        str(row.get("label") or ""),
+        str(row.get("verbatim_quote") or ""),
+    ]
+    joined = " ".join(p for p in text_parts if p.strip())
+    if not joined:
+        return False
+    return bool(_RECOVERED_POSITIVE_RE.search(joined)) and not bool(_OUTSTANDING_SIGNAL_RE.search(joined))
+
+
+def _entity_matches_rows(entity_name: str, matched_rows: list[dict[str, Any]]) -> bool:
+    """Verify the finding's audited entity_name matches at least one cited Stage 2 row (not the publisher)."""
+    norm_ent = _norm_text(entity_name)
+    if len(norm_ent) < 3:
+        return False
+    ent_tokens = [w for w in norm_ent.split() if len(w) >= 3 and w not in _ENTITY_STOPWORDS]
+    if not ent_tokens:
+        ent_tokens = [w for w in norm_ent.split() if len(w) >= 3]
+    for row in matched_rows:
+        row_blobs = [
+            _norm_text(str(row.get("entity_name") or "")),
+            _norm_text(str(row.get("label") or "")),
+            _norm_text(str(row.get("verbatim_quote") or "")),
+        ]
+        combined = " ".join(b for b in row_blobs if b)
+        if not combined:
+            continue
+        if norm_ent in combined:
+            return True
+        if ent_tokens:
+            hits = sum(1 for tok in ent_tokens if tok in combined)
+            if hits / len(ent_tokens) >= 0.5:
+                return True
+    return False
+
+
+def _derive_grounded_metric_pools(matched_rows: list[dict[str, Any]]) -> tuple[list[float], list[float]]:
+    """Compute unit-aware grounded numbers and arithmetic derivations from cited verified Stage 2 rows.
+
+    Returns ``(general_pool, inr_pool)`` where ``inr_pool`` derives rupee figures strictly from each
+    row's printed ``unit`` (e.g. ``lakh`` -> ``* 1e5``, ``crore`` -> ``* 1e7``) or explicit column
+    unit suffix so a ``3.61 lakh`` row never grounds a ``3.61 crore`` claim.
+    """
+    from aiwatchdogs.engines.reading_verifier import _extract_numeric_tokens, unit_to_inr_multiplier
+
+    general_pool: list[float] = [float(len(matched_rows))]
+    inr_pool: list[float] = []
     col_sums: dict[str, float] = {}
+    col_inr_sums: dict[str, float] = {}
     row_num_lists: list[list[float]] = []
+    row_inr_totals: list[float] = []
+    amount_printed_units: set[float] = set()
+    any_unitless_row = False
 
     for row in matched_rows:
         r_vals: list[float] = []
+        r_inr_vals: list[float] = []
+        row_unit_mult = unit_to_inr_multiplier(row.get("unit"))
+        row_has_unit_info = row_unit_mult is not None
+
         for k, v in row.items():
             if k in _X1_ROW_META_KEYS:
                 continue
             fv = _to_float(v)
-            if fv is not None:
-                pool.append(fv)
-                r_vals.append(fv)
+            if fv is None:
+                continue
+            general_pool.append(fv)
+            r_vals.append(fv)
+
+            if k == "amount_printed" and row_unit_mult is not None:
+                amount_printed_units.add(row_unit_mult)
+                exact_inr = fv * row_unit_mult
+                inr_pool.append(exact_inr)
+                r_inr_vals.append(exact_inr)
+                general_pool.append(exact_inr)
+                general_pool.append(exact_inr / 10_000_000.0)
+                general_pool.append(exact_inr / 100_000.0)
+                col_inr_sums["amount_inr"] = col_inr_sums.get("amount_inr", 0.0) + exact_inr
                 col_sums[k] = col_sums.get(k, 0.0) + fv
+            else:
+                col_mult = _col_name_inr_multiplier(k)
+                if col_mult is not None:
+                    row_has_unit_info = True
+                    exact_inr = fv * col_mult
+                    inr_pool.append(exact_inr)
+                    r_inr_vals.append(exact_inr)
+                    general_pool.append(exact_inr)
+                    general_pool.append(exact_inr / 10_000_000.0)
+                    general_pool.append(exact_inr / 100_000.0)
+                    col_inr_sums[k] = col_inr_sums.get(k, 0.0) + exact_inr
+                col_sums[k] = col_sums.get(k, 0.0) + fv
+
+        if not row_has_unit_info and r_vals:
+            any_unitless_row = True
+        if r_inr_vals:
+            row_inr_totals.append(r_inr_vals[0])
         # Also include numeric tokens printed inside the row's verbatim_quote
         for tok in _extract_numeric_tokens(str(row.get("verbatim_quote") or "")):
-            pool.append(tok)
+            general_pool.append(tok)
         if r_vals:
             row_num_lists.append(r_vals)
 
-    sum_vals = list(col_sums.values())
-    pool.extend(sum_vals)
+    # Never sum raw amount_printed across mixed units (e.g. 5 crore + 5 lakh = 10)
+    if len(amount_printed_units) > 1:
+        col_sums.pop("amount_printed", None)
 
-    # Pairwise arithmetic derivations over column sums and within each cited row
-    def _add_pair_derivations(vals: list[float]) -> None:
+    sum_vals = list(col_sums.values())
+    general_pool.extend(sum_vals)
+    inr_sum_vals = list(col_inr_sums.values())
+    inr_pool.extend(inr_sum_vals)
+    general_pool.extend(inr_sum_vals)
+    for sv in inr_sum_vals:
+        general_pool.append(sv / 10_000_000.0)
+        general_pool.append(sv / 100_000.0)
+    if len(row_inr_totals) > 1:
+        tot_r_inr = sum(row_inr_totals)
+        inr_pool.append(tot_r_inr)
+        general_pool.append(tot_r_inr)
+        general_pool.append(tot_r_inr / 10_000_000.0)
+        general_pool.append(tot_r_inr / 100_000.0)
+
+    # Pairwise arithmetic derivations over column sums, INR sums, and within each cited row
+    def _add_pair_derivations(vals: list[float], target_pool: list[float], *, include_ratios: bool = True) -> None:
         capped = vals[:16]
         for i, a in enumerate(capped):
             for j, b in enumerate(capped):
                 if i == j:
                     continue
-                pool.append(a + b)
-                pool.append(a - b)
-                pool.append(abs(a - b))
-                if abs(a) > 1e-6:
-                    pool.append(b / a)
-                    pool.append(100.0 * b / a)
-                    pool.append(100.0 * (a - b) / a)
-                    pool.append(100.0 * abs(a - b) / abs(a))
+                target_pool.append(a + b)
+                target_pool.append(a - b)
+                target_pool.append(abs(a - b))
+                if include_ratios and abs(a) > 1e-6:
+                    target_pool.append(b / a)
+                    target_pool.append(100.0 * b / a)
+                    target_pool.append(100.0 * (a - b) / a)
+                    target_pool.append(100.0 * abs(a - b) / abs(a))
 
-    _add_pair_derivations(sum_vals)
+    _add_pair_derivations(sum_vals, general_pool, include_ratios=True)
+    _add_pair_derivations(inr_sum_vals, inr_pool, include_ratios=False)
+    for iv in list(inr_pool[:120]):
+        general_pool.append(iv)
+        general_pool.append(iv / 10_000_000.0)
+        general_pool.append(iv / 100_000.0)
     for r_vals in row_num_lists:
-        _add_pair_derivations(r_vals)
+        _add_pair_derivations(r_vals, general_pool, include_ratios=True)
 
-    # Include crore/lakh INR scale conversions for base figures, column sums, and direct diffs
-    scalable = list(pool[:120])
-    for v in scalable:
-        if 0 < abs(v) < 1e9:
-            pool.append(v * 1e7)  # crore -> INR
-            pool.append(v * 1e5)  # lakh -> INR
-        if abs(v) >= 1e5:
-            pool.append(v / 1e7)  # INR -> crore
-            pool.append(v / 1e5)  # INR -> lakh
-    return pool
+    # Only fall back to generic crore/lakh conversions if a cited row carried NO explicit unit or unit suffix
+    if any_unitless_row and not inr_pool:
+        scalable = list(general_pool[:120])
+        for v in scalable:
+            if 0 < abs(v) < 1e9:
+                general_pool.append(v * 1e7)
+                general_pool.append(v * 1e5)
+            if abs(v) >= 1e5:
+                general_pool.append(v / 1e7)
+                general_pool.append(v / 1e5)
+    return general_pool, inr_pool
+
+
+def _derive_grounded_metric_pool(matched_rows: list[dict[str, Any]]) -> list[float]:
+    general_pool, _ = _derive_grounded_metric_pools(matched_rows)
+    return general_pool
 
 
 def _metric_grounded_in_pool(val: float, pool: list[float]) -> bool:
@@ -750,6 +992,7 @@ def verify_cross_check_submission(
     findings_list: list[dict[str, Any]] | None,
     metrics: dict[str, Any] | None,
     verified_readings: dict[str, dict[str, Any]],
+    required_reading_id: str | None = None,
 ) -> CrossCheckVerificationResult:
     """Deterministically verify a Stage 3 (X1) cross-check submission against verified Stage 2 readings."""
     checks: dict[str, str] = {
@@ -829,6 +1072,18 @@ def verify_cross_check_submission(
                 accepted=False,
                 outcome="cleared",
                 errors=[f"Unknown or unverified reading_task_id(s): {', '.join(unknown[:5])}."],
+                checks=checks,
+            )
+        req_rid = str(required_reading_id or "").strip()
+        if req_rid and req_rid not in cited:
+            checks["evidence_grounding"] = "fail"
+            return CrossCheckVerificationResult(
+                accepted=False,
+                outcome="cleared",
+                errors=[
+                    f"X1 cleared report must explicitly examine and list its assigned trigger reading '{req_rid}' "
+                    "in metrics.verified_reading_ids."
+                ],
                 checks=checks,
             )
 
@@ -1007,19 +1262,75 @@ def verify_cross_check_submission(
             if doc_pair not in cited_docs:
                 cited_docs.append(doc_pair)
 
-        # Verify every numeric anomaly_metric is deterministically grounded in / derivable from matched cited rows
-        if clean_quotes and matched_rows_by_key and clean_metrics:
-            grounded_pool = _derive_grounded_metric_pool(list(matched_rows_by_key.values()))
-            for mk, mv in clean_metrics.items():
-                if mk.lower() in _X1_METRIC_SKIP_KEYS:
-                    continue
-                if isinstance(mv, (int, float)) and not isinstance(mv, bool):
-                    if abs(float(mv)) > 1e-6 and not _metric_grounded_in_pool(float(mv), grounded_pool):
+        # Verify every numeric anomaly_metric, monetary_exposure_inr, entity_name, and fiscal_year against cited rows
+        matched_rows_list = list(matched_rows_by_key.values())
+        if clean_quotes and matched_rows_list:
+            general_pool, inr_pool = _derive_grounded_metric_pools(matched_rows_list)
+            if clean_metrics:
+                for mk, mv in clean_metrics.items():
+                    if mk.lower() in _X1_METRIC_SKIP_KEYS:
+                        continue
+                    if isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                        fval = float(mv)
+                        if abs(fval) <= 1e-6:
+                            continue
+                        mk_mult = _col_name_inr_multiplier(mk)
+                        if mk_mult is not None and inr_pool:
+                            ok_metric = _metric_grounded_in_pool(fval * mk_mult, inr_pool)
+                        else:
+                            ok_metric = _metric_grounded_in_pool(fval, general_pool)
+                        if not ok_metric:
+                            metrics_failed = True
+                            errors.append(
+                                f"{where}.anomaly_metrics['{mk}']={mv} is not grounded in or unit-consistent "
+                                "with the cited verified Stage 2 rows."
+                            )
+
+            # Ground monetary_exposure_inr strictly against unit-derived INR pool & separate recovered sums
+            raw_exp = fobj.get("monetary_exposure_inr")
+            if raw_exp is not None:
+                exp_val = _to_float(raw_exp)
+                if exp_val is None or exp_val < 0:
+                    metrics_failed = True
+                    errors.append(f"{where}.monetary_exposure_inr must be a non-negative finite number.")
+                elif exp_val > 1e-6:
+                    exp_pool = inr_pool if inr_pool else general_pool
+                    if not _metric_grounded_in_pool(exp_val, exp_pool):
                         metrics_failed = True
                         errors.append(
-                            f"{where}.anomaly_metrics['{mk}']={mv} is not grounded in or arithmetically derivable "
-                            "from the cited verified Stage 2 rows."
+                            f"{where}.monetary_exposure_inr={exp_val:g} does not match the unit-derived rupee "
+                            "amount of the cited verified Stage 2 rows."
                         )
+                    elif all(_row_is_purely_recovered(r) for r in matched_rows_list):
+                        metrics_failed = True
+                        errors.append(
+                            f"{where}.monetary_exposure_inr must be 0 when all cited rows record already-recovered "
+                            "amounts (record recovered money in anomaly_metrics such as recovered_amount_inr; cite "
+                            "an unrecovered/outstanding balance row to claim exposure)."
+                        )
+
+            # Require entity_name to match a cited verified row (blocks misattribution & publisher prefill!)
+            raw_entity = str(fobj.get("entity_name") or "").strip()
+            rows_carry_entity = any(str(r.get("entity_name") or "").strip() for r in matched_rows_list)
+            if raw_entity and ("<" in raw_entity and ">" in raw_entity):
+                grounding_failed = True
+                errors.append(f"{where}.entity_name contains an unset template placeholder.")
+            elif rows_carry_entity and not raw_entity:
+                grounding_failed = True
+                errors.append(
+                    f"{where}.entity_name is required and must match the audited entity printed on the cited row."
+                )
+            elif raw_entity and not _entity_matches_rows(raw_entity, matched_rows_list):
+                grounding_failed = True
+                errors.append(
+                    f"{where}.entity_name ({raw_entity!r}) does not match the entity printed on the cited Stage 2 row(s)."
+                )
+
+        # Reject unset placeholder fiscal_year and never silently fabricate FY2024-25
+        raw_fy = str(fobj.get("fiscal_year") or "").strip()
+        if raw_fy and ("<" in raw_fy and ">" in raw_fy):
+            grounding_failed = True
+            errors.append(f"{where}.fiscal_year contains an unset template placeholder.")
 
         if clean_quotes:
             # Build strictly from allowlisted fields + Hub-verified Stage 2 provenance (never trust client secondary_url or citations!)
@@ -1029,6 +1340,7 @@ def verify_cross_check_submission(
             sanitized["title"], _ = scrub_pii(title)
             sanitized["summary"], _ = scrub_pii(summary)
             sanitized["severity"] = severity
+            sanitized["fiscal_year"] = raw_fy if raw_fy else "unspecified"
             sanitized["benign_explanations"] = benign_clean
             sanitized["anomaly_metrics"] = clean_metrics
             sanitized["evidence_quotes"] = clean_quotes
@@ -1052,6 +1364,19 @@ def verify_cross_check_submission(
                 sanitized["secondary_sha256"] = None
                 sanitized["secondary_url"] = None
             sanitized_findings.append(sanitized)
+
+    # Require the assigned trigger reading to be covered (either in finding evidence_quotes or metrics.verified_reading_ids)
+    req_rid = str(required_reading_id or "").strip()
+    if req_rid:
+        examined_in_metrics: list[str] = []
+        if isinstance(metrics, dict) and isinstance(metrics.get("verified_reading_ids"), list):
+            examined_in_metrics = [str(x).strip() for x in metrics["verified_reading_ids"] if str(x).strip()]
+        if req_rid not in all_cited_ids and req_rid not in examined_in_metrics:
+            grounding_failed = True
+            errors.append(
+                f"X1 submission must cover its assigned trigger reading '{req_rid}' in evidence_quotes "
+                "or metrics.verified_reading_ids."
+            )
 
     checks["evidence_grounding"] = "fail" if grounding_failed else "pass"
     checks["neutrality_privacy"] = "fail" if safety_failed else "pass"
