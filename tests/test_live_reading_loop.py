@@ -1225,3 +1225,37 @@ def test_generalized_reading_agreement_rejects_page_mismatch() -> None:
     )
     assert not agreed
     assert any("reader1=999 vs reader2=43" in m for m in details["mismatches"])
+
+
+def test_generalized_reading_agreement_matches_same_page_before_label_only() -> None:
+    """Repeated labels across pages in different orders must pair by (label, page) and agree."""
+    from aiwatchdogs.engines.swarm_verifier import verify_generalized_reading_agreement
+
+    row_p1 = {
+        "page": 1,
+        "label": "State Universities",
+        "entity_name": "State Universities",
+        "amount_printed": 100.0,
+        "unit": "crore",
+        "amount_inr": 1000000000.0,
+        "verbatim_quote": "1 State Universities 100.00",
+    }
+    row_p2 = {
+        "page": 2,
+        "label": "State Universities",
+        "entity_name": "State Universities",
+        "amount_printed": 250.0,
+        "unit": "crore",
+        "amount_inr": 2500000000.0,
+        "verbatim_quote": "1 State Universities 250.00",
+    }
+    sub1 = {"document_sha256": SAMPLE_SHA, "page": 1, "rows": [row_p1, row_p2]}
+    sub2 = {"document_sha256": SAMPLE_SHA, "page": 1, "rows": [row_p2, row_p1]}
+    agreed, details = verify_generalized_reading_agreement(
+        sub1,
+        sub2,
+        document_type="ugc_grant_finance_table",
+        first_column_sums={"amount_printed": 350.0, "amount_inr": 3500000000.0},
+        second_column_sums={"amount_printed": 350.0, "amount_inr": 3500000000.0},
+    )
+    assert agreed, details["mismatches"]

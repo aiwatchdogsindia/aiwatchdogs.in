@@ -622,21 +622,38 @@ def verify_generalized_reading_agreement(
     uncorroborated_rows_r1: list[dict[str, Any]] = []
     row_field_mismatches: list[str] = []
 
+    def _row_page(row: dict[str, Any], sub: dict[str, Any]) -> int | None:
+        raw = row.get("page", sub.get("page"))
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+
     for r1 in rows_1:
         lbl1, q1 = _row_key(r1)
+        p1 = _row_page(r1, first_submission)
         match_idx: int | None = None
-        # Exact normalized label match first, then substring label/quote match
-        for i2, r2 in enumerate(rows_2):
-            if i2 in used_r2:
-                continue
-            lbl2, _ = _row_key(r2)
-            if lbl1 and lbl2 and lbl1 == lbl2:
-                match_idx = i2
+        # Prefer same-page matches so repeated labels across pages in different orders pair cleanly.
+        for require_same_page in (True, False):
+            if match_idx is not None:
                 break
-        if match_idx is None:
             for i2, r2 in enumerate(rows_2):
                 if i2 in used_r2:
                     continue
+                if require_same_page:
+                    p2 = _row_page(r2, second_submission)
+                    if p1 is not None and p2 is not None and p1 != p2:
+                        continue
+                lbl2, _ = _row_key(r2)
+                if lbl1 and lbl2 and lbl1 == lbl2:
+                    match_idx = i2
+                    break
+            if match_idx is not None:
+                break
+            for i2, r2 in enumerate(rows_2):
+                if i2 in used_r2:
+                    continue
+                if require_same_page:
+                    p2 = _row_page(r2, second_submission)
+                    if p1 is not None and p2 is not None and p1 != p2:
+                        continue
                 lbl2, q2 = _row_key(r2)
                 lbl_match = bool(lbl1 and lbl2 and min(len(lbl1), len(lbl2)) >= 6 and (lbl1 in lbl2 or lbl2 in lbl1))
                 q_match = bool(q1 and q2 and min(len(q1), len(q2)) >= 8 and (q1 in q2 or q2 in q1))
@@ -652,15 +669,8 @@ def verify_generalized_reading_agreement(
         nums1 = _row_nums(r1)
         nums2 = _row_nums(r2)
         row_ok = True
-        p1 = r1.get("page", first_submission.get("page"))
-        p2 = r2.get("page", second_submission.get("page"))
-        if (
-            isinstance(p1, int)
-            and not isinstance(p1, bool)
-            and isinstance(p2, int)
-            and not isinstance(p2, bool)
-            and p1 != p2
-        ):
+        p2 = _row_page(r2, second_submission)
+        if p1 is not None and p2 is not None and p1 != p2:
             row_ok = False
             row_field_mismatches.append(f"row '{lbl1[:30]}'.page: reader1={p1} vs reader2={p2}")
         all_row_num_keys = sorted(set(nums1.keys()) | set(nums2.keys()))
