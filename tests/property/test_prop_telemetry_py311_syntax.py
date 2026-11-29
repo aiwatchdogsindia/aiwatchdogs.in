@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from awd_prop_support import REPO_ROOT
+from .awd_prop_support import REPO_ROOT
 
 # The scanner needs the f-string tokens of Python 3.12+; on 3.11 itself compiling is the check.
 _HAS_FSTRING_TOKENS = sys.version_info >= (3, 12)

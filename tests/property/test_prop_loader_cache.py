@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 from aiwatchdogs.connectors import loader
 from aiwatchdogs.core.safety import compute_sha256
 
-from awd_prop_support import examples
+from .awd_prop_support import examples
 
 URL = "https://www.indiabudget.gov.in/doc/eb/property-pinned-ttl.csv"
 
