@@ -740,16 +740,6 @@ def _build_task_context(
     return ctx
 
 
-def _select_top_lead(leads: list[Any]) -> Any:
-    return max(
-        leads,
-        key=lambda lead: (
-            SEVERITY_RANK.get(str(getattr(lead, "severity", "low")).lower(), 0),
-            float(getattr(lead, "monetary_exposure_inr", 0.0) or 0.0),
-        ),
-    )
-
-
 def _extract_source_locator(lead: Any, dataset: LoadedDataset | None = None) -> str | None:
     loc = getattr(lead, "source_locator", None)
     if isinstance(loc, str) and loc.strip():
@@ -1191,29 +1181,6 @@ def _match_reproduced_lead_strict(
         "reproduced_summary": reproduced_summary,
         "metric_comparison": best_metric_details,
     }
-
-
-def _match_reproduced_lead(
-    submitted: dict[str, Any],
-    reproduced_leads: list[Any],
-) -> tuple[Any | None, bool, dict[str, Any]]:
-    """Backwards-compatible strict wrapper returning (matched_lead, metrics_passed, reproduced_summary)."""
-    method = str(submitted.get("methodology_code", "")).strip().upper()
-    trace = submitted.get("agent_trace") if isinstance(submitted.get("agent_trace"), dict) else {}
-    res = _match_reproduced_lead_strict(
-        submitted,
-        reproduced_leads,
-        submitted_methodology=method,
-        repro_engine_version=str(submitted.get("engine_version") or trace.get("engine_version") or "") or None,
-        repro_ruleset_version=str(submitted.get("ruleset_version") or trace.get("ruleset_version") or "") or None,
-        repro_script_hash=str(trace.get("verifier_script_hash") or "") or None,
-    )
-    ok = (
-        res["matched_lead"] is not None
-        and res["deterministic_reproduction"] != CHECK_FAIL
-        and res["metric_tolerance"] == CHECK_PASS
-    )
-    return res["matched_lead"], ok, res["reproduced_summary"]
 
 
 def _is_digest_mismatch_exception(exc: Exception) -> bool:

@@ -69,15 +69,6 @@ def normalize_hub_origin(url: str) -> str:
     return f"{scheme}://{netloc}{path}"
 
 
-def is_loopback_hub(url: str) -> bool:
-    """Return True if the URL resolves to a loopback hostname."""
-    try:
-        parsed = urlsplit(url.strip())
-    except ValueError:
-        return False
-    return (parsed.hostname or "").lower() in LOOPBACK_HOSTS
-
-
 def validate_hub_url(url: str, *, allow_insecure_http: bool = False) -> str:
     """Validate Hub URL: require HTTPS for all non-loopback hosts unless explicitly overridden.
 
