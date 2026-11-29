@@ -13745,7 +13745,9 @@ class DeskService:
                         "release the lease with reason='unsupported_methodology' and upgrade the CLI."
                     ),
                 )
-            if verdict in ("dispute", "reject_false_positive"):
+            # needs_review is tallied as a dispute (hub/quorum.py), so it must meet the same evidence bar:
+            # otherwise two evidence-free needs_review votes could mark a finding disputed and earn points.
+            if verdict in ("dispute", "reject_false_positive", "needs_review"):
                 any_performed_check = any(checks.get(k) in ("pass", "fail") for k in CANONICAL_CHECKS)
                 has_bound_artifact = bool(
                     isinstance(manifest_clean, dict) and manifest_clean.get("artifact_sha256")
