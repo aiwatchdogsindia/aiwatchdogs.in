@@ -2467,6 +2467,9 @@ class Database:
         self.read_only = read_only
         self._lock = threading.RLock()
         self._tx_depth = 0
+        # Bumped after every committed write; in-process read caches key on it.
+        self._write_generation = 0
+        self._write_generation_lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._pg_pool_max = _env_int_clamped("AIWATCHDOGS_PG_POOL_MAX", 8, minimum=1, maximum=32)
         self._pg_pool_timeout = _env_float_clamped("AIWATCHDOGS_PG_POOL_TIMEOUT", 15.0, minimum=1.0, maximum=60.0)
@@ -2709,6 +2712,15 @@ class Database:
                         (version, name, checksum, utc_now_iso()),
                     )
 
+    @property
+    def write_generation(self) -> int:
+        """Monotonic counter of writes committed through this Database instance."""
+        return self._write_generation
+
+    def _bump_write_generation(self) -> None:
+        with self._write_generation_lock:
+            self._write_generation += 1
+
     @contextmanager
     def transaction(
         self,
@@ -2744,6 +2756,7 @@ class Database:
                 adapter.execute(f"SET LOCAL lock_timeout = {int(lock_timeout_ms)}")
                 yield adapter
                 adapter.commit()
+                self._bump_write_generation()
             except Exception:
                 try:
                     adapter.rollback()
@@ -2765,6 +2778,7 @@ class Database:
                 yield self._conn
                 if is_outer:
                     self._conn.execute("COMMIT")
+                    self._bump_write_generation()
             except Exception:
                 if is_outer:
                     try:

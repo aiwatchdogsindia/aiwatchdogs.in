@@ -68,6 +68,7 @@ from aiwatchdogs.hub.desk import MAX_TASK_PAGE, DeskService
 from aiwatchdogs.hub.feed import feed_entries, graveyard_feed_entries, render_atom
 from aiwatchdogs.hub.seed import seed_database
 from aiwatchdogs.hub.sse import SSEBroker, SSESubscriberLimitError
+from aiwatchdogs.hub.read_cache import ReadCache
 from aiwatchdogs.hub.templates import (
     DEFAULT_PUBLIC_HUB_URL,
     normalize_base_url,
@@ -697,6 +698,7 @@ def create_app(
             raise
     broker = SSEBroker(db=db)
     desk = DeskService(db=db, broker=broker)
+    read_cache = ReadCache(generation=lambda: db.write_generation)
     # Renamed projects keep answering at their earlier slug (page, API and feed links).
     try:
         # Project files the sync has already accepted are read here without being validated again.
@@ -896,7 +898,7 @@ def create_app(
     @application.get("/api/head")
     def api_head(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
-        return desk.get_head()
+        return read_cache.get_or_compute("/api/head", (), desk.get_head)
 
     @application.get("/api/events")
     def api_events(
@@ -966,12 +968,12 @@ def create_app(
     @application.get("/api/missions")
     def api_missions(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
-        return desk.list_missions()
+        return read_cache.get_or_compute("/api/missions", (), desk.list_missions)
 
     @application.get("/api/missions/{slug}")
     def api_mission_detail(slug: str, response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
-        return desk.get_mission_detail(slug)
+        return read_cache.get_or_compute("/api/missions/{slug}", slug, lambda: desk.get_mission_detail(slug))
 
     @application.get("/api/missions/{slug}/observations/{task_id}")
     def website_observations(slug: str, task_id: str, response: Response) -> dict[str, Any]:
@@ -1185,15 +1187,19 @@ def create_app(
         mix: Literal["projects"] | None = Query(default=None),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
-        return desk.list_findings(
-            status_filter=status_filter,
-            pillar=pillar,
-            methodology=methodology,
-            mission=mission,
-            search=search,
-            limit=limit,
-            offset=offset,
-            mix=mix,
+        return read_cache.get_or_compute(
+            "/api/findings",
+            (status_filter, pillar, methodology, mission, search, limit, offset, mix),
+            lambda: desk.list_findings(
+                status_filter=status_filter,
+                pillar=pillar,
+                methodology=methodology,
+                mission=mission,
+                search=search,
+                limit=limit,
+                offset=offset,
+                mix=mix,
+            ),
         )
 
     @application.get("/api/findings/{finding_id}")
@@ -1230,17 +1236,17 @@ def create_app(
     @application.get("/api/graph")
     def api_graph(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = "public, max-age=60, s-maxage=300, stale-while-revalidate=900"
-        return desk.get_graph()
+        return read_cache.get_or_compute("/api/graph", (), desk.get_graph)
 
     @application.get("/api/live")
     def api_live(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
-        return desk.get_live()
+        return read_cache.get_or_compute("/api/live", (), desk.get_live)
 
     @application.get("/api/swarm/live")
     def api_swarm_live(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _LIVE_SWARM_CACHE
-        return desk.get_swarm_live()
+        return read_cache.get_or_compute("/api/swarm/live", (), desk.get_swarm_live)
 
     @application.get("/api/contributors")
     def api_contributors(
@@ -1248,7 +1254,7 @@ def create_app(
         window: Literal["all", "hour"] = Query(default="all"),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
-        return desk.list_contributors(window=window)
+        return read_cache.get_or_compute("/api/contributors", window, lambda: desk.list_contributors(window=window))
 
     @application.get("/api/contributors/{handle}")
     def api_contributor_profile(handle: str, response: Response) -> dict[str, Any]:
@@ -1297,7 +1303,10 @@ def create_app(
     def api_reading_backlog(response: Response) -> dict[str, Any]:
         """Return parked document-reading & source-extraction planned tasks across active projects."""
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
-        missions_data = desk.list_missions()
+        return read_cache.get_or_compute("/api/reading/backlog", (), _compute_reading_backlog)
+
+    def _compute_reading_backlog() -> dict[str, Any]:
+        missions_data = read_cache.get_or_compute("/api/missions", (), desk.list_missions)
         items: list[dict[str, Any]] = []
         total_est_tokens = 0
         for m in missions_data.get("missions", []):
@@ -1571,7 +1580,8 @@ def create_app(
     @application.get("/llms.txt", response_class=PlainTextResponse)
     @application.head("/llms.txt", response_class=PlainTextResponse, include_in_schema=False)
     def llms_txt(request: Request) -> PlainTextResponse:
-        content = render_llms_txt(desk, _public_base_url(request))
+        base_url = _public_base_url(request)
+        content = read_cache.get_or_compute("/llms.txt", base_url, lambda: render_llms_txt(desk, base_url))
         return PlainTextResponse(
             content=content,
             media_type="text/plain; charset=utf-8",
@@ -1682,14 +1692,18 @@ def create_app(
     @application.get("/index.md")
     @application.head("/index.md", include_in_schema=False)
     def md_index(request: Request) -> Response:
-        return markdown_response(render_index_md(desk, _public_base_url(request)), md_path="/index.md")
+        base_url = _public_base_url(request)
+        md_text = read_cache.get_or_compute("/index.md", base_url, lambda: render_index_md(desk, base_url))
+        return markdown_response(md_text, md_path="/index.md")
 
     @application.get("/projects.md")
     @application.head("/projects.md", include_in_schema=False)
     @application.get("/missions.md")
     @application.head("/missions.md", include_in_schema=False)
     def md_projects(request: Request) -> Response:
-        return markdown_response(render_projects_md(desk, _public_base_url(request)), md_path="/projects.md")
+        base_url = _public_base_url(request)
+        md_text = read_cache.get_or_compute("/projects.md", base_url, lambda: render_projects_md(desk, base_url))
+        return markdown_response(md_text, md_path="/projects.md")
 
     @application.get("/projects/{slug}.md")
     @application.head("/projects/{slug}.md", include_in_schema=False)
@@ -1766,6 +1780,10 @@ def create_app(
     # Built Frontend SPA Serving (web/dist) + Accept: text/markdown Negotiation
     # ------------------------------------------------------------------
 
+    # Hashed /assets/* never change; other dist files (logos, fonts, og cards) change rarely.
+    _HASHED_ASSET_CACHE = "public, max-age=31536000, s-maxage=31536000, immutable"
+    _STATIC_FILE_CACHE = "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400"
+
     def _current_dist() -> Path:
         configured = application.state.web_dist
         if configured and Path(configured).is_dir():
@@ -1777,7 +1795,7 @@ def create_app(
         assets_root = (_current_dist() / "assets").resolve()
         candidate = (assets_root / file_path).resolve()
         if assets_root.is_dir() and candidate.is_file() and candidate.is_relative_to(assets_root):
-            return FileResponse(candidate)
+            return FileResponse(candidate, headers={"Cache-Control": _HASHED_ASSET_CACHE})
         return JSONResponse(status_code=404, content={"detail": "Asset not found"})
 
     @application.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
@@ -1799,7 +1817,9 @@ def create_app(
         if full_path:
             static_candidate = (dist / full_path).resolve()
             if dist.is_dir() and static_candidate.is_file() and static_candidate.is_relative_to(dist):
-                return FileResponse(static_candidate)
+                if static_candidate.suffix.lower() in {".html", ".htm"}:
+                    return FileResponse(static_candidate)
+                return FileResponse(static_candidate, headers={"Cache-Control": _STATIC_FILE_CACHE})
 
         discovery_headers = {
             "Vary": "Accept",
