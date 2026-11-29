@@ -3,6 +3,15 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 96,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/96",
+      "mergedAt": "2026-11-29T12:00:00Z",
+      "title": "No more blank page after a site update",
+      "items": [
+        "Fixed a blank page that returning visitors could get after each deploy: their browser kept an old copy of the page that pointed to script files the new deploy had removed. When such a file fails to load, the page now fetches a fresh copy and reloads once on its own."
+      ]
+    },
+    {
       "pr": 95,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/95",
       "mergedAt": "2026-11-29T12:00:00Z",
