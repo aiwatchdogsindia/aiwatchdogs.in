@@ -63,13 +63,22 @@ MAX_HUB_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB cap on Hub JSON responses
 CLI_USER_AGENT = "AIWatchdogs-India-AgentCLI/0.9"
 
 
-def supported_methodology_codes(*, include_website: bool = True, include_reading: bool = False) -> list[str]:
+def supported_methodology_codes(
+    *,
+    include_website: bool = True,
+    include_reading: bool = False,
+    include_swarm: bool = False,
+) -> list[str]:
     """Return the sorted list of methodology codes this CLI build can actually execute."""
     codes = sorted(METHODOLOGY_CATALOG.keys())
     if include_website and "W1" not in codes:
         codes.append("W1")
     if include_reading and "R1" not in codes:
         codes.append("R1")
+    if include_swarm:
+        for swarm_code in ("S1", "X1"):
+            if swarm_code not in codes:
+                codes.append(swarm_code)
     return sorted(codes)
 
 
@@ -182,7 +191,9 @@ _ALLOWED_TASK_CONTEXT_KEYS: frozenset[str] = frozenset(
         "budget_lines",
         "canonical_url",
         "comparisons",
+        "cross_check",
         "dataset_url",
+        "discovery",
         "electoral_award_cutoff_inr",
         "escalation_cutoff_pct",
         "expected_sha256",
@@ -1214,12 +1225,14 @@ class AgentRunner:
         budget_tracker: BudgetTracker | None = None,
         keepalive_interval: float = LEASE_KEEPALIVE_INTERVAL_SECONDS,
         enable_document_reading: bool = False,
+        enable_swarm_tasks: bool = False,
         llm_http_client: httpx.Client | None = None,
         record_lease_note: bool = True,
     ) -> None:
         self.config = config
         self.allow_local_files = bool(allow_local_files)
         self.enable_document_reading = bool(enable_document_reading)
+        self._enable_swarm_tasks = bool(enable_swarm_tasks)
         self.llm_http_client = llm_http_client
         if http_client is None:
             validate_hub_url(config.normalized_hub_url, allow_insecure_http=allow_insecure_http)
@@ -1549,15 +1562,21 @@ class AgentRunner:
         task_id: str | None = None,
         *,
         document_reading: bool | None = None,
+        swarm_tasks: bool | None = None,
         supported_methodologies: list[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Claim the next available audit, verification, or document-reading task via POST /api/desk/next."""
+        """Claim the next available audit, verification, document-reading, or swarm task via POST /api/desk/next."""
         claim_request_id = f"claim-{secrets.token_hex(12)}"
         eff_reading = self._can_run_document_reading() if document_reading is None else bool(document_reading)
+        eff_swarm = self._enable_swarm_tasks if swarm_tasks is None else bool(swarm_tasks)
         eff_methods = (
             list(supported_methodologies)
             if supported_methodologies is not None
-            else supported_methodology_codes(include_website=True, include_reading=eff_reading)
+            else supported_methodology_codes(
+                include_website=True,
+                include_reading=eff_reading,
+                include_swarm=eff_swarm,
+            )
         )
         body: dict[str, Any] = {
             "handle": self.config.handle,
@@ -1566,6 +1585,7 @@ class AgentRunner:
             "supported_methodologies": eff_methods,
             "website_observations": True,
             "document_reading": eff_reading,
+            "swarm_tasks": eff_swarm,
         }
         if preferred_mission:
             body["preferred_mission"] = preferred_mission
@@ -1787,11 +1807,12 @@ class AgentRunner:
         findings: list[dict[str, Any]] | None = None,
         observations: list[dict[str, Any]] | None = None,
         extraction: dict[str, Any] | None = None,
+        discovered_sources: list[dict[str, Any]] | None = None,
         verification: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Submit task outcome (finding | cleared | verification | observations | reading_extraction) to POST /api/desk/submit."""
+        """Submit task outcome (finding | cleared | verification | observations | reading_extraction | source_discovery) to POST /api/desk/submit."""
         self._stop_active_keepalive()
         idem_key = idempotency_key or f"settle-{lease_id}-{outcome}"
         body: dict[str, Any] = {
@@ -1810,6 +1831,8 @@ class AgentRunner:
             body["observations"] = observations
         if extraction is not None:
             body["extraction"] = extraction
+        if discovered_sources is not None:
+            body["discovered_sources"] = discovered_sources
         if finding is not None:
             body["finding"] = finding
         if findings is not None:

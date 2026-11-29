@@ -1,0 +1,857 @@
+"""Deterministic verifiers for the 3-stage AI Swarm Civic Audit Pipeline (S1 -> R1 -> X1).
+
+Stage 1 (S1 — Source Discovery / ``find_sources``):
+    Volunteer AI scouts locate official public-record documents (PDFs, CSVs, JSON, HTML)
+    starting from a project's seed portals, compute exact SHA-256 fingerprints, and submit
+    candidate sources. ``verify_source_discovery()`` deterministically enforces SSRF safety,
+    official public-record domain allowlists, byte/MIME bounds, deduplication, DPDP Act 2023
+    privacy scrubbing, and BNS Sec 356 neutral wording.
+
+Stage 2 (R1 — Generalized Document Reading / ``extract_data``):
+    ``verify_generalized_reading_agreement()`` checks whether two independent AI models agree
+    on an extracted document (supporting both numeric budget tables via ``column_sums`` and
+    generalized non-budget documents via row-count bounds, normalized label/quote overlap,
+    and shared numeric totals).
+
+Stage 3 (X1 — Swarm Cross-Check / ``cross_check``):
+    Volunteer AI auditors compare verified Stage 2 extractions against the project's scope and
+    statutory anchors and submit either ``cleared`` or grounded neutral ``finding`` leads.
+    ``verify_cross_check_submission()`` deterministically verifies that every cited quote and
+    SHA-256 digest matches a real verified Stage 2 extraction in the same mission, enforces
+    >= 2 benign explanations, BNS Sec 356 neutrality, and DPDP PII scrubbing.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit
+
+from aiwatchdogs.core.safety import (
+    scan_forbidden_terms,
+    scrub_pii,
+    scrub_pii_in_obj,
+    validate_safe_http_url,
+)
+from aiwatchdogs.engines.reading_verifier import (
+    DEFAULT_ABS_TOLERANCE,
+    DEFAULT_REL_TOLERANCE,
+    _norm_text,
+    _to_float,
+    _within_tol,
+)
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_HTML_ENTITY_IN_URL_RE = re.compile(r"&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);")
+_PINNED_GITHUB_RAW_PATH_RE = re.compile(r"^/[^/]+/[^/]+/(?:raw/)?[0-9a-f]{40}/.+")
+
+MAX_SWARM_DISCOVERY_SOURCES = 25
+MIN_SOURCE_BYTES = 100
+MAX_SOURCE_BYTES = 100 * 1024 * 1024  # 100 MiB
+
+ALLOWED_SOURCE_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "application/pdf",
+        "text/csv",
+        "application/csv",
+        "application/json",
+        "text/plain",
+        "text/html",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/zip",
+        "application/gzip",
+        "application/x-gzip",
+        "application/octet-stream",
+    }
+)
+
+# Built-in Indian official public-record domain suffixes & exact hosts.
+OFFICIAL_PUBLIC_RECORD_SUFFIXES: tuple[str, ...] = (
+    ".gov.in",
+    ".nic.in",
+    ".gov",
+    ".ac.in",
+    ".res.in",
+    ".edu.in",
+    ".parliament.in",
+    ".sansad.in",
+)
+
+OFFICIAL_PUBLIC_RECORD_HOSTS: frozenset[str] = frozenset(
+    {
+        "sansad.in",
+        "www.sansad.in",
+        "loksabha.nic.in",
+        "rajyasabha.nic.in",
+        "bucketapi.rajyasabha.digital",
+        "cag.gov.in",
+        "www.cag.gov.in",
+        "rbi.org.in",
+        "www.rbi.org.in",
+        "sebi.gov.in",
+        "www.sebi.gov.in",
+        "eci.gov.in",
+        "www.eci.gov.in",
+        "sci.gov.in",
+        "www.sci.gov.in",
+        "indiabudget.gov.in",
+        "www.indiabudget.gov.in",
+        "data.gov.in",
+        "www.data.gov.in",
+        "pib.gov.in",
+        "www.pib.gov.in",
+        "static.pib.gov.in",
+        "prsindia.org",
+        "www.prsindia.org",
+        "nsearchives.nseindia.com",
+        "nta.ac.in",
+        "www.ibps.in",
+        "ibps.in",
+    }
+)
+
+VALID_FINDING_SEVERITIES: frozenset[str] = frozenset({"low", "medium", "high", "critical"})
+
+
+def normalize_domain(raw: str) -> str:
+    """Extract a normalized lowercase hostname from a domain or URL string."""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        parsed = urlsplit(s)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+    else:
+        host = s.split("/", 1)[0].split(":", 1)[0].strip().lower().rstrip(".")
+    return host
+
+
+def extract_allowed_domains(
+    *,
+    seed_urls: list[str] | None = None,
+    project_sources: list[dict[str, Any]] | None = None,
+    explicit_domains: list[str] | None = None,
+) -> set[str]:
+    """Build the maintainer-approved extra domain allowlist for a project's S1 discovery."""
+    out: set[str] = set()
+    for url in seed_urls or []:
+        host = normalize_domain(url)
+        if host:
+            out.add(host)
+    for src in project_sources or []:
+        if isinstance(src, dict):
+            host = normalize_domain(str(src.get("url") or ""))
+            if host:
+                out.add(host)
+    for dom in explicit_domains or []:
+        host = normalize_domain(dom)
+        if host:
+            out.add(host)
+    return out
+
+
+def is_official_public_record_url(
+    url: str,
+    *,
+    extra_allowed_domains: set[str] | None = None,
+) -> tuple[bool, str]:
+    """Validate that ``url`` is an SSRF-safe public HTTPS official public-record URL.
+
+    Returns ``(ok, reason)`` where ``reason`` explains any rejection.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return False, "URL is required."
+    if _HTML_ENTITY_IN_URL_RE.search(raw):
+        return False, "URL contains unescaped HTML entities."
+    if "#" in raw:
+        return False, "URL must not include a '#' fragment."
+    try:
+        validate_safe_http_url(raw, require_https=True, allow_private=False)
+    except ValueError as exc:
+        return False, str(exc)
+
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    path = parsed.path or ""
+
+    if ".." in path.split("/"):
+        return False, "URL path must not contain '..' segments."
+    if host == "raw.github.com":
+        return False, "Use immutable commit-pinned raw.githubusercontent.com URLs, not raw.github.com."
+    if host == "raw.githubusercontent.com" or (host == "github.com" and "/raw/" in path):
+        if not _PINNED_GITHUB_RAW_PATH_RE.match(path):
+            return False, "GitHub raw URLs must pin an immutable 40-character lowercase commit SHA."
+
+    if host in OFFICIAL_PUBLIC_RECORD_HOSTS or any(host.endswith(suf) for suf in OFFICIAL_PUBLIC_RECORD_SUFFIXES):
+        return True, ""
+
+    allowed = {normalize_domain(d) for d in (extra_allowed_domains or set()) if normalize_domain(d)}
+    for dom in allowed:
+        if host == dom or host.endswith(f".{dom}") or (dom.startswith("www.") and host == dom[4:]):
+            return True, ""
+
+    return (
+        False,
+        f"Host '{host}' is not an official Indian public-record domain (.gov.in/.nic.in/sansad.in/cag.gov.in) "
+        "and is not listed in this project's approved sources/allowed_domains.",
+    )
+
+
+def _normalize_content_type(raw: str) -> str:
+    return str(raw or "").split(";", 1)[0].strip().lower()
+
+
+@dataclass
+class SourceDiscoveryVerificationResult:
+    accepted: bool
+    verified_sources: list[dict[str, Any]] = field(default_factory=list)
+    skipped_duplicates: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    checks: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accepted": self.accepted,
+            "verified_count": len(self.verified_sources),
+            "skipped_duplicates": self.skipped_duplicates,
+            "errors": self.errors,
+            "checks": self.checks,
+        }
+
+
+def verify_source_discovery(
+    discovered_sources: list[dict[str, Any]],
+    *,
+    allowed_domains: set[str] | None = None,
+    max_sources: int = 10,
+    existing_urls: set[str] | None = None,
+    existing_sha256s: set[str] | None = None,
+) -> SourceDiscoveryVerificationResult:
+    """Deterministically verify a Stage 1 (S1) scout submission of official public-record files."""
+    checks: dict[str, str] = {
+        "official_domains": "unrecorded",
+        "sha256_fingerprints": "unrecorded",
+        "content_bounds": "unrecorded",
+        "neutrality_privacy": "unrecorded",
+        "deduplication": "unrecorded",
+    }
+    errors: list[str] = []
+    cap = max(1, min(int(max_sources or 10), MAX_SWARM_DISCOVERY_SOURCES))
+
+    if not isinstance(discovered_sources, list) or not discovered_sources:
+        return SourceDiscoveryVerificationResult(
+            accepted=False,
+            errors=["discovered_sources must be a non-empty list of verified official document objects."],
+            checks=checks,
+        )
+    if len(discovered_sources) > cap:
+        return SourceDiscoveryVerificationResult(
+            accepted=False,
+            errors=[f"discovered_sources exceeds this task's cap of {cap} source(s) (got {len(discovered_sources)})."],
+            checks=checks,
+        )
+
+    known_urls = {str(u).strip() for u in (existing_urls or set()) if str(u).strip()}
+    known_shas = {str(s).strip().lower() for s in (existing_sha256s or set()) if str(s).strip()}
+    seen_urls: set[str] = set()
+    seen_shas: set[str] = set()
+    verified: list[dict[str, Any]] = []
+    skipped_dups: list[str] = []
+
+    domain_failed = False
+    sha_failed = False
+    bounds_failed = False
+    safety_failed = False
+
+    for idx, item in enumerate(discovered_sources):
+        where = f"discovered_sources[{idx}]"
+        if not isinstance(item, dict):
+            errors.append(f"{where} must be a JSON object.")
+            continue
+
+        # Privacy & neutrality check
+        _, pii_cats = scrub_pii_in_obj(item)
+        if pii_cats:
+            safety_failed = True
+            errors.append(f"{where} contains personal data (DPDP Act 2023): {', '.join(sorted(set(pii_cats)))}.")
+            continue
+
+        url = str(item.get("url") or "").strip()
+        ok_url, url_reason = is_official_public_record_url(url, extra_allowed_domains=allowed_domains)
+        if not ok_url:
+            domain_failed = True
+            errors.append(f"{where}.url rejected: {url_reason}")
+            continue
+
+        sha = str(item.get("sha256") or "").strip().lower()
+        if not _SHA256_RE.match(sha):
+            sha_failed = True
+            errors.append(f"{where}.sha256 must be a valid 64-character lowercase hex SHA-256.")
+            continue
+
+        byte_len = item.get("byte_length")
+        if isinstance(byte_len, bool) or not isinstance(byte_len, int) or byte_len < MIN_SOURCE_BYTES or byte_len > MAX_SOURCE_BYTES:
+            bounds_failed = True
+            errors.append(f"{where}.byte_length must be an integer between {MIN_SOURCE_BYTES} and {MAX_SOURCE_BYTES}.")
+            continue
+
+        ctype = _normalize_content_type(str(item.get("content_type") or ""))
+        if ctype not in ALLOWED_SOURCE_CONTENT_TYPES:
+            bounds_failed = True
+            errors.append(
+                f"{where}.content_type '{ctype or '<missing>'}' is not an auditable document MIME type "
+                "(e.g. application/pdf, text/csv, application/json, text/html)."
+            )
+            continue
+
+        title = str(item.get("title") or "").strip()
+        if len(title) < 6 or len(title) > 220:
+            errors.append(f"{where}.title must be 6..220 characters.")
+            continue
+        publisher = str(item.get("official_publisher") or "").strip()
+        if len(publisher) < 2 or len(publisher) > 200:
+            errors.append(f"{where}.official_publisher must be 2..200 characters.")
+            continue
+        rel_quote = str(item.get("relevance_quote") or "").strip()
+        if len(_norm_text(rel_quote)) < 10 or len(rel_quote) > 600:
+            errors.append(f"{where}.relevance_quote must be a non-empty excerpt (10..600 chars) from the document.")
+            continue
+
+        bad_terms = scan_forbidden_terms(title) + scan_forbidden_terms(publisher)
+        if bad_terms:
+            safety_failed = True
+            errors.append(
+                f"{where} violates neutral wording (BNS Sec 356): {', '.join(sorted(set(bad_terms))[:5])}."
+            )
+            continue
+
+        landing = str(item.get("source_landing_page") or "").strip()
+        if landing:
+            ok_land, land_reason = is_official_public_record_url(landing, extra_allowed_domains=allowed_domains)
+            if not ok_land:
+                domain_failed = True
+                errors.append(f"{where}.source_landing_page rejected: {land_reason}")
+                continue
+        else:
+            parsed = urlsplit(url)
+            landing = f"{parsed.scheme}://{parsed.netloc}/"
+
+        doc_type = str(item.get("document_type") or "public_record").strip().lower() or "public_record"
+        if len(doc_type) > 64:
+            errors.append(f"{where}.document_type must be <= 64 characters.")
+            continue
+
+        page_count = item.get("page_count")
+        if page_count is not None:
+            if isinstance(page_count, bool) or not isinstance(page_count, int) or page_count < 1 or page_count > 5000:
+                bounds_failed = True
+                errors.append(f"{where}.page_count must be an integer between 1 and 5000.")
+                continue
+
+        table_pages = item.get("table_pages")
+        if table_pages is not None:
+            if (
+                not isinstance(table_pages, list)
+                or len(table_pages) != 2
+                or any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in table_pages)
+                or table_pages[0] > table_pages[1]
+            ):
+                errors.append(f"{where}.table_pages must be [start_page, end_page] with 1 <= start <= end.")
+                continue
+
+        extraction_goal = str(item.get("extraction_goal") or "").strip()
+        if extraction_goal:
+            if len(extraction_goal) > 500:
+                errors.append(f"{where}.extraction_goal must be <= 500 characters.")
+                continue
+            goal_terms = scan_forbidden_terms(extraction_goal)
+            if goal_terms:
+                safety_failed = True
+                errors.append(f"{where}.extraction_goal violates neutral wording: {', '.join(sorted(set(goal_terms))[:3])}.")
+                continue
+
+        req_fields_clean: list[str] = []
+        raw_rf = item.get("required_fields")
+        if raw_rf is not None:
+            if not isinstance(raw_rf, list) or len(raw_rf) > 20:
+                errors.append(f"{where}.required_fields must be a list of up to 20 field names.")
+                continue
+            req_fields_clean = [str(f).strip() for f in raw_rf if isinstance(f, str) and str(f).strip()]
+
+        exp_gt_clean: dict[str, float] | None = None
+        raw_gt = item.get("expected_grand_total")
+        if raw_gt is not None:
+            if not isinstance(raw_gt, dict) or not raw_gt:
+                errors.append(f"{where}.expected_grand_total must be a non-empty numeric map when provided.")
+                continue
+            exp_gt_clean = {}
+            bad_gt = False
+            for k, v in raw_gt.items():
+                col = str(k).strip()
+                num = _to_float(v)
+                if not col or num is None:
+                    errors.append(f"{where}.expected_grand_total['{col}'] must be a finite number.")
+                    bad_gt = True
+                    break
+                exp_gt_clean[col] = num
+            if bad_gt:
+                continue
+
+        # Dedup check (within submission and against existing mission tasks)
+        if url in seen_urls or sha in seen_shas or url in known_urls or sha in known_shas:
+            skipped_dups.append(url)
+            continue
+        seen_urls.add(url)
+        seen_shas.add(sha)
+
+        clean_entry: dict[str, Any] = {
+            "url": url,
+            "sha256": sha,
+            "byte_length": byte_len,
+            "content_type": ctype,
+            "title": title,
+            "official_publisher": publisher,
+            "source_landing_page": landing,
+            "relevance_quote": rel_quote,
+            "document_type": doc_type,
+        }
+        if page_count is not None:
+            clean_entry["page_count"] = page_count
+        if table_pages is not None:
+            clean_entry["table_pages"] = table_pages
+        if extraction_goal:
+            clean_entry["extraction_goal"] = extraction_goal
+        if req_fields_clean:
+            clean_entry["required_fields"] = req_fields_clean
+        if exp_gt_clean is not None:
+            clean_entry["expected_grand_total"] = exp_gt_clean
+        verified.append(clean_entry)
+
+    checks["official_domains"] = "fail" if domain_failed else "pass"
+    checks["sha256_fingerprints"] = "fail" if sha_failed else "pass"
+    checks["content_bounds"] = "fail" if bounds_failed else "pass"
+    checks["neutrality_privacy"] = "fail" if safety_failed else "pass"
+
+    if not errors and not verified:
+        checks["deduplication"] = "fail"
+        errors.append("All submitted sources are duplicates of documents already registered for this mission.")
+    else:
+        checks["deduplication"] = "pass"
+
+    return SourceDiscoveryVerificationResult(
+        accepted=len(errors) == 0 and len(verified) > 0,
+        verified_sources=verified,
+        skipped_duplicates=skipped_dups,
+        errors=errors,
+        checks=checks,
+    )
+
+
+def verify_generalized_reading_agreement(
+    first_submission: dict[str, Any],
+    second_submission: dict[str, Any],
+    *,
+    document_type: str = "public_record",
+    first_column_sums: dict[str, float] | None = None,
+    second_column_sums: dict[str, float] | None = None,
+    abs_tolerance: float = DEFAULT_ABS_TOLERANCE,
+    rel_tolerance: float = DEFAULT_REL_TOLERANCE,
+) -> tuple[bool, dict[str, Any]]:
+    """Compare two independent AI models' extractions for a Stage 2 R1 task.
+
+    - For ``union_budget_sbe`` or when both extractions provide ``printed_grand_total``,
+      enforces strict exact column-key match + tolerance on ``column_sums``.
+    - For generalized documents without ``printed_grand_total``, requires:
+      1. Similar row counts (``min(n1, n2) >= max(1, floor(0.75 * max(n1, n2)))``),
+      2. Overlap coefficient >= 0.60 on normalized row labels or verbatim quotes, and
+      3. Agreement within ``max(0.05, 1%)`` on every shared numeric column sum.
+    """
+    clean_type = str(document_type or "public_record").strip().lower()
+    sums_1 = {str(k): float(v) for k, v in (first_column_sums or {}).items() if _to_float(v) is not None}
+    sums_2 = {str(k): float(v) for k, v in (second_column_sums or {}).items() if _to_float(v) is not None}
+    both_have_gt = bool(
+        isinstance(first_submission.get("printed_grand_total"), dict)
+        and first_submission.get("printed_grand_total")
+        and isinstance(second_submission.get("printed_grand_total"), dict)
+        and second_submission.get("printed_grand_total")
+    )
+
+    if clean_type == "union_budget_sbe" or both_have_gt:
+        mismatches: list[str] = []
+        first_cols = set(sums_1.keys())
+        second_cols = set(sums_2.keys())
+        missing_cols = sorted(first_cols - second_cols)
+        extra_cols = sorted(second_cols - first_cols)
+        if missing_cols:
+            mismatches.append(f"missing column(s) vs first reader: {', '.join(missing_cols)}")
+        if extra_cols:
+            mismatches.append(f"extra column(s) vs first reader: {', '.join(extra_cols)}")
+        shared_cols = sorted(first_cols & second_cols)
+        if not shared_cols:
+            mismatches.append("no overlapping numeric columns with first reader")
+        for col in shared_cols:
+            v1 = sums_1[col]
+            v2 = sums_2[col]
+            if not _within_tol(v2, v1, abs_tol=abs_tolerance, rel_tol=rel_tolerance):
+                mismatches.append(f"{col}: reader1={v1:.2f} vs reader2={v2:.2f}")
+        return len(mismatches) == 0, {"mode": "column_sums", "mismatches": mismatches}
+
+    rows_1 = first_submission.get("rows") if isinstance(first_submission.get("rows"), list) else []
+    rows_2 = second_submission.get("rows") if isinstance(second_submission.get("rows"), list) else []
+    n1, n2 = len(rows_1), len(rows_2)
+    mismatches = []
+    if n1 == 0 or n2 == 0:
+        return False, {"mode": "generalized", "mismatches": [f"empty rows: {n1} vs {n2}"]}
+
+    if min(n1, n2) < max(1, int(0.75 * max(n1, n2))):
+        mismatches.append(f"row counts diverge: {n1} vs {n2}")
+
+    labels_1 = {_norm_text(str(r.get("label") or "")) for r in rows_1 if isinstance(r, dict) and _norm_text(str(r.get("label") or ""))}
+    labels_2 = {_norm_text(str(r.get("label") or "")) for r in rows_2 if isinstance(r, dict) and _norm_text(str(r.get("label") or ""))}
+    quotes_1 = {_norm_text(str(r.get("verbatim_quote") or "")) for r in rows_1 if isinstance(r, dict) and _norm_text(str(r.get("verbatim_quote") or ""))}
+    quotes_2 = {_norm_text(str(r.get("verbatim_quote") or "")) for r in rows_2 if isinstance(r, dict) and _norm_text(str(r.get("verbatim_quote") or ""))}
+
+    def _overlap_score(s1: set[str], s2: set[str]) -> float:
+        if not s1 or not s2:
+            return 0.0
+        matched = 0
+        for a in s1:
+            if a in s2 or any((a in b or b in a) for b in s2 if min(len(a), len(b)) >= 6):
+                matched += 1
+        return matched / max(len(s1), len(s2))
+
+    label_overlap = _overlap_score(labels_1, labels_2)
+    quote_overlap = _overlap_score(quotes_1, quotes_2)
+    best_overlap = max(label_overlap, quote_overlap)
+    if best_overlap < 0.60:
+        mismatches.append(
+            f"row content overlap too low (label_overlap={label_overlap:.2f}, quote_overlap={quote_overlap:.2f}, required>=0.60)"
+        )
+
+    shared_num_cols = sorted(set(sums_1.keys()) & set(sums_2.keys()))
+    for col in shared_num_cols:
+        if not _within_tol(sums_1[col], sums_2[col], abs_tol=abs_tolerance, rel_tol=max(rel_tolerance, 0.01)):
+            mismatches.append(f"numeric total mismatch on '{col}': {sums_1[col]:.2f} vs {sums_2[col]:.2f}")
+
+    return len(mismatches) == 0, {
+        "mode": "generalized",
+        "row_counts": [n1, n2],
+        "label_overlap": round(label_overlap, 4),
+        "quote_overlap": round(quote_overlap, 4),
+        "shared_numeric_columns": shared_num_cols,
+        "mismatches": mismatches,
+    }
+
+
+@dataclass
+class CrossCheckVerificationResult:
+    accepted: bool
+    outcome: str = "cleared"
+    sanitized_findings: list[dict[str, Any]] = field(default_factory=list)
+    cited_reading_ids: list[str] = field(default_factory=list)
+    primary_sha256: str = ""
+    primary_url: str = ""
+    secondary_sha256: str = ""
+    secondary_url: str = ""
+    errors: list[str] = field(default_factory=list)
+    checks: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accepted": self.accepted,
+            "outcome": self.outcome,
+            "findings_count": len(self.sanitized_findings),
+            "cited_reading_ids": self.cited_reading_ids,
+            "errors": self.errors,
+            "checks": self.checks,
+        }
+
+
+def _reading_corpus_text(reading_entry: dict[str, Any]) -> str:
+    """Flatten verified Stage 2 reading rows and quotes into a normalized search corpus."""
+    parts: list[str] = []
+    extraction = reading_entry.get("extraction") if isinstance(reading_entry.get("extraction"), dict) else {}
+    rows = extraction.get("rows") if isinstance(extraction.get("rows"), list) else []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for k, v in row.items():
+            if v is not None and str(v).strip():
+                parts.append(str(v))
+    if isinstance(extraction.get("summary"), str):
+        parts.append(extraction["summary"])
+    return _norm_text(" ".join(parts))
+
+
+def verify_cross_check_submission(
+    *,
+    outcome: str,
+    findings_list: list[dict[str, Any]] | None,
+    metrics: dict[str, Any] | None,
+    verified_readings: dict[str, dict[str, Any]],
+) -> CrossCheckVerificationResult:
+    """Deterministically verify a Stage 3 (X1) cross-check submission against verified Stage 2 readings."""
+    checks: dict[str, str] = {
+        "evidence_grounding": "unrecorded",
+        "neutrality_privacy": "unrecorded",
+        "benign_explanations": "unrecorded",
+        "metrics_present": "unrecorded",
+    }
+    errors: list[str] = []
+    clean_outcome = str(outcome or "").strip().lower()
+
+    if not verified_readings:
+        return CrossCheckVerificationResult(
+            accepted=False,
+            outcome=clean_outcome,
+            errors=["No verified Stage 2 reading extractions exist in this mission to cross-check."],
+            checks=checks,
+        )
+
+    corpus_by_tid = {tid: _reading_corpus_text(entry) for tid, entry in verified_readings.items()}
+
+    if clean_outcome == "cleared":
+        clean_metrics = metrics if isinstance(metrics, dict) else {}
+        _, pii_cats = scrub_pii_in_obj(clean_metrics)
+        if pii_cats:
+            checks["neutrality_privacy"] = "fail"
+            return CrossCheckVerificationResult(
+                accepted=False,
+                outcome="cleared",
+                errors=[f"Cleared report contains personal data (DPDP Act 2023): {', '.join(sorted(set(pii_cats)))}."],
+                checks=checks,
+            )
+        summary_str = str(clean_metrics.get("summary") or clean_metrics.get("notes") or "")
+        bad_terms = scan_forbidden_terms(summary_str)
+        if bad_terms:
+            checks["neutrality_privacy"] = "fail"
+            return CrossCheckVerificationResult(
+                accepted=False,
+                outcome="cleared",
+                errors=[f"Cleared report violates neutral wording (BNS Sec 356): {', '.join(sorted(set(bad_terms))[:5])}."],
+                checks=checks,
+            )
+        cited_raw = clean_metrics.get("verified_reading_ids")
+        if isinstance(cited_raw, list) and cited_raw:
+            cited = [str(x).strip() for x in cited_raw if str(x).strip()]
+            unknown = [x for x in cited if x not in verified_readings]
+            if unknown:
+                checks["evidence_grounding"] = "fail"
+                return CrossCheckVerificationResult(
+                    accepted=False,
+                    outcome="cleared",
+                    errors=[f"Unknown or unverified reading_task_id(s): {', '.join(unknown[:5])}."],
+                    checks=checks,
+                )
+        else:
+            cited = sorted(verified_readings.keys())
+
+        first_r = verified_readings[cited[0]]
+        checks["evidence_grounding"] = "pass"
+        checks["neutrality_privacy"] = "pass"
+        checks["benign_explanations"] = "pass"
+        checks["metrics_present"] = "pass"
+        return CrossCheckVerificationResult(
+            accepted=True,
+            outcome="cleared",
+            cited_reading_ids=cited,
+            primary_sha256=str(first_r.get("document_sha256") or ""),
+            primary_url=str(first_r.get("source_url") or ""),
+            checks=checks,
+        )
+
+    if clean_outcome != "finding":
+        return CrossCheckVerificationResult(
+            accepted=False,
+            outcome=clean_outcome,
+            errors=[f"X1 cross-check outcome must be 'finding' or 'cleared', got {outcome!r}."],
+            checks=checks,
+        )
+
+    if not isinstance(findings_list, list) or not findings_list:
+        return CrossCheckVerificationResult(
+            accepted=False,
+            outcome="finding",
+            errors=["X1 finding submission must include at least one finding object."],
+            checks=checks,
+        )
+    if len(findings_list) > 10:
+        return CrossCheckVerificationResult(
+            accepted=False,
+            outcome="finding",
+            errors=["X1 submission supports at most 10 findings per cross-check task."],
+            checks=checks,
+        )
+
+    sanitized_findings: list[dict[str, Any]] = []
+    all_cited_ids: list[str] = []
+    cited_docs: list[tuple[str, str]] = []  # (sha256, url)
+    grounding_failed = False
+    safety_failed = False
+    benign_failed = False
+    metrics_failed = False
+
+    for idx, fobj in enumerate(findings_list):
+        where = f"findings[{idx}]"
+        if not isinstance(fobj, dict):
+            errors.append(f"{where} must be a JSON object.")
+            continue
+
+        _, pii_cats = scrub_pii_in_obj(fobj)
+        if pii_cats:
+            safety_failed = True
+            errors.append(f"{where} contains personal data (DPDP Act 2023): {', '.join(sorted(set(pii_cats)))}.")
+            continue
+
+        title = str(fobj.get("title") or "").strip()
+        summary = str(fobj.get("summary") or "").strip()
+        severity = str(fobj.get("severity") or "medium").strip().lower()
+        if len(title) < 10 or len(title) > 220:
+            errors.append(f"{where}.title must be 10..220 characters.")
+        if len(summary) < 20 or len(summary) > 3000:
+            errors.append(f"{where}.summary must be 20..3000 characters.")
+        if severity not in VALID_FINDING_SEVERITIES:
+            errors.append(f"{where}.severity must be one of {sorted(VALID_FINDING_SEVERITIES)}.")
+
+        bad_terms = scan_forbidden_terms(title) + scan_forbidden_terms(summary)
+        benign_raw = fobj.get("benign_explanations")
+        benign_clean: list[str] = []
+        if isinstance(benign_raw, list):
+            for b in benign_raw:
+                bs = str(b or "").strip()
+                if len(bs) >= 10:
+                    benign_clean.append(bs)
+                    bad_terms.extend(scan_forbidden_terms(bs))
+        if len(benign_clean) < 2:
+            benign_failed = True
+            errors.append(
+                f"{where}.benign_explanations must include at least 2 concrete non-malicious explanations (>= 10 chars each)."
+            )
+
+        if bad_terms:
+            safety_failed = True
+            errors.append(
+                f"{where} violates neutral wording (BNS Sec 356): {', '.join(sorted(set(bad_terms))[:5])}."
+            )
+
+        raw_metrics = fobj.get("anomaly_metrics")
+        clean_metrics: dict[str, Any] = {}
+        has_finite_num = False
+        if isinstance(raw_metrics, dict) and raw_metrics:
+            for k, v in raw_metrics.items():
+                key = str(k).strip()
+                if not key:
+                    continue
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    clean_metrics[key] = v
+                    has_finite_num = True
+                elif isinstance(v, (str, bool)) or v is None:
+                    clean_metrics[key] = v
+        if not clean_metrics or not has_finite_num:
+            metrics_failed = True
+            errors.append(f"{where}.anomaly_metrics must be a non-empty object containing at least one finite number.")
+
+        raw_quotes = fobj.get("evidence_quotes")
+        if not isinstance(raw_quotes, list) or not raw_quotes or len(raw_quotes) > 12:
+            grounding_failed = True
+            errors.append(f"{where}.evidence_quotes must be a list of 1..12 quotes grounded in verified Stage 2 readings.")
+            continue
+
+        clean_quotes: list[dict[str, Any]] = []
+        f_doc_pairs: list[tuple[str, str]] = []
+        for q_idx, qobj in enumerate(raw_quotes):
+            q_where = f"{where}.evidence_quotes[{q_idx}]"
+            if not isinstance(qobj, dict):
+                grounding_failed = True
+                errors.append(f"{q_where} must be a JSON object.")
+                continue
+            rtid = str(qobj.get("reading_task_id") or "").strip()
+            if rtid not in verified_readings:
+                grounding_failed = True
+                errors.append(
+                    f"{q_where}.reading_task_id '{rtid or '<missing>'}' is not a verified Stage 2 reading in this mission."
+                )
+                continue
+            r_entry = verified_readings[rtid]
+            exp_sha = str(r_entry.get("document_sha256") or "").strip().lower()
+            sub_sha = str(qobj.get("document_sha256") or "").strip().lower()
+            if not sub_sha or sub_sha != exp_sha:
+                grounding_failed = True
+                errors.append(
+                    f"{q_where}.document_sha256 mismatch for '{rtid}': expected {exp_sha}, got {sub_sha or '<missing>'}."
+                )
+                continue
+            q_page = qobj.get("page")
+            if isinstance(q_page, bool) or not isinstance(q_page, int) or q_page < 1:
+                grounding_failed = True
+                errors.append(f"{q_where}.page must be a positive integer.")
+                continue
+            vq = str(qobj.get("verbatim_quote") or "").strip()
+            norm_vq = _norm_text(vq)
+            if len(norm_vq) < 8:
+                grounding_failed = True
+                errors.append(f"{q_where}.verbatim_quote must be >= 8 normalized characters.")
+                continue
+            corpus = corpus_by_tid.get(rtid, "")
+            if norm_vq not in corpus:
+                grounding_failed = True
+                errors.append(
+                    f"{q_where}.verbatim_quote was not found in verified Stage 2 reading '{rtid}'."
+                )
+                continue
+            clean_quotes.append(
+                {
+                    "reading_task_id": rtid,
+                    "document_sha256": exp_sha,
+                    "source_url": str(r_entry.get("source_url") or ""),
+                    "page": q_page,
+                    "verbatim_quote": vq,
+                }
+            )
+            if rtid not in all_cited_ids:
+                all_cited_ids.append(rtid)
+            doc_pair = (exp_sha, str(r_entry.get("source_url") or ""))
+            if doc_pair not in f_doc_pairs:
+                f_doc_pairs.append(doc_pair)
+            if doc_pair not in cited_docs:
+                cited_docs.append(doc_pair)
+
+        if clean_quotes:
+            sanitized = dict(fobj)
+            sanitized["title"], _ = scrub_pii(title)
+            sanitized["summary"], _ = scrub_pii(summary)
+            sanitized["severity"] = severity
+            sanitized["benign_explanations"] = benign_clean
+            sanitized["anomaly_metrics"] = clean_metrics
+            sanitized["evidence_quotes"] = clean_quotes
+            sanitized["artifact_sha256"] = f_doc_pairs[0][0]
+            sanitized["source_url"] = f_doc_pairs[0][1]
+            if len(f_doc_pairs) >= 2:
+                sanitized["secondary_sha256"] = f_doc_pairs[1][0]
+                sanitized["secondary_url"] = f_doc_pairs[1][1]
+            sanitized_findings.append(sanitized)
+
+    checks["evidence_grounding"] = "fail" if grounding_failed else "pass"
+    checks["neutrality_privacy"] = "fail" if safety_failed else "pass"
+    checks["benign_explanations"] = "fail" if benign_failed else "pass"
+    checks["metrics_present"] = "fail" if metrics_failed else "pass"
+
+    primary_sha, primary_url = cited_docs[0] if cited_docs else ("", "")
+    secondary_sha, secondary_url = cited_docs[1] if len(cited_docs) >= 2 else ("", "")
+
+    return CrossCheckVerificationResult(
+        accepted=len(errors) == 0 and len(sanitized_findings) > 0,
+        outcome="finding",
+        sanitized_findings=sanitized_findings,
+        cited_reading_ids=all_cited_ids,
+        primary_sha256=primary_sha,
+        primary_url=primary_url,
+        secondary_sha256=secondary_sha,
+        secondary_url=secondary_url,
+        errors=errors,
+        checks=checks,
+    )

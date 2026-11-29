@@ -314,6 +314,7 @@ class GitHubDevicePollRequest(BaseModel):
 class DeskNextRequest(BaseModel):
     website_observations: bool = False
     document_reading: bool = False
+    swarm_tasks: bool = False
     handle: str | None = Field(default=None, max_length=64)
     mode: str | None = Field(default=None, max_length=32)
     preferred_mission: str | None = Field(default=None, max_length=120)
@@ -337,9 +338,17 @@ class DeskReleaseRequest(BaseModel):
 
 class DeskSubmitRequest(BaseModel):
     lease_id: str = Field(..., min_length=1, max_length=128)
-    outcome: Literal["finding", "cleared", "verification", "observations", "reading_extraction"]
+    outcome: Literal[
+        "finding",
+        "cleared",
+        "verification",
+        "observations",
+        "reading_extraction",
+        "source_discovery",
+    ]
     observations: list[dict[str, Any]] | None = Field(default=None, max_length=126)
     extraction: dict[str, Any] | None = None
+    discovered_sources: list[dict[str, Any]] | None = Field(default=None, max_length=25)
     whisper: str | None = Field(default=None, max_length=1500)
     finding: dict[str, Any] | None = None
     findings: list[dict[str, Any]] | None = Field(default=None, max_length=25)
@@ -981,6 +990,12 @@ def create_app(
         response.headers["Cache-Control"] = _OBSERVATIONS_CACHE
         return desk.website_observations(slug, task_id)
 
+    @application.get("/api/missions/{slug}/readings")
+    def mission_reading_extractions(slug: str, response: Response) -> dict[str, Any]:
+        """List all verified Stage 2 AI document-reading extractions for a mission."""
+        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        return desk.list_mission_readings(slug)
+
     @application.get("/api/missions/{slug}/readings/{task_id}")
     def mission_reading_extraction(slug: str, task_id: str, response: Response) -> dict[str, Any]:
         """Return the deterministically verified AI document-reading extraction for a completed R1 task."""
@@ -1540,6 +1555,7 @@ def create_app(
             max_estimated_tokens=body.max_estimated_tokens,
             website_observations=body.website_observations,
             document_reading=body.document_reading,
+            swarm_tasks=body.swarm_tasks,
             task_id=body.task_id,
             request_id=idempotency_key or body.request_id,
             supported_methodologies=body.supported_methodologies,

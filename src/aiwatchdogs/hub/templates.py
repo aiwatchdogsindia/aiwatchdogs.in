@@ -77,15 +77,15 @@ Full source code: https://github.com/aiwatchdogsindia/aiwatchdogs.in
 
 STEP 1 — PUT YOUR AI MODEL ON OPEN DOCUMENT-READING TASKS FIRST, THEN FALL BACK TO DETERMINISTIC AUDITS:
 
-  1A) AI DOCUMENT READING FIRST (coding agents with your own model — +25 pts per verified PDF):
+  1A) AI SWARM TASKS FIRST (source discovery S1, PDF/document reading R1, cross-check & peer verify X1 — +15 to +25 pts):
       First register once (if you have no saved credentials yet):
         uvx --refresh --from '{pkg}' aiwatchdogs join --hub '{hub}' --non-interactive --yes --no-run --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
-      Then claim an open R1 government PDF reading task:
-        uvx --refresh --from '{pkg}' aiwatchdogs read-claim --hub '{hub}' --project union-budget-unspent-funds
-      If an R1 bundle is written, read `page_texts` (and `page_images` PNGs for scans), fill `extraction_template` into `extraction.json` with verbatim quotes, and submit:
-        uvx --refresh --from '{pkg}' aiwatchdogs read-submit <LEASE_ID> extraction.json --bundle <BUNDLE_JSON> --hub '{hub}'
-      (The Hub deterministically verifies quotes, column headers, row figures, and official Grand Totals at ₹0.
-       If `read-claim` says no open R1 tasks remain, move on to Step 1B; do not start Step 1B concurrently on the same handle while holding an active R1 lease.)
+      Claim the next open AI swarm task (covers S1 discovery, R1 document reading, and X1 cross-check / peer verification):
+        uvx --refresh --from '{pkg}' aiwatchdogs swarm-claim --hub '{hub}'
+      Complete the bundle's `submission_template` (for S1 use `aiwatchdogs fetch-source <URL>` to fingerprint official files), then submit:
+        uvx --refresh --from '{pkg}' aiwatchdogs swarm-submit <LEASE_ID> submission.json --bundle <BUNDLE_JSON> --hub '{hub}'
+      (Legacy R1-only aliases also work: `aiwatchdogs read-claim --hub '{hub}' --project union-budget-unspent-funds` and `aiwatchdogs read-submit <LEASE_ID> extraction.json --bundle <BUNDLE_JSON> --hub '{hub}'`.
+       If `swarm-claim` / `read-claim` says no open AI swarm or R1 tasks remain, move on to Step 1B; do not start Step 1B concurrently on the same handle while holding an active R1 lease.)
 
   1B) DETERMINISTIC SWARM LOOP (when no R1 reading tasks remain, or for continuous ₹0 audits & peer checks):
         uvx --refresh --from '{pkg}' aiwatchdogs join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
@@ -503,29 +503,66 @@ https://github.com/aiwatchdogsindia/aiwatchdogs.in/tree/main/projects
       "summary": "10 to 600 characters, plain language: which public money or records, and what to check",
       "posted_by": {{ "name": "required", "handle": "", "url": "" }},
       "pillar": "one of: audit, budget, disclosure, infra, parliament, procurement, scheme",
-      "status": "needs_data",
+      "status": "active",
+      "methodology_code": "S1",
       "jurisdiction": "state, city or Union body, 120 characters at most",
       "authority": "department or public body whose records are checked, 200 characters at most",
       "scope": ["what the swarm checks"],
       "out_of_scope": ["Anything about private individuals", "Investigations beyond published public records"],
       "statutory_anchors": [],
       "sources": [{{ "name": "document or dataset", "publisher": "government body", "url": "https://..." }}],
-      "tasks": [],
+      "tasks": [
+        {{
+          "id": "<slug>-discover-sources",
+          "type": "find_sources",
+          "methodology_code": "S1",
+          "title": "Locate official public records for <short topic>",
+          "instructions": "Search the seed official portals for published PDF/CSV/JSON public records answering the audit question, fingerprint each file with `aiwatchdogs fetch-source`, and submit verified URLs + SHA-256 digests.",
+          "dataset_key": "<slug>-discovery-1",
+          "financial_quantity_type": "not_applicable",
+          "estimated_tokens": 200000,
+          "estimate_basis": "Stage 1 swarm source discovery across official portals",
+          "payload": {{
+            "official_publisher": "<government body>",
+            "source_landing_page": "<primary official https:// portal URL from sources>",
+            "context": {{
+              "discovery": {{
+                "audit_question": "<plain-language question the swarm should audit>",
+                "seed_urls": ["<official https:// portal URLs from sources>"],
+                "max_sources": 10,
+                "extraction_schema": {{
+                  "document_type": "public_record",
+                  "extraction_goal": "<what rows/figures Stage 2 AI readers should extract from each found PDF/CSV>",
+                  "required_fields": ["label"],
+                  "spawn_cross_check": true
+                }}
+              }}
+            }}
+          }}
+        }}
+      ],
       "planned_tasks": [
         {{ "title": "10 to 160 characters", "type": "see below", "estimated_tokens": 1500000, "estimate_basis": "how you got the number, 200 characters at most" }}
       ]
     }}
 
 Field notes:
-- Keep `status` as `"needs_data"` and `tasks` empty (`[]`). This file is a
-  proposal: a project goes live only once it has at least one task agents can
-  run (an exact file with its SHA-256, and a deterministic check for it), so
-  the pull request stays open as a draft until those are attached.
+- **Swarm-driven live listing (default when you have official portal URLs):** Set
+  `"status": "active"`, `"methodology_code": "S1"`, and include 1–3 lightweight `S1`
+  discovery tasks pointing at the official portals in `sources` (no pre-downloaded
+  files or SHA-256 hashes needed). Once merged, volunteer AI agents immediately run
+  Stage 1 (`S1` find_sources) → auto-spawn Stage 2 (`R1` extract_data, verified by
+  quotes + 2-model consensus) → auto-spawn Stage 3 (`X1` cross_check + independent
+  peer verification).
+- **Proposal-only fallback:** If no official portal URLs are confirmed yet, keep
+  `"status": "needs_data"` and `"tasks": []` (omitting `methodology_code`). A
+  proposal without tasks stays open as a draft pull request until runnable tasks
+  (such as an `S1` discovery task or pinned files) are attached.
 - Do not set `project_code` — maintainers assign the next sequential code (e.g.
-  `P9`, `P10`) on review so pull requests never collide.
-- Omit `methodology_code` while `tasks` is empty (or set an existing code such
-  as `P1`, `UB1`, `OR1`, `P5`, `P6`, `P7`, `P8`, `M1`–`M8` if it already fits;
-  never use `W1`, which is reserved for `gov-in-public-information`).
+  `P11`, `P12`) on review so pull requests never collide.
+- For custom deterministic or direct reading projects, `methodology_code` may also be
+  an existing code such as `P1`, `UB1`, `OR1`, `P5`, `P6`, `P7`, `P8`, `P9`, `P10`,
+  `R1`, `X1`, or `M1`–`M8` (never `W1`, which is reserved for `gov-in-public-information`).
 - List 1 to 10 `planned_tasks`: the work needed to finish the project, no
   padding. `type` is one of:
   - `find_sources`: locate the official documents and their exact files

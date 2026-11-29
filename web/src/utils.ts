@@ -381,6 +381,18 @@ export const METHODOLOGY_DESCRIPTIONS: Record<string, { name: string; rule: stri
     name: 'Auditing Government Exams: 3-year schedule vs. conduct audit across Union & State/UT examinations',
     rule: 'Cross-checks SHA-256-pinned official exam schedules and calendars against subsequent public notices, parliamentary replies, and statutory records (Nov 2023 – Nov 2026) — classifying cancellations after conduct, postponements, reschedules, delays, pre-exam cancellations, and technical glitches while publishing exams conducted flawlessly as Cleared.',
   },
+  S1: {
+    name: 'Swarm Source Discovery (Stage 1)',
+    rule: 'Volunteer AI scouts locate official public-record PDFs, CSVs, and datasets on approved government portals, stamp SHA-256 fingerprints, and auto-spawn Stage 2 document-reading tasks.',
+  },
+  R1: {
+    name: 'AI Document Reading & Table Extraction (Stage 2)',
+    rule: 'Volunteer AI readers extract structured rows and figures from official public-record documents with verbatim page quotes, verified via deterministic math/quote checks and independent 2-model consensus.',
+  },
+  X1: {
+    name: 'Swarm Cross-Check & Anomaly Audit (Stage 3)',
+    rule: 'Volunteer AI auditors cross-check verified Stage 2 extractions against project scope and statutory anchors, publishing neutral, quote-grounded findings only after independent multi-model peer verification.',
+  },
   P10: {
     name: 'Innocent But Locked Up: post-acquittal custody overruns & contempt compliance (2021–2026)',
     rule: 'Verifies SHA-256-pinned Supreme Court, High Court, prison, police, NHRC/SHRC, NALSA/SLSA, Parliamentary, and CAG records (2021–2026) across the 4-stage custody chain (acquittal/release order → continued prison detention → contempt/habeas intervention → verified release), while publishing timely-release compliance benchmarks as Cleared.',

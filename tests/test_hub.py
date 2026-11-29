@@ -217,6 +217,7 @@ def test_seed_idempotency_zero_fake_data_and_real_goi_work_queue(client: TestCli
         "peer_verification": 15,
         "cleared_scan": 10,
         "website_batch_observed": 10,
+        "source_discovery_verified": 15,
         "document_reading_verified": 25,
     }
     contrib_hour = client.get("/api/contributors?window=hour").json()
