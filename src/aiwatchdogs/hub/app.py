@@ -1505,7 +1505,12 @@ def create_app(
             supported_methodologies=body.supported_methodologies,
         )
         if claimed is None:
-            return Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})
+            # Nothing claimable: tell idle runners how long to wait before polling again. Header only,
+            # so the bodiless 204 stays backward compatible with CLIs that ignore it.
+            return Response(
+                status_code=status.HTTP_204_NO_CONTENT,
+                headers={"Cache-Control": "no-store", "Retry-After": "30"},
+            )
         return JSONResponse(content=claimed, headers={"Cache-Control": "no-store"})
 
     @application.post("/api/desk/beat")

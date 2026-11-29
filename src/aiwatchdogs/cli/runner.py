@@ -83,6 +83,9 @@ class UnsupportedMethodology(ValueError):
 MAX_RATE_LIMIT_WAITS = 12
 MAX_RATE_LIMIT_WAIT_SECONDS = 75.0
 MAX_CLAIM_429_BACKOFFS = 4
+# Continuous mode: while the queue stays empty, idle waits grow exponentially from the Hub's
+# Retry-After hint (or poll_interval) up to this cap, so idle runners do not hammer /api/desk/next.
+EMPTY_QUEUE_MAX_WAIT_SECONDS = 120.0
 MAX_TRANSPORT_RETRIES = 3
 RETRYABLE_HUB_STATUS = frozenset({502, 503, 504})
 # After this many consecutive source-fetch failures in a row the node stops claiming:
@@ -1286,6 +1289,7 @@ class AgentRunner:
         self._task_input_tokens = 0
         self._task_output_tokens = 0
         self._sleep: Callable[[float], None] = time.sleep
+        self._empty_retry_after: float | None = None
         self._lease_note_enabled = True
         self.last_summary: RunSummary | None = None
 
@@ -1609,7 +1613,12 @@ class AgentRunner:
             what="claim",
         )
         if resp.status_code == 204:
-            self._emit("queue_empty", {"handle": self.config.handle})
+            # The Hub may hint how long to wait before asking again (Retry-After on the 204).
+            self._empty_retry_after = _retry_after_seconds(resp)
+            self._emit(
+                "queue_empty",
+                {"handle": self.config.handle, "retry_after_seconds": self._empty_retry_after},
+            )
             return None
         resp.raise_for_status()
         if not resp.content.strip():
@@ -1619,6 +1628,18 @@ class AgentRunner:
             self._note_lease(str(lease["lease_id"]))
         self._emit("task_claimed", lease)
         return lease
+
+    def _empty_queue_delay(self, consecutive_empty: int) -> float:
+        """Idle wait after the Nth consecutive empty claim in continuous mode.
+
+        Never shorter than the Hub's Retry-After hint; doubles per consecutive empty poll up to
+        EMPTY_QUEUE_MAX_WAIT_SECONDS; adds 0-25% jitter so idle runners do not poll in lockstep.
+        """
+        hint = self._empty_retry_after or 0.0
+        base = max(self.poll_interval, hint)
+        exponent = min(max(consecutive_empty, 1) - 1, 16)
+        wait = max(hint, min(EMPTY_QUEUE_MAX_WAIT_SECONDS, base * (2**exponent)))
+        return wait * random.uniform(1.0, 1.25)
 
     def heartbeat(
         self,
@@ -2926,6 +2947,7 @@ class AgentRunner:
         source_failures = 0
         consecutive_task_errors = 0
         consecutive_claim_429 = 0
+        consecutive_empty = 0
 
         self._emit(
             "run_started",
@@ -3000,10 +3022,12 @@ class AgentRunner:
                 consecutive_claim_429 = 0
                 if lease is None:
                     if continuous and not target_task_id:
-                        self._sleep(self.poll_interval)
+                        consecutive_empty += 1
+                        self._sleep(self._empty_queue_delay(consecutive_empty))
                         continue
                     summary.stopped_reason = "queue_empty"
                     break
+                consecutive_empty = 0
 
                 summary.tasks_claimed += 1
                 role = role_of(lease)

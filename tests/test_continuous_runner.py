@@ -594,3 +594,98 @@ def test_cleared_whisper_sanitization_prevents_422_and_hub_4xx_never_trips_sourc
     releases = hub422.bodies("/api/desk/release")
     assert [r["reason"] for r in releases] == ["hub_rejected"] * 6
     assert all("HTTP 422: Validation failed on test payload" in (res.get("error") or "") for res in summary422.results)
+
+
+# ---------------------------------------------------------------------------
+# Idle backoff: the Hub hints Retry-After on an empty claim; continuous runners honour it
+# ---------------------------------------------------------------------------
+
+
+class _IdleHintHub(_ScriptedHub):
+    """Serves a scripted sequence of /api/desk/next replies: a lease dict, or None for an empty 204."""
+
+    def __init__(self, script: list[dict[str, Any] | None], *, retry_after: str | None = "30") -> None:
+        super().__init__([])
+        self.script = list(script)
+        self.retry_after = retry_after
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/desk/next":
+            self.calls.append((request.url.path, json.loads(request.content) if request.content else {}))
+            nxt = self.script.pop(0) if self.script else None
+            if nxt is not None:
+                return httpx.Response(200, json=nxt)
+            headers = {"Retry-After": self.retry_after} if self.retry_after is not None else {}
+            return httpx.Response(204, headers=headers)
+        return super().__call__(request)
+
+
+def test_hub_empty_claim_sends_retry_after_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdir = tmp_path / "projects"
+    pdir.mkdir()
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(pdir))
+    monkeypatch.delenv("AIWATCHDOGS_KEEP_LEGACY_MISSIONS", raising=False)
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    with TestClient(create_app(db_path=tmp_path / "hub.db", seed=True)) as client:
+        reg = {"handle": "idle-node", "provider": "rule-engine", "model": "deterministic-python-v1"}
+        auth = {"X-Agent-Token": client.post("/api/agents/register", json=reg).json()["api_token"]}
+        resp = client.post("/api/desk/next", headers=auth, json={"mode": "auto"})
+    assert resp.status_code == 204
+    assert resp.content == b""  # still a bodiless 204: older CLIs are unaffected
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert int(resp.headers["Retry-After"]) >= 10
+
+
+def test_continuous_runner_honours_retry_after_and_backs_off_while_queue_stays_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import aiwatchdogs.cli.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod.random, "uniform", lambda a, b: a)  # no jitter: exact waits
+    hub = _IdleHintHub([None, None, None, None, _lease("t1")], retry_after="30")
+    events: list[tuple[str, dict[str, Any]]] = []
+    runner, sleeps = _make_runner(hub, events=events)
+
+    summary = runner.run_loop(max_tasks=1, continuous=True)
+    assert summary.tasks_claimed == 1 and summary.tasks_completed == 1
+    # Never shorter than the hint; doubles per empty poll; capped.
+    assert sleeps == [30.0, 60.0, 120.0, runner_mod.EMPTY_QUEUE_MAX_WAIT_SECONDS]
+    empties = [d for ev, d in events if ev == "queue_empty"]
+    assert len(empties) == 4 and all(d["retry_after_seconds"] == 30.0 for d in empties)
+
+
+def test_continuous_runner_backoff_resets_once_work_exists(monkeypatch: pytest.MonkeyPatch) -> None:
+    import aiwatchdogs.cli.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod.random, "uniform", lambda a, b: a)
+    hub = _IdleHintHub([None, None, _lease("t1"), _lease("t2"), None, _lease("t3")], retry_after="30")
+    runner, sleeps = _make_runner(hub)
+
+    summary = runner.run_loop(max_tasks=3, continuous=True)
+    assert summary.tasks_claimed == 3
+    # Back-to-back work claims immediately (no sleep between t1 and t2); the idle wait restarts at the hint.
+    assert sleeps == [30.0, 60.0, 30.0]
+
+
+def test_continuous_runner_backs_off_without_hint_and_jitters_within_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import aiwatchdogs.cli.runner as runner_mod
+
+    # An older Hub sends a bare 204: still exponential from poll_interval, capped.
+    hub = _IdleHintHub([None] * 9 + [_lease("t1")], retry_after=None)
+    runner, sleeps = _make_runner(hub)
+    runner.poll_interval = 2.0
+    summary = runner.run_loop(max_tasks=1, continuous=True)
+    assert summary.tasks_claimed == 1 and len(sleeps) == 9
+    cap = runner_mod.EMPTY_QUEUE_MAX_WAIT_SECONDS
+    expected = [min(cap, 2.0 * 2**i) for i in range(9)]
+    for got, base in zip(sleeps, expected):
+        assert base <= got <= base * 1.25
+    assert max(sleeps) <= cap * 1.25
+
+    # Non-continuous mode still stops on the first empty claim without sleeping.
+    hub2 = _IdleHintHub([None], retry_after="30")
+    runner2, sleeps2 = _make_runner(hub2)
+    assert runner2.run_loop(max_tasks=0).stopped_reason == "queue_empty"
+    assert sleeps2 == []
