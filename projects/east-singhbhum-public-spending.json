@@ -1,0 +1,73 @@
+{
+  "slug": "east-singhbhum-public-spending",
+  "title": "East Singhbhum District Public Spending and Development Works Audit",
+  "summary": "Auditing public expenditure allocations, District Mineral Foundation Trust (DMFT) development disbursements, and local infrastructure tenders across East Singhbhum district (Jharkhand) to verify delivery milestones, expenditure tracking, and procurement compliance using official public records.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "budget",
+  "status": "needs_data",
+  "jurisdiction": "East Singhbhum, Jharkhand",
+  "authority": "Office of the Deputy Commissioner, East Singhbhum and District Administration, Jamshedpur",
+  "scope": [
+    "Reconciliation of annual district plan allocations against actual public expenditure reports",
+    "Tracking District Mineral Foundation Trust (DMFT) project sanctions and fund utilization across high-priority sectors",
+    "Comparison of approved municipal and rural development tender estimates against final work order disbursements"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records"
+  ],
+  "statutory_anchors": [
+    "Mines and Minerals (Development and Regulation) Act, 1957 Section 9B",
+    "Pradhan Mantri Khanij Kshetra Kalyan Yojana (PMKKKY) Guidelines",
+    "Jharkhand Financial Rules and Public Procurement Principles"
+  ],
+  "sources": [
+    {
+      "name": "East Singhbhum District Official Portal",
+      "publisher": "District Administration, East Singhbhum",
+      "url": "https://jamshedpur.nic.in"
+    },
+    {
+      "name": "East Singhbhum District Tenders and Procurement Notices",
+      "publisher": "District Administration, East Singhbhum",
+      "url": "https://jamshedpur.nic.in/notice_category/tenders/"
+    }
+  ],
+  "tasks": [],
+  "planned_tasks": [
+    {
+      "title": "Locate official East Singhbhum DMFT and district budget expenditure ledgers",
+      "type": "find_sources",
+      "estimated_tokens": 200000,
+      "estimate_basis": "4 turns searching and downloading official district budget reports and PMKKKY project sanction lists (approx 4 turns x 50,000 context)"
+    },
+    {
+      "title": "Extract sanctioned vs actual expenditure figures across East Singhbhum public works",
+      "type": "extract_data",
+      "estimated_tokens": 350000,
+      "estimate_basis": "Parsing approx 100 pages of district project ledgers and tender work orders (100 pages x 1,500 tokens x 2 passes   turns context)"
+    },
+    {
+      "title": "Run deterministic arithmetic reconciliation on district expenditure allocations",
+      "type": "run_check",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Executing zero-dollar Python check script reconciling sub-project disbursements against head totals (3 turns x 50,000 context)"
+    },
+    {
+      "title": "Cross-check tender award amounts against completed work inspection reports",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Cross-referencing portal tender awards with physical completion certificates (approx 50 pages x 1,500 tokens   turns context)"
+    },
+    {
+      "title": "Compile neutral public record anomaly report for East Singhbhum public spending",
+      "type": "summarise",
+      "estimated_tokens": 100000,
+      "estimate_basis": "Synthesizing verified factual observations with benign explanations (2 turns x 50,000 context)"
+    }
+  ]
+}
