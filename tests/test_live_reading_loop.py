@@ -1102,3 +1102,91 @@ def test_summary_plus_zero_row_bypass_and_mixed_scan_and_missing_column_checks(
         assert any("missing column" in m.lower() for m in b2["disagreement_details"])
         assert client.get("/api/contributors/col-r1").json()["contributor"]["compute_score"] == 0
         assert client.get("/api/contributors/col-r2").json()["contributor"]["compute_score"] == 0
+
+
+def test_effective_max_page_honors_page_texts_and_rejects_above_limit() -> None:
+    """Both verifiers should honor loaded page_texts beyond stale max_page=1 and reject pages above the resulting limit."""
+    from aiwatchdogs.engines.reading_verifier import verify_budget_extraction, verify_document_extraction
+
+    budget_sub_p5 = {
+        "document_sha256": SAMPLE_SHA,
+        "page": 5,
+        "column_headers": ["Revenue", "Capital", "Total"],
+        "printed_grand_total": {"revenue": 100.0, "capital": 0.0, "total": 100.0},
+        "rows": [
+            {
+                "page": 5,
+                "label": "Scheme A",
+                "revenue": 100.0,
+                "capital": 0.0,
+                "total": 100.0,
+                "verbatim_quote": "1. Scheme A 100.00 0.00 100.00",
+            }
+        ],
+    }
+    budget_pages = {1: "Cover", 5: "Revenue Capital Total\n1. Scheme A 100.00 0.00 100.00"}
+    res_b_ok = verify_budget_extraction(
+        budget_sub_p5,
+        expected_sha256=SAMPLE_SHA,
+        page_texts=budget_pages,
+        max_page=1,
+    )
+    assert res_b_ok.accepted, res_b_ok.errors
+
+    budget_sub_p6 = {
+        **budget_sub_p5,
+        "page": 6,
+        "rows": [{**budget_sub_p5["rows"][0], "page": 6}],
+    }
+    res_b_bad = verify_budget_extraction(
+        budget_sub_p6,
+        expected_sha256=SAMPLE_SHA,
+        page_texts=budget_pages,
+        max_page=1,
+    )
+    assert not res_b_bad.accepted
+    assert any("exceeds document page count (5)" in e for e in res_b_bad.errors)
+
+    doc_sub_p43 = {
+        "document_sha256": SAMPLE_SHA,
+        "page": 43,
+        "rows": [
+            {
+                "page": 43,
+                "label": "1 State Universities",
+                "entity_name": "State Universities",
+                "amount_printed": 403.01,
+                "unit": "crore",
+                "amount_inr": 4030100000.0,
+                "verbatim_quote": "1 State Universities 403.01 2.23",
+            }
+        ],
+    }
+    doc_pages = {1: "Cover", 43: "(Rs. In crore)\n1 State Universities 403.01 2.23"}
+    res_d_ok = verify_document_extraction(
+        doc_sub_p43,
+        document_type="ugc_grant_finance_table",
+        expected_sha256=SAMPLE_SHA,
+        page_texts=doc_pages,
+        required_fields=["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+        numeric_fields=["amount_printed", "amount_inr"],
+        max_page=1,
+    )
+    assert res_d_ok.accepted, res_d_ok.errors
+
+    doc_sub_p44 = {
+        **doc_sub_p43,
+        "page": 44,
+        "rows": [{**doc_sub_p43["rows"][0], "page": 44}],
+    }
+    res_d_bad = verify_document_extraction(
+        doc_sub_p44,
+        document_type="ugc_grant_finance_table",
+        expected_sha256=SAMPLE_SHA,
+        page_texts=doc_pages,
+        required_fields=["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+        numeric_fields=["amount_printed", "amount_inr"],
+        max_page=1,
+    )
+    assert not res_d_bad.accepted
+    assert any("exceeds document page count (43)" in e for e in res_d_bad.errors)

@@ -13006,6 +13006,13 @@ class DeskService:
                     else (0.95 if isinstance(golden_exp, dict) else None)
                 )
                 pinned_page_texts = self._load_pinned_reading_page_texts(reading_ctx)
+                # S1-discovered tasks may carry a stale page_count=1 without pinned page_texts;
+                # avoid rejecting valid later pages server-side when no pinned text is present.
+                hub_max_page = (
+                    None
+                    if (pinned_page_texts is None and reading_ctx.get("discovered_by_task_id"))
+                    else (int(max_pg) if isinstance(max_pg, int) and not isinstance(max_pg, bool) else None)
+                )
 
                 vres = verify_document_extraction(
                     raw_extraction,
@@ -13015,7 +13022,7 @@ class DeskService:
                     expected_grand_total=exp_gt if isinstance(exp_gt, dict) else None,
                     required_fields=req_fields,
                     numeric_fields=num_fields,
-                    max_page=int(max_pg) if isinstance(max_pg, int) and not isinstance(max_pg, bool) else None,
+                    max_page=hub_max_page,
                     min_rows=min_rows,
                     require_text_verification=False,
                     golden_expected=golden_exp if isinstance(golden_exp, dict) else None,
