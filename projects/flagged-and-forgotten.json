@@ -96,13 +96,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified audit findings, monetary impact, recommended recoveries, actual recoveries, and ATN status from summary tables, chapter paras, and annexures. Attribute each amount strictly to the exact named ministry/body on that row using the printed number without converting units (record unit as crore, lakh, or inr), exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified audit findings, monetary impact, recommended recoveries, actual recoveries, and ATN status from summary tables, chapter paras, and annexures. Attribute each amount strictly to the exact named ministry/body on that row using the printed number without converting units (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -142,13 +141,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified CPSE audit paras and recovery annexure rows. Attribute every amount strictly to the exact named PSU/CPSE printed on that row (never swap rows across PSUs), keeping amount_printed verbatim with its printed unit (crore, lakh, or inr), para/annexure reference, recovery status, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified CPSE audit paras and recovery annexure rows. Attribute every amount strictly to the exact named PSU/CPSE printed on that row (never swap rows across PSUs), keeping amount_printed verbatim with its printed unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), para/annexure reference, recovery status, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -188,13 +186,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract institutional/category-level Direct Tax audit summary tables (tax effect flagged, cases accepted by department, remedial demand raised, actual recovery effected) without naming any private individual. Keep amount_printed verbatim with unit (crore, lakh, or inr), exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract institutional/category-level Direct Tax audit summary tables (tax effect flagged, cases accepted by department, remedial demand raised, actual recovery effected) without naming any private individual. Keep amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -234,13 +231,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract aggregate/commissionerate-level GST, Customs, and Excise audit observations, revenue effect flagged, department acceptance, and recoveries effected (no personal PII). Keep amount_printed verbatim with unit (crore, lakh, or inr), exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract aggregate/commissionerate-level GST, Customs, and Excise audit observations, revenue effect flagged, department acceptance, and recoveries effected (no personal PII). Keep amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -280,13 +276,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Indian Railways audit paras and annexure tables attributing each amount strictly to the exact named Zonal Railway, Production Unit, or Railway PSU on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), recovery status, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Indian Railways audit paras and annexure tables attributing each amount strictly to the exact named Zonal Railway, Production Unit, or Railway PSU on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), recovery status, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -326,13 +321,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Defence Services audit paras and summary tables attributing every amount strictly to the exact named service branch, command, DRDO lab, or defence PSU printed on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), recovery/ATN status, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Defence Services audit paras and summary tables attributing every amount strictly to the exact named service branch, command, DRDO lab, or defence PSU printed on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), recovery/ATN status, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -374,13 +368,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified audit findings and recovery tables attributing each amount strictly to the named ministry, department, or autonomous institute on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), recovery/action status, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified audit findings and recovery tables attributing each amount strictly to the named ministry, department, or autonomous institute on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), recovery/action status, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -421,13 +414,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract ministry-wise pending Utilization Certificates (UCs), unregularized excess expenditure, unadjusted advances, or PAC Action Taken recovery rows. Keep amount_printed verbatim with unit (crore, lakh, or inr), entity_name, status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract ministry-wise pending Utilization Certificates (UCs), unregularized excess expenditure, unadjusted advances, or PAC Action Taken recovery rows. Keep amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), entity_name, optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -465,13 +457,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Maharashtra CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department, corporation, or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Maharashtra CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department, corporation, or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -509,13 +500,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Uttar Pradesh CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Uttar Pradesh CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -554,13 +544,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Bihar and Jharkhand CAG audit paras, recovery rows, and pending UC/AC-bill tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Bihar and Jharkhand CAG audit paras, recovery rows, and pending UC/AC-bill tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -599,13 +588,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Tamil Nadu and Puducherry CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Tamil Nadu and Puducherry CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -643,13 +631,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Karnataka CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Karnataka CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -688,13 +675,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Gujarat and Goa CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Gujarat and Goa CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -732,13 +718,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Rajasthan CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Rajasthan CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -777,13 +762,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Madhya Pradesh and Chhattisgarh CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Madhya Pradesh and Chhattisgarh CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -822,13 +806,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified West Bengal and Odisha CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified West Bengal and Odisha CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -867,13 +850,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Andhra Pradesh and Telangana CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Andhra Pradesh and Telangana CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -911,13 +893,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Kerala CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department, LSGI, or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Kerala CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department, LSGI, or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -958,13 +939,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified CAG audit paras, recovery rows, and pending UC/ATN tables for Punjab, Haryana, Himachal Pradesh, and Uttarakhand attributing every amount strictly to the exact named department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified CAG audit paras, recovery rows, and pending UC/ATN tables for Punjab, Haryana, Himachal Pradesh, and Uttarakhand attributing every amount strictly to the exact named department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -1003,13 +983,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified NCT of Delhi and J&K CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named department or undertaking on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified NCT of Delhi and J&K CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named department or undertaking on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -1054,13 +1033,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Assam and North-East CAG audit paras, recovery rows, and pending UC/advance tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Assam and North-East CAG audit paras, recovery rows, and pending UC/advance tables attributing every amount strictly to the exact named state department or SPSE on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -1098,13 +1076,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract quantified Local Body CAG audit observations (uncollected municipal revenue, idle grants, overpayments, pending UCs) attributing every amount strictly to the named ULB, PRI, or state municipal department on that row, keeping amount_printed verbatim with unit (crore, lakh, or inr), status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract quantified Local Body CAG audit observations (uncollected municipal revenue, idle grants, overpayments, pending UCs) attributing every amount strictly to the named ULB, PRI, or state municipal department on that row, keeping amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
@@ -1143,13 +1120,12 @@
             "max_sources": 10,
             "extraction_schema": {
               "document_type": "cag_audit_recovery_table",
-              "extraction_goal": "Extract state- and department-wise overdue Utilization Certificate (UC) totals, unadjusted AC bills, Personal Deposit (PD) balances, and unregularized excess expenditure from State Finance Audit Reports. Keep amount_printed verbatim with unit (crore, lakh, or inr), exact entity_name, status_text, exact PDF page, and verbatim quote.",
+              "extraction_goal": "Extract state- and department-wise overdue Utilization Certificate (UC) totals, unadjusted AC bills, Personal Deposit (PD) balances, and unregularized excess expenditure from State Finance Audit Reports. Keep amount_printed verbatim with unit (copy unit exactly as printed on the page, e.g. crore, lakh, rupees, Rs, or ₹; never invent inr if not printed), exact entity_name, optional status_text copied verbatim from the page when printed, exact PDF page, and verbatim quote.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "amount_printed",
-                "unit",
-                "status_text"
+                "unit"
               ],
               "numeric_fields": [
                 "amount_printed"
