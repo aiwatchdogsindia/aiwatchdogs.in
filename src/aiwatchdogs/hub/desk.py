@@ -7932,9 +7932,17 @@ class DeskService:
         search: str | None = None,
         limit: int = 24,
         offset: int = 0,
+        mix: str | None = None,
     ) -> dict[str, Any]:
+        """List public findings, best status first and newest first within it.
+
+        ``mix="projects"`` interleaves projects round-robin within each status: every project's
+        newest finding, then every project's second newest, and so on. Without it one project that
+        published a large batch recently fills the whole first page of an unfiltered list.
+        """
         eff_limit = max(1, min(int(limit), 100))
         eff_offset = max(0, min(int(offset), 50_000))
+        mix_projects = mix == "projects" and not (methodology and methodology != "all")
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -7980,23 +7988,31 @@ class DeskService:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.db.read() as conn:
             total = int(conn.execute(f"SELECT COUNT(*) AS c FROM findings {where_sql}", params).fetchone()["c"])
-            rows = conn.execute(
-                f"""
-                SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings {where_sql}
-                ORDER BY
-                    CASE status
-                        WHEN 'verified' THEN 0
-                        WHEN 'peer_review' THEN 1
-                        WHEN 'cleared' THEN 2
-                        WHEN 'under_review' THEN 3
-                        ELSE 4
-                    END,
-                    COALESCE(verified_at, created_at) DESC,
-                    id ASC
+            status_rank = (
+                "CASE status WHEN 'verified' THEN 0 WHEN 'peer_review' THEN 1 "
+                "WHEN 'cleared' THEN 2 WHEN 'under_review' THEN 3 ELSE 4 END"
+            )
+            if mix_projects:
+                list_sql = f"""
+                SELECT {_FINDING_SUMMARY_COLUMNS} FROM (
+                    SELECT {_FINDING_SUMMARY_COLUMNS},
+                        {status_rank} AS status_rank,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY {status_rank}, COALESCE(methodology_code, '')
+                            ORDER BY COALESCE(verified_at, created_at) DESC, id ASC
+                        ) AS project_rank
+                    FROM findings {where_sql}
+                ) ranked
+                ORDER BY status_rank, project_rank, COALESCE(verified_at, created_at) DESC, id ASC
                 LIMIT ? OFFSET ?
-                """,
-                [*params, eff_limit, eff_offset],
-            ).fetchall()
+                """
+            else:
+                list_sql = f"""
+                SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings {where_sql}
+                ORDER BY {status_rank}, COALESCE(verified_at, created_at) DESC, id ASC
+                LIMIT ? OFFSET ?
+                """
+            rows = conn.execute(list_sql, [*params, eff_limit, eff_offset]).fetchall()
             row_fids = [str(r["id"]) for r in rows]
             rti_ids: set[str] = set()
             if row_fids:

@@ -206,6 +206,8 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
         .getFindings({
           status: status || undefined,
           methodology: topic || undefined,
+          // "All projects" takes turns between projects, so one large recent batch cannot fill the page.
+          mix: topic ? undefined : 'projects',
           search: search.trim() || undefined,
           limit: PAGE_SIZE,
           offset: page * PAGE_SIZE,
@@ -291,7 +293,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
 
       {!error && findings.length > 0 && (
         <>
-          {/* One list in date order, laid out row by row so the newest sit across the top. */}
+          {/* Newest first, laid out row by row; with no project picked, projects take turns. */}
           <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
             {findings.map((f) => (
               <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />

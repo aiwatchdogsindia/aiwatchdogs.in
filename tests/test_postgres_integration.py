@@ -25,6 +25,7 @@ from aiwatchdogs.hub.desk import DeskService
 from aiwatchdogs.hub.seed import seed_database
 from aiwatchdogs.hub.sse import SSEBroker
 from aiwatchdogs.projects import UNION_BUDGET_PROJECT_SLUG, sync_projects
+from test_findings_mix import exercise_findings_mix
 
 TEST_POSTGRES_URL = os.environ.get("TEST_POSTGRES_URL", "").strip()
 
@@ -119,6 +120,15 @@ def test_postgres_union_budget_task_paging_search_and_year_rollup(
     db = Database(database_url=pg_schema_url)
     try:
         _exercise_union_budget_sql(db, union_budget_projects)
+    finally:
+        db.close()
+
+
+def test_postgres_findings_mix_projects_window_order(pg_schema_url: str) -> None:
+    """The mix=projects ROW_NUMBER() ordering runs on PostgreSQL exactly as on SQLite."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        exercise_findings_mix(db)
     finally:
         db.close()
 

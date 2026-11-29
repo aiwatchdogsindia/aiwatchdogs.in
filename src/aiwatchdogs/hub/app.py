@@ -1182,6 +1182,7 @@ def create_app(
         search: str | None = Query(default=None, max_length=120),
         limit: int = Query(default=24, ge=1, le=100),
         offset: int = Query(default=0, ge=0, le=50_000),
+        mix: Literal["projects"] | None = Query(default=None),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
         return desk.list_findings(
@@ -1192,6 +1193,7 @@ def create_app(
             search=search,
             limit=limit,
             offset=offset,
+            mix=mix,
         )
 
     @application.get("/api/findings/{finding_id}")

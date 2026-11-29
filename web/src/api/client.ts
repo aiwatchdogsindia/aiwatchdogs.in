@@ -1000,6 +1000,8 @@ export const api = {
       search?: string;
       limit?: number;
       offset?: number;
+      /** 'projects' interleaves projects so no single one fills a page. */
+      mix?: 'projects';
     } = {},
   ): Promise<PaginatedFindings> {
     const sp = new URLSearchParams();
@@ -1009,6 +1011,7 @@ export const api = {
     if (params.search) sp.set('search', params.search);
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));
+    if (params.mix) sp.set('mix', params.mix);
     const qs = sp.toString();
     const raw = await fetchJson<unknown>(`/api/findings${qs ? `?${qs}` : ''}`);
     if (Array.isArray(raw)) {

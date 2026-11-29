@@ -3,6 +3,16 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 95,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/95",
+      "mergedAt": "2026-11-29T12:00:00Z",
+      "title": "All projects on /findings now mixes every project",
+      "items": [
+        "With All projects selected, /findings no longer lets one project fill the page because it published a big batch recently (it was showing only Auditing Government Exams). Projects now take turns: each project's newest finding first, then each one's second newest, and so on, with verified findings still ahead of those under review.",
+        "The findings API takes a new mix=projects option for this order; picking a single project still lists its findings newest first."
+      ]
+    },
+    {
       "pr": 94,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/94",
       "mergedAt": "2026-11-28T19:45:00Z",
