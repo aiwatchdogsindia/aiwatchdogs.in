@@ -294,7 +294,8 @@ def test_read_claim_does_not_leave_lease_note_and_hub_pinned_fallback_works(
         # Check new Hub pinned reading-pages endpoint directly
         pages_resp = client.get("/api/missions/union-budget-unspent-funds/reading-pages/prj-r1-test-d1")
         assert pages_resp.status_code == 200
-        assert "immutable" in pages_resp.headers.get("cache-control", "")
+        assert "must-revalidate" in pages_resp.headers.get("cache-control", "")
+        assert pages_resp.headers.get("etag")
 
         # Wire CLI AgentRunner to our local TestClient and simulate indiabudget.gov.in returning HTTP 403
         orig_init = AgentRunner.__init__
@@ -485,4 +486,65 @@ def test_read_claim_falls_back_to_temp_dir_on_readonly_cwd(
             assert fallback_bundle.is_file()
         finally:
             ro_cwd.chmod(0o700)
+
+
+def test_ambiguous_temp_fallback_profiles_require_explicit_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When several sandbox temp profiles exist and GitHub detection cannot disambiguate, require --handle."""
+    _, temp_agents = _isolate_config_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli_main, "detect_github_handle", lambda: (None, ""))
+
+    temp_agents.mkdir(parents=True, exist_ok=True)
+    save_config(
+        AgentConfig(handle="alice_sandbox", hub_url="https://aiwatchdogs.in", api_token="awd_alice_token_123456"),
+        path=temp_agents / "alice_sandbox.json",
+    )
+    save_config(
+        AgentConfig(handle="bob_sandbox", hub_url="https://aiwatchdogs.in", api_token="awd_bob_token_654321"),
+        path=temp_agents / "bob_sandbox.json",
+    )
+
+    for argv in (
+        ["read-claim", "--hub", "https://aiwatchdogs.in"],
+        ["run", "--hub", "https://aiwatchdogs.in", "--max-tasks", "1"],
+        ["join", "--yes", "--dry-run", "--hub", "https://aiwatchdogs.in"],
+    ):
+        res = cli_runner.invoke(cli_main.app, argv)
+        assert res.exit_code == 2, f"{argv}: {res.output}"
+        assert "alice_sandbox" in res.output and "bob_sandbox" in res.output
+        assert "--handle" in res.output
+
+    loaded_alice, _ = cli_main._load_saved_config_for_command("alice_sandbox", hub_url="https://aiwatchdogs.in")
+    assert loaded_alice is not None
+    assert loaded_alice.handle == "alice_sandbox"
+    assert loaded_alice.api_token == "awd_alice_token_123456"
+
+
+def test_reading_pages_endpoint_cache_headers_and_etag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only hash-addressed reading-pages URLs may be cached as immutable; unhashed/mismatched URLs must revalidate."""
+    _, bundle_sha = _seed_r1_hub(tmp_path, monkeypatch)
+    app = create_app(db_path=tmp_path / "r1_cache.db", seed=True)
+    url = "/api/missions/union-budget-unspent-funds/reading-pages/prj-r1-test-d1"
+    with TestClient(app, base_url="http://testserver") as client:
+        r_unhashed = client.get(url)
+        assert r_unhashed.status_code == 200
+        assert r_unhashed.headers["cache-control"] == "public, max-age=0, must-revalidate"
+        assert r_unhashed.headers["etag"] == f'"{bundle_sha}"'
+
+        r_not_modified = client.get(url, headers={"If-None-Match": f'"{bundle_sha}"'})
+        assert r_not_modified.status_code == 304
+        assert r_not_modified.headers["etag"] == f'"{bundle_sha}"'
+
+        r_hashed = client.get(f"{url}?sha256={bundle_sha}")
+        assert r_hashed.status_code == 200
+        assert r_hashed.headers["cache-control"] == "public, max-age=86400, immutable"
+        assert r_hashed.headers["etag"] == f'"{bundle_sha}"'
+
+        r_stale = client.get(f"{url}?sha256={'0' * 64}")
+        assert r_stale.status_code == 200
+        assert r_stale.headers["cache-control"] == "public, max-age=0, must-revalidate"
+
 

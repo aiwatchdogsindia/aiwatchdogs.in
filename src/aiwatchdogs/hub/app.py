@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import mimetypes
@@ -987,13 +988,33 @@ def create_app(
         return desk.mission_reading_extraction(slug, task_id)
 
     @application.get("/api/missions/{slug}/reading-pages/{task_id}")
-    def mission_reading_pages(slug: str, task_id: str) -> Response:
+    def mission_reading_pages(
+        slug: str,
+        task_id: str,
+        sha256: str | None = Query(default=None, max_length=64),
+        if_none_match: str | None = Header(default=None, alias="If-None-Match"),
+    ) -> Response:
         """Return the SHA-256-pinned page-text JSON bundle for an R1 reading task."""
         raw_bytes = desk.mission_reading_pages_bytes(slug, task_id)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        etag = f'"{digest}"'
+        cache_control = (
+            "public, max-age=86400, immutable"
+            if sha256 and sha256.strip().lower() == digest
+            else "public, max-age=0, must-revalidate"
+        )
+        if if_none_match and any(
+            tag.strip().removeprefix("W/").strip('"') == digest
+            for tag in if_none_match.split(",")
+        ):
+            return Response(
+                status_code=status.HTTP_304_NOT_MODIFIED,
+                headers={"Cache-Control": cache_control, "ETag": etag},
+            )
         return Response(
             content=raw_bytes,
             media_type="application/json; charset=utf-8",
-            headers={"Cache-Control": "public, max-age=86400, immutable"},
+            headers={"Cache-Control": cache_control, "ETag": etag},
         )
 
     @application.get("/api/missions/{slug}/matrix")

@@ -500,6 +500,27 @@ def _safe_load_existing_config(
         return None, True
 
 
+def _select_temp_fallback_config(
+    *,
+    hub_url: str | None = None,
+    detected_gh: str | None = None,
+) -> tuple[AgentConfig, Path] | None:
+    """Resolve a single unambiguous sandbox temp-fallback config, or exit 2 when several identities exist."""
+    temp_matches = find_temp_fallback_configs(hub_url=hub_url)
+    if not temp_matches:
+        return None
+    if detected_gh:
+        for t_cfg, t_path in temp_matches:
+            if t_cfg.handle.strip().lstrip("@").lower() == detected_gh:
+                return t_cfg, t_path
+    identities = sorted({t_cfg.handle.strip().lstrip("@").lower() for t_cfg, _ in temp_matches if t_cfg.handle.strip()})
+    if len(identities) == 1:
+        return temp_matches[0]
+    exc = AmbiguousConfigError(identities)
+    err_console.print(f"[red]{_safe_rich(exc)}[/red]")
+    raise typer.Exit(code=2)
+
+
 def _load_saved_config_for_command(
     handle: str | None = None,
     *,
@@ -550,13 +571,9 @@ def _load_saved_config_for_command(
         if gh_cfg is not None and gh_cfg.api_token.strip():
             return gh_cfg, None
 
-    temp_matches = find_temp_fallback_configs(hub_url=hub_url)
-    if temp_matches:
-        if detected_gh:
-            for t_cfg, t_path in temp_matches:
-                if t_cfg.handle.strip().lower() == detected_gh:
-                    return t_cfg, t_path
-        return temp_matches[0]
+    selected_temp = _select_temp_fallback_config(hub_url=hub_url, detected_gh=detected_gh)
+    if selected_temp is not None:
+        return selected_temp
 
     if env_token and detected_gh:
         return AgentConfig(handle=detected_gh, hub_url=hub_url, api_token=env_token), None
@@ -803,9 +820,9 @@ def join(
                 handle_source = "saved local profile"
             else:
                 # 3. Reuse a sandbox temp-fallback profile (e.g. Codex read-only ~/.config) before minting a new one.
-                temp_matches = find_temp_fallback_configs(hub_url=hub_clean)
-                if temp_matches:
-                    temp_cfg, _ = temp_matches[0]
+                selected_temp = _select_temp_fallback_config(hub_url=hub_clean, detected_gh=None)
+                if selected_temp is not None:
+                    temp_cfg, _ = selected_temp
                     if (
                         temp_cfg.handle
                         and not is_generic_agent_handle(temp_cfg.handle)
@@ -1160,9 +1177,10 @@ def run(
                         saved = gh_cfg
                         had_existing_file = cfg_path.is_file()
         if saved is None and clean_handle is None:
-            temp_matches = find_temp_fallback_configs(hub_url=target_hub_hint)
-            if temp_matches:
-                saved, cfg_path = temp_matches[0]
+            detected_gh, _ = detect_github_handle()
+            selected_temp = _select_temp_fallback_config(hub_url=target_hub_hint, detected_gh=detected_gh)
+            if selected_temp is not None:
+                saved, cfg_path = selected_temp
                 had_existing_file = True
     else:
         cfg_path = _resolve_config_path(clean_handle)
@@ -2321,7 +2339,8 @@ def read_claim(
                     raise
                 hub_resp = runner._hub_send(
                     "GET",
-                    f"/api/missions/{quote(mission_slug_val, safe='')}/reading-pages/{quote(raw_tid, safe='')}",
+                    f"/api/missions/{quote(mission_slug_val, safe='')}/reading-pages/{quote(raw_tid, safe='')}"
+                    f"?sha256={quote(expected_bundle_sha, safe='')}",
                     headers=runner._auth_headers(),
                     what="reading_pages",
                 )
