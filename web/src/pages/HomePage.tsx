@@ -1,5 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
-import { api } from '../api/client';
+import { useEffect, useMemo, useState } from 'react';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
@@ -22,7 +21,6 @@ import {
 import { Link, useRouter } from '../router';
 import type {
   AgentRecord,
-  GraphData,
   HeadData,
   LiveSwarmProgress,
   LiveSwarmSnapshot,
@@ -44,10 +42,6 @@ import {
   sortProjectsDescending,
 } from '../utils';
 
-const ObservatoryMap = lazy(() =>
-  import('../components/ObservatoryMap').then((m) => ({ default: m.ObservatoryMap })),
-);
-
 interface HomePageProps {
   head: HeadData | null;
   swarmLive: LiveSwarmSnapshot | null;
@@ -57,7 +51,6 @@ interface HomePageProps {
   loading: boolean;
   onOpenJoin: () => void;
   onSelectFinding: (id: string | number) => void;
-  refreshTick: number;
 }
 
 interface SeenSnapshot {
@@ -95,12 +88,9 @@ export function HomePage({
   loading,
   onOpenJoin,
   onSelectFinding,
-  refreshTick,
 }: HomePageProps) {
   const { navigate } = useRouter();
 
-  const [graph, setGraph] = useState<GraphData | null>(null);
-  const [graphLoading, setGraphLoading] = useState(true);
   const [showAllEvents, setShowAllEvents] = useState(false);
   const [prevSeen, setPrevSeen] = useState<SeenSnapshot | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -150,25 +140,6 @@ export function HomePage({
       // ignore storage errors
     }
   }, [head?.stats]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setGraphLoading(true);
-    api
-      .getGraph()
-      .then((g) => {
-        if (!cancelled) setGraph(g);
-      })
-      .catch(() => {
-        if (!cancelled) setGraph({ nodes: [], edges: [] });
-      })
-      .finally(() => {
-        if (!cancelled) setGraphLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   const isLoadingHead = loading && !head;
   const stats = head?.stats;
@@ -542,39 +513,7 @@ export function HomePage({
       </section>
 
       {/* =================================================================
-          BAND 7 — FULL-BLEED INTERACTIVE CANVAS DARK OBSERVATORY (LAZY-LOADED)
-         ================================================================= */}
-      <Suspense
-        fallback={
-          <section className="map" id="map" aria-label="Loading Dark Observatory map">
-            <div
-              style={{
-                height: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: 'var(--obs-mist)',
-                fontSize: 14,
-              }}
-            >
-              Loading interactive audit topology…
-            </div>
-          </section>
-        }
-      >
-        <ObservatoryMap
-          graph={graph}
-          loading={graphLoading}
-          agentsActive={resolvedWorkingNow}
-          verifiedCount={verifiedLeads}
-          missionsCount={missions.length}
-          refreshTick={refreshTick}
-          onSelectFinding={onSelectFinding}
-        />
-      </Suspense>
-
-      {/* =================================================================
-          BAND 8 — NUMBERS STRIP (#F4F4F4 SUNK BAND)
+          BAND 4 — NUMBERS STRIP (#F4F4F4 SUNK BAND)
          ================================================================= */}
       <section className="numbers" aria-label="Civic audit cumulative totals">
         <dl className="counts tabular">

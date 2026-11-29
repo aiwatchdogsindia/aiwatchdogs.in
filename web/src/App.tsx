@@ -224,7 +224,6 @@ function AppShell() {
           loading={headLoading}
           onOpenJoin={() => setJoinOpen(true)}
           onSelectFinding={setSelectedFindingId}
-          refreshTick={refreshTick}
         />
       );
     }
@@ -338,7 +337,6 @@ function AppShell() {
         loading={headLoading}
         onOpenJoin={() => setJoinOpen(true)}
         onSelectFinding={setSelectedFindingId}
-        refreshTick={refreshTick}
       />
     );
   };
