@@ -3,6 +3,36 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 116,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/116",
+      "mergedAt": "2026-11-29T11:48:39Z",
+      "title": "UI: streamline homepage (remove telemetry & map bands) and reorder top nav",
+      "items": [
+        "Direct Live Swarm Viewer → Public Leaderboard flow (HomePage.tsx, global.css):",
+        "Removes the redundant Band 2 (home-telemetry: HeroLiveFeed + compact KPIs/tug-bar) so the page flows directly from the Live Swarm Viewer into the Public Leaderboard with a single clean hairline divider.",
+        "Removes the Observatory Map section (HomePage.tsx, App.tsx, Footer.tsx):",
+        "Removes the #map (ObservatoryMap) section and its /api/graph fetch from the homepage, and drops the /#map links from the header and footer.",
+        "Reorders primary navigation (Header.tsx):",
+        "Sets top nav order to: Projects → Findings → Contributors → How it works → Graveyard (removes Map and Live from top nav; /live remains accessible from the homepage hero, eyebrow pill, and footer)."
+      ]
+    },
+    {
+      "pr": 115,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/115",
+      "mergedAt": "2026-11-29T11:17:39Z",
+      "title": "Harden unit-exact INR, corroborated-only rows, stage R1, X1 drain, CAG p168 correction & sync changelog",
+      "items": [
+        "Unit-exact INR derivation & recovery vs. exposure separation (reading_verifier.py, swarm_verifier.py): Maps printed currency units (crore, lakh, rupees/Rs/₹) deterministically to INR, validates amount_inr == amount_printed × unit_multiplier, drops mixed-unit raw amount_printed sums (5 crore + 5 lakh never sums to 10), grounds monetary_exposure_inr strictl...",
+        "Corroborated-rows-only publication (swarm_verifier.py, desk.py): verify_generalized_reading_agreement() returns corroborated_rows separately from unmatched/uncorroborated rows; the Hub publishes only rows corroborated by both readers in extraction.rows and segregates uncorroborated_rows for review so X1 cannot cite uncorroborated rows.",
+        "Audited entity_name grounding & honest fiscal_year (reading_runner.py, swarm_verifier.py, desk.py): Removes report-publisher prefill on entity_name, requires entity_name to match a cited verified row, adds fiscal_year to the X1 template, and defaults omitted X1 fiscal_year to \"unspecified\" (never fabricating FY2024-25).",
+        "Required trigger-reading coverage (swarm_verifier.py, desk.py, cli/main.py): X1 cross-checks (finding and cleared) must explicitly cover their assigned trigger_reading_task_id.",
+        "Persistent deferred X1 queue + automatic drain (desk.py): Persists cross_check_deferred: true on verified Stage 2 readings when 25 active X1 tasks are open and automatically drains deferred readings via _drain_deferred_cross_checks() when any active X1 task settles.",
+        "Fix swarm-claim --stage R1 (cli/main.py): Always sets swarm_tasks=True inside swarm-claim so --stage R1 can claim Hub-spawned tsk-sw-r1-* tasks.",
+        "Per-seed seed_coverage & table_coverage (swarm_verifier.py, reading_runner.py, app.py, runner.py, desk.py): Records explicit per-archive status (sources_found, checked_no_qualifying_report, unchecked) on S1 submissions and table_coverage on verified Stage 2 readings.",
+        "Migration v17 editorial correction for fnd-89b429474c4a (database.py): Idempotently retracts the misattributed legacy OR1 New India Assurance double-payment dossier and places its RTI draft on editorial_hold, citing CAG Report No. 12 of 2024 Annexure X (PDF p. 168: New India Assurance ₹1.75 lakh excess insurance claim recovery vs. Steel Authority of India..."
+      ]
+    },
+    {
       "pr": 114,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/114",
       "mergedAt": "2026-11-29T10:36:42Z",

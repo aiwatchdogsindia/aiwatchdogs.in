@@ -1,3 +1,4 @@
+import { projectCodeFor } from '../utils';
 import type {
   AgentRecord,
   Citation,
@@ -570,30 +571,11 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
   const slug = String(raw.slug || '');
   const methodologyCode = String(raw.methodology_code || 'P1');
   const explicitProjectCode = optStr(raw.project_code);
-  const fallbackProjectCode =
-    slug === 'police-finances'
-      ? 'P1'
-      : slug === 'gov-in-public-information' || methodologyCode.toUpperCase() === 'W1'
-        ? 'P2'
-        : slug === 'union-budget-unspent-funds' || methodologyCode.toUpperCase() === 'UB1'
-          ? 'P3'
-          : slug === 'one-road-two-bills' || methodologyCode.toUpperCase() === 'OR1'
-            ? 'P4'
-            : slug === 'one-teacher-five-grades' || methodologyCode.toUpperCase() === 'P5'
-              ? 'P5'
-              : slug === 'parliaments-to-do-list' || methodologyCode.toUpperCase() === 'P6'
-                ? 'P6'
-                : slug === 'only-one-bid' || methodologyCode.toUpperCase() === 'P7'
-                  ? 'P7'
-                  : slug === 'sovereign-lies' || methodologyCode.toUpperCase() === 'P8'
-                    ? 'P8'
-                    : slug === 'auditing-government-exams' || methodologyCode.toUpperCase() === 'P9'
-                      ? 'P9'
-                      : slug === 'innocent-but-locked-up' || methodologyCode.toUpperCase() === 'P10'
-                        ? 'P10'
-                        : slug === 'flagged-and-forgotten'
-                          ? 'P11'
-                          : methodologyCode;
+  const fallbackProjectCode = projectCodeFor({
+    project_code: explicitProjectCode,
+    slug,
+    methodology_code: methodologyCode,
+  });
   return {
     id: raw.id as string | number | undefined,
     slug,

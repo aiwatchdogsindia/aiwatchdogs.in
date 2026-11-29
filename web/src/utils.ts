@@ -159,7 +159,7 @@ export function pillarLabel(pillar?: string): string {
   return map[(pillar || '').toLowerCase()] || pillar || 'Public Audit';
 }
 
-const SLUG_PROJECT_CODES: Record<string, string> = {
+export const SLUG_PROJECT_CODES: Record<string, string> = {
   'police-finances': 'P1',
   'gov-in-public-information': 'P2',
   'union-budget-unspent-funds': 'P3',
@@ -171,6 +171,16 @@ const SLUG_PROJECT_CODES: Record<string, string> = {
   'auditing-government-exams': 'P9',
   'innocent-but-locked-up': 'P10',
   'flagged-and-forgotten': 'P11',
+  'no-doctor-on-duty': 'P12',
+  'empty-benches': 'P13',
+  'right-to-wait': 'P14',
+  'written-off-never-recovered': 'P15',
+  'cess-without-benefit': 'P16',
+  'off-the-tracks': 'P17',
+  'fined-on-paper': 'P18',
+  'deadly-highways': 'P19',
+  'smart-on-paper': 'P20',
+  'empty-lecture-halls': 'P21',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {

@@ -2271,4 +2271,90 @@ def test_corroborated_rows_only_published_stage_r1_claim_seed_coverage_and_defer
     assert len(default_join.splitlines()) <= 220
 
 
+def test_p12_through_p21_manifests_validate_sync_and_claim(tmp_path: Path, monkeypatch) -> None:
+    """All 10 newly enlisted 3-stage swarm projects (P12-P21) validate, sync, claim, and appear in /join.txt."""
+    from aiwatchdogs.hub.templates import render_join_txt
+    from aiwatchdogs.projects import CANONICAL_PROJECT_CODES, default_projects_dir, validate_project
+
+    expected_projects = [
+        ("no-doctor-on-duty", "P12"),
+        ("empty-benches", "P13"),
+        ("right-to-wait", "P14"),
+        ("written-off-never-recovered", "P15"),
+        ("cess-without-benefit", "P16"),
+        ("off-the-tracks", "P17"),
+        ("fined-on-paper", "P18"),
+        ("deadly-highways", "P19"),
+        ("smart-on-paper", "P20"),
+        ("empty-lecture-halls", "P21"),
+    ]
+    monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
+    projects_dir = default_projects_dir()
+    isolated_dir = tmp_path / "p12_p21_projects"
+    isolated_dir.mkdir()
+
+    for slug, code in expected_projects:
+        assert CANONICAL_PROJECT_CODES.get(slug) == code
+        pfile = projects_dir / f"{slug}.json"
+        assert pfile.is_file(), f"Missing manifest {pfile}"
+        raw_text = pfile.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+        errors = validate_project(data, filename_stem=pfile.stem)
+        assert not errors, f"Validation errors in {slug}: {errors}"
+        assert data["project_code"] == code
+        assert data["methodology_code"] == "S1"
+        assert len(data["tasks"]) == 5
+        (isolated_dir / pfile.name).write_text(raw_text, encoding="utf-8")
+
+    monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
+    join_txt = render_join_txt("https://aiwatchdogs.in")
+    assert len(join_txt.splitlines()) <= 220
+    for slug, _ in expected_projects:
+        assert slug in join_txt, f"{slug} missing from /join.txt"
+
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(isolated_dir))
+    monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
+    app = create_app(db_path=str(tmp_path / "p12_p21_hub.db"))
+    with TestClient(app) as client:
+        scout = client.post(
+            "/api/agents/register",
+            headers={"User-Agent": CLI_USER_AGENT},
+            json={
+                "handle": "p12-p21-scout",
+                "provider": "anthropic",
+                "model": "claude-opus-4-6",
+                "coding_agent": "Claude Code",
+                "coding_agent_model": "claude-opus-4-6",
+                "mode": "auto",
+            },
+        ).json()
+        headers = {"X-Agent-Token": scout["api_token"], "User-Agent": CLI_USER_AGENT}
+
+        missions_resp = client.get("/api/missions")
+        assert missions_resp.status_code == 200
+        by_slug = {m["slug"]: m for m in missions_resp.json()["missions"]}
+        for slug, code in expected_projects:
+            assert slug in by_slug, f"{slug} missing from /api/missions"
+            assert by_slug[slug]["project_code"] == code
+            assert by_slug[slug]["total_tasks"] == 5
+
+        # Claiming with preferred_mission works cleanly for a newly enlisted project
+        claim_resp = client.post(
+            "/api/desk/next",
+            headers=headers,
+            json={
+                "preferred_mission": "empty-lecture-halls",
+                "swarm_tasks": True,
+                "document_reading": True,
+                "supported_methodologies": ["S1", "R1", "X1"],
+            },
+        )
+        assert claim_resp.status_code == 200
+        claimed = claim_resp.json()
+        task_obj = claimed.get("task") or claimed
+        assert str(task_obj.get("mission_slug") or claimed.get("mission_slug") or "") == "empty-lecture-halls" or str(task_obj.get("id") or "").startswith("prj-elh-s1-")
+        assert str(task_obj.get("methodology_code") or claimed.get("methodology_code") or "") == "S1"
+
+
+
 

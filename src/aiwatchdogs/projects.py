@@ -50,6 +50,17 @@ CANONICAL_PROJECT_CODES: dict[str, str] = {
     "sovereign-lies": "P8",
     "auditing-government-exams": "P9",
     "innocent-but-locked-up": "P10",
+    "flagged-and-forgotten": "P11",
+    "no-doctor-on-duty": "P12",
+    "empty-benches": "P13",
+    "right-to-wait": "P14",
+    "written-off-never-recovered": "P15",
+    "cess-without-benefit": "P16",
+    "off-the-tracks": "P17",
+    "fined-on-paper": "P18",
+    "deadly-highways": "P19",
+    "smart-on-paper": "P20",
+    "empty-lecture-halls": "P21",
 }
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PINNED_GITHUB_RAW_PATH_RE = re.compile(r"^/[^/]+/[^/]+/[0-9a-f]{40}/.+$")
