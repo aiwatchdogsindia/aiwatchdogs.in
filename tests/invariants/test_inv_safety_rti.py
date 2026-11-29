@@ -53,8 +53,7 @@ def test_P2_canonical_aadhaar_formats_redacted(body: int, ctx: str, fmt: str) ->
     assert re.sub(r"\D", "", scrub_pii(ctx.format(shown))[0]) == ""
 
 
-@pytest.mark.xfail(strict=True, reason="P2 counterexamples: valid Aadhaar leaks (table-row heuristic, double spaces, "
-                   "Devanagari digits, zero-width/soft-hyphen separators)")
+# Formerly xfail (P2 counterexamples: table-row heuristic, double spaces, Devanagari digits, soft hyphens); fixed.
 @pytest.mark.parametrize("text", [f"Ram Kumar {SPACED} 45 5000 12", "2345  6789  0124",
                                   "".join("०१२३४५६७८९"[int(c)] for c in AADHAAR), "2345­6789­0124"])
 def test_P2_no_false_negatives(text: str) -> None:
@@ -62,7 +61,7 @@ def test_P2_no_false_negatives(text: str) -> None:
     assert "[REDACTED_AADHAAR]" in out
 
 
-@pytest.mark.xfail(strict=True, reason="P3: scrub_pii is not idempotent; the first pass leaks an Aadhaar the second pass redacts")
+# Formerly xfail (P3: the first pass leaked an Aadhaar the second pass redacted); scrub_pii now reaches a fixed point.
 def test_P3_scrub_idempotent() -> None:
     once = scrub_pii(f"9876543210 {SPACED} 1")[0]
     assert scrub_pii(once)[0] == once

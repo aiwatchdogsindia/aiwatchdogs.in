@@ -49,7 +49,13 @@ _SEP = r"[\s\-\u2010-\u2015]"
 # Candidate 12-digit Aadhaar (UIDAI numbers always begin with digits 2-9).
 # Digit-only boundaries ensure labelled values (e.g. "Aadhaar234567890123", "aadhaar_234567890123",
 # "आधार234567890123") are still caught; whole cryptographic hex digests are excluded separately.
-_AADHAAR_CANDIDATE_RE = re.compile(rf"(?<!\d)([2-9]\d{{3}}{_SEP}?\d{{4}}{_SEP}?\d{{4}})(?!\d)")
+# Between groups: up to 4 horizontal spaces (any Unicode space), one line break, or a dash with optional
+# spaces around it. Matching runs on _aadhaar_view(), where non-ASCII digits are read as ASCII and invisible
+# format characters (soft hyphen, zero-width space/joiners, word joiner, BOM) are dropped.
+_AADHAAR_SEP = r"(?:[^\S\n]{1,4}|\n|[^\S\n]{0,2}[\-\u2010-\u2015][^\S\n]{0,2})"
+_AADHAAR_CANDIDATE_RE = re.compile(
+    rf"(?<![0-9])([2-9][0-9]{{3}}{_AADHAAR_SEP}?[0-9]{{4}}{_AADHAAR_SEP}?[0-9]{{4}})(?![0-9])"
+)
 
 # Whole cryptographic hex digests (MD5 32, SHA-1 40, SHA-224 56, SHA-256 64, SHA-384 96, SHA-512 128)
 # containing at least one hex letter A-F, so embedded 12-digit runs inside hashes are never misclassified.
@@ -97,8 +103,16 @@ def _is_statistical_table_digits(
     end: int,
     matched: str,
     cue_re: re.Pattern[str],
+    *,
+    cue_anywhere: bool = False,
+    need_both_sides: bool = False,
 ) -> bool:
-    """Return True only when whitespace-separated numbers sit inside an unlabelled >=5-column numeric table row."""
+    """Return True only when whitespace-separated numbers sit inside an unlabelled >=5-column numeric table row.
+
+    ``cue_anywhere`` looks for the cue word in the whole text (a column header on an earlier line counts), and
+    ``need_both_sides`` requires numbers on both sides of the match, so a name followed by an identifier and a
+    few numbers ("Ram Kumar 2345 6789 0124 45 5000 12") is not mistaken for a statistics row.
+    """
     if not any(ch.isspace() for ch in matched) or any(
         ch in "-\u2010\u2011\u2012\u2013\u2014\u2015" for ch in matched
     ):
@@ -107,11 +121,13 @@ def _is_statistical_table_digits(
     line_end = text.find("\n", end)
     end_idx = len(text) if line_end == -1 else line_end
     line = text[line_start:end_idx]
-    if cue_re.search(line):
+    if cue_re.search(text if cue_anywhere else line):
         return False
     before_on_line = text[line_start:start]
     after_on_line = text[end:end_idx]
-    adjacent_col = bool(re.search(r"\b\d+\s+$", before_on_line) or re.match(r"^\s+\d+\b", after_on_line))
+    number_before = bool(re.search(r"\b\d+\s+$", before_on_line))
+    number_after = bool(re.match(r"^\s+\d+\b", after_on_line))
+    adjacent_col = (number_before and number_after) if need_both_sides else (number_before or number_after)
     return adjacent_col and len(re.findall(r"\b\d+\b", line)) >= 5
 
 # Email addresses — linear-time anchored pattern (prevents O(N^2) backtracking ReDoS).
@@ -421,6 +437,27 @@ def _record_redaction(redactions: list[str], tag: str) -> None:
         redactions.append(tag)
 
 
+def _aadhaar_view(text: str) -> tuple[str, list[int] | None]:
+    """Return ``(view, index)`` for Aadhaar matching: non-ASCII decimal digits as ASCII, format characters dropped.
+
+    ``index[i]`` is the position in ``text`` of ``view[i]``; ``None`` means the view is ``text`` itself.
+    """
+    if text.isascii():
+        return text, None
+    chars: list[str] = []
+    index: list[int] = []
+    for pos, ch in enumerate(text):
+        if not ch.isascii():
+            category = unicodedata.category(ch)
+            if category == "Cf":
+                continue
+            if category == "Nd":
+                ch = str(unicodedata.decimal(ch))
+        chars.append(ch)
+        index.append(pos)
+    return "".join(chars), index
+
+
 def scrub_pii(text: str) -> tuple[str, list[str]]:
     """Scrub personal Indian PII from text per DPDP Act 2023 & Aadhaar Act 2016.
 
@@ -436,8 +473,26 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
     if not text:
         return text, []
 
+    cleaned, redactions, kept_table_numbers = _scrub_pii_once(text)
+    # A number kept as a table column can be exposed once its neighbour is redacted (e.g. a phone number
+    # beside an Aadhaar number), so repeat until nothing changes: scrubbing twice must equal scrubbing once.
+    for _ in range(3):
+        if not kept_table_numbers:
+            break
+        again, more, kept_table_numbers = _scrub_pii_once(cleaned)
+        for tag in more:
+            _record_redaction(redactions, tag)
+        if again == cleaned:
+            break
+        cleaned = again
+    return cleaned, redactions
+
+
+def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
+    """One redaction pass; the flag says whether any number was kept only because it looked like a table column."""
     redactions: list[str] = []
     cleaned = text
+    kept_table_numbers = False
 
     hex_digest_spans = [
         (m.start(), m.end())
@@ -445,20 +500,31 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
         if len(m.group(0)) in _HEX_DIGEST_LENGTHS and _HAS_HEX_ALPHA_RE.search(m.group(0))
     ]
 
-    # 1. Aadhaar (12-digit Verhoeff-validated), skipping substrings inside whole hex digests
-    def _replace_aadhaar(match: re.Match[str]) -> str:
-        start, end = match.span(1)
+    # 1. Aadhaar (12-digit Verhoeff-validated), skipping substrings inside whole hex digests. Matched on a view
+    #    that reads Devanagari (and other) digits as ASCII and ignores soft hyphens / zero-width characters.
+    view, index = _aadhaar_view(cleaned)
+    pieces: list[str] = []
+    last = 0
+    for match in _AADHAAR_CANDIDATE_RE.finditer(view):
+        v_start, v_end = match.span(1)
+        start, end = (index[v_start], index[v_end - 1] + 1) if index is not None else (v_start, v_end)
         if any(h_start <= start and end <= h_end for h_start, h_end in hex_digest_spans):
-            return match.group(0)
+            continue
         raw = match.group(1)
-        if _is_statistical_table_digits(cleaned, start, end, raw, _AADHAAR_CONTEXT_CUE_RE):
-            return match.group(0)
-        if _is_valid_aadhaar(raw):
-            _record_redaction(redactions, "aadhaar")
-            return "[REDACTED_AADHAAR]"
-        return match.group(0)
-
-    cleaned = _AADHAAR_CANDIDATE_RE.sub(_replace_aadhaar, cleaned)
+        if not _is_valid_aadhaar(raw):
+            continue
+        if _is_statistical_table_digits(
+            view, v_start, v_end, raw, _AADHAAR_CONTEXT_CUE_RE, cue_anywhere=True, need_both_sides=True
+        ):
+            kept_table_numbers = True
+            continue
+        _record_redaction(redactions, "aadhaar")
+        pieces.append(cleaned[last:start])
+        pieces.append("[REDACTED_AADHAAR]")
+        last = end
+    if pieces:
+        pieces.append(cleaned[last:])
+        cleaned = "".join(pieces)
 
     # 2. Standalone PAN (case-insensitive)
     def _replace_pan(match: re.Match[str]) -> str:
@@ -502,8 +568,10 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
         return "[REDACTED_PHONE]"
 
     def _replace_bare_split_phone(match: re.Match[str]) -> str:
+        nonlocal kept_table_numbers
         matched = match.group(0)
         if _is_statistical_table_digits(cleaned, match.start(), match.end(), matched, _PHONE_CONTEXT_CUE_RE):
+            kept_table_numbers = True
             return matched
         _record_redaction(redactions, "phone")
         return "[REDACTED_PHONE]"
@@ -526,7 +594,7 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
 
     cleaned = _PHONE_BARE_RE.sub(_replace_bare_phone, cleaned)
 
-    return cleaned, redactions
+    return cleaned, redactions, kept_table_numbers
 
 
 def scrub_sensitive_field_value(key: str, val: Any, redactions: list[str]) -> tuple[bool, Any]:
