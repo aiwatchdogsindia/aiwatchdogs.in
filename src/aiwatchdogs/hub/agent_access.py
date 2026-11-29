@@ -1434,9 +1434,10 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
             f"{_md_cell(t.get('title'), max_len=70)} | {prompt_cell} |"
         )
     if max(task_total, len(tasks)) > 200:
+        mcp_hint = " or MCP `list_project_tasks`" if is_mcp_http_enabled() else ""
         out.append(
             f"\n*Showing the first 200 of {max(task_total, len(tasks)):,} tasks. Page through the rest with "
-            f"`GET /api/missions/{canon_slug}/tasks?status=open&q=<text>&offset=0&limit=100` or MCP `list_project_tasks`.*"
+            f"`GET /api/missions/{canon_slug}/tasks?status=open&q=<text>&offset=0&limit=100`{mcp_hint}.*"
         )
     out.append("")
 

@@ -257,17 +257,46 @@ def task_role(task_type: Any, payload: Any = None) -> dict[str, str]:
         return dict(TASK_ROLES["adjudicator" if review == "adjudication" else "peer_verifier"])
     return dict(TASK_ROLES["auditor"])
 
-_PG_READING_VERIFICATION_STATUS_COL = (
-    "CASE WHEN t.methodology_code = 'R1' AND t.status = 'completed' "
-    "AND COALESCE(t.work_type, '') != 'cross_check' AND t.output_json LIKE '{%' THEN ("
-    r"regexp_replace(t.output_json, '(^|[^\\])((\\\\)*)(\\u0000)+', '\1\2', 'g')::jsonb ->> 'verification_status'"
-    ") ELSE NULL END AS reading_verification_status"
+# -r2 instructions carry this text once their pages are pinned; claim time checks for it.
+_R2_PAGE_FOCUS_MARKER = "focus strictly on"
+
+
+def _reading_status_expr(*, is_postgres: bool) -> str:
+    """SQL expression for an R1 reading's verification status, read from tasks.output_json.
+
+    It never parses the whole output_json: list queries run it on every row, and one malformed
+    blob must not fail the query. Postgres matches the status text (writers put the top-level
+    ``verification_status`` right after ``outcome``); SQLite checks ``json_valid`` before
+    ``json_extract``. Rows without a top-level status fall back to
+    ``verification.verification_mode``, as the readings index does.
+    """
+    if is_postgres:
+        return (
+            "COALESCE("
+            "substring(left(t.output_json, 1024) from '\"verification_status\"\\s*:\\s*\"([a-z_]{1,64})\"'), "
+            "substring(t.output_json from '\"verification_mode\"\\s*:\\s*\"([a-z_]{1,64})\"'))"
+        )
+    return (
+        "CASE WHEN json_valid(t.output_json) THEN COALESCE("
+        "json_extract(t.output_json, '$.verification_status'), "
+        "json_extract(t.output_json, '$.verification.verification_mode')) END"
+    )
+
+
+def _reading_status_col(*, is_postgres: bool, statuses: str, exclude_cross_check: bool, alias: str) -> str:
+    cross = "AND COALESCE(t.work_type, '') != 'cross_check' " if exclude_cross_check else ""
+    return (
+        f"CASE WHEN t.methodology_code = 'R1' AND t.status IN ({statuses}) {cross}"
+        f"AND t.output_json LIKE '{{%' THEN {_reading_status_expr(is_postgres=is_postgres)} "
+        f"ELSE NULL END AS {alias}"
+    )
+
+
+_PG_READING_VERIFICATION_STATUS_COL = _reading_status_col(
+    is_postgres=True, statuses="'completed'", exclude_cross_check=True, alias="reading_verification_status"
 )
-_SQLITE_READING_VERIFICATION_STATUS_COL = (
-    "CASE WHEN t.methodology_code = 'R1' AND t.status = 'completed' "
-    "AND COALESCE(t.work_type, '') != 'cross_check' AND t.output_json LIKE '{%' "
-    "THEN json_extract(t.output_json, '$.verification_status') "
-    "ELSE NULL END AS reading_verification_status"
+_SQLITE_READING_VERIFICATION_STATUS_COL = _reading_status_col(
+    is_postgres=False, statuses="'completed'", exclude_cross_check=True, alias="reading_verification_status"
 )
 
 _TASK_LIST_COLUMNS = (
@@ -3027,14 +3056,11 @@ class DeskService:
 
         f_rows: list[Any] = []
         t_rows: list[Any] = []
-        reading_status_sql = (
-            "CASE WHEN t.methodology_code = 'R1' AND t.status IN ('completed', 'settled') AND t.output_json LIKE '{%' "
-            r"THEN (regexp_replace(t.output_json, '(^|[^\\])((\\\\)*)(\\u0000)+', '\1\2', 'g')::jsonb ->> 'verification_status') "
-            "ELSE NULL END AS reading_status"
-            if is_postgres
-            else "CASE WHEN t.methodology_code = 'R1' AND t.status IN ('completed', 'settled') AND t.output_json LIKE '{%' "
-            "THEN json_extract(t.output_json, '$.verification_status') "
-            "ELSE NULL END AS reading_status"
+        reading_status_sql = _reading_status_col(
+            is_postgres=is_postgres,
+            statuses="'completed', 'settled'",
+            exclude_cross_check=False,
+            alias="reading_status",
         )
         for mid in target_mids:
             f_rows.extend(
@@ -3307,6 +3333,17 @@ class DeskService:
         tasks_last_check: dict[str, str] = {}
         cleared_counts_all: dict[str, int] = {}
         cleared_counts_hour: dict[str, int] = {}
+
+        # Swarm missions (S1/R1/X1) hold points until a reading is verified, so a held task must not
+        # count as points. Older missions predate score_events: there a contributor without score
+        # events keeps their completed-task count as their score.
+        swarm_mission = (
+            conn.execute(
+                "SELECT 1 FROM tasks WHERE mission_id = ? AND methodology_code IN ('S1', 'R1', 'X1') LIMIT 1",
+                (mission_id,),
+            ).fetchone()
+            is not None
+        )
 
         # 1. Aggregate task completion counts in SQL (avoids shipping thousands of task rows over the wire).
         for tr in conn.execute(
@@ -3611,10 +3648,15 @@ class DeskService:
                 else cleared_counts_all.get(handle, 0)
             )
             all_pts = se_all.get(handle, 0)
-            all_score = all_pts
             hr_pts = se_hour.get(handle, 0)
-            hr_score = hr_pts
-            score_10m_val = se_10m.get(handle, 0)
+            if swarm_mission or all_pts > 0:
+                all_score = all_pts
+                hr_score = hr_pts
+                score_10m_val = se_10m.get(handle, 0)
+            else:
+                all_score = tasks_all.get(handle, 0)
+                hr_score = tasks_hour.get(handle, 0)
+                score_10m_val = tasks_10m.get(handle, 0)
             eff_score = hr_score if hourly else all_score
             pts_36h = list(se_36h[handle]) if handle in se_36h else [0] * 36
             chk_36h = list(tasks_36h[handle]) if handle in tasks_36h else [0] * 36
@@ -11415,6 +11457,32 @@ class DeskService:
                         pages_set.add(rp)
         return sorted(pages_set)
 
+    @staticmethod
+    def _pin_reading_pages(reading: dict[str, Any], pages: list[int]) -> None:
+        """Pin Reader 1's pages on a -r2 reading context (table_pages only for a span of 20 pages or less)."""
+        if not pages:
+            return
+        reading["target_pages"] = pages
+        if not reading.get("table_pages") and (pages[-1] - pages[0]) <= 20:
+            reading["table_pages"] = [pages[0], pages[-1]]
+
+    @staticmethod
+    def _r2_page_instructions(pages: list[int], instructions: Any) -> str:
+        """Prefix -r2 instructions with the pinned pages, once."""
+        text = str(instructions or "")
+        if not pages or _R2_PAGE_FOCUS_MARKER in text.lower():
+            return text
+        page_span = (
+            f"page {pages[0]}"
+            if len(pages) == 1
+            else f"pages {', '.join(str(p) for p in pages[:12])}"
+            + (f" (+{len(pages) - 12} more)" if len(pages) > 12 else "")
+        )
+        return (
+            f"Independent 2nd-model corroboration: {_R2_PAGE_FOCUS_MARKER} {page_span} of this official "
+            f"document and independently extract every qualifying row following the required schema. {text}"
+        )
+
     @classmethod
     def _build_claim_response(
         cls,
@@ -11446,21 +11514,8 @@ class DeskService:
                             first_ext = first_out.get("extraction") if isinstance(first_out, dict) else None
                             inferred_pages = cls._extract_pages_from_extraction(first_ext)
                             if inferred_pages:
-                                rctx["target_pages"] = inferred_pages
-                                if not rctx.get("table_pages") and (inferred_pages[-1] - inferred_pages[0]) <= 20:
-                                    rctx["table_pages"] = [inferred_pages[0], inferred_pages[-1]]
-                                if "focus strictly on page" not in str(instructions or "").lower():
-                                    page_span = (
-                                        f"page {inferred_pages[0]}"
-                                        if len(inferred_pages) == 1
-                                        else f"pages {', '.join(str(p) for p in inferred_pages[:12])}"
-                                        + (f" (+{len(inferred_pages) - 12} more)" if len(inferred_pages) > 12 else "")
-                                    )
-                                    instructions = (
-                                        f"Independent 2nd-model corroboration: focus strictly on {page_span} of this "
-                                        f"official document and independently extract every qualifying row following "
-                                        f"the required schema. {instructions}"
-                                    )
+                                cls._pin_reading_pages(rctx, inferred_pages)
+                                instructions = cls._r2_page_instructions(inferred_pages, instructions)
                     ctx["reading"] = rctx
                     task_payload = {**task_payload, "context": ctx}
         return {
@@ -13409,24 +13464,8 @@ class DeskService:
                     r2_reading["second_model_for_task_id"] = str(task["id"])
                     # Pin Reader 1's extracted page numbers on the -r2 task so Reader 2 independently
                     # extracts the same pages of a multi-page report (without ever seeing Reader 1's numbers).
-                    first_pages_set: set[int] = set()
-                    if isinstance(clean_extraction, dict):
-                        top_p = clean_extraction.get("page")
-                        if isinstance(top_p, int) and not isinstance(top_p, bool) and top_p >= 1:
-                            first_pages_set.add(top_p)
-                        for p_item in clean_extraction.get("pages") or []:
-                            if isinstance(p_item, int) and not isinstance(p_item, bool) and p_item >= 1:
-                                first_pages_set.add(p_item)
-                        for row_item in clean_extraction.get("rows") or []:
-                            if isinstance(row_item, dict):
-                                rp = row_item.get("page")
-                                if isinstance(rp, int) and not isinstance(rp, bool) and rp >= 1:
-                                    first_pages_set.add(rp)
-                    first_pages = sorted(first_pages_set)
-                    if first_pages:
-                        r2_reading["target_pages"] = first_pages
-                        if not r2_reading.get("table_pages") and (first_pages[-1] - first_pages[0]) <= 20:
-                            r2_reading["table_pages"] = [first_pages[0], first_pages[-1]]
+                    first_pages = self._extract_pages_from_extraction(clean_extraction)
+                    self._pin_reading_pages(r2_reading, first_pages)
                     r2_reading["first_submission"] = {
                         "agent_id": str(agent["id"]),
                         "agent_handle": str(agent["handle"]),
@@ -13437,20 +13476,11 @@ class DeskService:
                     }
                     r2_ctx["reading"] = r2_reading
                     r2_payload["context"] = r2_ctx
-                    if first_pages:
-                        page_span = (
-                            f"page {first_pages[0]}"
-                            if len(first_pages) == 1
-                            else f"pages {', '.join(str(p) for p in first_pages[:12])}"
-                            + (f" (+{len(first_pages) - 12} more)" if len(first_pages) > 12 else "")
-                        )
-                        r2_instructions = (
-                            f"Independent 2nd-model corroboration: focus strictly on {page_span} of this official "
-                            f"document and independently extract every qualifying row following the required schema. "
-                            f"{task['instructions']}"
-                        )
-                    else:
-                        r2_instructions = task["instructions"]
+                    r2_instructions = (
+                        self._r2_page_instructions(first_pages, task["instructions"])
+                        if first_pages
+                        else task["instructions"]
+                    )
                     result = {
                         "status": "pending_second_model",
                         "outcome": outcome,

@@ -3,6 +3,22 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 119,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/119",
+      "mergedAt": "2026-11-29T22:31:48Z",
+      "title": "Fix live audit bugs: leaderboard empty state, swarm pipeline starvation, blind -r2 corroboration, 404 reading links, findings filter & MCP discovery",
+      "items": [
+        "The homepage leaderboard opens on a view that has data (this hour's points, then this hour's checks, then all-time points) instead of an empty box.",
+        "Claiming puts X1 cross-checks and R1 -r2 second-model reads ahead of older queued extraction and source-discovery tasks, so the 3-stage pipeline no longer stalls.",
+        "Second-model (-r2) reads stay blind: Reader 1's numbers are removed from the claim, while Reader 1's page numbers are pinned so both readers extract the same pages.",
+        "Project pages link to a 'Verified extraction (JSON)' only for verified readings, and show plain status tags for readings awaiting a second model or disputed; older readings that record their status under verification.verification_mode count as verified too.",
+        "Task and mission lists read a reading's status without parsing whole extraction blobs, so one malformed row can no longer make /api/missions return 500.",
+        "Swarm projects (S1/R1/X1) show real points rather than task counts while points are held; older projects keep counting completed tasks for contributors without score events.",
+        "Serverless deployments stop advertising the disabled /mcp endpoint in Link headers, llms.txt, index.md, the API catalog, the homepage HTML, project Markdown, the footer and the Brief page.",
+        "/findings project filter pills key on the project slug, /join.txt lists every active project, more official Indian domains are recognised, and R1 rungs show disputed and pending readings correctly."
+      ]
+    },
+    {
       "pr": 118,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/118",
       "mergedAt": "2026-11-29T13:09:18Z",

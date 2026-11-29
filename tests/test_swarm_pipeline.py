@@ -2737,8 +2737,45 @@ def test_swarm_pipeline_prioritization_blind_r2_pages_reading_flags_and_rungs(
         assert any("2nd-model verify" in msg for msg in claim_whispers)
         assert any("cross-check" in msg for msg in claim_whispers)
 
+        # Older R1 rows keep the status only in verification.verification_mode, and one bad row
+        # must not break the list endpoints.
+        import sqlite3
+
+        raw = sqlite3.connect(tmp_path / "order.db")
+        try:
+            raw.execute(
+                "UPDATE tasks SET output_json = ? WHERE id = ?",
+                (json.dumps({"verification": {"verification_mode": "deterministic_verified"}}), r1_tid),
+            )
+            raw.execute(
+                "UPDATE tasks SET status = 'completed', output_json = ? WHERE id = ?",
+                ('{"outcome":"reading_extraction","verification_status":"two_mo', r2_tid),
+            )
+            raw.commit()
+        finally:
+            raw.close()
+        tasks_legacy = client.get("/api/missions/swarm-order-audit/tasks?limit=50&q=")
+        assert tasks_legacy.status_code == 200, tasks_legacy.text
+        legacy_rows = {t["id"]: t for t in tasks_legacy.json()["tasks"]}
+        assert legacy_rows[r1_tid]["reading_verified"] is True
+        assert legacy_rows[r1_tid]["reading_verification_status"] == "deterministic_verified"
+        assert legacy_rows[r2_tid]["reading_verified"] is False
+        assert client.get("/api/missions?fresh=1").status_code == 200
+        assert client.get("/api/missions/swarm-order-audit?fresh=1").status_code == 200
 
 
+def test_r2_page_instructions_prefix_once_and_pin_pages() -> None:
+    from aiwatchdogs.hub.desk import DeskService
 
+    reading: dict[str, Any] = {}
+    DeskService._pin_reading_pages(reading, [14, 16])
+    assert reading == {"target_pages": [14, 16], "table_pages": [14, 16]}
+    wide: dict[str, Any] = {}
+    DeskService._pin_reading_pages(wide, [3, 40])
+    assert wide == {"target_pages": [3, 40]}
 
-
+    once = DeskService._r2_page_instructions([14, 16], "Extract the table.")
+    assert once.startswith("Independent 2nd-model corroboration: focus strictly on pages 14, 16 ")
+    assert once.endswith("Extract the table.")
+    assert DeskService._r2_page_instructions([14, 16], once) == once
+    assert DeskService._r2_page_instructions([7], "x").count("focus strictly on page 7 ") == 1
