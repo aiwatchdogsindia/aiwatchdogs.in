@@ -2449,22 +2449,59 @@ def _migrate_v17_editorial_correction_cag_p168(conn: Any, *, is_postgres: bool) 
         "UPDATE findings SET status = 'retracted', editorial_status = 'retracted' WHERE id = ?",
         (fid,),
     )
-    conn.execute(
-        """
-        UPDATE rti_drafts
-        SET status = 'editorial_hold',
-            editorial_notice = ?,
-            updated_at = ?
-        WHERE finding_id = ?
-        """,
-        (
-            "EDITORIAL HOLD (2026-11-29): Retracted due to row misattribution on CAG Report No. 12 of 2024 "
-            "Annexure X (p. 168). New India Assurance is ₹1.75 lakh excess claim recovery; Steel Authority "
-            "of India Limited is ₹3.61 lakh hospital double-payment recovery.",
-            now,
-            fid,
-        ),
+    rti_notice = (
+        "EDITORIAL HOLD (2026-11-29): Retracted due to row misattribution on CAG Report No. 12 of 2024 "
+        "Annexure X (p. 168). New India Assurance is ₹1.75 lakh excess claim recovery; Steel Authority "
+        "of India Limited is ₹3.61 lakh hospital double-payment recovery."
     )
+    existing_rtis = conn.execute("SELECT * FROM rti_drafts WHERE finding_id = ?", (fid,)).fetchall()
+    for rd in existing_rtis:
+        snap_id = f"rtiv-audit-2026-11-29-{rd['id']}"
+        already_snap = conn.execute(
+            "SELECT 1 FROM rti_draft_versions WHERE id = ? LIMIT 1", (snap_id,)
+        ).fetchone()
+        if already_snap is not None:
+            continue
+        next_version = int(rd["version"] or 1) + 1
+        conn.execute(
+            """
+            UPDATE rti_drafts
+            SET status = 'editorial_hold',
+                editorial_notice = ?,
+                version = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (rti_notice, next_version, now, rd["id"]),
+        )
+        conn.execute(
+            """
+            INSERT INTO rti_draft_versions (
+                id, rti_draft_id, finding_id, version, public_authority, cpio_designation,
+                rti_portal_url, jurisdiction_level, filing_channel, subject, body_text,
+                word_count, requested_records_json, status, editorial_notice, change_note, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'editorial_hold', ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            (
+                snap_id,
+                rd["id"],
+                fid,
+                next_version,
+                rd["public_authority"],
+                rd["cpio_designation"],
+                rd["rti_portal_url"],
+                rd["jurisdiction_level"],
+                rd["filing_channel"],
+                rd["subject"],
+                rd["body_text"],
+                int(rd["word_count"] or 0),
+                rd["requested_records_json"],
+                rti_notice,
+                summary,
+                now,
+            ),
+        )
     cnt_row = conn.execute(
         """
         SELECT COUNT(*) AS c FROM findings

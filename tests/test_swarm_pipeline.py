@@ -1820,6 +1820,130 @@ def test_cag_report_12_p168_unit_exact_attribution_and_recovery_separation() -> 
     assert res_no_fy.accepted, res_no_fy.errors
     assert res_no_fy.sanitized_findings[0]["fiscal_year"] == "unspecified"
 
+    # 4f. Compound units ('Rs in lakh', '₹ in crore') resolve scale words before currency markers!
+    from aiwatchdogs.engines.reading_verifier import unit_to_inr_multiplier
+
+    assert unit_to_inr_multiplier("Rs in lakh") == pytest.approx(100_000.0)
+    assert unit_to_inr_multiplier("₹ in crore") == pytest.approx(10_000_000.0)
+    assert unit_to_inr_multiplier("Rs.") == pytest.approx(1.0)
+
+    # 4g. Same money must NEVER count twice (amount_printed + amount_inr on same row != 2x = 722,000!)
+    res_double_count = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Steel Authority of India Limited double-counted recovery test",
+                "summary": "Testing that a single 3.61 lakh row cannot ground 722,000 INR.",
+                "severity": "low",
+                "entity_name": "Steel Authority of India Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 0.0,
+                "anomaly_metrics": {"recovered_amount_inr": 722_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [sail_quote],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert not res_double_count.accepted
+    assert any("722000" in e for e in res_double_count.errors)
+
+    # 4h. Distinct companies sharing one word ('oil') MUST NOT match (IOCL != ONGC!)
+    res_iocl_on_ongc = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Indian Oil Corporation Limited HRA recovery misattribution test",
+                "summary": "Testing that IOCL cannot match an ONGC verified row merely via the shared word oil.",
+                "severity": "low",
+                "entity_name": "Indian Oil Corporation Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 0.0,
+                "anomaly_metrics": {"recovered_amount_inr": 1_100_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [
+                    {
+                        "reading_task_id": "tsk-sw-r1-cag12p168",
+                        "document_sha256": doc_sha,
+                        "page": 168,
+                        "verbatim_quote": "Oil and Natural Gas Corporation Limited | Recovery of HRA paid to non-entitled employees | 11.00",
+                    }
+                ],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert not res_iocl_on_ongc.accepted
+    assert any("entity_name" in e for e in res_iocl_on_ongc.errors)
+
+    # 4i. Mixing an already-recovered row (Rs 3.61L) with a pending row (Rs 1.00L) MUST reject
+    #     claiming the recovered Rs 3.61L as outstanding monetary_exposure_inr, and accept Rs 1.00L!
+    vr_mixed = json.loads(json.dumps(vr))
+    vr_mixed["tsk-sw-r1-cag12p168"]["extraction"]["rows"].append(
+        {
+            "page": 168,
+            "label": "Pending recovery of transit loss",
+            "entity_name": "Steel Authority of India Limited",
+            "amount_printed": 1.00,
+            "unit": "lakh",
+            "amount_inr": 100_000.0,
+            "status_text": "pending",
+            "verbatim_quote": "Steel Authority of India Limited | Pending recovery of transit loss | 1.00",
+        }
+    )
+    pending_quote = {
+        "reading_task_id": "tsk-sw-r1-cag12p168",
+        "document_sha256": doc_sha,
+        "page": 168,
+        "verbatim_quote": "Steel Authority of India Limited | Pending recovery of transit loss | 1.00",
+    }
+    res_mixed_bad_exp = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Steel Authority of India Limited mixed recovered and pending rows test",
+                "summary": "Cites both Rs 3.61 lakh recovered and Rs 1.00 lakh pending while wrongly claiming Rs 3.61 lakh as exposure.",
+                "severity": "low",
+                "entity_name": "Steel Authority of India Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 361_000.0,
+                "anomaly_metrics": {"pending_amount_inr": 100_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [sail_quote, pending_quote],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr_mixed,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert not res_mixed_bad_exp.accepted
+    assert any("non-recovered" in e for e in res_mixed_bad_exp.errors)
+
+    res_mixed_ok_exp = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Steel Authority of India Limited pending transit loss recovery of Rs 1.00 lakh",
+                "summary": "Cites both Rs 3.61 lakh recovered and Rs 1.00 lakh pending; claims only the Rs 1.00 lakh pending sum as exposure.",
+                "severity": "low",
+                "entity_name": "Steel Authority of India Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 100_000.0,
+                "anomaly_metrics": {"pending_amount_inr": 100_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [sail_quote, pending_quote],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr_mixed,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert res_mixed_ok_exp.accepted, res_mixed_ok_exp.errors
+
 
 def test_corroborated_rows_only_published_stage_r1_claim_seed_coverage_and_deferred_drain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1985,6 +2109,8 @@ def test_corroborated_rows_only_published_stage_r1_claim_seed_coverage_and_defer
         assert all("Delta" not in r["label"] for r in rd["extraction"]["rows"])
         assert len(rd["uncorroborated_rows"]["reader_1"]) == 1
         assert len(rd["uncorroborated_rows"]["reader_2"]) == 1
+        # The -r2 task must NOT be separately exposed on /readings/{id} (nor retain unmatched rows in extraction)
+        assert client.get(f"/api/missions/cag-hardening-test/readings/{r1_tid}-r2").status_code == 404
 
         # 4. Audit #4 + #5: Seed another verified reading R_OTHER + fill active X1 cap to 25 + defer R_26 ->
         #    X1 triggered by r1_tid MUST reject clearing only R_OTHER, and completing it MUST auto-drain R_26!
@@ -2101,12 +2227,34 @@ def test_corroborated_rows_only_published_stage_r1_claim_seed_coverage_and_defer
                 """,
                 (mid, r1_tid),
             )
+            conn.execute(
+                """
+                INSERT INTO rti_drafts (
+                    id, finding_id, public_authority, cpio_designation, rti_portal_url,
+                    jurisdiction_level, filing_channel, subject, body_text, word_count,
+                    requested_records_json, status, version, created_at, updated_at
+                ) VALUES (
+                    'rti-test-p168', 'fnd-89b429474c4a', 'New India Assurance', 'CPIO',
+                    'https://rtionline.gov.in/', 'central', 'central_online_portal',
+                    'Old RTI Subject', 'Old RTI Body', 12, '[]', 'draft', 1,
+                    '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z'
+                )
+                """
+            )
+            # Run migration v17 twice to verify full idempotency + rti_draft_versions snapshot
+            _migrate_v17_editorial_correction_cag_p168(conn, is_postgres=False)
             _migrate_v17_editorial_correction_cag_p168(conn, is_postgres=False)
             f_row = conn.execute("SELECT status, editorial_status FROM findings WHERE id = 'fnd-89b429474c4a'").fetchone()
             assert f_row["status"] == "retracted"
             assert f_row["editorial_status"] == "retracted"
             c_row = conn.execute("SELECT summary FROM finding_corrections WHERE finding_id = 'fnd-89b429474c4a'").fetchone()
             assert c_row is not None and "Steel Authority of India Limited" in c_row["summary"]
+            rti_row = conn.execute("SELECT status, version FROM rti_drafts WHERE id = 'rti-test-p168'").fetchone()
+            assert rti_row["status"] == "editorial_hold" and int(rti_row["version"]) == 2
+            snap_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM rti_draft_versions WHERE rti_draft_id = 'rti-test-p168'"
+            ).fetchone()
+            assert int(snap_cnt["c"]) == 1
 
 
 

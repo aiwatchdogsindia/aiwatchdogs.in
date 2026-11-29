@@ -602,29 +602,35 @@ _META_NON_METRIC_KEYS = frozenset(
 )
 
 
-_UNIT_INR_MULTIPLIERS: tuple[tuple[str, float], ...] = (
+_UNIT_SCALE_MULTIPLIERS: tuple[tuple[str, float], ...] = (
     ("crore", 10_000_000.0),
     ("cr", 10_000_000.0),
     ("lakh", 100_000.0),
     ("lac", 100_000.0),
     ("thousand", 1_000.0),
-    ("rupee", 1.0),
-    ("rs", 1.0),
-    ("inr", 1.0),
 )
+_UNIT_BASE_CURRENCY_MARKERS: tuple[str, ...] = ("rupee", "rs", "inr")
 
 
 def unit_to_inr_multiplier(unit_val: Any) -> float | None:
-    """Map an Indian currency unit string ('crore', 'lakh', 'rupees', 'Rs', '₹', 'INR') to its INR multiplier."""
+    """Map an Indian currency unit string ('crore', 'Rs in lakh', 'rupees', 'Rs', '₹', 'INR') to its INR multiplier.
+
+    Resolves scale words (crore/lakh/thousand) across ALL tokens before currency markers (Rs/rupees/₹/INR)
+    so compound printed headers like 'Rs in lakh' or '₹ in crore' resolve to 100,000 / 10,000,000 rather than 1.
+    """
     raw = str(unit_val or "").strip()
     if not raw:
         return None
     norm = _norm_text(raw)
-    tokens = norm.split()
+    tokens = [t.strip(".,;:()[]{}") for t in norm.split() if t.strip(".,;:()[]{}")]
     for tok in tokens:
-        for prefix, mult in _UNIT_INR_MULTIPLIERS:
+        for prefix, mult in _UNIT_SCALE_MULTIPLIERS:
             if tok == prefix or (len(prefix) >= 4 and tok.startswith(prefix)):
                 return mult
+    for tok in tokens:
+        for prefix in _UNIT_BASE_CURRENCY_MARKERS:
+            if tok == prefix or (len(prefix) >= 4 and tok.startswith(prefix)):
+                return 1.0
     if "₹" in raw:
         return 1.0
     return None

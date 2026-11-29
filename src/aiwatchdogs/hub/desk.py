@@ -4304,7 +4304,8 @@ class DeskService:
             row = conn.execute(
                 "SELECT output_json, payload_json, completed_at, claimed_by_handle, title "
                 "FROM tasks WHERE mission_slug = ? AND id = ? "
-                "AND methodology_code = 'R1' AND status = 'completed'",
+                "AND methodology_code = 'R1' AND status = 'completed' "
+                "AND COALESCE(work_type, '') != 'cross_check'",
                 (slug, task_id),
             ).fetchone()
         if row is None:
@@ -13067,6 +13068,14 @@ class DeskService:
                             f"/api/missions/{mission['slug']}/readings/{second_for_tid}" if agreed else None
                         ),
                     }
+                    r2_extraction_to_store = (
+                        {**clean_extraction, "rows": agree_details["corroborated_rows"]}
+                        if agreed
+                        and isinstance(clean_extraction, dict)
+                        and isinstance(agree_details.get("corroborated_rows"), list)
+                        and agree_details["corroborated_rows"]
+                        else clean_extraction
+                    )
                     self._settle_task_atomically(
                         conn,
                         task_id=task["id"],
@@ -13078,7 +13087,11 @@ class DeskService:
                             "corroborated_task_id": second_for_tid,
                             "disagreement_details": mismatches,
                             "agreement_details": agree_details,
-                            "extraction": clean_extraction,
+                            "uncorroborated_rows": {
+                                "reader_1": agree_details.get("uncorroborated_rows_r1") or [],
+                                "reader_2": agree_details.get("uncorroborated_rows_r2") or [],
+                            },
+                            "extraction": r2_extraction_to_store,
                             "verification": vres.to_dict(),
                         },
                         idempotency_key=eff_idem,

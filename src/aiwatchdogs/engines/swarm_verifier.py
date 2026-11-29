@@ -825,29 +825,76 @@ def _row_is_purely_recovered(row: dict[str, Any]) -> bool:
     return bool(_RECOVERED_POSITIVE_RE.search(joined)) and not bool(_OUTSTANDING_SIGNAL_RE.search(joined))
 
 
-def _entity_matches_rows(entity_name: str, matched_rows: list[dict[str, Any]]) -> bool:
-    """Verify the finding's audited entity_name matches at least one cited Stage 2 row (not the publisher)."""
-    norm_ent = _norm_text(entity_name)
-    if len(norm_ent) < 3:
+def _entity_distinctive_tokens(name: str) -> list[str]:
+    norm = _norm_text(name)
+    toks = [w for w in norm.split() if len(w) >= 3 and w not in _ENTITY_STOPWORDS]
+    return toks if toks else [w for w in norm.split() if len(w) >= 2]
+
+
+def _entity_initialisms(name: str) -> set[str]:
+    words = [w for w in _norm_text(name).split() if w]
+    if len(words) < 2:
+        return set()
+    out = {"".join(w[0] for w in words)}
+    content = [w for w in words if w not in {"of", "the", "and", "for", "in", "on", "to"}]
+    if len(content) >= 2:
+        out.add("".join(w[0] for w in content))
+    no_suffix = [w for w in content if w not in {"ltd", "limited", "corp", "corporation", "company"}]
+    if len(no_suffix) >= 2:
+        out.add("".join(w[0] for w in no_suffix))
+    return {x for x in out if len(x) >= 2}
+
+
+def _single_entity_name_matches(submitted: str, row_entity: str) -> bool:
+    norm_sub = _norm_text(submitted)
+    norm_row = _norm_text(row_entity)
+    if not norm_sub or not norm_row:
         return False
-    ent_tokens = [w for w in norm_ent.split() if len(w) >= 3 and w not in _ENTITY_STOPWORDS]
-    if not ent_tokens:
-        ent_tokens = [w for w in norm_ent.split() if len(w) >= 3]
+    if norm_sub == norm_row:
+        return True
+    # Exact initialism/acronym match (e.g. 'SAIL' <-> 'Steel Authority of India Limited')
+    sub_compact = norm_sub.replace(" ", "")
+    row_compact = norm_row.replace(" ", "")
+    if sub_compact in _entity_initialisms(row_entity) or row_compact in _entity_initialisms(submitted):
+        return True
+    # Substring match only when the shorter normalized name has >= 2 words and >= 8 chars
+    if min(len(norm_sub), len(norm_row)) >= 8 and (norm_sub in norm_row or norm_row in norm_sub):
+        shorter = norm_sub if len(norm_sub) <= len(norm_row) else norm_row
+        if len(shorter.split()) >= 2:
+            return True
+    sub_toks = set(_entity_distinctive_tokens(submitted))
+    row_toks = set(_entity_distinctive_tokens(row_entity))
+    if not sub_toks or not row_toks:
+        return False
+    overlap = sub_toks & row_toks
+    # Require EVERY distinctive token of the shorter name to match AND high symmetric overlap,
+    # preventing distinct PSUs like 'Indian Oil Corporation' vs 'Oil and Natural Gas Corporation' from matching on 'oil'.
+    if sub_toks <= row_toks or row_toks <= sub_toks:
+        return len(overlap) >= 2 or (len(sub_toks) == 1 and len(row_toks) == 1)
+    return (len(overlap) / len(sub_toks) >= 0.8) and (len(overlap) / len(row_toks) >= 0.8)
+
+
+def _entity_matches_rows(entity_name: str, matched_rows: list[dict[str, Any]]) -> bool:
+    """Verify the finding's audited entity_name matches at least one cited Stage 2 row (not publisher or another PSU)."""
+    norm_ent = _norm_text(entity_name)
+    if len(norm_ent) < 2:
+        return False
     for row in matched_rows:
-        row_blobs = [
-            _norm_text(str(row.get("entity_name") or "")),
-            _norm_text(str(row.get("label") or "")),
-            _norm_text(str(row.get("verbatim_quote") or "")),
-        ]
-        combined = " ".join(b for b in row_blobs if b)
+        row_ent = str(row.get("entity_name") or "").strip()
+        if row_ent:
+            # When the verified Stage 2 row carries an explicit entity_name, match strictly against it!
+            if _single_entity_name_matches(entity_name, row_ent):
+                return True
+            continue
+        # Fallback when legacy rows have no entity_name column: require full distinctive token coverage in row label/quote
+        combined = _norm_text(f"{row.get('label') or ''} {row.get('verbatim_quote') or ''}")
         if not combined:
             continue
         if norm_ent in combined:
             return True
-        if ent_tokens:
-            hits = sum(1 for tok in ent_tokens if tok in combined)
-            if hits / len(ent_tokens) >= 0.5:
-                return True
+        ent_toks = _entity_distinctive_tokens(entity_name)
+        if ent_toks and all(tok in combined for tok in ent_toks):
+            return True
     return False
 
 
@@ -874,12 +921,19 @@ def _derive_grounded_metric_pools(matched_rows: list[dict[str, Any]]) -> tuple[l
         r_inr_vals: list[float] = []
         row_unit_mult = unit_to_inr_multiplier(row.get("unit"))
         row_has_unit_info = row_unit_mult is not None
+        row_has_printed_with_unit = row_unit_mult is not None and _to_float(row.get("amount_printed")) is not None
 
         for k, v in row.items():
             if k in _X1_ROW_META_KEYS:
                 continue
             fv = _to_float(v)
             if fv is None:
+                continue
+            # When both amount_printed (+unit) and normalized amount_inr appear on the same row,
+            # they represent the SAME single amount — never accumulate both into col_inr_sums["amount_inr"]!
+            if k == "amount_inr" and row_has_printed_with_unit:
+                general_pool.append(fv)
+                inr_pool.append(fv)
                 continue
             general_pool.append(fv)
             r_vals.append(fv)
@@ -1286,7 +1340,7 @@ def verify_cross_check_submission(
                                 "with the cited verified Stage 2 rows."
                             )
 
-            # Ground monetary_exposure_inr strictly against unit-derived INR pool & separate recovered sums
+            # Ground monetary_exposure_inr strictly against non-recovered (exposure-eligible) cited rows
             raw_exp = fobj.get("monetary_exposure_inr")
             if raw_exp is not None:
                 exp_val = _to_float(raw_exp)
@@ -1294,20 +1348,23 @@ def verify_cross_check_submission(
                     metrics_failed = True
                     errors.append(f"{where}.monetary_exposure_inr must be a non-negative finite number.")
                 elif exp_val > 1e-6:
-                    exp_pool = inr_pool if inr_pool else general_pool
-                    if not _metric_grounded_in_pool(exp_val, exp_pool):
-                        metrics_failed = True
-                        errors.append(
-                            f"{where}.monetary_exposure_inr={exp_val:g} does not match the unit-derived rupee "
-                            "amount of the cited verified Stage 2 rows."
-                        )
-                    elif all(_row_is_purely_recovered(r) for r in matched_rows_list):
+                    exposure_eligible_rows = [r for r in matched_rows_list if not _row_is_purely_recovered(r)]
+                    if not exposure_eligible_rows:
                         metrics_failed = True
                         errors.append(
                             f"{where}.monetary_exposure_inr must be 0 when all cited rows record already-recovered "
                             "amounts (record recovered money in anomaly_metrics such as recovered_amount_inr; cite "
                             "an unrecovered/outstanding balance row to claim exposure)."
                         )
+                    else:
+                        exp_general_pool, exp_inr_pool = _derive_grounded_metric_pools(exposure_eligible_rows)
+                        exp_pool = exp_inr_pool if exp_inr_pool else exp_general_pool
+                        if not _metric_grounded_in_pool(exp_val, exp_pool):
+                            metrics_failed = True
+                            errors.append(
+                                f"{where}.monetary_exposure_inr={exp_val:g} does not match the unit-derived rupee "
+                                "amount of the non-recovered (outstanding) cited Stage 2 rows."
+                            )
 
             # Require entity_name to match a cited verified row (blocks misattribution & publisher prefill!)
             raw_entity = str(fobj.get("entity_name") or "").strip()
