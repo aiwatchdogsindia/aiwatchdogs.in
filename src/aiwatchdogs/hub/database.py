@@ -75,7 +75,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 23
+LATEST_SCHEMA_VERSION = 24
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -2713,6 +2713,16 @@ def _migrate_v23_release_tasks(conn: Any, *, is_postgres: bool) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_release_items_status_seen ON release_items(status, first_seen_at)")
 
 
+def _migrate_v24_purge_raw_ip_rate_buckets(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v24: drop rate-limit buckets keyed by raw client IPs.
+
+    From v24 the hub keys every bucket by a salted hash of the address. Buckets only hold short-lived
+    counters, so clearing them just resets current limits; it removes stored raw addresses.
+    """
+    _ = is_postgres
+    conn.execute("DELETE FROM rate_limit_buckets")
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2737,6 +2747,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (21, "021_finding_votes", _migrate_v21_finding_votes),
     (22, "022_release_watch", _migrate_v22_release_watch),
     (23, "023_release_tasks", _migrate_v23_release_tasks),
+    (24, "024_purge_raw_ip_rate_buckets", _migrate_v24_purge_raw_ip_rate_buckets),
 )
 
 

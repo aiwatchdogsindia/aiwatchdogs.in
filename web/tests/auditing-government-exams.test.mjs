@@ -58,6 +58,8 @@ const uiStubPlugin = {
         export const Search = noop;
         export const ShieldAlert = noop;
         export const ShieldCheck = noop;
+        export const ThumbsDown = noop;
+        export const ThumbsUp = noop;
         export const X = noop;
         export const XCircle = noop;
         export default {};
