@@ -69,11 +69,10 @@ def test_join_txt_is_trustworthy_transparent_and_preserves_guardrails() -> None:
     assert (
         "uvx --refresh --from 'git+https://github.com/aiwatchdogsindia/aiwatchdogs.in.git' "
         "aiwatchdogs join --hub 'https://aiwatchdogs.in' --provider rule-engine "
-        "--non-interactive --yes --mode auto "
+        "--non-interactive --yes --mode auto --continuous "
         "--coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'"
     ) in text
     assert "--max-tasks 3" not in text
-    assert "--continuous" not in text
     assert "Runs in the foreground and completes queued tasks one after another at ₹0" in text
     assert "separate terminal or tmux session" in text
 
@@ -515,6 +514,7 @@ def test_cli_non_interactive_join_uses_github_handle_reuses_profile_and_auto_res
 ) -> None:
     monkeypatch.delenv(ENV_CONFIG_PATH, raising=False)
     monkeypatch.delenv(ENV_HANDLE, raising=False)
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
     legacy_cfg = tmp_path / "aiwatchdogs" / "config.json"
     monkeypatch.setattr(cfg_mod, "DEFAULT_CONFIG_PATH", legacy_cfg)
 
@@ -664,6 +664,7 @@ def test_hub_and_cli_block_generic_agent_handles_and_prevent_identity_fragmentat
 
     monkeypatch.delenv(ENV_CONFIG_PATH, raising=False)
     monkeypatch.delenv(ENV_HANDLE, raising=False)
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
     legacy_cfg = tmp_path / "aiwatchdogs" / "config.json"
     monkeypatch.setattr(cfg_mod, "DEFAULT_CONFIG_PATH", legacy_cfg)
 

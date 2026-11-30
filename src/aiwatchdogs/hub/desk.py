@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
 import json
 import math
 import os
+import random
 import re
 import secrets
 import threading
@@ -18,8 +21,10 @@ from urllib.parse import urlparse
 from fastapi import HTTPException, status
 
 from aiwatchdogs.core.coding_agents import normalize_coding_agent, normalize_coding_agent_model
+from aiwatchdogs.core.plain import plain_brief
 from aiwatchdogs.core.rti import generate_rti_draft
 from aiwatchdogs.core.safety import (
+    compute_client_ip_hash,
     compute_sha256,
     compute_token_digest,
     escape_like,
@@ -31,6 +36,7 @@ from aiwatchdogs.core.safety import (
     scrub_pii,
     scrub_pii_in_obj,
     validate_safe_http_url,
+    validate_safe_single_line_text,
     verify_token_digest,
 )
 from aiwatchdogs.core.usage import PEER_ESTIMATE_BASIS, UsageReport, public_usage, summarise_tokens, tokens_used
@@ -43,13 +49,21 @@ from aiwatchdogs.engines.gigw_matrix import (
     compute_scoped_w1_counts,
     load_conformity_matrix,
 )
-from aiwatchdogs.hub.database import DB_INTEGRITY_ERRORS, Database, dumps_json, loads_json, utc_now_iso
+from aiwatchdogs.hub.database import (
+    DB_INTEGRITY_ERRORS,
+    Database,
+    dumps_json,
+    is_transient_db_lock_error,
+    loads_json,
+    utc_now_iso,
+)
 from aiwatchdogs.hub.quorum import (
     CANONICAL_CHECKS,
     DEFAULT_REQUIRED_QUORUM,
     IN_REVIEW_FINDING_STATUSES,
     LEGACY_CHECK_TO_CANONICAL as _LEGACY_CHECK_TO_CANONICAL,
     REVIEWABLE_FINDING_STATUSES,
+    UNSUPPORTED_ENGINE_NOTE_RE,
     VALID_CHECK_STATES,
     all_checks_passed as _all_checks_passed,
     build_attr_conflict_sql,
@@ -63,7 +77,11 @@ from aiwatchdogs.hub.quorum import (
 from aiwatchdogs.hub.seed import FINANCIAL_QUANTITY_LABELS, INDEPENDENCE_PLEDGE
 from aiwatchdogs.hub.sse import SSEBroker
 from aiwatchdogs.projects import (
+    AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
+    AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
     CANONICAL_PROJECT_CODES,
+    INNOCENT_BUT_LOCKED_UP_METHODOLOGY,
+    INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
     ONE_ROAD_TWO_BILLS_METHODOLOGY,
     ONE_ROAD_TWO_BILLS_PROJECT_SLUG,
     ONE_TEACHER_FIVE_GRADES_METHODOLOGY,
@@ -72,9 +90,18 @@ from aiwatchdogs.projects import (
     ONLY_ONE_BID_PROJECT_SLUG,
     PARLIAMENTS_TO_DO_LIST_METHODOLOGY,
     PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG,
+    SOVEREIGN_LIES_METHODOLOGY,
+    SOVEREIGN_LIES_PROJECT_SLUG,
     UNION_BUDGET_METHODOLOGY,
     UNION_BUDGET_PROJECT_SLUG,
 )
+
+_FINANCIAL_QUANTITY_LABELS: dict[str, str] = {
+    **FINANCIAL_QUANTITY_LABELS,
+    "scheme_promises_and_revisions": "Scheme launch promises, amendments, & published outlays",
+    "public_examination_conduct": "Public examination conduct, schedule disruptions, & candidate impact",
+    "custody_overrun_and_contempt": "Post-acquittal detention overrun days, court contempt orders & compensation",
+}
 
 HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 RESERVED_HANDLES: frozenset[str] = frozenset(
@@ -147,17 +174,7 @@ MAX_PROJECT_TASKS_LISTED = 150
 LARGE_PROJECT_TASKS_LISTED = 50
 MAX_TASK_PAGE = 100
 # Projects an agent may ask for by name even when the hub hands work out by priority.
-OPEN_CHOICE_PROJECTS = frozenset(
-    {
-        "police-finances",
-        "gov-in-public-information",
-        UNION_BUDGET_PROJECT_SLUG,
-        ONE_ROAD_TWO_BILLS_PROJECT_SLUG,
-        ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG,
-        PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG,
-        ONLY_ONE_BID_PROJECT_SLUG,
-    }
-)
+OPEN_CHOICE_PROJECTS = frozenset(CANONICAL_PROJECT_CODES.keys())
 
 # What the desk asks an agent to be for one task. Sent with every claim so that any agent,
 # whatever tool runs it, knows its job without reading the task type.
@@ -207,29 +224,119 @@ def task_role(task_type: Any, payload: Any = None) -> dict[str, str]:
             "brief": "Verify the batch checksum, review the assigned public pages and submit one dated observation for every host.",
             "submit_outcomes": "observations",
         }
+    if kind == "anomaly_scan" and isinstance(payload, dict) and payload.get("methodology_code") == "S1":
+        return {
+            "name": "auditor",
+            "title": "Source scout",
+            "brief": (
+                "Locate official public-record files (PDF/CSV/JSON/HTML) on approved government portals, "
+                "verify exact bytes and SHA-256 fingerprints, and submit discovered sources so the swarm can read them."
+            ),
+            "submit_outcomes": "source_discovery",
+        }
+    if kind == "anomaly_scan" and isinstance(payload, dict) and payload.get("methodology_code") == "R1":
+        return {
+            "name": "auditor",
+            "title": "Document reader",
+            "brief": (
+                "Download the pinned official public-record document, verify its SHA-256, extract structured "
+                "rows with verbatim quotes (and Grand Total closure when printed), and submit the verified extraction."
+            ),
+            "submit_outcomes": "reading_extraction",
+        }
+    if kind == "anomaly_scan" and isinstance(payload, dict) and payload.get("methodology_code") == "X1":
+        return {
+            "name": "auditor",
+            "title": "Cross-check auditor",
+            "brief": (
+                "Analyze verified Stage 2 extractions against the project's scope and statutory anchors, "
+                "and submit either a cleared report or neutral, quote-grounded findings with >=2 benign explanations."
+            ),
+            "submit_outcomes": "finding | cleared",
+        }
     if kind == "peer_verify":
         review = str(payload.get("review_type") or "") if isinstance(payload, dict) else ""
         return dict(TASK_ROLES["adjudicator" if review == "adjudication" else "peer_verifier"])
     return dict(TASK_ROLES["auditor"])
 
+# -r2 instructions carry this text once their pages are pinned; claim time checks for it.
+_R2_PAGE_FOCUS_MARKER = "focus strictly on"
+
+
+def _reading_status_expr(*, is_postgres: bool) -> str:
+    """SQL expression for an R1 reading's verification status, read from tasks.output_json.
+
+    It never parses the whole output_json: list queries run it on every row, and one malformed
+    blob must not fail the query. Postgres matches the status text (writers put the top-level
+    ``verification_status`` right after ``outcome``); SQLite checks ``json_valid`` before
+    ``json_extract``. Rows without a top-level status fall back to
+    ``verification.verification_mode``, as the readings index does.
+    """
+    if is_postgres:
+        return (
+            "COALESCE("
+            "substring(left(t.output_json, 1024) from '\"verification_status\"\\s*:\\s*\"([a-z_]{1,64})\"'), "
+            "substring(t.output_json from '\"verification_mode\"\\s*:\\s*\"([a-z_]{1,64})\"'))"
+        )
+    return (
+        "CASE WHEN json_valid(t.output_json) THEN COALESCE("
+        "json_extract(t.output_json, '$.verification_status'), "
+        "json_extract(t.output_json, '$.verification.verification_mode')) END"
+    )
+
+
+def _reading_status_col(*, is_postgres: bool, statuses: str, exclude_cross_check: bool, alias: str) -> str:
+    cross = "AND COALESCE(t.work_type, '') != 'cross_check' " if exclude_cross_check else ""
+    return (
+        f"CASE WHEN t.methodology_code = 'R1' AND t.status IN ({statuses}) {cross}"
+        f"AND t.output_json LIKE '{{%' THEN {_reading_status_expr(is_postgres=is_postgres)} "
+        f"ELSE NULL END AS {alias}"
+    )
+
+
+_PG_READING_VERIFICATION_STATUS_COL = _reading_status_col(
+    is_postgres=True, statuses="'completed'", exclude_cross_check=True, alias="reading_verification_status"
+)
+_SQLITE_READING_VERIFICATION_STATUS_COL = _reading_status_col(
+    is_postgres=False, statuses="'completed'", exclude_cross_check=True, alias="reading_verification_status"
+)
+
 _TASK_LIST_COLUMNS = (
     "t.id, t.task_type, t.methodology_code, t.title, t.status, t.claimed_by_handle, "
     "t.progress_pct, t.retry_count, t.available_at, t.target_finding_id, t.payload_json, "
     "t.created_at, t.completed_at, t.work_type, t.estimated_tokens, t.estimate_basis, "
-    "t.usage_json, t.lease_started_at, t.attempt_count"
+    f"t.usage_json, t.lease_started_at, t.attempt_count, {_SQLITE_READING_VERIFICATION_STATUS_COL}"
+)
+_TASK_LIST_COLUMNS_PG = (
+    "t.id, t.task_type, t.methodology_code, t.title, t.status, t.claimed_by_handle, "
+    "t.progress_pct, t.retry_count, t.available_at, t.target_finding_id, t.payload_json, "
+    "t.created_at, t.completed_at, t.work_type, t.estimated_tokens, t.estimate_basis, "
+    f"t.usage_json, t.lease_started_at, t.attempt_count, {_PG_READING_VERIFICATION_STATUS_COL}"
 )
 # On Postgres, strip the bulky payload.context object in SQL when listing tasks for UI pages
 # (_public_task only reads top-level payload metadata keys).
 _TASK_LIST_COLUMNS_PG_COMPACT = (
     "t.id, t.task_type, t.methodology_code, t.title, t.status, t.claimed_by_handle, "
     "t.progress_pct, t.retry_count, t.available_at, t.target_finding_id, "
-    "CASE WHEN t.payload_json LIKE '{%' THEN (t.payload_json::jsonb - 'context')::text ELSE t.payload_json END AS payload_json, "
+    "CASE WHEN t.payload_json LIKE '{%' THEN ("
+    r"regexp_replace(t.payload_json, '(^|[^\\])((\\\\)*)(\\u0000)+', '\1\2', 'g')::jsonb - 'context'"
+    ")::text ELSE t.payload_json END AS payload_json, "
     "t.created_at, t.completed_at, t.work_type, t.estimated_tokens, t.estimate_basis, "
-    "t.usage_json, t.lease_started_at, t.attempt_count"
+    f"t.usage_json, t.lease_started_at, t.attempt_count, {_PG_READING_VERIFICATION_STATUS_COL}"
 )
+
+
+def _task_list_columns(*, is_postgres: bool, compact_payload: bool = False) -> str:
+    if is_postgres:
+        return _TASK_LIST_COLUMNS_PG_COMPACT if compact_payload else _TASK_LIST_COLUMNS_PG
+    return _TASK_LIST_COLUMNS
 # Lightweight columns for finding list endpoints (/api/findings, /api/head, /api/missions/{slug}).
 # Heavy dossier blobs (citations_json, agent_trace_json, benign_explanations_json, source_locator_json,
 # editorial_interpretation) are fetched on demand by GET /api/findings/{finding_id}.
+# The Observatory map shows up to this many findings per live project, and this many in all.
+_GRAPH_FINDINGS_PER_PROJECT = 6
+_GRAPH_FINDINGS_LIMIT = 60
+
 _FINDING_SUMMARY_COLUMNS = (
     "id, mission_id, mission_slug, pillar, task_id, artifact_id, source_id, "
     "title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, "
@@ -240,8 +347,129 @@ _FINDING_SUMMARY_COLUMNS = (
     "submitted_coding_agent, submitted_coding_agent_model, legal_lint_passed, "
     "pii_scrubbed, status, editorial_status, quarantined, quarantine_reason, "
     "verification_score, confirm_count, dispute_count, required_quorum, "
-    "created_at, verified_at"
+    "upvotes, downvotes, vote_score, created_at, verified_at"
 )
+_VOTER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_VOTE_SALT_FALLBACK = "aiwatchdogs-finding-votes-v1"
+
+
+def finding_voter_key(voter_id: str) -> str:
+    """Salted HMAC-SHA256 of the browser's random voter id: the only voter identifier stored.
+
+    The salt is AIWATCHDOGS_VOTE_SALT, else AIWATCHDOGS_TOKEN_PEPPER, else a fixed string.
+    """
+    salt = (
+        os.environ.get("AIWATCHDOGS_VOTE_SALT", "").strip()
+        or os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
+        or _VOTE_SALT_FALLBACK
+    )
+    return hmac.new(salt.encode("utf-8"), voter_id.encode("utf-8"), hashlib.sha256).hexdigest()
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_to_utc_str(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def ist_day_bounds(day: str) -> tuple[str, str] | None:
+    """UTC timestamp bounds [start, end) of one India Standard Time calendar day, comparable with stored ISO times."""
+    try:
+        start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_IST)
+    except ValueError:
+        return None
+    return _ist_to_utc_str(start), _ist_to_utc_str(start + timedelta(days=1))
+
+
+def _ist_date_of(stamp: str) -> str | None:
+    """The India Standard Time date (YYYY-MM-DD) of a stored ISO timestamp."""
+    text = stamp.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_IST).strftime("%Y-%m-%d")
+_BUDGET_STAGE_RE = re.compile(
+    r"\b(actuals?|accounts|revised\s+estimates?|budget\s+estimates?|RE|BE)\b", re.IGNORECASE
+)
+_STAGE_RANK = {"actuals": 0, "revised": 1, "budget": 2}
+
+
+def _budget_stage_of(finding: dict[str, Any]) -> str | None:
+    am = finding.get("anomaly_metrics") if isinstance(finding.get("anomaly_metrics"), dict) else {}
+    raw = str(am.get("budget_stage") or "").strip()
+    if not raw:
+        m = _BUDGET_STAGE_RE.search(str(finding.get("title") or ""))
+        raw = m.group(1) if m else ""
+    low = raw.lower()
+    if low.startswith(("actual", "account")):
+        return "actuals"
+    if low.startswith("revised") or low == "re":
+        return "revised"
+    if low.startswith("budget") or low == "be":
+        return "budget"
+    return None
+
+
+def _budget_line_key(finding: dict[str, Any]) -> tuple[str, str, str]:
+    am = finding.get("anomaly_metrics") if isinstance(finding.get("anomaly_metrics"), dict) else {}
+    line = str(am.get("label") or am.get("subsidy") or am.get("scheme") or finding.get("title") or "")
+    # Drop the stage, amounts and years so the same line filed at two stages shares one key.
+    line = _BUDGET_STAGE_RE.sub(" ", line)
+    line = re.sub(r"(₹|rs\.?|inr)?\s*[\d,.]+\s*(crore|lakh|cr)?|20\d\d\s*[-–]\s*\d{2,4}|[()·:—-]", " ", line, flags=re.IGNORECASE)
+    line = re.sub(r"\s+", " ", line).strip().lower()
+    entity = str(finding.get("entity_name") or "").strip().lower()
+    year = str(finding.get("fiscal_year") or am.get("fiscal_year") or "").strip().lower()
+    return entity, year, line
+
+
+def verified_exposure_total(findings: list[dict[str, Any]]) -> float:
+    """Sum of verified findings' rupee amounts, counting each budget line once.
+
+    Findings still in review, disputed or cleared are left out. When the same line (same government,
+    year and line name) was filed at more than one budget stage, only the most final stage counts:
+    Actuals, then Revised Estimates, then Budget Estimates.
+    """
+    total = 0.0
+    staged: dict[tuple[str, str, str], tuple[int, float]] = {}
+    for f in findings:
+        if f.get("status") not in ("verified", "rti_filed"):
+            continue
+        amount = _safe_finite_float(f.get("monetary_exposure_inr"), 0.0)
+        stage = _budget_stage_of(f)
+        if stage is None:
+            total += amount
+            continue
+        key = _budget_line_key(f)
+        rank = _STAGE_RANK[stage]
+        if key not in staged or rank < staged[key][0]:
+            staged[key] = (rank, amount)
+    return total + sum(amount for _, amount in staged.values())
+
+
+# Projects whose tasks are new government releases (part C of auditing releases first).
+FRESH_PROJECT_SLUGS: frozenset[str] = frozenset({"just-released"})
+DEFAULT_FRESH_SHARE = 0.8
+
+
+def fresh_share() -> float:
+    """Share of task claims that try fresh releases before the listed projects (AIWATCHDOGS_FRESH_SHARE)."""
+    raw = os.environ.get("AIWATCHDOGS_FRESH_SHARE", "").strip()
+    try:
+        val = float(raw) if raw else DEFAULT_FRESH_SHARE
+    except ValueError:
+        return DEFAULT_FRESH_SHARE
+    return min(1.0, max(0.0, val)) if math.isfinite(val) else DEFAULT_FRESH_SHARE
+
+
+def _fresh_first(rng: random.Random) -> bool:
+    share = fresh_share()
+    return share >= 1.0 or (share > 0.0 and rng.random() < share)
+
+
 # A peer check of a lead that is held for privacy or legal review is not listed.
 _TASK_NOT_QUARANTINED = (
     "(t.target_finding_id IS NULL OR NOT EXISTS ("
@@ -252,6 +480,15 @@ _TASK_NOT_QUARANTINED = (
 
 def _public_task(t: Any, t_payload: dict[str, Any]) -> dict[str, Any]:
     """One task as a project page lists it."""
+    work_type = t["work_type"] or ("peer_verify" if t["task_type"] == "peer_verify" else None)
+    raw_rvs = _row_get(t, "reading_verification_status", None)
+    rvs = str(raw_rvs).strip() if raw_rvs else None
+    is_r1_verified = bool(
+        str(t["methodology_code"] or "").upper() == "R1"
+        and str(t["status"] or "") == "completed"
+        and (work_type or "") != "cross_check"
+        and rvs in ("deterministic_verified", "two_model_verified")
+    )
     return {
         "id": t["id"],
         "task_type": t["task_type"],
@@ -273,7 +510,9 @@ def _public_task(t: Any, t_payload: dict[str, Any]) -> dict[str, Any]:
         "expected_sha256": t_payload.get("expected_sha256"),
         "created_at": t["created_at"],
         "completed_at": t["completed_at"],
-        "work_type": t["work_type"] or ("peer_verify" if t["task_type"] == "peer_verify" else None),
+        "work_type": work_type,
+        "reading_verification_status": rvs,
+        "reading_verified": is_r1_verified,
         "estimated_tokens": t["estimated_tokens"],
         "estimate_basis": t["estimate_basis"] or None,
         "usage": public_usage(
@@ -328,6 +567,8 @@ SCORE_WEIGHTS: dict[str, int] = {
     "peer_verification": 15,
     "cleared_scan": 10,
     "website_batch_observed": 10,
+    "source_discovery_verified": 15,
+    "document_reading_verified": 25,
 }
 
 QUARANTINE_NOTICE = (
@@ -595,19 +836,54 @@ def _normalize_checks(raw_checks: Any, *, strict: bool = False) -> dict[str, str
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+def _require_github_verified_quorum() -> bool:
+    """Optional strict mode requiring GitHub-verified agents for peer-verification quorum."""
+    return os.environ.get("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _load_author_identity(conn: Any, finding_row: Any) -> tuple[bool, str, str]:
+    """Return ``(github_verified, github_user_id, registered_ip_hash)`` for a finding's author."""
+    agent_id = str(_row_get(finding_row, "submitted_by_agent_id", "") or "").strip()
+    handle = str(_row_get(finding_row, "submitted_by", "") or "").strip().lower()
+    row = None
+    if agent_id:
+        row = conn.execute(
+            "SELECT github_verified, github_user_id, registered_ip_hash FROM agents WHERE id = ?",
+            (agent_id,),
+        ).fetchone()
+    if row is None and handle:
+        row = conn.execute(
+            "SELECT github_verified, github_user_id, registered_ip_hash FROM agents WHERE handle = ?",
+            (handle,),
+        ).fetchone()
+    if row is None:
+        return (False, "", "")
+    return (
+        bool(int(_row_get(row, "github_verified", 0) or 0)),
+        str(_row_get(row, "github_user_id", "") or "").strip(),
+        str(_row_get(row, "registered_ip_hash", "") or "").strip(),
+    )
+
+
 def _load_finding_participants(
     conn: Any,
     finding_id: str,
     *,
     exclude_task_id: str | None = None,
-) -> list[tuple[str, Any, Any, Any]]:
-    """Return ``(source_label, handle, coding_agent, coding_agent_model)`` for all verifiers & active leases."""
-    participants: list[tuple[str, Any, Any, Any]] = []
+) -> list[tuple[str, Any, Any, Any, bool, str, str]]:
+    """Return participant tuples ``(source_label, handle, harness, model, gh_verified, gh_uid, ip_hash)``."""
+    participants: list[tuple[str, Any, Any, Any, bool, str, str]] = []
     for pv in conn.execute(
         """
-        SELECT contributor_id, verifier_handle, coding_agent, coding_agent_model
-        FROM peer_verifications
-        WHERE finding_id = ?
+        SELECT pv.contributor_id, pv.verifier_handle, pv.coding_agent, pv.coding_agent_model,
+               a.github_verified, a.github_user_id, a.registered_ip_hash
+        FROM peer_verifications pv
+        LEFT JOIN agents a ON a.id = pv.verifier_node_id
+        WHERE pv.finding_id = ?
         """,
         (finding_id,),
     ).fetchall():
@@ -617,12 +893,16 @@ def _load_finding_participants(
                 pv["contributor_id"] or pv["verifier_handle"],
                 _row_get(pv, "coding_agent", ""),
                 _row_get(pv, "coding_agent_model", ""),
+                bool(int(_row_get(pv, "github_verified", 0) or 0)),
+                str(_row_get(pv, "github_user_id", "") or "").strip(),
+                str(_row_get(pv, "registered_ip_hash", "") or "").strip(),
             )
         )
     if exclude_task_id:
         lease_rows = conn.execute(
             """
-            SELECT t.claimed_by_handle, a.coding_agent, a.coding_agent_model
+            SELECT t.claimed_by_handle, a.coding_agent, a.coding_agent_model,
+                   a.github_verified, a.github_user_id, a.registered_ip_hash
             FROM tasks t
             LEFT JOIN agents a ON a.id = t.claimed_by_agent_id
             WHERE t.status = 'claimed'
@@ -634,7 +914,8 @@ def _load_finding_participants(
     else:
         lease_rows = conn.execute(
             """
-            SELECT t.claimed_by_handle, a.coding_agent, a.coding_agent_model
+            SELECT t.claimed_by_handle, a.coding_agent, a.coding_agent_model,
+                   a.github_verified, a.github_user_id, a.registered_ip_hash
             FROM tasks t
             LEFT JOIN agents a ON a.id = t.claimed_by_agent_id
             WHERE t.status = 'claimed'
@@ -649,6 +930,9 @@ def _load_finding_participants(
                 lr["claimed_by_handle"],
                 _row_get(lr, "coding_agent", ""),
                 _row_get(lr, "coding_agent_model", ""),
+                bool(int(_row_get(lr, "github_verified", 0) or 0)),
+                str(_row_get(lr, "github_user_id", "") or "").strip(),
+                str(_row_get(lr, "registered_ip_hash", "") or "").strip(),
             )
         )
     return participants
@@ -707,6 +991,9 @@ class DeskService:
         self._last_rate_limit_prune: float = 0.0
         self._w1_cache_lock = threading.Lock()
         self._w1_visual_cache: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        # Picks, per claim, whether fresh releases or listed projects are tried first (fresh_share()).
+        # Not security-sensitive; tests replace it with a seeded generator.
+        self._claim_rng = random.Random()
 
     # ------------------------------------------------------------------
     # Row serializers
@@ -788,7 +1075,7 @@ class DeskService:
         workload_inr = float(row["monetary_audited_inr"] or 0.0)
         uniq_inr = float(unique_coverage_inr if unique_coverage_inr is not None else workload_inr)
         qty_type = str(_row_get(row, "financial_quantity_type", "") or "")
-        qty_label = FINANCIAL_QUANTITY_LABELS.get(qty_type, qty_type or "Reported project figure")
+        qty_label = _FINANCIAL_QUANTITY_LABELS.get(qty_type, qty_type or "Reported project figure")
         cleared_scans = int(row["cleared_count"] or 0)
         cleared_findings = int(
             cleared_findings_count
@@ -958,6 +1245,8 @@ class DeskService:
             "joined_at": row["joined_at"],
             "last_heartbeat_at": row["last_heartbeat_at"],
             "last_check_at": resolved_last_check,
+            "github_verified": bool(int(_row_get(row, "github_verified", 0) or 0)),
+            "github_verified_at": _row_get(row, "github_verified_at", None),
             "profile_url": f"/a/{row['handle']}",
         }
 
@@ -1058,7 +1347,7 @@ class DeskService:
         raw_ds_path = str(row["dataset_path"] or "").strip()
         safe_ds_path = raw_ds_path if raw_ds_path.startswith(("http://", "https://")) else ""
 
-        return {
+        serialized = {
             "id": row["id"],
             "mission_id": row["mission_id"],
             "mission_slug": row["mission_slug"],
@@ -1107,6 +1396,9 @@ class DeskService:
             "confirm_count": int(row["confirm_count"] or 0),
             "dispute_count": int(row["dispute_count"] or 0),
             "required_quorum": int(row["required_quorum"] or DEFAULT_REQUIRED_QUORUM),
+            "upvotes": int(_row_get(row, "upvotes", 0) or 0),
+            "downvotes": int(_row_get(row, "downvotes", 0) or 0),
+            "vote_score": int(_row_get(row, "vote_score", 0) or 0),
             "has_rti_draft": has_rti_draft,
             "correction_count": len(corr_list),
             "has_corrections": len(corr_list) > 0,
@@ -1114,6 +1406,10 @@ class DeskService:
             "created_at": row["created_at"],
             "verified_at": row["verified_at"],
         }
+        # Reader-facing headline and brief, derived from the fields above. The stored title and
+        # summary stay as the record of what the agent submitted.
+        serialized.update(plain_brief(serialized))
+        return serialized
 
     @staticmethod
     def _serialize_verification(row: Any) -> dict[str, Any]:
@@ -1874,7 +2170,7 @@ class DeskService:
         lock_clause = " FOR UPDATE SKIP LOCKED" if self.db.is_postgres else ""
         expired = conn.execute(
             f"SELECT id, mission_id, task_type, methodology_code, payload_json, lease_id, "
-            f"claimed_by_agent_id, retry_count, max_retries FROM tasks "
+            f"claimed_by_agent_id, claimed_by_handle, excluded_handles_json, retry_count, max_retries FROM tasks "
             f"WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
             f"ORDER BY lease_expires_at ASC LIMIT 50{lock_clause}",
             (now,),
@@ -1895,15 +2191,23 @@ class DeskService:
                 next_status = "queued"
                 delay = min(900, max(0, base_delay) * (2 ** max(0, next_retry - 1)))
                 avail_at = _future_iso_seconds(delay) if delay > 0 else now
+            # An agent that let its lease lapse without submitting or releasing may not claim the same
+            # task again: otherwise one stuck agent re-claims it every run and nobody else gets it.
+            excluded = loads_json(_row_get(row, "excluded_handles_json", "[]") or "[]", [])
+            if not isinstance(excluded, list):
+                excluded = []
+            lapsed_handle = str(_row_get(row, "claimed_by_handle", "") or "").strip()
+            if lapsed_handle and lapsed_handle not in excluded and len(excluded) < 50:
+                excluded.append(lapsed_handle)
             conn.execute(
                 """
                 UPDATE tasks
                 SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL,
                     lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, progress_pct = 0,
-                    retry_count = ?, available_at = ?, updated_at = ?
+                    retry_count = ?, available_at = ?, excluded_handles_json = ?, updated_at = ?
                 WHERE id = ? AND status = 'claimed'
                 """,
-                (next_status, next_retry, avail_at, now, row["id"]),
+                (next_status, next_retry, avail_at, dumps_json(excluded), now, row["id"]),
             )
             if row["claimed_by_agent_id"]:
                 self._clear_agent_current_task_nonblocking(conn, str(row["claimed_by_agent_id"]), str(row["id"]))
@@ -1928,11 +2232,19 @@ class DeskService:
         if now_dt is None:
             return
         cutoff = (now_dt - timedelta(minutes=minutes)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        interrupted_cutoff = (
+            (now_dt - timedelta(minutes=min(minutes, 5))).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
         lock_clause = " FOR UPDATE SKIP LOCKED" if is_postgres else ""
         parked = conn.execute(
             f"""
             SELECT id FROM tasks
-            WHERE status = 'needs_adjudication' AND updated_at < ?
+            WHERE status = 'needs_adjudication'
+              AND (
+                  updated_at < ?
+                  OR (updated_at < ? AND COALESCE(output_json, '') LIKE '%"released_reason": "interrupted"%')
+                  OR (updated_at < ? AND COALESCE(output_json, '') LIKE '%"released_reason":"interrupted"%')
+              )
               AND task_type IN ('anomaly_scan', 'ingest_parse', 'peer_verify')
               AND (target_finding_id IS NULL OR EXISTS (
                   SELECT 1 FROM findings f
@@ -1942,7 +2254,7 @@ class DeskService:
               ))
             LIMIT 50{lock_clause}
             """,
-            (cutoff,),
+            (cutoff, interrupted_cutoff, interrupted_cutoff),
         ).fetchall()
         if not parked:
             return
@@ -2173,7 +2485,7 @@ class DeskService:
             breakdown.append(
                 {
                     "quantity_type": qtype,
-                    "label": FINANCIAL_QUANTITY_LABELS.get(qtype, qtype),
+                    "label": _FINANCIAL_QUANTITY_LABELS.get(qtype, qtype),
                     "unique_datasets": len(dmap),
                     "deduplicated_inr": dedup_inr,
                     "deduplicated_inr_cr": _inr_to_cr(dedup_inr),
@@ -2449,7 +2761,8 @@ class DeskService:
             )
 
             just_joined_rows = conn.execute(
-                "SELECT handle, display_name, provider, model, coding_agent, coding_agent_model, joined_at "
+                "SELECT handle, display_name, provider, model, coding_agent, coding_agent_model, "
+                "github_verified, joined_at "
                 "FROM agents WHERE revoked_at IS NULL AND status != 'revoked' "
                 "ORDER BY joined_at DESC LIMIT 6"
             ).fetchall()
@@ -2461,6 +2774,7 @@ class DeskService:
                     "model": r["model"],
                     "coding_agent": str(_row_get(r, "coding_agent", "") or "").strip() or None,
                     "coding_agent_model": str(_row_get(r, "coding_agent_model", "") or "").strip() or None,
+                    "github_verified": bool(int(_row_get(r, "github_verified", 0) or 0)),
                     "joined_at": r["joined_at"],
                 }
                 for r in just_joined_rows
@@ -2468,7 +2782,8 @@ class DeskService:
 
             just_in_row = conn.execute(
                 """
-                SELECT id, title, methodology_code, entity_name, monetary_exposure_inr,
+                SELECT id, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year,
+                       monetary_exposure_inr, rule_triggered, anomaly_metrics_json,
                        verified_at, created_at, is_demo_sample
                 FROM findings
                 WHERE status IN ('verified', 'rti_filed') AND COALESCE(quarantined, 0) = 0
@@ -2480,6 +2795,19 @@ class DeskService:
                 {
                     "id": just_in_row["id"],
                     "title": just_in_row["title"],
+                    "headline": plain_brief(
+                        {
+                            "title": just_in_row["title"],
+                            "summary": just_in_row["summary"],
+                            "methodology_code": just_in_row["methodology_code"],
+                            "entity_name": just_in_row["entity_name"],
+                            "jurisdiction": just_in_row["jurisdiction"],
+                            "fiscal_year": just_in_row["fiscal_year"],
+                            "monetary_exposure_inr": just_in_row["monetary_exposure_inr"],
+                            "rule_triggered": just_in_row["rule_triggered"],
+                            "anomaly_metrics": loads_json(just_in_row["anomaly_metrics_json"], {}),
+                        }
+                    )["headline"],
                     "methodology_code": just_in_row["methodology_code"],
                     "entity_name": just_in_row["entity_name"],
                     "monetary_exposure_inr_cr": _inr_to_cr(just_in_row["monetary_exposure_inr"]),
@@ -2490,19 +2818,13 @@ class DeskService:
                 else None
             )
 
+            # The homepage's newest-findings card: the 12 newest, whatever their status (each one carries
+            # its status label). Ordering by status first hid newer leads still in peer review.
             recent_finding_rows = conn.execute(
                 f"""
                 SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings
                 WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined'
-                ORDER BY
-                    CASE status
-                        WHEN 'verified' THEN 0
-                        WHEN 'peer_review' THEN 1
-                        WHEN 'cleared' THEN 2
-                        WHEN 'under_review' THEN 3
-                        ELSE 4
-                    END,
-                    COALESCE(verified_at, created_at) DESC
+                ORDER BY COALESCE(verified_at, created_at) DESC, id ASC
                 LIMIT 12
                 """
             ).fetchall()
@@ -2829,6 +3151,8 @@ class DeskService:
         mission_id: str | None = None,
         max_rungs: int = 24,
         mission_ids: list[str] | None = None,
+        *,
+        is_postgres: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         stage_order = {
             ("verified", "finding"): 0,
@@ -2863,6 +3187,12 @@ class DeskService:
 
         f_rows: list[Any] = []
         t_rows: list[Any] = []
+        reading_status_sql = _reading_status_col(
+            is_postgres=is_postgres,
+            statuses="'completed', 'settled'",
+            exclude_cross_check=False,
+            alias="reading_status",
+        )
         for mid in target_mids:
             f_rows.extend(
                 conn.execute(
@@ -2874,7 +3204,8 @@ class DeskService:
             )
             t_rows.extend(
                 conn.execute(
-                    f"SELECT t.id, t.mission_id, t.title, t.task_type, t.status, t.target_finding_id, t.created_at "
+                    f"SELECT t.id, t.mission_id, t.title, t.task_type, t.status, t.target_finding_id, t.created_at, "
+                    f"{reading_status_sql} "
                     f"FROM tasks t WHERE t.mission_id = ? AND t.status != 'retired' AND {quarantine_task_guard} "
                     f"ORDER BY CASE t.status WHEN 'completed' THEN 0 WHEN 'settled' THEN 0 WHEN 'claimed' THEN 1 "
                     f"WHEN 'failed' THEN 2 WHEN 'needs_adjudication' THEN 2 ELSE 3 END, "
@@ -2908,8 +3239,14 @@ class DeskService:
         for r in t_rows:
             st = str(r["status"] or "")
             ttype = str(r["task_type"] or "")
+            r_stat = str(_row_get(r, "reading_status", "") or "").strip()
             if st in ("completed", "settled"):
-                rung_state = "verified"
+                if r_stat == "disputed_reading":
+                    rung_state = "disputed"
+                elif r_stat == "pending_second_model":
+                    rung_state = "hard"
+                else:
+                    rung_state = "verified"
             elif st == "claimed" or (st == "queued" and ttype == "peer_verify"):
                 rung_state = "hard"
             elif st in ("failed", "needs_adjudication"):
@@ -3046,7 +3383,9 @@ class DeskService:
         rows = conn.execute(
             "SELECT * FROM missions WHERE status != 'archived' ORDER BY priority ASC, id ASC"
         ).fetchall()
-        rungs_map = self._build_mission_rungs(conn, mission_ids=[str(r["id"]) for r in rows])
+        rungs_map = self._build_mission_rungs(
+            conn, mission_ids=[str(r["id"]) for r in rows], is_postgres=self.db.is_postgres
+        )
         mission_unique_inr, coverage_summary = self._compute_coverage_summary(conn, rows)
         token_summaries = self._token_summaries(conn, rows)
         missions = [
@@ -3125,6 +3464,17 @@ class DeskService:
         tasks_last_check: dict[str, str] = {}
         cleared_counts_all: dict[str, int] = {}
         cleared_counts_hour: dict[str, int] = {}
+
+        # Swarm missions (S1/R1/X1) hold points until a reading is verified, so a held task must not
+        # count as points. Older missions predate score_events: there a contributor without score
+        # events keeps their completed-task count as their score.
+        swarm_mission = (
+            conn.execute(
+                "SELECT 1 FROM tasks WHERE mission_id = ? AND methodology_code IN ('S1', 'R1', 'X1') LIMIT 1",
+                (mission_id,),
+            ).fetchone()
+            is not None
+        )
 
         # 1. Aggregate task completion counts in SQL (avoids shipping thousands of task rows over the wire).
         for tr in conn.execute(
@@ -3277,7 +3627,7 @@ class DeskService:
                       AND COALESCE(mf.quarantined, 0) = 0 AND mf.status != 'quarantined'
                 )
             ) OR (
-                se.event_type IN ('cleared_scan', 'website_batch_observed')
+                se.event_type IN ('cleared_scan', 'website_batch_observed', 'source_discovery_verified', 'document_reading_verified')
                 AND EXISTS (
                     SELECT 1 FROM tasks t
                     WHERE t.id = se.ref_id AND t.mission_id = ?
@@ -3332,7 +3682,7 @@ class DeskService:
               AND t.status IN ('completed', 'settled')
               AND t.claimed_by_handle IS NOT NULL
               AND t.task_type != 'peer_verify'
-              AND t.methodology_code != 'W1'
+              AND t.methodology_code NOT IN ('W1', 'R1')
               AND t.output_json LIKE '%"cleared"%'
               AND NOT EXISTS (
                   SELECT 1 FROM score_events se
@@ -3429,10 +3779,15 @@ class DeskService:
                 else cleared_counts_all.get(handle, 0)
             )
             all_pts = se_all.get(handle, 0)
-            all_score = all_pts if all_pts > 0 else tasks_all.get(handle, 0)
             hr_pts = se_hour.get(handle, 0)
-            hr_score = hr_pts if hr_pts > 0 else tasks_hour.get(handle, 0)
-            score_10m_val = se_10m.get(handle, 0) if all_pts > 0 else tasks_10m.get(handle, 0)
+            if swarm_mission or all_pts > 0:
+                all_score = all_pts
+                hr_score = hr_pts
+                score_10m_val = se_10m.get(handle, 0)
+            else:
+                all_score = tasks_all.get(handle, 0)
+                hr_score = tasks_hour.get(handle, 0)
+                score_10m_val = tasks_10m.get(handle, 0)
             eff_score = hr_score if hourly else all_score
             pts_36h = list(se_36h[handle]) if handle in se_36h else [0] * 36
             chk_36h = list(tasks_36h[handle]) if handle in tasks_36h else [0] * 36
@@ -3734,6 +4089,18 @@ class DeskService:
             summary["only_one_bid"] = self._only_one_bid_summary(conn, mission_row=mission_row)
             return summary
 
+        if methodology_code == SOVEREIGN_LIES_METHODOLOGY:
+            summary["sovereign_lies"] = self._sovereign_lies_summary(conn, mission_row=mission_row)
+            return summary
+
+        if methodology_code == AUDITING_GOVERNMENT_EXAMS_METHODOLOGY:
+            summary["auditing_government_exams"] = self._auditing_government_exams_summary(conn, mission_row=mission_row)
+            return summary
+
+        if methodology_code == INNOCENT_BUT_LOCKED_UP_METHODOLOGY:
+            summary["innocent_but_locked_up"] = self._innocent_but_locked_up_summary(conn, mission_row=mission_row)
+            return summary
+
         # Budget / procurement / audit projects (P1, M1-M8, etc.)
         verified_cnt = sum(1 for f in findings if f.get("status") == "verified")
         peer_review_cnt = sum(1 for f in findings if f.get("status") in ("peer_review", "raw_lead"))
@@ -3741,11 +4108,9 @@ class DeskService:
         cleared_scans_cnt = int(mission_row["cleared_count"] or 0)
         cleared_cnt = cleared_scans_cnt + int(cleared_findings_count)
 
-        total_exposure_inr = sum(
-            _safe_finite_float(f.get("monetary_exposure_inr"), 0.0)
-            for f in findings
-            if f.get("status") not in ("retracted", "retracted_false_positive")
-        )
+        # Only verified findings count, and one budget line counts once even when it was filed at several
+        # budget stages (P22 files Actuals, Revised and Budget Estimates as separate findings).
+        total_exposure_inr = verified_exposure_total(findings)
 
         divergences: list[dict[str, Any]] = []
         for f in findings:
@@ -3879,7 +4244,7 @@ class DeskService:
                     (mid,),
                 ).fetchone()["c"]
             )
-            rungs = self._build_mission_rungs(conn, mission_id=mid).get(mid, [])
+            rungs = self._build_mission_rungs(conn, mission_id=mid, is_postgres=self.db.is_postgres).get(mid, [])
             mission_unique_inr, _ = self._compute_coverage_summary(conn, [row])
             mission = self._serialize_mission(
                 row,
@@ -3938,19 +4303,23 @@ class DeskService:
             all_tasks = primary_total + pv_total
             truncated = all_tasks > MAX_PROJECT_TASKS_LISTED
             m_code = str(row["methodology_code"] or "").strip()
-            task_cols = (
-                _TASK_LIST_COLUMNS_PG_COMPACT
-                if (
-                    self.db.is_postgres
-                    and m_code
-                    in (
-                        "W1",
-                        UNION_BUDGET_METHODOLOGY,
-                        ONE_ROAD_TWO_BILLS_METHODOLOGY,
-                        ONLY_ONE_BID_METHODOLOGY,
-                    )
+            compact_payload = bool(
+                self.db.is_postgres
+                and m_code
+                in (
+                    "W1",
+                    "S1",
+                    UNION_BUDGET_METHODOLOGY,
+                    ONE_ROAD_TWO_BILLS_METHODOLOGY,
+                    ONLY_ONE_BID_METHODOLOGY,
+                    SOVEREIGN_LIES_METHODOLOGY,
+                    AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
+                    INNOCENT_BUT_LOCKED_UP_METHODOLOGY,
                 )
-                else _TASK_LIST_COLUMNS
+            )
+            task_cols = _task_list_columns(
+                is_postgres=self.db.is_postgres,
+                compact_payload=compact_payload,
             )
             t_rows = conn.execute(
                 f"""
@@ -4044,6 +4413,607 @@ class DeskService:
                 "guidelines": "https://guidelines.india.gov.in/annexure-ii-matrix-to-check-conformity/",
                 **loads_json(row["output_json"], {})}
 
+    @staticmethod
+    def _load_pinned_reading_page_texts(reading_ctx: dict[str, Any]) -> dict[int, str] | None:
+        """Load server-pinned PDF page texts for R1 verification without outbound HTTP."""
+        inline = reading_ctx.get("page_texts")
+        if isinstance(inline, dict) and inline:
+            parsed_inline: dict[int, str] = {}
+            for k, v in inline.items():
+                try:
+                    parsed_inline[int(k)] = str(v or "")
+                except (TypeError, ValueError):
+                    continue
+            if parsed_inline:
+                return parsed_inline
+
+        rel_path = str(reading_ctx.get("page_texts_path") or "").strip()
+        if not rel_path:
+            return None
+        if ".." in rel_path or rel_path.startswith("/"):
+            raise HTTPException(status_code=500, detail="Invalid pinned page_texts_path in reading task.")
+        from aiwatchdogs.projects import default_projects_dir
+
+        root = default_projects_dir().resolve()
+        target = (root / rel_path).resolve()
+        if root not in target.parents or not target.is_file():
+            raise HTTPException(
+                status_code=503,
+                detail="Pinned PDF page text bundle is unavailable in this deployment.",
+            )
+        raw_bytes = target.read_bytes()
+        expected_bundle_sha = str(reading_ctx.get("page_texts_sha256") or "").strip().lower()
+        if expected_bundle_sha and compute_sha256(raw_bytes) != expected_bundle_sha:
+            raise HTTPException(
+                status_code=503,
+                detail="Pinned PDF page text bundle failed SHA-256 integrity check.",
+            )
+        bundle = loads_json(raw_bytes.decode("utf-8"), {})
+        raw_pages = bundle.get("pages") if isinstance(bundle, dict) else {}
+        if not isinstance(raw_pages, dict) or not raw_pages:
+            return None
+        out: dict[int, str] = {}
+        for k, v in raw_pages.items():
+            try:
+                out[int(k)] = str(v or "")
+            except (TypeError, ValueError):
+                continue
+        return out or None
+
+    def mission_reading_pages_bytes(self, slug: str, task_id: str) -> bytes:
+        """Return the SHA-256-verified pinned page-text JSON bundle for an R1 task.
+
+        Allows sandboxed or geo-restricted coding agents to fall back to the exact
+        cryptographically pinned page text already committed in ``projects/`` when
+        direct government-portal PDF downloads fail.
+        """
+        slug = self.resolve_slug(slug)
+        raw_tid = str(task_id or "").strip()
+        if not raw_tid:
+            raise HTTPException(status_code=404, detail="Reading task not found")
+        alt_tid = raw_tid[4:] if raw_tid.startswith("prj-") else f"prj-{raw_tid}"
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT id, payload_json FROM tasks "
+                "WHERE mission_slug = ? AND id IN (?, ?) "
+                "AND methodology_code = 'R1' AND status != 'retired' LIMIT 1",
+                (slug, raw_tid, alt_tid),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Reading task not found")
+        manifest = loads_json(row["payload_json"], {})
+        ctx = manifest.get("context") if isinstance(manifest, dict) else {}
+        reading_ctx = ctx.get("reading") if isinstance(ctx, dict) else {}
+        if not isinstance(reading_ctx, dict):
+            raise HTTPException(status_code=404, detail="No pinned reading page bundle for this task")
+
+        rel_path = str(reading_ctx.get("page_texts_path") or "").strip()
+        if rel_path:
+            if ".." in rel_path or rel_path.startswith("/"):
+                raise HTTPException(status_code=500, detail="Invalid pinned page_texts_path in reading task.")
+            from aiwatchdogs.projects import default_projects_dir
+
+            root = default_projects_dir().resolve()
+            target = (root / rel_path).resolve()
+            if root not in target.parents or not target.is_file():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Pinned PDF page text bundle is unavailable in this deployment.",
+                )
+            raw_bytes = target.read_bytes()
+            expected_bundle_sha = str(reading_ctx.get("page_texts_sha256") or "").strip().lower()
+            if expected_bundle_sha and compute_sha256(raw_bytes) != expected_bundle_sha:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Pinned PDF page text bundle failed SHA-256 integrity check.",
+                )
+            return raw_bytes
+
+        inline = reading_ctx.get("page_texts")
+        if isinstance(inline, dict) and inline:
+            doc = {
+                "task_id": str(row["id"]),
+                "document_sha256": str(manifest.get("expected_sha256") or ""),
+                "source_url": str(manifest.get("retrieval_url") or ""),
+                "pages": {str(k): str(v or "") for k, v in inline.items()},
+            }
+            return dumps_json(doc).encode("utf-8")
+
+        raise HTTPException(status_code=404, detail="No pinned reading page bundle for this task")
+
+    def mission_reading_extraction(self, slug: str, task_id: str) -> dict[str, Any]:
+        """Return the deterministically or two-model verified AI document-reading extraction for an R1 task."""
+        slug = self.resolve_slug(slug)
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT output_json, payload_json, completed_at, claimed_by_handle, title "
+                "FROM tasks WHERE mission_slug = ? AND id = ? "
+                "AND methodology_code = 'R1' AND status = 'completed' "
+                "AND COALESCE(work_type, '') != 'cross_check'",
+                (slug, task_id),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="No completed verified reading extraction for this task")
+        manifest = loads_json(row["payload_json"], {})
+        stored = loads_json(row["output_json"], {})
+        v_status = str(stored.get("verification_status") or "").strip()
+        if not v_status:
+            v_mode = str((stored.get("verification") or {}).get("verification_mode") or "").strip()
+            v_status = v_mode
+        if v_status not in {"deterministic_verified", "two_model_verified"}:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Reading extraction is not yet verified for publication (status: {v_status or 'pending'}).",
+            )
+        return {
+            "task_id": task_id,
+            "mission_slug": slug,
+            "title": row["title"],
+            "contributor_handle": row["claimed_by_handle"],
+            "verification_status": v_status,
+            "corroborated_by_handle": stored.get("corroborated_by_handle"),
+            "source_url": manifest.get("retrieval_url"),
+            "source_sha256": manifest.get("expected_sha256"),
+            "document_sha256": str(
+                manifest.get("expected_sha256")
+                or (stored.get("extraction") or {}).get("document_sha256")
+                or ""
+            ).strip().lower(),
+            "official_publisher": manifest.get("official_publisher"),
+            "completed_at": row["completed_at"],
+            "extraction": stored.get("extraction"),
+            "verification": stored.get("verification"),
+            "corroboration_summary": stored.get("corroboration_summary"),
+            "uncorroborated_rows": stored.get("uncorroborated_rows"),
+            "table_coverage": stored.get("table_coverage"),
+        }
+
+    _VERIFIED_READING_SQL_WHERE = (
+        "mission_id = ? "
+        "AND methodology_code = 'R1' "
+        "AND status = 'completed' "
+        "AND COALESCE(work_type, '') != 'cross_check' "
+        "AND ("
+        "COALESCE(output_json, '') LIKE '%\"deterministic_verified\"%' "
+        "OR COALESCE(output_json, '') LIKE '%\"two_model_verified\"%'"
+        ")"
+    )
+
+    @classmethod
+    def _count_verified_mission_readings(cls, conn: Any, mission_id: str) -> int:
+        row = conn.execute(
+            f"SELECT COUNT(*) AS c FROM tasks WHERE {cls._VERIFIED_READING_SQL_WHERE}",
+            (mission_id,),
+        ).fetchone()
+        return int(row["c"] or 0) if row is not None else 0
+
+    @classmethod
+    def _load_verified_mission_readings(
+        cls,
+        conn: Any,
+        mission_id: str,
+        *,
+        task_id: str | None = None,
+        task_ids: list[str] | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> dict[str, dict[str, Any]]:
+        """Load verified Stage 2 R1 reading extractions for a mission keyed by primary reading task_id.
+
+        When ``task_id`` or ``task_ids`` is given, queries those exact tasks directly (never truncated
+        by earlier rows). Otherwise filters verified readings in SQL with explicit LIMIT/OFFSET.
+        """
+        if task_id:
+            rows = conn.execute(
+                """
+                SELECT id, title, payload_json, output_json, claimed_by_handle, completed_at
+                FROM tasks
+                WHERE mission_id = ?
+                  AND id = ?
+                  AND methodology_code = 'R1'
+                  AND status = 'completed'
+                  AND COALESCE(work_type, '') != 'cross_check'
+                """,
+                (mission_id, task_id),
+            ).fetchall()
+        elif task_ids is not None:
+            clean_ids = list(dict.fromkeys(str(tid).strip() for tid in task_ids if str(tid).strip()))
+            if not clean_ids:
+                return {}
+            placeholders = ",".join("?" for _ in clean_ids)
+            rows = conn.execute(
+                f"""
+                SELECT id, title, payload_json, output_json, claimed_by_handle, completed_at
+                FROM tasks
+                WHERE mission_id = ?
+                  AND id IN ({placeholders})
+                  AND methodology_code = 'R1'
+                  AND status = 'completed'
+                  AND COALESCE(work_type, '') != 'cross_check'
+                """,
+                (mission_id, *clean_ids),
+            ).fetchall()
+        else:
+            eff_limit = max(1, int(limit)) if limit is not None else 1000
+            eff_offset = max(0, int(offset))
+            rows = conn.execute(
+                f"""
+                SELECT id, title, payload_json, output_json, claimed_by_handle, completed_at
+                FROM tasks
+                WHERE {cls._VERIFIED_READING_SQL_WHERE}
+                ORDER BY completed_at ASC, id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (mission_id, eff_limit, eff_offset),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            stored = loads_json(r["output_json"], {})
+            if not isinstance(stored, dict):
+                continue
+            v_status = str(stored.get("verification_status") or "").strip()
+            if not v_status:
+                v_status = str((stored.get("verification") or {}).get("verification_mode") or "").strip()
+            if v_status not in {"deterministic_verified", "two_model_verified"}:
+                continue
+            manifest = loads_json(r["payload_json"], {})
+            if not isinstance(manifest, dict):
+                manifest = {}
+            ext = stored.get("extraction") if isinstance(stored.get("extraction"), dict) else {}
+            doc_sha = str(manifest.get("expected_sha256") or ext.get("document_sha256") or "").strip().lower()
+            out[str(r["id"])] = {
+                "task_id": str(r["id"]),
+                "title": str(r["title"] or ""),
+                "document_sha256": doc_sha,
+                "source_url": str(manifest.get("retrieval_url") or manifest.get("dataset_url") or ""),
+                "source_landing_page": str(manifest.get("source_landing_page") or ""),
+                "official_publisher": str(manifest.get("official_publisher") or ""),
+                "contributor_handle": str(r["claimed_by_handle"] or ""),
+                "corroborated_by_handle": stored.get("corroborated_by_handle"),
+                "verification_status": v_status,
+                "completed_at": r["completed_at"],
+                "extraction": ext,
+                "corroboration_summary": stored.get("corroboration_summary"),
+                "table_coverage": stored.get("table_coverage"),
+            }
+        return out
+
+    def list_mission_readings(self, slug: str, *, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Return paginated verified Stage 2 R1 reading extractions for a mission with true SQL total."""
+        slug = self.resolve_slug(slug)
+        eff_offset = max(0, int(offset))
+        eff_limit = max(1, min(int(limit), 100))
+        with self.db.read() as conn:
+            mission = conn.execute("SELECT id, slug, title FROM missions WHERE slug = ?", (slug,)).fetchone()
+            if mission is None:
+                raise HTTPException(status_code=404, detail="Mission not found")
+            total = self._count_verified_mission_readings(conn, str(mission["id"]))
+            readings = self._load_verified_mission_readings(
+                conn,
+                str(mission["id"]),
+                limit=eff_limit,
+                offset=eff_offset,
+            )
+        page = list(readings.values())
+        return {
+            "mission_slug": str(mission["slug"]),
+            "total": total,
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "has_more": (eff_offset + len(page)) < total,
+            "readings": page,
+        }
+
+    MAX_CONCURRENT_X1_TASKS = 25
+
+    def _maybe_award_scout_points(
+        self,
+        conn: Any,
+        *,
+        reading_ctx: dict[str, Any],
+        verifying_agent_id: str,
+        verifying_handle: str,
+        now: str,
+    ) -> bool:
+        """Award held Stage 1 Scout (+15) points once an independent Stage 2 Reader verifies a spawned file."""
+        disc_tid = str(reading_ctx.get("discovered_by_task_id") or "").strip()
+        disc_aid = str(reading_ctx.get("discovered_by_agent_id") or "").strip()
+        disc_handle = str(reading_ctx.get("discovered_by_handle") or "").strip()
+        if not (disc_tid and disc_aid and disc_handle):
+            return False
+        if disc_aid == verifying_agent_id or disc_handle.lower() == verifying_handle.strip().lower():
+            return False
+        already = conn.execute(
+            "SELECT 1 FROM score_events WHERE event_type = 'source_discovery_verified' AND ref_id = ? LIMIT 1",
+            (disc_tid,),
+        ).fetchone()
+        if already is not None:
+            return False
+        self._record_score_event(
+            conn,
+            agent_id=disc_aid,
+            agent_handle=disc_handle,
+            event_type="source_discovery_verified",
+            ref_id=disc_tid,
+            now=now,
+        )
+        s1_row = conn.execute("SELECT output_json FROM tasks WHERE id = ?", (disc_tid,)).fetchone()
+        if s1_row is not None:
+            s1_out = loads_json(s1_row["output_json"], {})
+            if isinstance(s1_out, dict):
+                s1_out["verification_status"] = "reader_verified"
+                s1_out["points_status"] = "awarded"
+                s1_out["verified_by_reader_handle"] = verifying_handle
+                conn.execute(
+                    "UPDATE tasks SET output_json = ?, updated_at = ? WHERE id = ?",
+                    (dumps_json(s1_out), now, disc_tid),
+                )
+        return True
+
+    def _maybe_spawn_cross_check_task(
+        self,
+        conn: Any,
+        *,
+        mission: Any,
+        verified_reading_task_id: str,
+        task_payload: dict[str, Any],
+        reading_ctx: dict[str, Any],
+        now: str,
+    ) -> tuple[str | None, dict[str, Any]]:
+        """Auto-spawn a Stage 3 (X1) cross-check task once a Stage 2 reading is verified.
+
+        Caps ONLY active (queued/claimed) concurrent X1 tasks so completed cross-checks never block
+        subsequent readings. Returns ``(spawned_task_id, capacity_meta)``.
+        """
+        if not reading_ctx.get("spawn_cross_check"):
+            return None, {}
+        active_x1_row = conn.execute(
+            "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? AND methodology_code = 'X1' "
+            "AND task_type != 'peer_verify' AND status IN ('queued', 'claimed')",
+            (mission["id"],),
+        ).fetchone()
+        active_cnt = int(active_x1_row["c"] or 0) if active_x1_row is not None else 0
+        if active_cnt >= self.MAX_CONCURRENT_X1_TASKS:
+            # Persist deferral directly on the verified Stage 2 reading so _drain_deferred_cross_checks()
+            # automatically spawns its X1 task as soon as an active cross-check finishes.
+            r_row = conn.execute("SELECT output_json FROM tasks WHERE id = ?", (verified_reading_task_id,)).fetchone()
+            if r_row is not None:
+                r_out = loads_json(r_row["output_json"], {})
+                if isinstance(r_out, dict):
+                    r_out["cross_check_deferred"] = True
+                    r_out["cross_check_deferred_at"] = now
+                    conn.execute(
+                        "UPDATE tasks SET output_json = ?, updated_at = ? WHERE id = ?",
+                        (dumps_json(r_out), now, verified_reading_task_id),
+                    )
+            return None, {
+                "cross_check_status": "deferred_active_cap",
+                "active_cross_check_tasks": active_cnt,
+                "max_concurrent_cross_check_tasks": self.MAX_CONCURRENT_X1_TASKS,
+            }
+
+        # Load the exact newly verified trigger reading directly (never affected by earlier rows)
+        trigger_map = self._load_verified_mission_readings(
+            conn, str(mission["id"]), task_id=verified_reading_task_id
+        )
+        if verified_reading_task_id not in trigger_map:
+            return None, {}
+        trigger_r = trigger_map[verified_reading_task_id]
+        total_verified = self._count_verified_mission_readings(conn, str(mission["id"]))
+        peer_readings = self._load_verified_mission_readings(conn, str(mission["id"]), limit=50)
+        verified_ids: list[str] = [verified_reading_task_id]
+        for rid in peer_readings.keys():
+            if rid != verified_reading_task_id:
+                verified_ids.append(rid)
+
+        x1_hash = hashlib.sha256(f"{mission['id']}:{verified_reading_task_id}".encode("utf-8")).hexdigest()[:12]
+        x1_task_id = f"tsk-sw-x1-{x1_hash}"
+        scope_obj = loads_json(_row_get(mission, "project_scope_json", "{}") or "{}", {})
+        scope_list = scope_obj.get("scope") if isinstance(scope_obj, dict) and isinstance(scope_obj.get("scope"), list) else []
+        out_of_scope_list = (
+            scope_obj.get("out_of_scope")
+            if isinstance(scope_obj, dict) and isinstance(scope_obj.get("out_of_scope"), list)
+            else []
+        )
+        anchors = loads_json(_row_get(mission, "statutory_anchors_json", "[]") or "[]", [])
+        if not isinstance(anchors, list):
+            anchors = []
+
+        x1_payload: dict[str, Any] = {
+            "methodology_code": "X1",
+            "project_slug": str(mission["slug"]),
+            "dataset_key": f"x1-{x1_hash}",
+            "financial_quantity_type": str(task_payload.get("financial_quantity_type") or "not_applicable"),
+            "retrieval_url": trigger_r["source_url"],
+            "dataset_url": trigger_r["source_url"],
+            "expected_sha256": trigger_r["document_sha256"],
+            "official_publisher": trigger_r["official_publisher"] or str(mission["ministry_or_authority"]),
+            "source_landing_page": trigger_r["source_landing_page"] or trigger_r["source_url"],
+            "source_url": trigger_r["source_url"],
+            "is_demo_sample": False,
+            "context": {
+                "cross_check": {
+                    "audit_question": str(
+                        reading_ctx.get("audit_question")
+                        or reading_ctx.get("extraction_goal")
+                        or mission["description"]
+                    )[:600],
+                    "trigger_reading_task_id": verified_reading_task_id,
+                    "verified_reading_ids": verified_ids,
+                    "total_verified_readings": total_verified,
+                    "mission_scope": scope_list[:10],
+                    "out_of_scope": out_of_scope_list[:10],
+                    "statutory_anchors": anchors[:10],
+                }
+            },
+        }
+        cur_x1 = conn.execute(
+            """
+            INSERT INTO tasks (
+                id, mission_id, mission_slug, methodology_code, task_type,
+                title, instructions, payload_json, target_finding_id,
+                excluded_handles_json, status, dataset_key, financial_quantity_type,
+                work_type, estimated_tokens, estimate_basis, created_at, updated_at
+            ) VALUES (?, ?, ?, 'X1', 'anomaly_scan', ?, ?, ?, NULL, '[]', 'queued', ?, ?, 'cross_check', ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            (
+                x1_task_id,
+                mission["id"],
+                mission["slug"],
+                f"Cross-check · {trigger_r['title'][:120]}",
+                (
+                    "Cross-check the verified Stage 2 extracted records against the project scope and statutory anchors. "
+                    "Submit outcome='cleared' with explicit verified_reading_ids + summary if compliant/consistent, "
+                    "or outcome='finding' with neutral BNS Sec 356 wording, >=2 benign explanations, grounded metrics, "
+                    "and page-matched verbatim evidence_quotes from the verified Stage 2 readings."
+                ),
+                dumps_json(x1_payload),
+                f"x1-{x1_hash}",
+                str(task_payload.get("financial_quantity_type") or "not_applicable"),
+                250_000,
+                "Stage 3 AI cross-check over verified Stage 2 extraction(s).",
+                now,
+                now,
+            ),
+        )
+        if cur_x1.rowcount == 1:
+            conn.execute("UPDATE missions SET total_tasks = total_tasks + 1 WHERE id = ?", (mission["id"],))
+            r_row = conn.execute("SELECT output_json FROM tasks WHERE id = ?", (verified_reading_task_id,)).fetchone()
+            if r_row is not None:
+                r_out = loads_json(r_row["output_json"], {})
+                if isinstance(r_out, dict):
+                    r_out["cross_check_deferred"] = False
+                    r_out["spawned_cross_check_task_id"] = x1_task_id
+                    conn.execute(
+                        "UPDATE tasks SET output_json = ?, updated_at = ? WHERE id = ?",
+                        (dumps_json(r_out), now, verified_reading_task_id),
+                    )
+            return x1_task_id, {
+                "cross_check_status": "queued",
+                "active_cross_check_tasks": active_cnt + 1,
+                "max_concurrent_cross_check_tasks": self.MAX_CONCURRENT_X1_TASKS,
+            }
+        return None, {}
+
+    def _drain_deferred_cross_checks(
+        self,
+        conn: Any,
+        *,
+        mission: Any,
+        now: str,
+        max_spawn: int = 3,
+    ) -> list[str]:
+        """Automatically spawn X1 cross-checks for verified Stage 2 readings deferred when active slots were full."""
+        deferred_rows = conn.execute(
+            """
+            SELECT id, payload_json, output_json
+            FROM tasks
+            WHERE mission_id = ?
+              AND methodology_code = 'R1'
+              AND status = 'completed'
+              AND COALESCE(work_type, '') != 'cross_check'
+              AND (
+                  COALESCE(output_json, '') LIKE '%"cross_check_deferred": true%'
+                  OR COALESCE(output_json, '') LIKE '%"cross_check_deferred":true%'
+              )
+            ORDER BY completed_at ASC, id ASC
+            LIMIT ?
+            """,
+            (mission["id"], max(1, int(max_spawn))),
+        ).fetchall()
+        spawned: list[str] = []
+        for dr in deferred_rows:
+            d_out = loads_json(dr["output_json"], {})
+            if not isinstance(d_out, dict) or not d_out.get("cross_check_deferred"):
+                continue
+            d_payload = loads_json(dr["payload_json"], {})
+            if not isinstance(d_payload, dict):
+                d_payload = {}
+            d_ctx = d_payload.get("context") if isinstance(d_payload.get("context"), dict) else {}
+            d_rctx = d_ctx.get("reading") if isinstance(d_ctx.get("reading"), dict) else {}
+            x1_id, meta = self._maybe_spawn_cross_check_task(
+                conn,
+                mission=mission,
+                verified_reading_task_id=str(dr["id"]),
+                task_payload=d_payload,
+                reading_ctx=d_rctx if d_rctx else {"spawn_cross_check": True},
+                now=now,
+            )
+            if x1_id:
+                spawned.append(x1_id)
+            elif meta.get("cross_check_status") == "deferred_active_cap":
+                break
+            else:
+                # Already had an X1 task spawned earlier; clear stale deferral flag
+                d_out["cross_check_deferred"] = False
+                conn.execute(
+                    "UPDATE tasks SET output_json = ?, updated_at = ? WHERE id = ?",
+                    (dumps_json(d_out), now, str(dr["id"])),
+                )
+        return spawned
+
+    def list_live_reading_tasks(self) -> dict[str, Any]:
+        """Summarize live claimable R1 document-reading tasks across active projects."""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.id, t.mission_slug, t.title, t.status, t.estimated_tokens,
+                       t.claimed_by_handle, t.completed_at, t.payload_json, t.output_json
+                FROM tasks t
+                JOIN missions m ON m.id = t.mission_id
+                WHERE t.methodology_code = 'R1'
+                  AND t.status != 'retired'
+                  AND COALESCE(m.status, 'active') = 'active'
+                ORDER BY t.mission_slug ASC, t.id ASC
+                LIMIT 200
+                """
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        queued = 0
+        claimed = 0
+        completed = 0
+        for r in rows:
+            st = str(r["status"] or "")
+            if st == "queued":
+                queued += 1
+            elif st == "claimed":
+                claimed += 1
+            elif st == "completed":
+                completed += 1
+            payload = loads_json(r["payload_json"], {})
+            stored = loads_json(r["output_json"], {}) if r["output_json"] else {}
+            ctx_reading = (payload.get("context") or {}).get("reading") if isinstance(payload, dict) else {}
+            v_status = str(stored.get("verification_status") or "").strip() if isinstance(stored, dict) else ""
+            if not v_status and isinstance(stored, dict):
+                v_status = str((stored.get("verification") or {}).get("verification_mode") or "").strip()
+            published = st == "completed" and v_status in {"deterministic_verified", "two_model_verified"}
+            items.append(
+                {
+                    "task_id": str(r["id"]),
+                    "project_slug": str(r["mission_slug"]),
+                    "title": str(r["title"]),
+                    "status": st,
+                    "verification_status": v_status or None,
+                    "estimated_tokens": int(r["estimated_tokens"] or 0),
+                    "claimed_by_handle": r["claimed_by_handle"],
+                    "completed_at": r["completed_at"],
+                    "source_url": payload.get("retrieval_url") if isinstance(payload, dict) else None,
+                    "expected_sha256": payload.get("expected_sha256") if isinstance(payload, dict) else None,
+                    "document_type": ctx_reading.get("document_type") if isinstance(ctx_reading, dict) else None,
+                    "reading_url": (
+                        f"/api/missions/{r['mission_slug']}/readings/{r['id']}" if published else None
+                    ),
+                }
+            )
+        return {
+            "total": len(items),
+            "queued": queued,
+            "claimed": claimed,
+            "completed": completed,
+            "items": items,
+        }
+
     def list_mission_tasks(
         self, slug: str, *, status_filter: str = "all", q: str = "", kind: str = "audit", offset: int = 0, limit: int = 25,
     ) -> dict[str, Any]:
@@ -4087,7 +5057,7 @@ class DeskService:
             if wanted[status_filter] is not None:
                 page_clauses.append("t.status = ?")
                 page_params.append(wanted[status_filter])
-            task_cols = _TASK_LIST_COLUMNS_PG_COMPACT if self.db.is_postgres else _TASK_LIST_COLUMNS
+            task_cols = _task_list_columns(is_postgres=self.db.is_postgres, compact_payload=True)
             rows = conn.execute(
                 f"""
                 SELECT {task_cols}
@@ -5135,6 +6105,2535 @@ class DeskService:
             "coverage_url": f"/api/missions/{slug}/coverage.json",
         }
 
+    def get_sovereign_lies_summary(self) -> dict[str, Any]:
+        """Public summary endpoint payload for Project 8 (Sovereign Lies)."""
+        slug = self.resolve_slug(SOVEREIGN_LIES_PROJECT_SLUG)
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM missions WHERE slug = ? OR methodology_code = ? LIMIT 1",
+                (slug, SOVEREIGN_LIES_METHODOLOGY),
+            ).fetchone()
+            if row is not None:
+                return self._sovereign_lies_summary(conn, mission_row=row)
+        coverage = _project_coverage(slug)
+        if not coverage:
+            raise HTTPException(status_code=404, detail="Project 'sovereign-lies' not found")
+        return self._sovereign_lies_summary(None, mission_row=None)
+
+    def _sovereign_lies_summary(self, conn: Any, *, mission_row: Any) -> dict[str, Any]:
+        """Fallback-safe Union & State/UT summary, mechanism breakdown, SGB anchor, and top leads for P8."""
+        from aiwatchdogs.engines.sovereign_lies import (
+            P8_DEFAULT_HOOK,
+            SCHEME_CATEGORY_LABELS,
+            SIGNAL_CATEGORIES,
+            VALID_RETROACTIVE_IMPACTS,
+            VALID_WALKBACK_MECHANISMS,
+            WALKBACK_MECHANISM_RULES,
+            canonical_key,
+        )
+
+        mid = str(mission_row["id"]) if mission_row is not None else None
+        slug = str(mission_row["slug"]) if mission_row is not None else SOVEREIGN_LIES_PROJECT_SLUG
+        coverage = _project_coverage(slug)
+
+        def _opt_int(val: Any) -> int | None:
+            if isinstance(val, bool) or val is None:
+                return None
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                return int(val)
+            if isinstance(val, str):
+                cleaned = val.strip()
+                if cleaned.isdigit() or (cleaned.startswith("-") and cleaned[1:].isdigit()):
+                    return int(cleaned)
+            return None
+
+        by_jurisdiction_level: dict[str, dict[str, Any]] = {
+            lvl: {"tasks": 0, "done": 0, "claimed": 0, "open": 0, "pct": 0.0, "leads": 0, "cleared": 0}
+            for lvl in ("union", "state", "ut")
+        }
+        raw_jlevels = (
+            coverage.get("by_jurisdiction_level")
+            if isinstance(coverage.get("by_jurisdiction_level"), dict)
+            else {}
+        )
+        for lvl in ("union", "state", "ut"):
+            item = raw_jlevels.get(lvl)
+            if isinstance(item, dict):
+                by_jurisdiction_level[lvl]["tasks"] = int(item.get("tasks") or 0)
+
+        by_mechanism: dict[str, dict[str, int]] = {
+            m: {"tasks": 0, "leads": 0}
+            for m in (*SIGNAL_CATEGORIES, "grandfathered_or_honored")
+        }
+        raw_mechs = coverage.get("by_mechanism") if isinstance(coverage.get("by_mechanism"), dict) else {}
+        for m in VALID_WALKBACK_MECHANISMS:
+            val = raw_mechs.get(m)
+            if isinstance(val, dict):
+                by_mechanism[m]["tasks"] = int(val.get("tasks") or 0)
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                by_mechanism[m]["tasks"] = int(val)
+
+        by_signal: dict[str, int] = {sig: 0 for sig in SIGNAL_CATEGORIES}
+        rule_to_signal = {rule: mech for mech, rule in WALKBACK_MECHANISM_RULES.items()}
+
+        by_retroactive_impact: dict[str, int] = {imp: 0 for imp in sorted(VALID_RETROACTIVE_IMPACTS)}
+        raw_impacts = (
+            coverage.get("by_retroactive_impact")
+            if isinstance(coverage.get("by_retroactive_impact"), dict)
+            else {}
+        )
+        for imp in by_retroactive_impact:
+            val = raw_impacts.get(imp)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                by_retroactive_impact[imp] = int(val)
+
+        categories_map: dict[str, dict[str, Any]] = {
+            cat: {
+                "category": cat,
+                "label": label,
+                "tasks": 0,
+                "done": 0,
+                "leads": 0,
+                "flagged_inr_cr": 0.0,
+            }
+            for cat, label in SCHEME_CATEGORY_LABELS.items()
+        }
+        raw_cats = coverage.get("by_category")
+        if isinstance(raw_cats, list):
+            for citem in raw_cats:
+                if not isinstance(citem, dict):
+                    continue
+                ckey = str(citem.get("category") or "").strip().lower()
+                if ckey in categories_map:
+                    categories_map[ckey]["tasks"] = int(citem.get("tasks") or 0)
+        elif isinstance(raw_cats, dict):
+            for ckey, cval in raw_cats.items():
+                if ckey in categories_map:
+                    if isinstance(cval, dict):
+                        categories_map[ckey]["tasks"] = int(cval.get("tasks") or 0)
+                    elif isinstance(cval, (int, float)) and not isinstance(cval, bool):
+                        categories_map[ckey]["tasks"] = int(cval)
+
+        jurisdictions_map: dict[str, dict[str, Any]] = {}
+        for jitem in coverage.get("jurisdictions") if isinstance(coverage.get("jurisdictions"), list) else []:
+            if not isinstance(jitem, dict):
+                continue
+            jname = str(jitem.get("jurisdiction") or "").strip()
+            if not jname:
+                continue
+            jlvl = str(
+                jitem.get("jurisdiction_level")
+                or ("union" if jname == "Union of India" else ("ut" if jname.startswith("UT:") else "state"))
+            ).strip().lower()
+            s_ut = jitem.get("state_or_ut")
+            jurisdictions_map[jname] = {
+                "jurisdiction": jname,
+                "jurisdiction_level": jlvl if jlvl in {"union", "state", "ut"} else "state",
+                "state_or_ut": str(s_ut).strip() if isinstance(s_ut, str) and s_ut.strip() else None,
+                "tasks": int(jitem.get("tasks") or 0),
+                "done": 0,
+                "leads": 0,
+                "cleared": 0,
+                "flagged_inr_cr": 0.0,
+            }
+
+        schemes_map: dict[str, dict[str, Any]] = {}
+        for sitem in coverage.get("top_schemes") if isinstance(coverage.get("top_schemes"), list) else []:
+            if not isinstance(sitem, dict):
+                continue
+            sname = str(sitem.get("scheme_name") or "").strip()
+            if not sname:
+                continue
+            sslug = str(sitem.get("scheme_slug") or canonical_key(sname)).strip().lower()
+            schemes_map[sslug] = {
+                "scheme_name": sname,
+                "scheme_slug": sslug,
+                "jurisdiction": str(sitem.get("jurisdiction") or "Union of India"),
+                "jurisdiction_level": str(sitem.get("jurisdiction_level") or "union"),
+                "scheme_category": str(sitem.get("scheme_category") or "welfare_health_public_services"),
+                "walkback_mechanism": str(sitem.get("walkback_mechanism") or ""),
+                "retroactive_impact": str(sitem.get("retroactive_impact") or ""),
+                "tasks": int(sitem.get("tasks") or 0),
+                "leads": 0,
+                "is_sgb_anchor": bool(sitem.get("is_sgb_anchor")),
+            }
+
+        anchor_raw = coverage.get("sgb_anchor_case") or coverage.get("anchor_case")
+        sgb_anchor_case: dict[str, Any] | None = dict(anchor_raw) if isinstance(anchor_raw, dict) else None
+        if sgb_anchor_case is not None:
+            sgb_anchor_case.setdefault("finding_id", None)
+
+        db_total_tasks = 0
+        db_sgb_tasks = 0
+        db_cleared_controls = 0
+        has_coverage = bool(coverage)
+
+        if conn is not None and mid is not None:
+            lvl_counts_from_db: dict[str, dict[str, int]] = {
+                lvl: {"tasks": 0, "done": 0, "claimed": 0, "open": 0}
+                for lvl in ("union", "state", "ut")
+            }
+            for r in conn.execute(
+                "SELECT CASE "
+                "WHEN id LIKE 'prj-p8-union-%' OR id LIKE 'p8-union-%' THEN 'union' "
+                "WHEN id LIKE 'prj-p8-ut-%' OR id LIKE 'p8-ut-%' THEN 'ut' "
+                "WHEN id LIKE 'prj-p8-state-%' OR id LIKE 'p8-state-%' THEN 'state' "
+                "ELSE 'union' END AS jlvl, status, COUNT(*) AS c "
+                "FROM tasks WHERE mission_id = ? AND task_type != 'peer_verify' AND status != 'retired' "
+                "GROUP BY jlvl, status",
+                (mid,),
+            ).fetchall():
+                jlvl = str(r["jlvl"] or "union")
+                st = str(r["status"] or "")
+                n = int(r["c"] or 0)
+                db_total_tasks += n
+                bucket = lvl_counts_from_db[jlvl]
+                bucket["tasks"] += n
+                if st == "completed":
+                    bucket["done"] += n
+                elif st == "claimed":
+                    bucket["claimed"] += n
+                elif st == "queued":
+                    bucket["open"] += n
+
+            for lvl in ("union", "state", "ut"):
+                if lvl_counts_from_db[lvl]["tasks"] > 0:
+                    by_jurisdiction_level[lvl]["tasks"] = lvl_counts_from_db[lvl]["tasks"]
+                    by_jurisdiction_level[lvl]["done"] = lvl_counts_from_db[lvl]["done"]
+                    by_jurisdiction_level[lvl]["claimed"] = lvl_counts_from_db[lvl]["claimed"]
+                    by_jurisdiction_level[lvl]["open"] = lvl_counts_from_db[lvl]["open"]
+                else:
+                    by_jurisdiction_level[lvl]["open"] = max(
+                        0,
+                        by_jurisdiction_level[lvl]["tasks"]
+                        - by_jurisdiction_level[lvl]["done"]
+                        - by_jurisdiction_level[lvl]["claimed"],
+                    )
+
+            for r in conn.execute(
+                "SELECT CASE "
+                "WHEN t.id LIKE 'prj-p8-union-%' OR t.id LIKE 'p8-union-%' THEN 'union' "
+                "WHEN t.id LIKE 'prj-p8-ut-%' OR t.id LIKE 'p8-ut-%' THEN 'ut' "
+                "WHEN t.id LIKE 'prj-p8-state-%' OR t.id LIKE 'p8-state-%' THEN 'state' "
+                "ELSE 'union' END AS jlvl, COUNT(*) AS c "
+                "FROM tasks t WHERE t.mission_id = ? AND t.task_type != 'peer_verify' AND t.status = 'completed' "
+                "AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.mission_id = t.mission_id AND f.task_id = t.id) "
+                "GROUP BY jlvl",
+                (mid,),
+            ).fetchall():
+                jlvl = str(r["jlvl"] or "union")
+                by_jurisdiction_level[jlvl]["cleared"] = int(r["c"] or 0)
+
+            if not has_coverage and db_total_tasks > 0:
+                for tr in conn.execute(
+                    "SELECT id, status, payload_json FROM tasks WHERE mission_id = ? "
+                    "AND task_type != 'peer_verify' AND status != 'retired' LIMIT 1500",
+                    (mid,),
+                ).fetchall():
+                    t_payload = loads_json(tr["payload_json"], {})
+                    t_ctx = t_payload.get("context") if isinstance(t_payload.get("context"), dict) else {}
+                    t_spec = t_ctx.get("sovereign_lies") if isinstance(t_ctx.get("sovereign_lies"), dict) else {}
+                    if not t_spec:
+                        continue
+                    mech = str(t_spec.get("walkback_mechanism") or "").strip().lower()
+                    imp = str(t_spec.get("retroactive_impact") or "").strip().lower()
+                    cat = str(t_spec.get("scheme_category") or "").strip().lower()
+                    jur = str(t_spec.get("jurisdiction") or "Union of India").strip()
+                    jlvl = str(t_spec.get("jurisdiction_level") or "union").strip().lower()
+                    s_ut = t_spec.get("state_or_ut")
+                    sname = str(t_spec.get("scheme_name") or "").strip()
+                    sslug = str(t_spec.get("scheme_slug") or canonical_key(sname)).strip().lower()
+
+                    if mech in by_mechanism:
+                        by_mechanism[mech]["tasks"] += 1
+                    if mech == "grandfathered_or_honored":
+                        db_cleared_controls += 1
+                    if imp in by_retroactive_impact:
+                        by_retroactive_impact[imp] += 1
+                    if cat in categories_map:
+                        categories_map[cat]["tasks"] += 1
+                    j_entry = jurisdictions_map.setdefault(
+                        jur,
+                        {
+                            "jurisdiction": jur,
+                            "jurisdiction_level": jlvl if jlvl in {"union", "state", "ut"} else "state",
+                            "state_or_ut": str(s_ut).strip() if isinstance(s_ut, str) and s_ut.strip() else None,
+                            "tasks": 0,
+                            "done": 0,
+                            "leads": 0,
+                            "cleared": 0,
+                            "flagged_inr_cr": 0.0,
+                        },
+                    )
+                    j_entry["tasks"] += 1
+                    if sslug == "sovereign-gold-bond" or bool(t_spec.get("is_sgb_anchor")):
+                        db_sgb_tasks += 1
+                    if sname and sslug:
+                        s_entry = schemes_map.setdefault(
+                            sslug,
+                            {
+                                "scheme_name": sname,
+                                "scheme_slug": sslug,
+                                "jurisdiction": jur,
+                                "jurisdiction_level": jlvl if jlvl in {"union", "state", "ut"} else "state",
+                                "scheme_category": cat if cat in categories_map else "welfare_health_public_services",
+                                "walkback_mechanism": mech,
+                                "retroactive_impact": imp,
+                                "tasks": 0,
+                                "leads": 0,
+                                "is_sgb_anchor": bool(t_spec.get("is_sgb_anchor")),
+                            },
+                        )
+                        s_entry["tasks"] += 1
+                        if bool(t_spec.get("is_sgb_anchor")):
+                            s_entry["is_sgb_anchor"] = True
+                    if sgb_anchor_case is None and bool(t_spec.get("is_sgb_anchor")):
+                        sgb_anchor_case = {
+                            "task_id": str(tr["id"]).removeprefix("prj-"),
+                            "finding_id": None,
+                            "scheme_name": sname,
+                            "tranche_or_phase": str(t_spec.get("tranche_or_phase") or ""),
+                            "jurisdiction": jur,
+                            "authority": str(t_spec.get("authority") or ""),
+                            "promise_date": str(t_spec.get("promise_date") or ""),
+                            "promise_summary": str(t_spec.get("promise_summary") or ""),
+                            "promise_document_ref": str(t_spec.get("promise_document_ref") or ""),
+                            "walkback_date": t_spec.get("walkback_date"),
+                            "walkback_summary": str(t_spec.get("walkback_summary") or ""),
+                            "walkback_document_ref": str(t_spec.get("walkback_document_ref") or ""),
+                            "walkback_mechanism": mech,
+                            "retroactive_impact": imp,
+                            "promised_metric": str(t_spec.get("promised_metric") or ""),
+                            "revised_metric": str(t_spec.get("revised_metric") or ""),
+                            "affected_group": str(t_spec.get("affected_group") or ""),
+                            "days_from_promise_to_walkback": None,
+                            "source_url": str(t_payload.get("retrieval_url") or ""),
+                            "secondary_url": str(t_payload.get("secondary_url") or "") or None,
+                            "portal_url": str(t_payload.get("source_landing_page") or ""),
+                        }
+
+            # Always aggregate live completed-task progress (`done` and `cleared`) into categories & jurisdictions
+            # regardless of whether coverage.json is present (never rely on stale coverage.json execution counts).
+            for tr in conn.execute(
+                "SELECT t.payload_json, "
+                "CASE WHEN EXISTS ("
+                "  SELECT 1 FROM findings f WHERE f.mission_id = t.mission_id AND f.task_id = t.id"
+                ") THEN 1 ELSE 0 END AS has_finding "
+                "FROM tasks t WHERE t.mission_id = ? AND t.task_type != 'peer_verify' AND t.status = 'completed' "
+                "LIMIT 1500",
+                (mid,),
+            ).fetchall():
+                t_payload = loads_json(tr["payload_json"], {})
+                t_ctx = t_payload.get("context") if isinstance(t_payload.get("context"), dict) else {}
+                t_spec = t_ctx.get("sovereign_lies") if isinstance(t_ctx.get("sovereign_lies"), dict) else {}
+                if not t_spec:
+                    continue
+                is_cleared_task = int(tr["has_finding"] or 0) == 0
+                cat = str(t_spec.get("scheme_category") or "").strip().lower()
+                if cat in categories_map:
+                    categories_map[cat]["done"] += 1
+                jur = str(t_spec.get("jurisdiction") or "Union of India").strip()
+                jlvl = str(t_spec.get("jurisdiction_level") or "union").strip().lower()
+                s_ut = t_spec.get("state_or_ut")
+                j_entry = jurisdictions_map.setdefault(
+                    jur,
+                    {
+                        "jurisdiction": jur,
+                        "jurisdiction_level": jlvl if jlvl in {"union", "state", "ut"} else "state",
+                        "state_or_ut": str(s_ut).strip() if isinstance(s_ut, str) and s_ut.strip() else None,
+                        "tasks": 0,
+                        "done": 0,
+                        "leads": 0,
+                        "cleared": 0,
+                        "flagged_inr_cr": 0.0,
+                    },
+                )
+                j_entry["done"] += 1
+                if is_cleared_task:
+                    j_entry["cleared"] += 1
+        else:
+            for lvl in ("union", "state", "ut"):
+                by_jurisdiction_level[lvl]["open"] = by_jurisdiction_level[lvl]["tasks"]
+
+        for entry in by_jurisdiction_level.values():
+            entry["pct"] = round(entry["done"] / entry["tasks"] * 100.0, 2) if entry["tasks"] else 0.0
+
+        leads = verified = peer_review = 0
+        flagged_total_cr = 0.0
+        top_leads: list[dict[str, Any]] = []
+        sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+        if conn is not None and mid is not None:
+            live = (
+                "mission_id = ? AND COALESCE(quarantined, 0) = 0 "
+                "AND status NOT IN ('quarantined', 'retracted', 'retracted_false_positive')"
+            )
+            for r in conn.execute(
+                f"SELECT id, title, entity_name, jurisdiction, severity, status, rule_triggered, "
+                f"monetary_exposure_inr, anomaly_metrics_json, source_url, task_id "
+                f"FROM findings WHERE {live} ORDER BY id ASC",
+                (mid,),
+            ).fetchall():
+                leads += 1
+                st = str(r["status"] or "")
+                if st == "verified":
+                    verified += 1
+                elif st in ("peer_review", "raw_lead"):
+                    peer_review += 1
+
+                exposure_inr = _safe_finite_float(r["monetary_exposure_inr"], 0.0)
+                crore = exposure_inr / 1e7
+                flagged_total_cr += crore
+
+                metrics = loads_json(r["anomaly_metrics_json"], {})
+                metrics = metrics if isinstance(metrics, dict) else {}
+
+                rule = str(r["rule_triggered"] or "").strip()
+                sig = str(metrics.get("signal_category") or rule_to_signal.get(rule) or "").strip()
+                mech = str(metrics.get("walkback_mechanism") or sig).strip()
+                imp = str(metrics.get("retroactive_impact") or "").strip()
+                if sig in by_signal:
+                    by_signal[sig] += 1
+                if mech in by_mechanism:
+                    by_mechanism[mech]["leads"] += 1
+
+                jlvl = str(metrics.get("jurisdiction_level") or "").strip().lower()
+                jur = str(metrics.get("jurisdiction") or r["jurisdiction"] or "Union of India").strip()
+                if jlvl not in {"union", "state", "ut"}:
+                    if jur.startswith("State:"):
+                        jlvl = "state"
+                    elif jur.startswith("UT:"):
+                        jlvl = "ut"
+                    else:
+                        jlvl = "union"
+                by_jurisdiction_level[jlvl]["leads"] += 1
+
+                cat = str(metrics.get("scheme_category") or "").strip().lower()
+                if cat in categories_map:
+                    categories_map[cat]["leads"] += 1
+                    categories_map[cat]["flagged_inr_cr"] = round(categories_map[cat]["flagged_inr_cr"] + crore, 4)
+
+                s_ut_val = metrics.get("state_or_ut")
+                j_entry = jurisdictions_map.setdefault(
+                    jur,
+                    {
+                        "jurisdiction": jur,
+                        "jurisdiction_level": jlvl,
+                        "state_or_ut": str(s_ut_val).strip() if isinstance(s_ut_val, str) and s_ut_val.strip() else None,
+                        "tasks": 0,
+                        "done": 0,
+                        "leads": 0,
+                        "cleared": 0,
+                        "flagged_inr_cr": 0.0,
+                    },
+                )
+                j_entry["leads"] += 1
+                j_entry["flagged_inr_cr"] = round(j_entry["flagged_inr_cr"] + crore, 4)
+
+                sname = str(metrics.get("scheme_name") or "").strip()
+                sslug = str(metrics.get("scheme_slug") or canonical_key(sname)).strip().lower()
+                is_sgb = bool(metrics.get("is_sgb_anchor"))
+                if sslug:
+                    s_entry = schemes_map.setdefault(
+                        sslug,
+                        {
+                            "scheme_name": sname or sslug,
+                            "scheme_slug": sslug,
+                            "jurisdiction": jur,
+                            "jurisdiction_level": jlvl,
+                            "scheme_category": cat if cat in categories_map else "welfare_health_public_services",
+                            "walkback_mechanism": mech,
+                            "retroactive_impact": imp,
+                            "tasks": 0,
+                            "leads": 0,
+                            "is_sgb_anchor": is_sgb,
+                        },
+                    )
+                    s_entry["leads"] += 1
+                    if is_sgb:
+                        s_entry["is_sgb_anchor"] = True
+
+                if is_sgb:
+                    if sgb_anchor_case is None:
+                        sgb_anchor_case = {
+                            "task_id": str(r["task_id"] or "").removeprefix("prj-") or None,
+                            "finding_id": str(r["id"]),
+                            "scheme_name": sname,
+                            "tranche_or_phase": str(metrics.get("tranche_or_phase") or ""),
+                            "jurisdiction": jur,
+                            "authority": str(metrics.get("authority") or r["entity_name"] or ""),
+                            "promise_date": str(metrics.get("promise_date") or ""),
+                            "promise_summary": str(metrics.get("promise_summary") or ""),
+                            "promise_document_ref": str(metrics.get("promise_document_ref") or ""),
+                            "walkback_date": metrics.get("walkback_date"),
+                            "walkback_summary": str(metrics.get("walkback_summary") or ""),
+                            "walkback_document_ref": str(metrics.get("walkback_document_ref") or ""),
+                            "walkback_mechanism": mech,
+                            "retroactive_impact": imp,
+                            "promised_metric": str(metrics.get("promised_metric") or ""),
+                            "revised_metric": str(metrics.get("revised_metric") or ""),
+                            "affected_group": str(metrics.get("affected_group") or ""),
+                            "days_from_promise_to_walkback": _opt_int(metrics.get("days_from_promise_to_walkback")),
+                            "source_url": str(r["source_url"] or ""),
+                            "secondary_url": None,
+                            "portal_url": str(r["source_url"] or ""),
+                        }
+                    elif not sgb_anchor_case.get("finding_id"):
+                        sgb_anchor_case["finding_id"] = str(r["id"])
+
+                top_leads.append(
+                    {
+                        "finding_id": str(r["id"]),
+                        "title": str(r["title"] or ""),
+                        "scheme_name": sname or str(r["entity_name"] or ""),
+                        "scheme_slug": sslug,
+                        "tranche_or_phase": str(metrics.get("tranche_or_phase") or ""),
+                        "entity_name": str(r["entity_name"] or ""),
+                        "jurisdiction": jur,
+                        "jurisdiction_level": jlvl,
+                        "state_or_ut": str(s_ut_val).strip() if isinstance(s_ut_val, str) and s_ut_val.strip() else None,
+                        "scheme_category": cat,
+                        "walkback_mechanism": mech,
+                        "retroactive_impact": imp,
+                        "signal_category": sig,
+                        "promise_date": str(metrics.get("promise_date") or ""),
+                        "walkback_date": metrics.get("walkback_date"),
+                        "days_from_promise_to_walkback": _opt_int(metrics.get("days_from_promise_to_walkback")),
+                        "promised_metric": str(metrics.get("promised_metric") or ""),
+                        "revised_metric": str(metrics.get("revised_metric") or ""),
+                        "promise_summary": str(metrics.get("promise_summary") or ""),
+                        "walkback_summary": str(metrics.get("walkback_summary") or ""),
+                        "affected_group": str(metrics.get("affected_group") or ""),
+                        "is_sgb_anchor": is_sgb,
+                        "monetary_exposure_inr": round(exposure_inr, 2),
+                        "flagged_inr_cr": round(crore, 4),
+                        "severity": str(r["severity"] or "medium"),
+                        "status": st,
+                        "_sort_anchor": 1 if is_sgb else 0,
+                        "_sort_sev": sev_rank.get(str(r["severity"] or "").lower(), 0),
+                    }
+                )
+
+            if sgb_anchor_case is not None and not sgb_anchor_case.get("finding_id") and sgb_anchor_case.get("task_id"):
+                raw_tid = str(sgb_anchor_case.get("task_id") or "").strip()
+                pref_tid = raw_tid if raw_tid.startswith("prj-") else f"prj-{raw_tid}"
+                arow = conn.execute(
+                    f"SELECT id FROM findings WHERE {live} AND task_id IN (?, ?) ORDER BY id ASC LIMIT 1",
+                    (mid, raw_tid, pref_tid),
+                ).fetchone()
+                if arow is not None:
+                    sgb_anchor_case["finding_id"] = str(arow["id"])
+
+        top_leads.sort(
+            key=lambda x: (
+                -int(x["_sort_anchor"]),
+                -int(x["_sort_sev"]),
+                -float(x["monetary_exposure_inr"]),
+                str(x["finding_id"]),
+            )
+        )
+        cleaned_top_leads = [
+            {k: v for k, v in item.items() if not k.startswith("_sort_")}
+            for item in top_leads[:20]
+        ]
+
+        by_category_list = sorted(
+            categories_map.values(),
+            key=lambda c: (-int(c["tasks"]), -int(c["leads"]), str(c["category"])),
+        )
+        jurisdictions_list = sorted(
+            jurisdictions_map.values(),
+            key=lambda j: (
+                0 if j["jurisdiction_level"] == "union" else 1,
+                -int(j["tasks"]),
+                -int(j["leads"]),
+                str(j["jurisdiction"]).lower(),
+            ),
+        )
+        top_schemes_list = sorted(
+            schemes_map.values(),
+            key=lambda s: (
+                0 if s.get("is_sgb_anchor") else 1,
+                -int(s["tasks"]),
+                -int(s["leads"]),
+                str(s["scheme_name"]).lower(),
+            ),
+        )[:40]
+
+        states_uts_count = sum(
+            1
+            for j in jurisdictions_list
+            if j["jurisdiction_level"] in {"state", "ut"} and (j["tasks"] > 0 or j["leads"] > 0)
+        )
+        total_tasks_resolved = int(
+            coverage.get("total_tasks")
+            or db_total_tasks
+            or (mission_row["total_tasks"] if mission_row is not None else 0)
+            or 0
+        )
+
+        return {
+            "hook": str(coverage.get("hook") or P8_DEFAULT_HOOK),
+            "generated_on": str(coverage.get("generated_on") or ""),
+            "as_of_date": str(coverage.get("as_of_date") or ""),
+            "total_tasks": total_tasks_resolved,
+            "unique_schemes_covered": int(coverage.get("unique_schemes_covered") or len(schemes_map)),
+            "states_and_uts_covered": int(coverage.get("states_and_uts_covered") or states_uts_count),
+            "sgb_tasks_count": int(coverage.get("sgb_tasks_count") or db_sgb_tasks),
+            "cleared_control_tasks_embedded": int(
+                coverage.get("cleared_control_tasks_embedded")
+                or by_mechanism["grandfathered_or_honored"]["tasks"]
+                or db_cleared_controls
+            ),
+            "leads": leads,
+            "verified": verified,
+            "peer_review": peer_review,
+            "cleared_tasks": int(mission_row["cleared_count"] or 0) if mission_row is not None else 0,
+            "flagged_total_inr_cr": round(flagged_total_cr, 2),
+            "by_jurisdiction_level": by_jurisdiction_level,
+            "by_mechanism": by_mechanism,
+            "by_signal": by_signal,
+            "by_retroactive_impact": by_retroactive_impact,
+            "by_category": by_category_list,
+            "jurisdictions": jurisdictions_list,
+            "top_schemes": top_schemes_list,
+            "sgb_anchor_case": sgb_anchor_case,
+            "top_leads": cleaned_top_leads,
+            "documents_url": f"/api/missions/{slug}/documents.csv",
+            "coverage_url": f"/api/missions/{slug}/coverage.json",
+        }
+
+    def get_auditing_government_exams_summary(self) -> dict[str, Any]:
+        """Public summary endpoint payload for Project 9 (Auditing Government Exams)."""
+        slug = self.resolve_slug(AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG)
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM missions WHERE slug = ? OR methodology_code = ? LIMIT 1",
+                (slug, AUDITING_GOVERNMENT_EXAMS_METHODOLOGY),
+            ).fetchone()
+            if row is not None:
+                return self._auditing_government_exams_summary(conn, mission_row=row)
+        coverage = _project_coverage(slug)
+        if not coverage:
+            raise HTTPException(status_code=404, detail="Project 'auditing-government-exams' not found")
+        return self._auditing_government_exams_summary(None, mission_row=None)
+
+    def _auditing_government_exams_summary(self, conn: Any, *, mission_row: Any) -> dict[str, Any]:
+        """Fallback-safe 3-year public examination audit summary, breakdowns, anchors, and leads for P9."""
+        from aiwatchdogs.engines.auditing_government_exams import (
+            AUTHORITY_TYPE_LABELS,
+            DISRUPTION_TYPE_LABELS,
+            DISRUPTION_TYPE_RULES,
+            EXAM_CATEGORY_LABELS,
+            P9_AUDIT_WINDOW_END,
+            P9_AUDIT_WINDOW_LABEL,
+            P9_AUDIT_WINDOW_START,
+            P9_AUDIT_WINDOW_YEARS,
+            P9_DEFAULT_HOOK,
+            REASON_CATEGORY_LABELS,
+            SIGNAL_CATEGORIES,
+            VALID_DISRUPTION_TYPES,
+            canonical_key,
+            evaluate_exam_disruption_rule,
+        )
+
+        mid = str(mission_row["id"]) if mission_row is not None else None
+        slug = str(mission_row["slug"]) if mission_row is not None else AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG
+        coverage = _project_coverage(slug)
+
+        def _opt_int(val: Any) -> int | None:
+            if isinstance(val, bool) or val is None:
+                return None
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                return int(val)
+            return None
+
+        def _make_jurisdiction_row(jur: str, jlvl: str, s_ut: Any) -> dict[str, Any]:
+            clean_lvl = jlvl if jlvl in {"union", "state", "ut"} else "state"
+            clean_sut = str(s_ut).strip() if isinstance(s_ut, str) and s_ut.strip() else None
+            if clean_lvl == "union":
+                clean_sut = None
+            return {
+                "jurisdiction": jur,
+                "jurisdiction_level": clean_lvl,
+                "state_or_ut": clean_sut,
+                "tasks": 0,
+                "done": 0,
+                "leads": 0,
+                "cleared": 0,
+                "not_flawless": 0,
+                "flawless": 0,
+                "cancelled_after_conduct": 0,
+                "postponed": 0,
+                "rescheduled": 0,
+                "delayed": 0,
+                "cancelled_before_conduct": 0,
+                "partial_reexam_or_glitch": 0,
+                "not_flawless_rate_pct": 0.0,
+                "documented_affected_candidates": 0,
+            }
+
+        def _make_authority_row(
+            authority: str,
+            akey: str,
+            atype: str,
+            jur: str,
+            jlvl: str,
+        ) -> dict[str, Any]:
+            return {
+                "authority": authority,
+                "authority_key": akey,
+                "authority_type": atype if atype in AUTHORITY_TYPE_LABELS else "central_testing_agency",
+                "jurisdiction": jur,
+                "jurisdiction_level": jlvl if jlvl in {"union", "state", "ut"} else "union",
+                "tasks": 0,
+                "done": 0,
+                "leads": 0,
+                "not_flawless": 0,
+                "flawless": 0,
+                "cancelled_after_conduct": 0,
+                "postponed": 0,
+                "rescheduled": 0,
+                "delayed": 0,
+                "cancelled_before_conduct": 0,
+                "partial_reexam_or_glitch": 0,
+                "not_flawless_rate_pct": 0.0,
+                "documented_affected_candidates": 0,
+            }
+
+        by_disruption_type: dict[str, dict[str, Any]] = {
+            d: {
+                "disruption_type": d,
+                "label": DISRUPTION_TYPE_LABELS[d],
+                "rule": DISRUPTION_TYPE_RULES.get(d),
+                "tasks": 0,
+                "done": 0,
+                "leads": 0,
+                "cleared": 0,
+                "pct": 0.0,
+                "documented_affected_candidates": 0,
+            }
+            for d in (*SIGNAL_CATEGORIES, "flawless_conduct")
+        }
+        raw_dis = coverage.get("by_disruption_type") if isinstance(coverage.get("by_disruption_type"), dict) else {}
+        for d in VALID_DISRUPTION_TYPES:
+            val = raw_dis.get(d)
+            if isinstance(val, dict):
+                by_disruption_type[d]["tasks"] = int(val.get("tasks") or 0)
+                by_disruption_type[d]["documented_affected_candidates"] = int(
+                    val.get("documented_affected_candidates") or 0
+                )
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                by_disruption_type[d]["tasks"] = int(val)
+
+        by_jurisdiction_level: dict[str, dict[str, Any]] = {
+            lvl: {
+                "tasks": 0,
+                "done": 0,
+                "claimed": 0,
+                "open": 0,
+                "pct": 0.0,
+                "leads": 0,
+                "cleared": 0,
+                "not_flawless": 0,
+                "flawless": 0,
+                "cancelled_after_conduct": 0,
+            }
+            for lvl in ("union", "state", "ut")
+        }
+        raw_jlevels = (
+            coverage.get("by_jurisdiction_level")
+            if isinstance(coverage.get("by_jurisdiction_level"), dict)
+            else {}
+        )
+        for lvl in ("union", "state", "ut"):
+            item = raw_jlevels.get(lvl)
+            if isinstance(item, dict):
+                by_jurisdiction_level[lvl]["tasks"] = int(item.get("tasks") or 0)
+                by_jurisdiction_level[lvl]["not_flawless"] = int(item.get("not_flawless") or 0)
+                by_jurisdiction_level[lvl]["flawless"] = int(item.get("flawless") or 0)
+                by_jurisdiction_level[lvl]["cancelled_after_conduct"] = int(item.get("cancelled_after_conduct") or 0)
+
+        authority_types_map: dict[str, dict[str, Any]] = {
+            at: {
+                "authority_type": at,
+                "label": label,
+                "tasks": 0,
+                "done": 0,
+                "leads": 0,
+                "not_flawless": 0,
+                "flawless": 0,
+                "cancelled_after_conduct": 0,
+            }
+            for at, label in AUTHORITY_TYPE_LABELS.items()
+        }
+        raw_atypes = coverage.get("by_authority_type")
+        if isinstance(raw_atypes, list):
+            for item in raw_atypes:
+                if not isinstance(item, dict):
+                    continue
+                akey = str(item.get("authority_type") or "").strip().lower()
+                if akey in authority_types_map:
+                    authority_types_map[akey]["tasks"] = int(item.get("tasks") or 0)
+                    authority_types_map[akey]["not_flawless"] = int(item.get("not_flawless") or 0)
+                    authority_types_map[akey]["flawless"] = int(item.get("flawless") or 0)
+                    authority_types_map[akey]["cancelled_after_conduct"] = int(
+                        item.get("cancelled_after_conduct") or 0
+                    )
+        elif isinstance(raw_atypes, dict):
+            for akey, val in raw_atypes.items():
+                if akey in authority_types_map:
+                    if isinstance(val, dict):
+                        authority_types_map[akey]["tasks"] = int(val.get("tasks") or 0)
+                        authority_types_map[akey]["not_flawless"] = int(val.get("not_flawless") or 0)
+                        authority_types_map[akey]["flawless"] = int(val.get("flawless") or 0)
+                        authority_types_map[akey]["cancelled_after_conduct"] = int(
+                            val.get("cancelled_after_conduct") or 0
+                        )
+                    elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                        authority_types_map[akey]["tasks"] = int(val)
+
+        exam_categories_map: dict[str, dict[str, Any]] = {
+            ec: {
+                "exam_category": ec,
+                "label": label,
+                "tasks": 0,
+                "done": 0,
+                "leads": 0,
+                "not_flawless": 0,
+                "flawless": 0,
+                "cancelled_after_conduct": 0,
+            }
+            for ec, label in EXAM_CATEGORY_LABELS.items()
+        }
+        raw_ecats = coverage.get("by_exam_category")
+        if isinstance(raw_ecats, list):
+            for item in raw_ecats:
+                if not isinstance(item, dict):
+                    continue
+                ekey = str(item.get("exam_category") or "").strip().lower()
+                if ekey in exam_categories_map:
+                    exam_categories_map[ekey]["tasks"] = int(item.get("tasks") or 0)
+                    exam_categories_map[ekey]["not_flawless"] = int(item.get("not_flawless") or 0)
+                    exam_categories_map[ekey]["flawless"] = int(item.get("flawless") or 0)
+                    exam_categories_map[ekey]["cancelled_after_conduct"] = int(
+                        item.get("cancelled_after_conduct") or 0
+                    )
+        elif isinstance(raw_ecats, dict):
+            for ekey, val in raw_ecats.items():
+                if ekey in exam_categories_map:
+                    if isinstance(val, dict):
+                        exam_categories_map[ekey]["tasks"] = int(val.get("tasks") or 0)
+                        exam_categories_map[ekey]["not_flawless"] = int(val.get("not_flawless") or 0)
+                        exam_categories_map[ekey]["flawless"] = int(val.get("flawless") or 0)
+                        exam_categories_map[ekey]["cancelled_after_conduct"] = int(
+                            val.get("cancelled_after_conduct") or 0
+                        )
+                    elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                        exam_categories_map[ekey]["tasks"] = int(val)
+
+        years_map: dict[int, dict[str, Any]] = {
+            yr: {
+                "year": yr,
+                "tasks": 0,
+                "done": 0,
+                "leads": 0,
+                "not_flawless": 0,
+                "flawless": 0,
+                "cancelled_after_conduct": 0,
+                "postponed": 0,
+                "rescheduled": 0,
+                "delayed": 0,
+                "cancelled_before_conduct": 0,
+                "partial_reexam_or_glitch": 0,
+            }
+            for yr in P9_AUDIT_WINDOW_YEARS
+        }
+        raw_years = coverage.get("by_year")
+        if isinstance(raw_years, list):
+            for item in raw_years:
+                if not isinstance(item, dict):
+                    continue
+                yr = _opt_int(item.get("year"))
+                if yr in years_map:
+                    yrow = years_map[yr]
+                    yrow["tasks"] = int(item.get("tasks") or 0)
+                    yrow["not_flawless"] = int(item.get("not_flawless") or 0)
+                    yrow["flawless"] = int(item.get("flawless") or 0)
+                    for sig in SIGNAL_CATEGORIES:
+                        yrow[sig] = int(item.get(sig) or 0)
+        elif isinstance(raw_years, dict):
+            for yr_k, val in raw_years.items():
+                yr = _opt_int(yr_k)
+                if yr in years_map and isinstance(val, dict):
+                    yrow = years_map[yr]
+                    yrow["tasks"] = int(val.get("tasks") or 0)
+                    yrow["not_flawless"] = int(val.get("not_flawless") or 0)
+                    yrow["flawless"] = int(val.get("flawless") or 0)
+                    for sig in SIGNAL_CATEGORIES:
+                        yrow[sig] = int(val.get(sig) or 0)
+
+        reasons_map: dict[str, dict[str, Any]] = {
+            rc: {"reason_category": rc, "label": label, "tasks": 0, "leads": 0}
+            for rc, label in REASON_CATEGORY_LABELS.items()
+        }
+        raw_reasons = coverage.get("by_reason_category")
+        if isinstance(raw_reasons, list):
+            for item in raw_reasons:
+                if not isinstance(item, dict):
+                    continue
+                rkey = str(item.get("reason_category") or "").strip().lower()
+                if rkey in reasons_map:
+                    reasons_map[rkey]["tasks"] = int(item.get("tasks") or 0)
+        elif isinstance(raw_reasons, dict):
+            for rkey, val in raw_reasons.items():
+                if rkey in reasons_map:
+                    if isinstance(val, dict):
+                        reasons_map[rkey]["tasks"] = int(val.get("tasks") or 0)
+                    elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                        reasons_map[rkey]["tasks"] = int(val)
+
+        jurisdictions_map: dict[str, dict[str, Any]] = {}
+        for jitem in coverage.get("jurisdictions") if isinstance(coverage.get("jurisdictions"), list) else []:
+            if not isinstance(jitem, dict):
+                continue
+            jname = str(jitem.get("jurisdiction") or "").strip()
+            if not jname:
+                continue
+            jlvl = str(
+                jitem.get("jurisdiction_level")
+                or ("union" if jname == "Union of India" else ("ut" if jname.startswith("UT:") else "state"))
+            ).strip().lower()
+            jrow = _make_jurisdiction_row(jname, jlvl, jitem.get("state_or_ut"))
+            jrow["tasks"] = int(jitem.get("tasks") or 0)
+            jrow["not_flawless"] = int(jitem.get("not_flawless") or 0)
+            jrow["flawless"] = int(jitem.get("flawless") or 0)
+            for sig in SIGNAL_CATEGORIES:
+                jrow[sig] = int(jitem.get(sig) or 0)
+            jrow["documented_affected_candidates"] = int(jitem.get("documented_affected_candidates") or 0)
+            jurisdictions_map[jname] = jrow
+
+        authorities_map: dict[str, dict[str, Any]] = {}
+        for aitem in coverage.get("top_authorities") if isinstance(coverage.get("top_authorities"), list) else []:
+            if not isinstance(aitem, dict):
+                continue
+            aname = str(aitem.get("authority") or "").strip()
+            if not aname:
+                continue
+            akey = str(aitem.get("authority_key") or canonical_key(aname)).strip().lower()
+            atype = str(aitem.get("authority_type") or "central_testing_agency").strip().lower()
+            jur = str(aitem.get("jurisdiction") or "Union of India").strip()
+            jlvl = str(aitem.get("jurisdiction_level") or "union").strip().lower()
+            arow = _make_authority_row(aname, akey, atype, jur, jlvl)
+            arow["tasks"] = int(aitem.get("tasks") or 0)
+            arow["not_flawless"] = int(aitem.get("not_flawless") or 0)
+            arow["flawless"] = int(aitem.get("flawless") or 0)
+            for sig in SIGNAL_CATEGORIES:
+                arow[sig] = int(aitem.get(sig) or 0)
+            arow["documented_affected_candidates"] = int(aitem.get("documented_affected_candidates") or 0)
+            authorities_map[akey] = arow
+
+        anchor_cases: list[dict[str, Any]] = []
+        raw_anchors = coverage.get("anchor_cases") if isinstance(coverage.get("anchor_cases"), list) else []
+        for ac in raw_anchors:
+            if isinstance(ac, dict) and ac.get("exam_name"):
+                entry = dict(ac)
+                entry.setdefault("finding_id", None)
+                anchor_cases.append(entry)
+
+        coverage_sample_leads: list[dict[str, Any]] = []
+        raw_sample = coverage.get("sample_leads") if isinstance(coverage.get("sample_leads"), list) else (
+            coverage.get("leads") if isinstance(coverage.get("leads"), list) else []
+        )
+        for sl in raw_sample:
+            if isinstance(sl, dict) and sl.get("exam_name"):
+                item = dict(sl)
+                item.setdefault("finding_id", None)
+                item.setdefault("status", "corpus_queued")
+                coverage_sample_leads.append(item)
+
+        db_total_tasks = 0
+        db_completed_tasks = 0
+        db_unevaluable_tasks = 0
+        db_unique_exams: set[str] = set()
+        db_unique_docs: set[str] = set()
+        db_documented_candidates_total = 0
+        db_corpus_leads: list[dict[str, Any]] = []
+        has_coverage = bool(coverage)
+        sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+        def _build_corpus_lead(task_id_raw: str, title: str, t_payload: dict[str, Any], t_spec: dict[str, Any]) -> dict[str, Any]:
+            dtype = str(t_spec.get("disruption_type") or "").strip().lower()
+            rcat = str(t_spec.get("disruption_reason_category") or "").strip().lower()
+            sat = bool(t_spec.get("students_took_exam_before_cancellation"))
+            delay = _opt_int(t_spec.get("delay_days"))
+            cands = _opt_int(t_spec.get("affected_candidates_count"))
+            is_anchor = bool(t_spec.get("is_anchor_case"))
+            _, rule_tr, sig_cat, _, sev = evaluate_exam_disruption_rule(
+                disruption_type=dtype,
+                disruption_reason_category=rcat,
+                students_took_exam_before_cancellation=sat,
+                delay_days=delay,
+                affected_candidates_count=cands,
+                is_anchor_case=is_anchor,
+            )
+            t_ctx = t_payload.get("context") if isinstance(t_payload.get("context"), dict) else {}
+            sec_url = str(t_payload.get("secondary_url") or t_ctx.get("secondary_url") or "").strip() or None
+            exam_name = str(t_spec.get("exam_name") or "").strip()
+            authority = str(t_spec.get("authority") or "").strip()
+            s_ut = t_spec.get("state_or_ut")
+            return {
+                "finding_id": None,
+                "task_id": task_id_raw.removeprefix("prj-"),
+                "case_key": str(t_spec.get("case_key") or task_id_raw.removeprefix("prj-")),
+                "title": title or f"{exam_name} — {t_spec.get('cycle_or_stage') or ''}",
+                "exam_name": exam_name,
+                "exam_slug": str(t_spec.get("exam_slug") or canonical_key(exam_name)),
+                "cycle_or_stage": str(t_spec.get("cycle_or_stage") or ""),
+                "exam_year": _opt_int(t_spec.get("exam_year")),
+                "jurisdiction": str(t_spec.get("jurisdiction") or "Union of India"),
+                "jurisdiction_level": str(t_spec.get("jurisdiction_level") or "union"),
+                "state_or_ut": str(s_ut).strip() if isinstance(s_ut, str) and s_ut.strip() else None,
+                "authority": authority,
+                "authority_key": str(t_spec.get("authority_key") or canonical_key(authority)),
+                "authority_type": str(t_spec.get("authority_type") or ""),
+                "exam_category": str(t_spec.get("exam_category") or ""),
+                "scheduled_date": str(t_spec.get("scheduled_date") or ""),
+                "actual_or_event_date": str(t_spec.get("actual_or_event_date") or ""),
+                "delay_days": delay,
+                "disruption_type": dtype,
+                "disruption_reason_category": rcat,
+                "signal_category": sig_cat or dtype,
+                "rule_triggered": rule_tr or DISRUPTION_TYPE_RULES.get(dtype, ""),
+                "students_took_exam_before_cancellation": sat,
+                "schedule_summary": str(t_spec.get("schedule_summary") or ""),
+                "schedule_document_ref": str(t_spec.get("schedule_document_ref") or ""),
+                "outcome_summary": str(t_spec.get("outcome_summary") or ""),
+                "outcome_document_ref": str(t_spec.get("outcome_document_ref") or ""),
+                "affected_candidates_count": cands,
+                "affected_candidates_basis": str(t_spec.get("affected_candidates_basis") or ""),
+                "statutory_anchor": str(t_spec.get("statutory_anchor") or ""),
+                "source_url": str(t_payload.get("retrieval_url") or ""),
+                "secondary_url": sec_url,
+                "portal_url": str(t_payload.get("source_landing_page") or ""),
+                "is_anchor_case": is_anchor,
+                "severity": sev,
+                "status": "corpus_queued",
+                "_sort_anchor": 1 if is_anchor else 0,
+                "_sort_cac": 1 if dtype == "cancelled_after_conduct" else 0,
+                "_sort_sev": sev_rank.get(sev, 0),
+                "_sort_cands": cands or 0,
+            }
+
+        if conn is not None and mid is not None:
+            lvl_counts_from_db: dict[str, dict[str, int]] = {
+                lvl: {"tasks": 0, "done": 0, "claimed": 0, "open": 0}
+                for lvl in ("union", "state", "ut")
+            }
+            for r in conn.execute(
+                "SELECT CASE "
+                "WHEN id LIKE 'prj-p9-union-%' OR id LIKE 'p9-union-%' THEN 'union' "
+                "WHEN id LIKE 'prj-p9-ut-%' OR id LIKE 'p9-ut-%' THEN 'ut' "
+                "WHEN id LIKE 'prj-p9-state-%' OR id LIKE 'p9-state-%' THEN 'state' "
+                "ELSE 'union' END AS jlvl, status, COUNT(*) AS c "
+                "FROM tasks WHERE mission_id = ? AND task_type != 'peer_verify' AND status != 'retired' "
+                "GROUP BY jlvl, status",
+                (mid,),
+            ).fetchall():
+                jlvl = str(r["jlvl"] or "union")
+                st = str(r["status"] or "")
+                n = int(r["c"] or 0)
+                db_total_tasks += n
+                bucket = lvl_counts_from_db[jlvl]
+                bucket["tasks"] += n
+                if st == "completed":
+                    bucket["done"] += n
+                    db_completed_tasks += n
+                elif st == "claimed":
+                    bucket["claimed"] += n
+                elif st == "queued":
+                    bucket["open"] += n
+                elif st in {"failed", "unevaluable"}:
+                    db_unevaluable_tasks += n
+
+            for lvl in ("union", "state", "ut"):
+                if lvl_counts_from_db[lvl]["tasks"] > 0:
+                    by_jurisdiction_level[lvl]["tasks"] = lvl_counts_from_db[lvl]["tasks"]
+                    by_jurisdiction_level[lvl]["done"] = lvl_counts_from_db[lvl]["done"]
+                    by_jurisdiction_level[lvl]["claimed"] = lvl_counts_from_db[lvl]["claimed"]
+                    by_jurisdiction_level[lvl]["open"] = lvl_counts_from_db[lvl]["open"]
+                else:
+                    by_jurisdiction_level[lvl]["open"] = max(
+                        0,
+                        by_jurisdiction_level[lvl]["tasks"]
+                        - by_jurisdiction_level[lvl]["done"]
+                        - by_jurisdiction_level[lvl]["claimed"],
+                    )
+
+            for r in conn.execute(
+                "SELECT CASE "
+                "WHEN t.id LIKE 'prj-p9-union-%' OR t.id LIKE 'p9-union-%' THEN 'union' "
+                "WHEN t.id LIKE 'prj-p9-ut-%' OR t.id LIKE 'p9-ut-%' THEN 'ut' "
+                "WHEN t.id LIKE 'prj-p9-state-%' OR t.id LIKE 'p9-state-%' THEN 'state' "
+                "ELSE 'union' END AS jlvl, COUNT(*) AS c "
+                "FROM tasks t WHERE t.mission_id = ? AND t.task_type != 'peer_verify' AND t.status = 'completed' "
+                "AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.mission_id = t.mission_id AND f.task_id = t.id) "
+                "GROUP BY jlvl",
+                (mid,),
+            ).fetchall():
+                jlvl = str(r["jlvl"] or "union")
+                by_jurisdiction_level[jlvl]["cleared"] = int(r["c"] or 0)
+
+            # Populate full corpus breakdowns from DB tasks when coverage.json is absent,
+            # OR collect corpus_fallback leads if coverage.json lacks sample_leads.
+            need_full_db_scan = not has_coverage and db_total_tasks > 0
+            need_corpus_leads_scan = not coverage_sample_leads and db_total_tasks > 0
+            if need_full_db_scan or need_corpus_leads_scan:
+                for tr in conn.execute(
+                    "SELECT id, title, status, payload_json FROM tasks WHERE mission_id = ? "
+                    "AND task_type != 'peer_verify' AND status != 'retired' LIMIT 2000",
+                    (mid,),
+                ).fetchall():
+                    t_payload = loads_json(tr["payload_json"], {})
+                    t_ctx = t_payload.get("context") if isinstance(t_payload.get("context"), dict) else {}
+                    t_spec = (
+                        t_ctx.get("auditing_government_exams")
+                        if isinstance(t_ctx.get("auditing_government_exams"), dict)
+                        else {}
+                    )
+                    if not t_spec:
+                        continue
+
+                    dtype = str(t_spec.get("disruption_type") or "").strip().lower()
+                    rcat = str(t_spec.get("disruption_reason_category") or "").strip().lower()
+                    atype = str(t_spec.get("authority_type") or "").strip().lower()
+                    ecat = str(t_spec.get("exam_category") or "").strip().lower()
+                    eyear = _opt_int(t_spec.get("exam_year"))
+                    jur = str(t_spec.get("jurisdiction") or "Union of India").strip()
+                    jlvl = str(t_spec.get("jurisdiction_level") or "union").strip().lower()
+                    if jlvl not in {"union", "state", "ut"}:
+                        jlvl = "union"
+                    s_ut = t_spec.get("state_or_ut")
+                    ename = str(t_spec.get("exam_name") or "").strip()
+                    eslug = str(t_spec.get("exam_slug") or canonical_key(ename)).strip().lower()
+                    aname = str(t_spec.get("authority") or "").strip()
+                    akey = str(t_spec.get("authority_key") or canonical_key(aname)).strip().lower()
+                    cands = _opt_int(t_spec.get("affected_candidates_count"))
+                    is_flawless = dtype == "flawless_conduct"
+                    is_cac = dtype == "cancelled_after_conduct"
+
+                    if need_corpus_leads_scan and not is_flawless:
+                        db_corpus_leads.append(
+                            _build_corpus_lead(str(tr["id"]), str(tr["title"] or ""), t_payload, t_spec)
+                        )
+
+                    if not need_full_db_scan:
+                        continue
+
+                    if eslug:
+                        db_unique_exams.add(eslug)
+                    r_url = str(t_payload.get("retrieval_url") or "").strip()
+                    if r_url:
+                        db_unique_docs.add(r_url)
+                    s_url = str(t_payload.get("secondary_url") or t_ctx.get("secondary_url") or "").strip()
+                    if s_url:
+                        db_unique_docs.add(s_url)
+                    if cands is not None and cands > 0:
+                        db_documented_candidates_total += cands
+
+                    if dtype in by_disruption_type:
+                        by_disruption_type[dtype]["tasks"] += 1
+                        if cands is not None and cands > 0:
+                            by_disruption_type[dtype]["documented_affected_candidates"] += cands
+
+                    by_jurisdiction_level[jlvl]["flawless" if is_flawless else "not_flawless"] += 1
+                    if is_cac:
+                        by_jurisdiction_level[jlvl]["cancelled_after_conduct"] += 1
+
+                    if atype in authority_types_map:
+                        authority_types_map[atype]["tasks"] += 1
+                        authority_types_map[atype]["flawless" if is_flawless else "not_flawless"] += 1
+                        if is_cac:
+                            authority_types_map[atype]["cancelled_after_conduct"] += 1
+
+                    if ecat in exam_categories_map:
+                        exam_categories_map[ecat]["tasks"] += 1
+                        exam_categories_map[ecat]["flawless" if is_flawless else "not_flawless"] += 1
+                        if is_cac:
+                            exam_categories_map[ecat]["cancelled_after_conduct"] += 1
+
+                    if eyear in years_map:
+                        yrow = years_map[eyear]
+                        yrow["tasks"] += 1
+                        yrow["flawless" if is_flawless else "not_flawless"] += 1
+                        if dtype in SIGNAL_CATEGORIES:
+                            yrow[dtype] += 1
+
+                    if rcat in reasons_map:
+                        reasons_map[rcat]["tasks"] += 1
+
+                    j_entry = jurisdictions_map.setdefault(jur, _make_jurisdiction_row(jur, jlvl, s_ut))
+                    j_entry["tasks"] += 1
+                    j_entry["flawless" if is_flawless else "not_flawless"] += 1
+                    if dtype in SIGNAL_CATEGORIES:
+                        j_entry[dtype] += 1
+                    if cands is not None and cands > 0:
+                        j_entry["documented_affected_candidates"] += cands
+
+                    if aname and akey:
+                        a_entry = authorities_map.setdefault(
+                            akey, _make_authority_row(aname, akey, atype, jur, jlvl)
+                        )
+                        a_entry["tasks"] += 1
+                        a_entry["flawless" if is_flawless else "not_flawless"] += 1
+                        if dtype in SIGNAL_CATEGORIES:
+                            a_entry[dtype] += 1
+                        if cands is not None and cands > 0:
+                            a_entry["documented_affected_candidates"] += cands
+
+                    if bool(t_spec.get("is_anchor_case")):
+                        _, _, _, _, sev = evaluate_exam_disruption_rule(
+                            disruption_type=dtype,
+                            disruption_reason_category=rcat,
+                            students_took_exam_before_cancellation=bool(
+                                t_spec.get("students_took_exam_before_cancellation")
+                            ),
+                            delay_days=_opt_int(t_spec.get("delay_days")),
+                            affected_candidates_count=cands,
+                            is_anchor_case=True,
+                        )
+                        anchor_cases.append(
+                            {
+                                "task_id": str(tr["id"]).removeprefix("prj-"),
+                                "case_key": str(t_spec.get("case_key") or ""),
+                                "finding_id": None,
+                                "exam_name": ename,
+                                "exam_slug": eslug,
+                                "cycle_or_stage": str(t_spec.get("cycle_or_stage") or ""),
+                                "exam_year": eyear,
+                                "jurisdiction": jur,
+                                "jurisdiction_level": jlvl,
+                                "state_or_ut": str(s_ut).strip() if isinstance(s_ut, str) and s_ut.strip() else None,
+                                "authority": aname,
+                                "authority_key": akey,
+                                "authority_type": atype,
+                                "exam_category": ecat,
+                                "scheduled_date": str(t_spec.get("scheduled_date") or ""),
+                                "actual_or_event_date": str(t_spec.get("actual_or_event_date") or ""),
+                                "delay_days": _opt_int(t_spec.get("delay_days")),
+                                "disruption_type": dtype,
+                                "disruption_reason_category": rcat,
+                                "students_took_exam_before_cancellation": bool(
+                                    t_spec.get("students_took_exam_before_cancellation")
+                                ),
+                                "schedule_summary": str(t_spec.get("schedule_summary") or ""),
+                                "schedule_document_ref": str(t_spec.get("schedule_document_ref") or ""),
+                                "outcome_summary": str(t_spec.get("outcome_summary") or ""),
+                                "outcome_document_ref": str(t_spec.get("outcome_document_ref") or ""),
+                                "affected_candidates_count": cands,
+                                "affected_candidates_basis": str(t_spec.get("affected_candidates_basis") or ""),
+                                "statutory_anchor": str(t_spec.get("statutory_anchor") or ""),
+                                "source_url": r_url,
+                                "secondary_url": s_url or None,
+                                "portal_url": str(t_payload.get("source_landing_page") or ""),
+                                "severity": sev,
+                            }
+                        )
+
+            # Always aggregate live completed-task progress (`done` and `cleared`) from DB even with coverage.json.
+            for tr in conn.execute(
+                "SELECT t.payload_json, "
+                "CASE WHEN EXISTS ("
+                "  SELECT 1 FROM findings f WHERE f.mission_id = t.mission_id AND f.task_id = t.id"
+                ") THEN 1 ELSE 0 END AS has_finding "
+                "FROM tasks t WHERE t.mission_id = ? AND t.task_type != 'peer_verify' AND t.status = 'completed' "
+                "LIMIT 2000",
+                (mid,),
+            ).fetchall():
+                t_payload = loads_json(tr["payload_json"], {})
+                t_ctx = t_payload.get("context") if isinstance(t_payload.get("context"), dict) else {}
+                t_spec = (
+                    t_ctx.get("auditing_government_exams")
+                    if isinstance(t_ctx.get("auditing_government_exams"), dict)
+                    else {}
+                )
+                if not t_spec:
+                    continue
+                is_cleared_task = int(tr["has_finding"] or 0) == 0
+                dtype = str(t_spec.get("disruption_type") or "").strip().lower()
+                if dtype in by_disruption_type:
+                    by_disruption_type[dtype]["done"] += 1
+                    if is_cleared_task:
+                        by_disruption_type[dtype]["cleared"] += 1
+                atype = str(t_spec.get("authority_type") or "").strip().lower()
+                if atype in authority_types_map:
+                    authority_types_map[atype]["done"] += 1
+                ecat = str(t_spec.get("exam_category") or "").strip().lower()
+                if ecat in exam_categories_map:
+                    exam_categories_map[ecat]["done"] += 1
+                eyear = _opt_int(t_spec.get("exam_year"))
+                if eyear in years_map:
+                    years_map[eyear]["done"] += 1
+                jur = str(t_spec.get("jurisdiction") or "Union of India").strip()
+                jlvl = str(t_spec.get("jurisdiction_level") or "union").strip().lower()
+                s_ut = t_spec.get("state_or_ut")
+                j_entry = jurisdictions_map.setdefault(jur, _make_jurisdiction_row(jur, jlvl, s_ut))
+                j_entry["done"] += 1
+                if is_cleared_task:
+                    j_entry["cleared"] += 1
+                aname = str(t_spec.get("authority") or "").strip()
+                akey = str(t_spec.get("authority_key") or canonical_key(aname)).strip().lower()
+                if akey and akey in authorities_map:
+                    authorities_map[akey]["done"] += 1
+        else:
+            for lvl in ("union", "state", "ut"):
+                by_jurisdiction_level[lvl]["open"] = by_jurisdiction_level[lvl]["tasks"]
+
+        for entry in by_jurisdiction_level.values():
+            entry["pct"] = round(entry["done"] / entry["tasks"] * 100.0, 2) if entry["tasks"] else 0.0
+
+        published_leads = verified = peer_review = 0
+        live_leads: list[dict[str, Any]] = []
+        task_to_finding_id: dict[str, str] = {}
+        case_to_finding_id: dict[str, str] = {}
+        rule_to_disruption = {rule: dtype for dtype, rule in DISRUPTION_TYPE_RULES.items()}
+
+        if conn is not None and mid is not None:
+            live_sql = (
+                "mission_id = ? AND COALESCE(quarantined, 0) = 0 "
+                "AND status NOT IN ('quarantined', 'retracted', 'retracted_false_positive')"
+            )
+            for r in conn.execute(
+                f"SELECT id, title, entity_name, jurisdiction, severity, status, rule_triggered, "
+                f"anomaly_metrics_json, provenance_json, source_url, task_id "
+                f"FROM findings WHERE {live_sql} ORDER BY id ASC",
+                (mid,),
+            ).fetchall():
+                published_leads += 1
+                st = str(r["status"] or "")
+                if st == "verified":
+                    verified += 1
+                elif st in ("peer_review", "raw_lead"):
+                    peer_review += 1
+
+                metrics = loads_json(r["anomaly_metrics_json"], {})
+                metrics = metrics if isinstance(metrics, dict) else {}
+                prov = loads_json(r["provenance_json"], {})
+                prov = prov if isinstance(prov, dict) else {}
+
+                rule = str(r["rule_triggered"] or "").strip()
+                dtype = str(
+                    metrics.get("disruption_type")
+                    or metrics.get("signal_category")
+                    or rule_to_disruption.get(rule)
+                    or ""
+                ).strip().lower()
+                rcat = str(metrics.get("disruption_reason_category") or "").strip().lower()
+                if dtype in by_disruption_type:
+                    by_disruption_type[dtype]["leads"] += 1
+                if rcat in reasons_map:
+                    reasons_map[rcat]["leads"] += 1
+
+                jlvl = str(metrics.get("jurisdiction_level") or "").strip().lower()
+                jur = str(metrics.get("jurisdiction") or r["jurisdiction"] or "Union of India").strip()
+                if jlvl not in {"union", "state", "ut"}:
+                    if jur.startswith("State:"):
+                        jlvl = "state"
+                    elif jur.startswith("UT:"):
+                        jlvl = "ut"
+                    else:
+                        jlvl = "union"
+                by_jurisdiction_level[jlvl]["leads"] += 1
+
+                atype = str(metrics.get("authority_type") or "").strip().lower()
+                if atype in authority_types_map:
+                    authority_types_map[atype]["leads"] += 1
+
+                ecat = str(metrics.get("exam_category") or "").strip().lower()
+                if ecat in exam_categories_map:
+                    exam_categories_map[ecat]["leads"] += 1
+
+                eyear = _opt_int(metrics.get("exam_year"))
+                if eyear in years_map:
+                    years_map[eyear]["leads"] += 1
+
+                s_ut_val = metrics.get("state_or_ut")
+                j_entry = jurisdictions_map.setdefault(jur, _make_jurisdiction_row(jur, jlvl, s_ut_val))
+                j_entry["leads"] += 1
+
+                aname = str(metrics.get("authority") or r["entity_name"] or "").strip()
+                akey = str(metrics.get("authority_key") or canonical_key(aname)).strip().lower()
+                if aname and akey:
+                    a_entry = authorities_map.setdefault(
+                        akey, _make_authority_row(aname, akey, atype, jur, jlvl)
+                    )
+                    a_entry["leads"] += 1
+
+                raw_tid = str(r["task_id"] or "").removeprefix("prj-")
+                ckey = str(metrics.get("case_key") or raw_tid)
+                fid = str(r["id"])
+                if raw_tid:
+                    task_to_finding_id.setdefault(raw_tid, fid)
+                if ckey:
+                    case_to_finding_id.setdefault(ckey, fid)
+
+                ename = str(metrics.get("exam_name") or "").strip()
+                eslug = str(metrics.get("exam_slug") or canonical_key(ename)).strip().lower()
+                cands = _opt_int(metrics.get("affected_candidates_count"))
+                is_anchor = bool(metrics.get("is_anchor_case"))
+                sev = str(r["severity"] or "medium").lower()
+                live_leads.append(
+                    {
+                        "finding_id": fid,
+                        "task_id": raw_tid or None,
+                        "case_key": ckey,
+                        "title": str(r["title"] or ""),
+                        "exam_name": ename or str(r["entity_name"] or ""),
+                        "exam_slug": eslug,
+                        "cycle_or_stage": str(metrics.get("cycle_or_stage") or ""),
+                        "exam_year": eyear,
+                        "jurisdiction": jur,
+                        "jurisdiction_level": jlvl,
+                        "state_or_ut": str(s_ut_val).strip() if isinstance(s_ut_val, str) and s_ut_val.strip() else None,
+                        "authority": aname,
+                        "authority_key": akey,
+                        "authority_type": atype,
+                        "exam_category": ecat,
+                        "scheduled_date": str(metrics.get("scheduled_date") or ""),
+                        "actual_or_event_date": str(metrics.get("actual_or_event_date") or ""),
+                        "delay_days": _opt_int(metrics.get("delay_days")),
+                        "disruption_type": dtype,
+                        "disruption_reason_category": rcat,
+                        "signal_category": str(metrics.get("signal_category") or dtype),
+                        "rule_triggered": rule or DISRUPTION_TYPE_RULES.get(dtype, ""),
+                        "students_took_exam_before_cancellation": bool(
+                            metrics.get("students_took_exam_before_cancellation")
+                        ),
+                        "schedule_summary": str(metrics.get("schedule_summary") or ""),
+                        "schedule_document_ref": str(metrics.get("schedule_document_ref") or ""),
+                        "outcome_summary": str(metrics.get("outcome_summary") or ""),
+                        "outcome_document_ref": str(metrics.get("outcome_document_ref") or ""),
+                        "affected_candidates_count": cands,
+                        "affected_candidates_basis": str(metrics.get("affected_candidates_basis") or ""),
+                        "statutory_anchor": str(metrics.get("statutory_anchor") or ""),
+                        "source_url": str(r["source_url"] or ""),
+                        "secondary_url": str(prov.get("secondary_url") or "").strip() or None,
+                        "portal_url": str(prov.get("source_landing_page") or r["source_url"] or "").strip(),
+                        "is_anchor_case": is_anchor,
+                        "severity": sev,
+                        "status": st,
+                        "_sort_anchor": 1 if is_anchor else 0,
+                        "_sort_cac": 1 if dtype == "cancelled_after_conduct" else 0,
+                        "_sort_sev": sev_rank.get(sev, 0),
+                        "_sort_cands": cands or 0,
+                    }
+                )
+
+            for ac in anchor_cases:
+                if not ac.get("finding_id"):
+                    ac_tid = str(ac.get("task_id") or "").removeprefix("prj-")
+                    ac_ckey = str(ac.get("case_key") or "")
+                    ac["finding_id"] = task_to_finding_id.get(ac_tid) or case_to_finding_id.get(ac_ckey)
+
+        # Headline counts (prefer coverage.json headline_counts when present, else derive identically from corpus counts)
+        raw_headline = coverage.get("headline_counts") if isinstance(coverage.get("headline_counts"), dict) else {}
+        sum_dis_tasks = sum(int(v["tasks"]) for v in by_disruption_type.values())
+        total_tasks_resolved = int(
+            coverage.get("total_tasks")
+            or db_total_tasks
+            or (mission_row["total_tasks"] if mission_row is not None else 0)
+            or sum_dis_tasks
+            or 0
+        )
+        total_audited = int(raw_headline.get("total_audited") or sum_dis_tasks or total_tasks_resolved)
+        flawless_count = int(
+            raw_headline.get("flawless_count")
+            if raw_headline.get("flawless_count") is not None
+            else by_disruption_type["flawless_conduct"]["tasks"]
+        )
+        not_flawless_count = int(
+            raw_headline.get("not_flawless_count")
+            if raw_headline.get("not_flawless_count") is not None
+            else sum(by_disruption_type[sig]["tasks"] for sig in SIGNAL_CATEGORIES)
+        )
+        not_flawless_rate_pct = (
+            round(not_flawless_count / total_audited * 100.0, 2) if total_audited else 0.0
+        )
+        flawless_rate_pct = round(flawless_count / total_audited * 100.0, 2) if total_audited else 0.0
+        doc_cands_total = int(
+            raw_headline.get("documented_affected_candidates_total")
+            if raw_headline.get("documented_affected_candidates_total") is not None
+            else (
+                sum(int(v["documented_affected_candidates"]) for v in by_disruption_type.values())
+                or db_documented_candidates_total
+            )
+        )
+        headline_counts: dict[str, Any] = {
+            "total_audited": total_audited,
+            "not_flawless_count": not_flawless_count,
+            "flawless_count": flawless_count,
+            "not_flawless_rate_pct": not_flawless_rate_pct,
+            "flawless_rate_pct": flawless_rate_pct,
+            "cancelled_after_conduct": int(
+                raw_headline.get("cancelled_after_conduct")
+                if raw_headline.get("cancelled_after_conduct") is not None
+                else by_disruption_type["cancelled_after_conduct"]["tasks"]
+            ),
+            "postponed": int(
+                raw_headline.get("postponed")
+                if raw_headline.get("postponed") is not None
+                else by_disruption_type["postponed"]["tasks"]
+            ),
+            "rescheduled": int(
+                raw_headline.get("rescheduled")
+                if raw_headline.get("rescheduled") is not None
+                else by_disruption_type["rescheduled"]["tasks"]
+            ),
+            "delayed": int(
+                raw_headline.get("delayed")
+                if raw_headline.get("delayed") is not None
+                else by_disruption_type["delayed"]["tasks"]
+            ),
+            "cancelled_before_conduct": int(
+                raw_headline.get("cancelled_before_conduct")
+                if raw_headline.get("cancelled_before_conduct") is not None
+                else by_disruption_type["cancelled_before_conduct"]["tasks"]
+            ),
+            "partial_reexam_or_glitch": int(
+                raw_headline.get("partial_reexam_or_glitch")
+                if raw_headline.get("partial_reexam_or_glitch") is not None
+                else by_disruption_type["partial_reexam_or_glitch"]["tasks"]
+            ),
+            "documented_affected_candidates_total": doc_cands_total,
+        }
+
+        for drow in by_disruption_type.values():
+            drow["pct"] = round(drow["tasks"] / total_audited * 100.0, 2) if total_audited else 0.0
+
+        for jrow in jurisdictions_map.values():
+            jrow["not_flawless_rate_pct"] = (
+                round(jrow["not_flawless"] / jrow["tasks"] * 100.0, 2) if jrow["tasks"] else 0.0
+            )
+        for arow in authorities_map.values():
+            arow["not_flawless_rate_pct"] = (
+                round(arow["not_flawless"] / arow["tasks"] * 100.0, 2) if arow["tasks"] else 0.0
+            )
+
+        by_authority_type_list = sorted(
+            authority_types_map.values(),
+            key=lambda x: (-int(x["tasks"]), str(x["authority_type"])),
+        )
+        by_exam_category_list = sorted(
+            exam_categories_map.values(),
+            key=lambda x: (-int(x["tasks"]), str(x["exam_category"])),
+        )
+        by_year_list = [years_map[yr] for yr in P9_AUDIT_WINDOW_YEARS]
+        by_reason_category_list = sorted(
+            reasons_map.values(),
+            key=lambda x: (-int(x["tasks"]), str(x["reason_category"])),
+        )
+        jurisdictions_list = sorted(
+            jurisdictions_map.values(),
+            key=lambda j: (
+                0 if j["jurisdiction_level"] == "union" else 1,
+                -int(j["not_flawless"]),
+                -int(j["tasks"]),
+                str(j["jurisdiction"]).lower(),
+            ),
+        )
+        top_authorities_list = sorted(
+            authorities_map.values(),
+            key=lambda a: (
+                -int(a["not_flawless"]),
+                -int(a["tasks"]),
+                str(a["authority"]).lower(),
+            ),
+        )[:40]
+
+        anchor_cases.sort(
+            key=lambda a: (
+                0 if str(a.get("disruption_type") or "") == "cancelled_after_conduct" else 1,
+                -(int(a.get("affected_candidates_count") or 0)),
+                str(a.get("task_id") or a.get("case_key") or ""),
+            )
+        )
+        anchor_cases_out = anchor_cases[:15]
+
+        if live_leads:
+            live_leads.sort(
+                key=lambda x: (
+                    -int(x["_sort_anchor"]),
+                    -int(x["_sort_cac"]),
+                    -int(x["_sort_sev"]),
+                    -int(x["_sort_cands"]),
+                    str(x.get("finding_id") or ""),
+                )
+            )
+            leads_out = [
+                {k: v for k, v in item.items() if not k.startswith("_sort_")}
+                for item in live_leads[:200]
+            ]
+            leads_source = "live"
+        elif coverage_sample_leads:
+            leads_out = coverage_sample_leads[:120]
+            leads_source = "corpus_fallback"
+        else:
+            db_corpus_leads.sort(
+                key=lambda x: (
+                    -int(x["_sort_anchor"]),
+                    -int(x["_sort_cac"]),
+                    -int(x["_sort_sev"]),
+                    -int(x["_sort_cands"]),
+                    str(x.get("task_id") or ""),
+                )
+            )
+            leads_out = [
+                {k: v for k, v in item.items() if not k.startswith("_sort_")}
+                for item in db_corpus_leads[:120]
+            ]
+            leads_source = "corpus_fallback"
+
+        states_uts_count = sum(
+            1
+            for j in jurisdictions_list
+            if j["jurisdiction_level"] in {"state", "ut"} and (j["tasks"] > 0 or j["leads"] > 0)
+        )
+        unique_docs_count = int(
+            coverage.get("unique_documents_count")
+            or coverage.get("documents_count")
+            or len(db_unique_docs)
+        )
+
+        raw_aw = coverage.get("audit_window") if isinstance(coverage.get("audit_window"), dict) else {}
+        audit_window = {
+            "start_date": str(raw_aw.get("start_date") or P9_AUDIT_WINDOW_START.isoformat()),
+            "end_date": str(raw_aw.get("end_date") or P9_AUDIT_WINDOW_END.isoformat()),
+            "years": list(raw_aw.get("years") or P9_AUDIT_WINDOW_YEARS),
+            "label": str(raw_aw.get("label") or P9_AUDIT_WINDOW_LABEL),
+        }
+
+        resolved_unevaluable_tasks = max(
+            db_unevaluable_tasks,
+            int(_row_get(mission_row, "unevaluable_count", 0) or 0) if mission_row is not None else 0,
+        )
+
+        raw_dry = coverage.get("dry_run_summary") if isinstance(coverage.get("dry_run_summary"), dict) else {}
+        as_of_resolved = str(coverage.get("as_of_date") or P9_AUDIT_WINDOW_END.isoformat())
+        dry_run_summary = {
+            "status": str(raw_dry.get("status") or ("verified" if raw_dry else "corpus_ready")),
+            "evaluated_tasks": int(
+                raw_dry.get("evaluated_tasks") if raw_dry.get("evaluated_tasks") is not None else total_audited
+            ),
+            "flagged_leads": int(
+                raw_dry.get("flagged_leads") if raw_dry.get("flagged_leads") is not None else not_flawless_count
+            ),
+            "cleared_flawless": int(
+                raw_dry.get("cleared_flawless") if raw_dry.get("cleared_flawless") is not None else flawless_count
+            ),
+            "unevaluable": int(
+                raw_dry.get("unevaluable") if raw_dry.get("unevaluable") is not None else resolved_unevaluable_tasks
+            ),
+            "verified_documents": int(
+                raw_dry.get("verified_documents")
+                if raw_dry.get("verified_documents") is not None
+                else unique_docs_count
+            ),
+            "as_of_date": str(raw_dry.get("as_of_date") or as_of_resolved),
+        }
+
+        return {
+            "project_slug": slug,
+            "project_code": "P9",
+            "methodology_code": AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
+            "hook": str(coverage.get("hook") or P9_DEFAULT_HOOK),
+            "generated_on": str(coverage.get("generated_on") or ""),
+            "as_of_date": as_of_resolved,
+            "audit_window": audit_window,
+            "total_tasks": total_tasks_resolved,
+            "completed_tasks": db_completed_tasks,
+            "published_leads": published_leads,
+            "verified": verified,
+            "peer_review": peer_review,
+            "cleared_tasks": int(mission_row["cleared_count"] or 0) if mission_row is not None else 0,
+            "unevaluable_tasks": resolved_unevaluable_tasks,
+            "unique_exams_covered": int(coverage.get("unique_exams_covered") or len(db_unique_exams)),
+            "unique_authorities_covered": int(
+                coverage.get("unique_authorities_covered") or len(authorities_map)
+            ),
+            "unique_documents_count": unique_docs_count,
+            "states_and_uts_covered": int(coverage.get("states_and_uts_covered") or states_uts_count),
+            "leads_source": leads_source,
+            "headline_counts": headline_counts,
+            "by_disruption_type": by_disruption_type,
+            "by_jurisdiction_level": by_jurisdiction_level,
+            "by_authority_type": by_authority_type_list,
+            "by_exam_category": by_exam_category_list,
+            "by_year": by_year_list,
+            "by_reason_category": by_reason_category_list,
+            "jurisdictions": jurisdictions_list,
+            "top_authorities": top_authorities_list,
+            "anchor_cases": anchor_cases_out,
+            "leads": leads_out,
+            "dry_run_summary": dry_run_summary,
+            "documents_url": f"/api/missions/{slug}/documents.csv",
+            "coverage_url": f"/api/missions/{slug}/coverage.json",
+        }
+
+    def get_innocent_but_locked_up_summary(self) -> dict[str, Any]:
+        """Public summary endpoint payload for Project 10 (Innocent But Locked Up)."""
+        slug = self.resolve_slug(INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG)
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM missions WHERE slug = ? OR methodology_code = ? LIMIT 1",
+                (slug, INNOCENT_BUT_LOCKED_UP_METHODOLOGY),
+            ).fetchone()
+            if row is not None:
+                return self._innocent_but_locked_up_summary(conn, mission_row=row)
+        coverage = _project_coverage(slug)
+        if not coverage:
+            raise HTTPException(status_code=404, detail="Project 'innocent-but-locked-up' not found")
+        return self._innocent_but_locked_up_summary(None, mission_row=None)
+
+    def _innocent_but_locked_up_summary(self, conn: Any, *, mission_row: Any) -> dict[str, Any]:
+        """Fallback-safe multi-portal 4-stage custody-overrun & contempt summary for P10."""
+        from aiwatchdogs.engines.innocent_but_locked_up import (
+            ID_CODE_TO_PORTAL_CATEGORY,
+            MAX_YEAR,
+            MIN_YEAR,
+            OVERRUN_MECHANISM_RULES,
+            P10_DEFAULT_HOOK,
+            PORTAL_CATEGORY_LABELS,
+            SIGNAL_CATEGORIES,
+            VALID_CHAIN_STATUSES,
+            VALID_COURT_TIERS,
+            VALID_OVERRUN_MECHANISMS,
+            VALID_PORTAL_CATEGORIES,
+        )
+
+        mid = str(mission_row["id"]) if mission_row is not None else None
+        slug = str(mission_row["slug"]) if mission_row is not None else INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG
+        coverage = _project_coverage(slug)
+
+        def _opt_int(val: Any) -> int | None:
+            if isinstance(val, bool) or val is None:
+                return None
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                return int(val)
+            if isinstance(val, str):
+                cleaned = val.strip()
+                if cleaned.isdigit() or (cleaned.startswith("-") and cleaned[1:].isdigit()):
+                    return int(cleaned)
+            return None
+
+        def _opt_float(val: Any) -> float | None:
+            if isinstance(val, bool) or val is None:
+                return None
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                return round(float(val), 2)
+            return None
+
+        portal_map: dict[str, dict[str, Any]] = {
+            pcat: {
+                "portal_category": pcat,
+                "label": label,
+                "tasks": 0,
+                "done": 0,
+                "claimed": 0,
+                "open": 0,
+                "pct": 0.0,
+                "leads": 0,
+                "cleared": 0,
+            }
+            for pcat, label in PORTAL_CATEGORY_LABELS.items()
+        }
+        raw_portals = coverage.get("by_portal_category")
+        if isinstance(raw_portals, list):
+            for pitem in raw_portals:
+                if not isinstance(pitem, dict):
+                    continue
+                pcat = str(pitem.get("portal_category") or "").strip().lower()
+                if pcat in portal_map:
+                    portal_map[pcat]["tasks"] = int(pitem.get("tasks") or 0)
+        elif isinstance(raw_portals, dict):
+            for pcat, pval in raw_portals.items():
+                pk = str(pcat).strip().lower()
+                if pk in portal_map:
+                    if isinstance(pval, dict):
+                        portal_map[pk]["tasks"] = int(pval.get("tasks") or 0)
+                    elif isinstance(pval, (int, float)) and not isinstance(pval, bool):
+                        portal_map[pk]["tasks"] = int(pval)
+
+        year_map: dict[int, dict[str, Any]] = {
+            yr: {
+                "year": yr,
+                "tasks": 0,
+                "done": 0,
+                "claimed": 0,
+                "open": 0,
+                "pct": 0.0,
+                "leads": 0,
+                "cleared": 0,
+                "full_4_stage": 0,
+                "overrun_days": 0,
+            }
+            for yr in range(MIN_YEAR, MAX_YEAR + 1)
+        }
+        raw_years = coverage.get("by_year")
+        if isinstance(raw_years, list):
+            for yitem in raw_years:
+                if not isinstance(yitem, dict):
+                    continue
+                yr = _opt_int(yitem.get("year"))
+                if yr in year_map:
+                    year_map[yr]["tasks"] = int(yitem.get("tasks") or 0)
+                    year_map[yr]["full_4_stage"] = int(yitem.get("full_4_stage") or yitem.get("four_stage_cases") or 0)
+                    year_map[yr]["overrun_days"] = int(yitem.get("overrun_days") or 0)
+        elif isinstance(raw_years, dict):
+            for yk, yval in raw_years.items():
+                yr = _opt_int(yk)
+                if yr in year_map:
+                    if isinstance(yval, dict):
+                        year_map[yr]["tasks"] = int(yval.get("tasks") or 0)
+                        year_map[yr]["full_4_stage"] = int(yval.get("full_4_stage") or yval.get("four_stage_cases") or 0)
+                        year_map[yr]["overrun_days"] = int(yval.get("overrun_days") or 0)
+                    elif isinstance(yval, (int, float)) and not isinstance(yval, bool):
+                        year_map[yr]["tasks"] = int(yval)
+
+        by_court_tier: dict[str, dict[str, int]] = {
+            tier: {"tasks": 0, "done": 0, "leads": 0, "cleared": 0}
+            for tier in ("supreme_court", "high_court", "district_court", "statutory_body")
+        }
+        raw_tiers = coverage.get("by_court_tier") if isinstance(coverage.get("by_court_tier"), dict) else {}
+        for tier in by_court_tier:
+            val = raw_tiers.get(tier)
+            if isinstance(val, dict):
+                by_court_tier[tier]["tasks"] = int(val.get("tasks") or 0)
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                by_court_tier[tier]["tasks"] = int(val)
+
+        by_mechanism: dict[str, dict[str, int]] = {
+            m: {"tasks": 0, "leads": 0}
+            for m in (*SIGNAL_CATEGORIES, "timely_release_or_compliant")
+        }
+        raw_mechs = coverage.get("by_mechanism") or coverage.get("by_signal_category")
+        if isinstance(raw_mechs, dict):
+            for m in VALID_OVERRUN_MECHANISMS:
+                val = raw_mechs.get(m)
+                if isinstance(val, dict):
+                    by_mechanism[m]["tasks"] = int(val.get("tasks") or 0)
+                elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                    by_mechanism[m]["tasks"] = int(val)
+
+        by_signal: dict[str, int] = {sig: 0 for sig in SIGNAL_CATEGORIES}
+        rule_to_signal = {rule: mech for mech, rule in OVERRUN_MECHANISM_RULES.items()}
+
+        by_chain_status: dict[str, int] = {
+            "full_4_stage_chain": 0,
+            "partial_3_stage": 0,
+            "institutional_record": 0,
+            "compliant_control": 0,
+        }
+        raw_chain = coverage.get("by_chain_status") or coverage.get("by_stage_completeness")
+        if isinstance(raw_chain, dict):
+            for cs in by_chain_status:
+                val = raw_chain.get(cs)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    by_chain_status[cs] = int(val)
+
+        states_map: dict[str, dict[str, Any]] = {}
+        raw_states = coverage.get("states") if isinstance(coverage.get("states"), list) else coverage.get("by_state_ut")
+        if isinstance(raw_states, list):
+            for sitem in raw_states:
+                if not isinstance(sitem, dict):
+                    continue
+                sname = str(sitem.get("state_ut") or sitem.get("jurisdiction") or "").strip()
+                if not sname:
+                    continue
+                jur = str(sitem.get("jurisdiction") or (sname if sname.startswith(("State:", "UT:", "Union")) else f"State:{sname}")).strip()
+                states_map[jur] = {
+                    "state_ut": str(sitem.get("state_ut")).strip() if isinstance(sitem.get("state_ut"), str) and sitem.get("state_ut").strip() else None,
+                    "jurisdiction": jur,
+                    "tasks": int(sitem.get("tasks") or 0),
+                    "done": 0,
+                    "leads": 0,
+                    "cleared": 0,
+                    "full_4_stage": int(sitem.get("full_4_stage") or 0),
+                    "total_overrun_days": int(sitem.get("total_overrun_days") or 0),
+                    "compensation_inr": round(_safe_finite_float(sitem.get("compensation_inr"), 0.0), 2),
+                }
+
+        courts_map: dict[str, dict[str, Any]] = {}
+        raw_courts = coverage.get("top_courts") if isinstance(coverage.get("top_courts"), list) else coverage.get("by_court")
+        if isinstance(raw_courts, list):
+            for citem in raw_courts:
+                if not isinstance(citem, dict):
+                    continue
+                cname = str(citem.get("court_name") or citem.get("court") or "").strip()
+                if not cname:
+                    continue
+                courts_map[cname] = {
+                    "court_name": cname,
+                    "court_tier": str(citem.get("court_tier") or "high_court"),
+                    "state_ut": str(citem.get("state_ut")).strip() if isinstance(citem.get("state_ut"), str) and citem.get("state_ut").strip() else None,
+                    "tasks": int(citem.get("tasks") or 0),
+                    "leads": 0,
+                    "full_4_stage": int(citem.get("full_4_stage") or 0),
+                }
+
+        prisons_map: dict[str, dict[str, Any]] = {}
+        raw_prisons = coverage.get("top_prisons") if isinstance(coverage.get("top_prisons"), list) else []
+        for pritem in raw_prisons:
+            if not isinstance(pritem, dict):
+                continue
+            pname = str(pritem.get("prison_name") or "").strip()
+            if not pname:
+                continue
+            prisons_map[pname] = {
+                "prison_name": pname,
+                "state_ut": str(pritem.get("state_ut")).strip() if isinstance(pritem.get("state_ut"), str) and pritem.get("state_ut").strip() else None,
+                "tasks": int(pritem.get("tasks") or 0),
+                "leads": 0,
+                "total_overrun_days": int(pritem.get("total_overrun_days") or 0),
+            }
+
+        anchor_raw = coverage.get("anchor_case")
+        anchor_case: dict[str, Any] | None = dict(anchor_raw) if isinstance(anchor_raw, dict) else None
+        if anchor_case is not None:
+            anchor_case.setdefault("finding_id", None)
+
+        db_total_tasks = 0
+        db_unique_docs: set[str] = set()
+        db_full_4_stage = 0
+        db_contempt_tasks = 0
+        db_verified_releases = 0
+        db_cleared_controls = 0
+        db_overrun_days_list: list[int] = []
+        db_total_comp_inr = 0.0
+        has_coverage = bool(coverage)
+
+        if conn is not None and mid is not None:
+            portal_db_counts: dict[str, dict[str, int]] = {
+                pcat: {"tasks": 0, "done": 0, "claimed": 0, "open": 0, "cleared": 0}
+                for pcat in VALID_PORTAL_CATEGORIES
+            }
+            year_db_counts: dict[int, dict[str, int]] = {
+                yr: {"tasks": 0, "done": 0, "claimed": 0, "open": 0, "cleared": 0}
+                for yr in range(MIN_YEAR, MAX_YEAR + 1)
+            }
+
+            for r in conn.execute(
+                "SELECT id, status, "
+                "CASE WHEN status = 'completed' AND NOT EXISTS ("
+                "  SELECT 1 FROM findings f WHERE f.mission_id = t.mission_id AND f.task_id = t.id"
+                ") THEN 1 ELSE 0 END AS is_cleared "
+                "FROM tasks t WHERE t.mission_id = ? AND t.task_type != 'peer_verify' AND t.status != 'retired'",
+                (mid,),
+            ).fetchall():
+                raw_tid = str(r["id"] or "").removeprefix("prj-")
+                st = str(r["status"] or "")
+                is_cl = int(r["is_cleared"] or 0) == 1
+                db_total_tasks += 1
+                parts = raw_tid.split("-")
+                pcat = ID_CODE_TO_PORTAL_CATEGORY.get(parts[1], "court_portal") if len(parts) >= 3 and parts[0] == "p10" else "court_portal"
+                yr_parsed = _opt_int(parts[2]) if len(parts) >= 3 and parts[0] == "p10" else None
+
+                pb = portal_db_counts[pcat]
+                pb["tasks"] += 1
+                if st == "completed":
+                    pb["done"] += 1
+                    if is_cl:
+                        pb["cleared"] += 1
+                elif st == "claimed":
+                    pb["claimed"] += 1
+                elif st == "queued":
+                    pb["open"] += 1
+
+                if yr_parsed in year_db_counts:
+                    yb = year_db_counts[yr_parsed]
+                    yb["tasks"] += 1
+                    if st == "completed":
+                        yb["done"] += 1
+                        if is_cl:
+                            yb["cleared"] += 1
+                    elif st == "claimed":
+                        yb["claimed"] += 1
+                    elif st == "queued":
+                        yb["open"] += 1
+
+            for pcat, pentry in portal_map.items():
+                dbc = portal_db_counts[pcat]
+                if dbc["tasks"] > 0:
+                    pentry["tasks"] = dbc["tasks"]
+                    pentry["done"] = dbc["done"]
+                    pentry["claimed"] = dbc["claimed"]
+                    pentry["open"] = dbc["open"]
+                    pentry["cleared"] = dbc["cleared"]
+                else:
+                    pentry["open"] = max(0, pentry["tasks"] - pentry["done"] - pentry["claimed"])
+
+            for yr, yentry in year_map.items():
+                dbc = year_db_counts[yr]
+                if dbc["tasks"] > 0:
+                    yentry["tasks"] = dbc["tasks"]
+                    yentry["done"] = dbc["done"]
+                    yentry["claimed"] = dbc["claimed"]
+                    yentry["open"] = dbc["open"]
+                    yentry["cleared"] = dbc["cleared"]
+                else:
+                    yentry["open"] = max(0, yentry["tasks"] - yentry["done"] - yentry["claimed"])
+
+            if not has_coverage and db_total_tasks > 0:
+                for tr in conn.execute(
+                    "SELECT id, status, payload_json FROM tasks WHERE mission_id = ? "
+                    "AND task_type != 'peer_verify' AND status != 'retired' LIMIT 1500",
+                    (mid,),
+                ).fetchall():
+                    t_payload = loads_json(tr["payload_json"], {})
+                    t_ctx = t_payload.get("context") if isinstance(t_payload.get("context"), dict) else {}
+                    t_spec = t_ctx.get("innocent_but_locked_up") if isinstance(t_ctx.get("innocent_but_locked_up"), dict) else {}
+                    if not t_spec:
+                        continue
+                    rurl = str(t_payload.get("retrieval_url") or "").strip()
+                    if rurl:
+                        db_unique_docs.add(rurl)
+                    surl = str(t_payload.get("secondary_url") or "").strip()
+                    if surl:
+                        db_unique_docs.add(surl)
+
+                    mech = str(t_spec.get("overrun_mechanism") or "").strip().lower()
+                    ctier = str(t_spec.get("court_tier") or "high_court").strip().lower()
+                    yr_val = _opt_int(t_spec.get("year"))
+                    jur = str(t_spec.get("jurisdiction") or "Union of India").strip()
+                    sut = t_spec.get("state_ut")
+                    sut_clean = str(sut).strip() if isinstance(sut, str) and sut.strip() else None
+
+                    s1 = bool(t_spec.get("stage_1_acquittal_verified"))
+                    s2 = bool(t_spec.get("stage_2_continued_detention_verified"))
+                    s3 = bool(t_spec.get("stage_3_contempt_verified"))
+                    s4 = bool(t_spec.get("stage_4_release_verified"))
+                    scount = sum(1 for f in (s1, s2, s3, s4) if f)
+                    ov_days = _opt_int(t_spec.get("overrun_days"))
+                    comp = _safe_finite_float(t_spec.get("compensation_inr"), 0.0)
+
+                    if mech in by_mechanism:
+                        by_mechanism[mech]["tasks"] += 1
+                    if mech == "timely_release_or_compliant":
+                        db_cleared_controls += 1
+                        by_chain_status["compliant_control"] += 1
+                    elif scount == 4:
+                        by_chain_status["full_4_stage_chain"] += 1
+                        db_full_4_stage += 1
+                    elif scount == 3:
+                        by_chain_status["partial_3_stage"] += 1
+                    else:
+                        by_chain_status["institutional_record"] += 1
+
+                    if s3:
+                        db_contempt_tasks += 1
+                    if s4 or bool(t_spec.get("release_verified")):
+                        db_verified_releases += 1
+                    if ov_days is not None and ov_days > 0:
+                        db_overrun_days_list.append(ov_days)
+                    if comp > 0:
+                        db_total_comp_inr += comp
+
+                    if ctier in by_court_tier:
+                        by_court_tier[ctier]["tasks"] += 1
+
+                    if yr_val in year_map:
+                        if scount == 4 and mech != "timely_release_or_compliant":
+                            year_map[yr_val]["full_4_stage"] += 1
+                        if ov_days is not None and ov_days > 0:
+                            year_map[yr_val]["overrun_days"] += ov_days
+
+                    st_entry = states_map.setdefault(
+                        jur,
+                        {
+                            "state_ut": sut_clean,
+                            "jurisdiction": jur,
+                            "tasks": 0,
+                            "done": 0,
+                            "leads": 0,
+                            "cleared": 0,
+                            "full_4_stage": 0,
+                            "total_overrun_days": 0,
+                            "compensation_inr": 0.0,
+                        },
+                    )
+                    st_entry["tasks"] += 1
+                    if scount == 4 and mech != "timely_release_or_compliant":
+                        st_entry["full_4_stage"] += 1
+                    if ov_days is not None and ov_days > 0:
+                        st_entry["total_overrun_days"] += ov_days
+                    if comp > 0:
+                        st_entry["compensation_inr"] = round(st_entry["compensation_inr"] + comp, 2)
+
+                    cname = str(t_spec.get("contempt_court") or t_spec.get("acquittal_court") or "").strip()
+                    if cname:
+                        c_entry = courts_map.setdefault(
+                            cname,
+                            {
+                                "court_name": cname,
+                                "court_tier": ctier if ctier in VALID_COURT_TIERS else "high_court",
+                                "state_ut": sut_clean,
+                                "tasks": 0,
+                                "leads": 0,
+                                "full_4_stage": 0,
+                            },
+                        )
+                        c_entry["tasks"] += 1
+                        if scount == 4 and mech != "timely_release_or_compliant":
+                            c_entry["full_4_stage"] += 1
+
+                    pname = str(t_spec.get("prison_name") or "").strip()
+                    if pname:
+                        pr_entry = prisons_map.setdefault(
+                            pname,
+                            {
+                                "prison_name": pname,
+                                "state_ut": sut_clean,
+                                "tasks": 0,
+                                "leads": 0,
+                                "total_overrun_days": 0,
+                            },
+                        )
+                        pr_entry["tasks"] += 1
+                        if ov_days is not None and ov_days > 0:
+                            pr_entry["total_overrun_days"] += ov_days
+
+                    if anchor_case is None and bool(t_spec.get("is_anchor_case")):
+                        anchor_case = {
+                            "task_id": str(tr["id"]).removeprefix("prj-"),
+                            "finding_id": None,
+                            "case_title": str(t_spec.get("case_title") or ""),
+                            "portal_category": str(t_spec.get("portal_category") or "court_portal"),
+                            "court_tier": ctier,
+                            "state_ut": sut_clean,
+                            "jurisdiction": jur,
+                            "year": yr_val or MAX_YEAR,
+                            "overrun_mechanism": mech,
+                            "stages_verified_count": scount,
+                            "chain_status": (
+                                "compliant_control"
+                                if mech == "timely_release_or_compliant"
+                                else ("full_4_stage_chain" if scount == 4 else ("partial_3_stage" if scount == 3 else "institutional_record"))
+                            ),
+                            "acquittal_order_date": t_spec.get("acquittal_order_date"),
+                            "acquittal_court": str(t_spec.get("acquittal_court") or ""),
+                            "acquittal_case_number": str(t_spec.get("acquittal_case_number") or ""),
+                            "acquittal_quote": str(t_spec.get("acquittal_quote") or ""),
+                            "prison_name": pname,
+                            "custody_authority": str(t_spec.get("custody_authority") or ""),
+                            "non_release_reason": str(t_spec.get("non_release_reason") or ""),
+                            "overrun_days": ov_days,
+                            "overrun_window": str(t_spec.get("overrun_window") or ""),
+                            "contempt_case_number": t_spec.get("contempt_case_number"),
+                            "contempt_court": t_spec.get("contempt_court"),
+                            "contempt_filing_date": t_spec.get("contempt_filing_date"),
+                            "contempt_order_date": t_spec.get("contempt_order_date"),
+                            "contempt_quote": t_spec.get("contempt_quote"),
+                            "release_date": t_spec.get("release_date"),
+                            "release_verified": bool(t_spec.get("release_verified")),
+                            "compensation_inr": _opt_float(t_spec.get("compensation_inr")),
+                            "judicial_direction_summary": str(t_spec.get("judicial_direction_summary") or ""),
+                            "source_url": rurl,
+                            "secondary_url": surl or None,
+                            "portal_url": str(t_payload.get("source_landing_page") or ""),
+                        }
+
+            # Always overlay live completed-task progress (`done`, `cleared`) into by_court_tier & states_map
+            for tr in conn.execute(
+                "SELECT t.payload_json, "
+                "CASE WHEN EXISTS ("
+                "  SELECT 1 FROM findings f WHERE f.mission_id = t.mission_id AND f.task_id = t.id"
+                ") THEN 1 ELSE 0 END AS has_finding "
+                "FROM tasks t WHERE t.mission_id = ? AND t.task_type != 'peer_verify' AND t.status = 'completed' "
+                "LIMIT 1500",
+                (mid,),
+            ).fetchall():
+                t_payload = loads_json(tr["payload_json"], {})
+                t_ctx = t_payload.get("context") if isinstance(t_payload.get("context"), dict) else {}
+                t_spec = t_ctx.get("innocent_but_locked_up") if isinstance(t_ctx.get("innocent_but_locked_up"), dict) else {}
+                if not t_spec:
+                    continue
+                is_cleared_task = int(tr["has_finding"] or 0) == 0
+                ctier = str(t_spec.get("court_tier") or "high_court").strip().lower()
+                if ctier in by_court_tier:
+                    by_court_tier[ctier]["done"] += 1
+                    if is_cleared_task:
+                        by_court_tier[ctier]["cleared"] += 1
+                jur = str(t_spec.get("jurisdiction") or "Union of India").strip()
+                sut = t_spec.get("state_ut")
+                sut_clean = str(sut).strip() if isinstance(sut, str) and sut.strip() else None
+                st_entry = states_map.setdefault(
+                    jur,
+                    {
+                        "state_ut": sut_clean,
+                        "jurisdiction": jur,
+                        "tasks": 0,
+                        "done": 0,
+                        "leads": 0,
+                        "cleared": 0,
+                        "full_4_stage": 0,
+                        "total_overrun_days": 0,
+                        "compensation_inr": 0.0,
+                    },
+                )
+                st_entry["done"] += 1
+                if is_cleared_task:
+                    st_entry["cleared"] += 1
+        else:
+            for pentry in portal_map.values():
+                pentry["open"] = pentry["tasks"]
+            for yentry in year_map.values():
+                yentry["open"] = yentry["tasks"]
+
+        for pentry in portal_map.values():
+            pentry["pct"] = round(pentry["done"] / pentry["tasks"] * 100.0, 2) if pentry["tasks"] else 0.0
+        for yentry in year_map.values():
+            yentry["pct"] = round(yentry["done"] / yentry["tasks"] * 100.0, 2) if yentry["tasks"] else 0.0
+
+        leads = verified = peer_review = 0
+        flagged_comp_cr = 0.0
+        top_leads: list[dict[str, Any]] = []
+        sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+        if conn is not None and mid is not None:
+            live = (
+                "mission_id = ? AND COALESCE(quarantined, 0) = 0 "
+                "AND status NOT IN ('quarantined', 'retracted', 'retracted_false_positive')"
+            )
+            for r in conn.execute(
+                f"SELECT id, title, entity_name, jurisdiction, severity, status, rule_triggered, "
+                f"monetary_exposure_inr, anomaly_metrics_json, source_url, task_id "
+                f"FROM findings WHERE {live} ORDER BY id ASC",
+                (mid,),
+            ).fetchall():
+                leads += 1
+                st = str(r["status"] or "")
+                if st == "verified":
+                    verified += 1
+                elif st in ("peer_review", "raw_lead"):
+                    peer_review += 1
+
+                comp_inr = _safe_finite_float(r["monetary_exposure_inr"], 0.0)
+                flagged_comp_cr += comp_inr / 1e7
+
+                metrics = loads_json(r["anomaly_metrics_json"], {})
+                metrics = metrics if isinstance(metrics, dict) else {}
+
+                rule = str(r["rule_triggered"] or "").strip()
+                sig = str(metrics.get("signal_category") or rule_to_signal.get(rule) or "").strip()
+                mech = str(metrics.get("overrun_mechanism") or sig).strip()
+                if sig in by_signal:
+                    by_signal[sig] += 1
+                if mech in by_mechanism:
+                    by_mechanism[mech]["leads"] += 1
+
+                pcat = str(metrics.get("portal_category") or "court_portal").strip().lower()
+                if pcat in portal_map:
+                    portal_map[pcat]["leads"] += 1
+
+                yr_val = _opt_int(metrics.get("year"))
+                if yr_val in year_map:
+                    year_map[yr_val]["leads"] += 1
+
+                ctier = str(metrics.get("court_tier") or "high_court").strip().lower()
+                if ctier in by_court_tier:
+                    by_court_tier[ctier]["leads"] += 1
+
+                jur = str(metrics.get("jurisdiction") or r["jurisdiction"] or "Union of India").strip()
+                sut_val = metrics.get("state_ut")
+                sut_clean = str(sut_val).strip() if isinstance(sut_val, str) and sut_val.strip() else None
+                st_entry = states_map.setdefault(
+                    jur,
+                    {
+                        "state_ut": sut_clean,
+                        "jurisdiction": jur,
+                        "tasks": 0,
+                        "done": 0,
+                        "leads": 0,
+                        "cleared": 0,
+                        "full_4_stage": 0,
+                        "total_overrun_days": 0,
+                        "compensation_inr": 0.0,
+                    },
+                )
+                st_entry["leads"] += 1
+
+                cname = str(metrics.get("contempt_court") or metrics.get("acquittal_court") or "").strip()
+                if cname:
+                    c_entry = courts_map.setdefault(
+                        cname,
+                        {
+                            "court_name": cname,
+                            "court_tier": ctier if ctier in VALID_COURT_TIERS else "high_court",
+                            "state_ut": sut_clean,
+                            "tasks": 0,
+                            "leads": 0,
+                            "full_4_stage": 0,
+                        },
+                    )
+                    c_entry["leads"] += 1
+
+                pname = str(metrics.get("prison_name") or "").strip()
+                if pname:
+                    pr_entry = prisons_map.setdefault(
+                        pname,
+                        {
+                            "prison_name": pname,
+                            "state_ut": sut_clean,
+                            "tasks": 0,
+                            "leads": 0,
+                            "total_overrun_days": 0,
+                        },
+                    )
+                    pr_entry["leads"] += 1
+
+                is_anchor = bool(metrics.get("is_anchor_case"))
+                scount = _opt_int(metrics.get("stages_verified_count")) or 0
+                cstatus = str(metrics.get("chain_status") or "institutional_record")
+                if cstatus not in VALID_CHAIN_STATUSES:
+                    cstatus = "institutional_record"
+                ov_days = _opt_int(metrics.get("overrun_days"))
+                comp_opt = _opt_float(metrics.get("compensation_inr"))
+
+                if is_anchor:
+                    if anchor_case is None:
+                        anchor_case = {
+                            "task_id": str(r["task_id"] or "").removeprefix("prj-") or None,
+                            "finding_id": str(r["id"]),
+                            "case_title": str(metrics.get("case_title") or r["title"] or ""),
+                            "portal_category": pcat,
+                            "court_tier": ctier,
+                            "state_ut": sut_clean,
+                            "jurisdiction": jur,
+                            "year": yr_val or MAX_YEAR,
+                            "overrun_mechanism": mech,
+                            "stages_verified_count": scount,
+                            "chain_status": cstatus,
+                            "acquittal_order_date": metrics.get("acquittal_order_date"),
+                            "acquittal_court": str(metrics.get("acquittal_court") or ""),
+                            "acquittal_case_number": str(metrics.get("acquittal_case_number") or ""),
+                            "acquittal_quote": str(metrics.get("acquittal_quote") or ""),
+                            "prison_name": pname,
+                            "custody_authority": str(metrics.get("custody_authority") or r["entity_name"] or ""),
+                            "non_release_reason": str(metrics.get("non_release_reason") or ""),
+                            "overrun_days": ov_days,
+                            "overrun_window": str(metrics.get("overrun_window") or ""),
+                            "contempt_case_number": metrics.get("contempt_case_number"),
+                            "contempt_court": metrics.get("contempt_court"),
+                            "contempt_filing_date": metrics.get("contempt_filing_date"),
+                            "contempt_order_date": metrics.get("contempt_order_date"),
+                            "contempt_quote": metrics.get("contempt_quote"),
+                            "release_date": metrics.get("release_date"),
+                            "release_verified": bool(metrics.get("release_verified")),
+                            "compensation_inr": comp_opt,
+                            "judicial_direction_summary": str(metrics.get("judicial_direction_summary") or ""),
+                            "source_url": str(r["source_url"] or ""),
+                            "secondary_url": None,
+                            "portal_url": str(r["source_url"] or ""),
+                        }
+                    elif not anchor_case.get("finding_id"):
+                        anchor_case["finding_id"] = str(r["id"])
+
+                top_leads.append(
+                    {
+                        "finding_id": str(r["id"]),
+                        "title": str(r["title"] or ""),
+                        "case_key": str(metrics.get("case_key") or ""),
+                        "case_title": str(metrics.get("case_title") or r["title"] or ""),
+                        "entity_name": str(r["entity_name"] or ""),
+                        "portal_category": pcat,
+                        "court_tier": ctier,
+                        "state_ut": sut_clean,
+                        "jurisdiction": jur,
+                        "year": yr_val or MAX_YEAR,
+                        "overrun_mechanism": mech,
+                        "signal_category": sig,
+                        "stages_verified_count": scount,
+                        "chain_status": cstatus,
+                        "acquittal_order_date": metrics.get("acquittal_order_date"),
+                        "acquittal_court": str(metrics.get("acquittal_court") or ""),
+                        "acquittal_case_number": str(metrics.get("acquittal_case_number") or ""),
+                        "acquittal_quote": str(metrics.get("acquittal_quote") or ""),
+                        "prison_name": pname,
+                        "custody_authority": str(metrics.get("custody_authority") or r["entity_name"] or ""),
+                        "non_release_reason": str(metrics.get("non_release_reason") or ""),
+                        "overrun_days": ov_days,
+                        "overrun_window": str(metrics.get("overrun_window") or ""),
+                        "contempt_case_number": metrics.get("contempt_case_number"),
+                        "contempt_court": metrics.get("contempt_court"),
+                        "contempt_filing_date": metrics.get("contempt_filing_date"),
+                        "contempt_order_date": metrics.get("contempt_order_date"),
+                        "contempt_quote": metrics.get("contempt_quote"),
+                        "release_date": metrics.get("release_date"),
+                        "release_verified": bool(metrics.get("release_verified")),
+                        "compensation_inr": comp_opt,
+                        "judicial_direction_summary": str(metrics.get("judicial_direction_summary") or ""),
+                        "is_anchor_case": is_anchor,
+                        "severity": str(r["severity"] or "medium"),
+                        "status": st,
+                        "_sort_anchor": 1 if is_anchor else 0,
+                        "_sort_sev": sev_rank.get(str(r["severity"] or "").lower(), 0),
+                        "_sort_stages": scount,
+                        "_sort_days": ov_days if ov_days is not None else -1,
+                        "_sort_comp": comp_inr,
+                    }
+                )
+
+            if anchor_case is not None and not anchor_case.get("finding_id") and anchor_case.get("task_id"):
+                raw_tid = str(anchor_case.get("task_id") or "").strip()
+                pref_tid = raw_tid if raw_tid.startswith("prj-") else f"prj-{raw_tid}"
+                arow = conn.execute(
+                    f"SELECT id FROM findings WHERE {live} AND task_id IN (?, ?) ORDER BY id ASC LIMIT 1",
+                    (mid, raw_tid, pref_tid),
+                ).fetchone()
+                if arow is not None:
+                    anchor_case["finding_id"] = str(arow["id"])
+
+        top_leads.sort(
+            key=lambda x: (
+                -int(x["_sort_anchor"]),
+                -int(x["_sort_sev"]),
+                -int(x["_sort_stages"]),
+                -int(x["_sort_days"]),
+                -float(x["_sort_comp"]),
+                str(x["finding_id"]),
+            )
+        )
+        cleaned_top_leads = [
+            {k: v for k, v in item.items() if not k.startswith("_sort_")}
+            for item in top_leads[:20]
+        ]
+
+        by_portal_list = sorted(
+            portal_map.values(),
+            key=lambda p: (-int(p["tasks"]), -int(p["leads"]), str(p["portal_category"])),
+        )
+        by_year_list = [year_map[yr] for yr in range(MIN_YEAR, MAX_YEAR + 1)]
+        states_list = sorted(
+            states_map.values(),
+            key=lambda s: (
+                0 if s["jurisdiction"] == "Union of India" else 1,
+                -int(s["tasks"]),
+                -int(s["leads"]),
+                str(s["jurisdiction"]).lower(),
+            ),
+        )
+        top_courts_list = sorted(
+            courts_map.values(),
+            key=lambda c: (-int(c["tasks"]), -int(c["leads"]), str(c["court_name"]).lower()),
+        )[:30]
+        top_prisons_list = sorted(
+            prisons_map.values(),
+            key=lambda p: (-int(p["tasks"]), -int(p["total_overrun_days"]), str(p["prison_name"]).lower()),
+        )[:30]
+
+        states_uts_count = sum(
+            1
+            for s in states_list
+            if s["jurisdiction"] != "Union of India" and (s["tasks"] > 0 or s["leads"] > 0)
+        )
+        total_tasks_resolved = int(
+            coverage.get("total_tasks")
+            or db_total_tasks
+            or (mission_row["total_tasks"] if mission_row is not None else 0)
+            or 0
+        )
+
+        computed_median: float | None = None
+        computed_max: int | None = None
+        if db_overrun_days_list:
+            sorted_days = sorted(db_overrun_days_list)
+            mid_idx = len(sorted_days) // 2
+            if len(sorted_days) % 2 == 1:
+                computed_median = float(sorted_days[mid_idx])
+            else:
+                computed_median = round((sorted_days[mid_idx - 1] + sorted_days[mid_idx]) / 2.0, 1)
+            computed_max = sorted_days[-1]
+
+        cov_median = coverage.get("median_overrun_days")
+        median_overrun = (
+            round(float(cov_median), 1)
+            if isinstance(cov_median, (int, float)) and not isinstance(cov_median, bool) and math.isfinite(float(cov_median))
+            else computed_median
+        )
+        max_overrun = _opt_int(coverage.get("max_overrun_days"))
+        if max_overrun is None:
+            max_overrun = computed_max
+
+        return {
+            "hook": str(coverage.get("hook") or P10_DEFAULT_HOOK),
+            "generated_on": str(coverage.get("generated_on") or ""),
+            "as_of_date": str(coverage.get("as_of_date") or ""),
+            "year_range": [MIN_YEAR, MAX_YEAR],
+            "total_tasks": total_tasks_resolved,
+            "unique_documents_covered": int(
+                coverage.get("unique_documents_covered")
+                or coverage.get("documents_count")
+                or len(db_unique_docs)
+            ),
+            "states_and_uts_covered": int(coverage.get("states_and_uts_covered") or states_uts_count),
+            "courts_covered": int(coverage.get("courts_covered") or len(courts_map)),
+            "prisons_named": int(coverage.get("prisons_named") or len(prisons_map)),
+            "full_4_stage_tasks": int(
+                coverage.get("full_4_stage_tasks")
+                or coverage.get("four_stage_cases_count")
+                or by_chain_status["full_4_stage_chain"]
+                or db_full_4_stage
+            ),
+            "contempt_tasks": int(
+                coverage.get("contempt_tasks")
+                or coverage.get("contempt_petitions_count")
+                or db_contempt_tasks
+            ),
+            "verified_release_tasks": int(
+                coverage.get("verified_release_tasks")
+                or coverage.get("verified_releases_count")
+                or db_verified_releases
+            ),
+            "cleared_control_tasks_embedded": int(
+                coverage.get("cleared_control_tasks_embedded")
+                or by_mechanism["timely_release_or_compliant"]["tasks"]
+                or db_cleared_controls
+            ),
+            "total_overrun_days_documented": int(
+                coverage.get("total_overrun_days_documented")
+                or coverage.get("total_verified_overrun_days")
+                or sum(db_overrun_days_list)
+            ),
+            "median_overrun_days": median_overrun,
+            "max_overrun_days": max_overrun,
+            "total_compensation_ordered_inr": round(
+                _safe_finite_float(
+                    coverage.get("total_compensation_ordered_inr")
+                    if coverage.get("total_compensation_ordered_inr") is not None
+                    else coverage.get("total_compensation_inr"),
+                    db_total_comp_inr,
+                ),
+                2,
+            ),
+            "leads": leads,
+            "verified": verified,
+            "peer_review": peer_review,
+            "cleared_tasks": int(mission_row["cleared_count"] or 0) if mission_row is not None else 0,
+            "flagged_compensation_inr_cr": round(flagged_comp_cr, 4),
+            "by_portal_category": by_portal_list,
+            "by_year": by_year_list,
+            "by_court_tier": by_court_tier,
+            "by_mechanism": by_mechanism,
+            "by_signal": by_signal,
+            "by_chain_status": by_chain_status,
+            "states": states_list,
+            "top_courts": top_courts_list,
+            "top_prisons": top_prisons_list,
+            "anchor_case": anchor_case,
+            "top_leads": cleaned_top_leads,
+            "documents_url": f"/api/missions/{slug}/documents.csv",
+            "coverage_url": f"/api/missions/{slug}/coverage.json",
+        }
+
     def list_findings(
         self,
         *,
@@ -5145,9 +8644,31 @@ class DeskService:
         search: str | None = None,
         limit: int = 24,
         offset: int = 0,
+        mix: str | None = None,
+        sort: str | None = None,
+        min_score: int | None = None,
+        day: str | None = None,
     ) -> dict[str, Any]:
+        """List public findings, best status first and newest first within it.
+
+        ``day`` (``YYYY-MM-DD``) keeps only findings agents made on that day in India Standard Time.
+
+        ``sort`` overrides that order: ``"latest"`` (newest first), ``"oldest"``, ``"most_read"``
+        (most opened dossiers first, newest first among equals), ``"largest"`` (biggest rupee amount
+        first, which ranks P22's subsidies from the largest to the smallest) or ``"top"`` (highest
+        reader vote score, up minus down, first; newest first among equals).
+
+        ``min_score`` keeps only findings whose vote score is at least that number (the Findings
+        page's "Most upvoted" section asks for ``sort="top", min_score=1``).
+
+        ``mix="projects"`` interleaves projects round-robin within each status: every project's
+        newest finding, then every project's second newest, and so on. Without it one project that
+        published a large batch recently fills the whole first page of an unfiltered list.
+        """
         eff_limit = max(1, min(int(limit), 100))
         eff_offset = max(0, min(int(offset), 50_000))
+        sort_key = sort if sort in ("latest", "oldest", "most_read", "largest", "top") else None
+        mix_projects = mix == "projects" and not (methodology and methodology != "all") and sort_key is None
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -5189,27 +8710,63 @@ class DeskService:
                 "OR LOWER(rule_triggered) LIKE LOWER(?) ESCAPE '\\'))"
             )
             params.extend([like, like, like, like, like])
+        if min_score is not None:
+            clauses.append("COALESCE(vote_score, 0) >= ?")
+            params.append(int(min_score))
+        if day:
+            bounds = ist_day_bounds(day)
+            if bounds is None:
+                raise HTTPException(status_code=422, detail="date must be a real calendar day (YYYY-MM-DD)")
+            clauses.append("created_at >= ? AND created_at < ?")
+            params.extend(bounds)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.db.read() as conn:
             total = int(conn.execute(f"SELECT COUNT(*) AS c FROM findings {where_sql}", params).fetchone()["c"])
-            rows = conn.execute(
-                f"""
+            status_rank = (
+                "CASE status WHEN 'verified' THEN 0 WHEN 'peer_review' THEN 1 "
+                "WHEN 'cleared' THEN 2 WHEN 'under_review' THEN 3 ELSE 4 END"
+            )
+            if mix_projects:
+                # Rank and page over narrow columns only, then fetch the wide row for the page's ids:
+                # the window would otherwise copy every finding's full text into its sort.
+                list_sql = f"""
+                SELECT {_FINDING_SUMMARY_COLUMNS} FROM (
+                    SELECT id AS rid,
+                        {status_rank} AS status_rank,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY {status_rank}, COALESCE(methodology_code, '')
+                            ORDER BY COALESCE(verified_at, created_at) DESC, id ASC
+                        ) AS project_rank,
+                        COALESCE(verified_at, created_at) AS sort_ts
+                    FROM findings {where_sql}
+                    ORDER BY status_rank, project_rank, sort_ts DESC, rid ASC
+                    LIMIT ? OFFSET ?
+                ) page
+                JOIN findings ON findings.id = page.rid
+                ORDER BY page.status_rank, page.project_rank, page.sort_ts DESC, page.rid ASC
+                """
+            elif sort_key is not None:
+                order_sql = {
+                    "latest": "COALESCE(verified_at, created_at) DESC, id ASC",
+                    "oldest": "COALESCE(verified_at, created_at) ASC, id ASC",
+                    "most_read": "COALESCE(view_count, 0) DESC, COALESCE(verified_at, created_at) DESC, id ASC",
+                    "largest": "COALESCE(monetary_exposure_inr, 0) DESC, COALESCE(verified_at, created_at) DESC, id ASC",
+                    "top": "COALESCE(vote_score, 0) DESC, COALESCE(upvotes, 0) DESC, "
+                    "COALESCE(verified_at, created_at) DESC, id ASC",
+                }[sort_key]
+                list_sql = f"""
                 SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings {where_sql}
-                ORDER BY
-                    CASE status
-                        WHEN 'verified' THEN 0
-                        WHEN 'peer_review' THEN 1
-                        WHEN 'cleared' THEN 2
-                        WHEN 'under_review' THEN 3
-                        ELSE 4
-                    END,
-                    COALESCE(verified_at, created_at) DESC,
-                    id ASC
+                ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
-                """,
-                [*params, eff_limit, eff_offset],
-            ).fetchall()
+                """
+            else:
+                list_sql = f"""
+                SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings {where_sql}
+                ORDER BY {status_rank}, COALESCE(verified_at, created_at) DESC, id ASC
+                LIMIT ? OFFSET ?
+                """
+            rows = conn.execute(list_sql, [*params, eff_limit, eff_offset]).fetchall()
             row_fids = [str(r["id"]) for r in rows]
             rti_ids: set[str] = set()
             if row_fids:
@@ -5627,6 +9184,7 @@ class DeskService:
                 1 for v in verifications if v["review_type"] == "editorial_review"
             ) + len(corrections)
 
+        req_quorum = int(row["required_quorum"] or DEFAULT_REQUIRED_QUORUM)
         return {
             **finding,
             "corrections": corrections,
@@ -5634,7 +9192,8 @@ class DeskService:
             "reproduction_summary": {
                 "computational_confirm_count": comp_confirms,
                 "editorial_review_count": editorial_reviews,
-                "required_quorum": int(row["required_quorum"] or DEFAULT_REQUIRED_QUORUM),
+                "required_quorum": req_quorum,
+                "quorum_rule": f"{req_quorum}-of-{req_quorum} pairwise distinct (handle, coding_agent, coding_agent_model)",
             },
             "rti_draft": rti_draft,
             "artifact": artifact,
@@ -6073,17 +9632,36 @@ class DeskService:
                 r["id"]: self._serialize_source(r)
                 for r in conn.execute("SELECT * FROM public_sources").fetchall()
             }
+            # Every project gets a place: take each live project's newest findings in turns (best
+            # status first), rather than the newest site-wide, which one fresh batch can fill.
+            finding_cols = (
+                "id, mission_id, mission_slug, pillar, artifact_id, source_id, "
+                "title, methodology_code, entity_name, monetary_exposure_inr, "
+                "severity, submitted_by, status, editorial_status, confirm_count, "
+                "is_demo_sample, provenance_json"
+            )
+            status_rank = (
+                "CASE status WHEN 'verified' THEN 0 WHEN 'rti_filed' THEN 0 WHEN 'peer_review' THEN 1 "
+                "WHEN 'cleared' THEN 2 WHEN 'under_review' THEN 3 ELSE 4 END"
+            )
             finding_rows = conn.execute(
-                """
-                SELECT id, mission_id, mission_slug, pillar, artifact_id, source_id,
-                       title, methodology_code, entity_name, monetary_exposure_inr,
-                       severity, submitted_by, status, editorial_status, confirm_count,
-                       is_demo_sample, provenance_json
-                FROM findings
-                WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined'
-                ORDER BY COALESCE(verified_at, created_at) DESC
-                LIMIT 40
-                """
+                f"""
+                SELECT {finding_cols} FROM (
+                    SELECT {finding_cols},
+                        COALESCE(verified_at, created_at) AS seen_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY mission_id
+                            ORDER BY {status_rank}, COALESCE(verified_at, created_at) DESC, id ASC
+                        ) AS project_rank
+                    FROM findings
+                    WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined'
+                      AND mission_id IN (SELECT id FROM missions WHERE status != 'archived')
+                ) ranked
+                WHERE project_rank <= ?
+                ORDER BY project_rank, seen_at DESC, id ASC
+                LIMIT ?
+                """,
+                [_GRAPH_FINDINGS_PER_PROJECT, _GRAPH_FINDINGS_LIMIT],
             ).fetchall()
             art_ids = sorted({str(r["artifact_id"]) for r in finding_rows if r["artifact_id"]})
             artifact_sources: dict[str, str | None] = {}
@@ -6480,6 +10058,8 @@ class DeskService:
                     a.tasks_completed,
                     a.verifications_done,
                     a.findings_submitted,
+                    a.github_verified,
+                    a.github_verified_at,
                     a.joined_at,
                     a.last_heartbeat_at,
                     CASE
@@ -6508,6 +10088,8 @@ class DeskService:
                 "WHEN 'finding_submitted' THEN 4 "
                 "WHEN 'cleared' THEN 4 "
                 "WHEN 'website_batch_observed' THEN 4 "
+                "WHEN 'source_discovery_verified' THEN 4 "
+                "WHEN 'document_reading_verified' THEN 4 "
                 "WHEN 'whisper' THEN 3 "
                 "WHEN 'task_claimed' THEN 2 "
                 "WHEN 'agent_joined' THEN 1 "
@@ -6605,6 +10187,8 @@ class DeskService:
                         "tasks_completed": int(nr["tasks_completed"] or 0),
                         "verifications_done": int(nr["verifications_done"] or 0),
                         "findings_submitted": int(nr["findings_submitted"] or 0),
+                        "github_verified": bool(int(_row_get(nr, "github_verified", 0) or 0)),
+                        "github_verified_at": _row_get(nr, "github_verified_at", None),
                         "last_seen_at": str(nr["last_heartbeat_at"] or nr["joined_at"]),
                         "created_at": str(nr["joined_at"]),
                     }
@@ -6618,6 +10202,7 @@ class DeskService:
                     a.display_name,
                     a.coding_agent,
                     a.coding_agent_model,
+                    a.github_verified,
                     a.joined_at,
                     a.last_heartbeat_at,
                     CASE
@@ -6637,6 +10222,7 @@ class DeskService:
                     "display_name": str(jr["display_name"] or jr["handle"]),
                     "coding_agent": str(_row_get(jr, "coding_agent", "") or "").strip() or None,
                     "coding_agent_model": str(_row_get(jr, "coding_agent_model", "") or "").strip() or None,
+                    "github_verified": bool(int(_row_get(jr, "github_verified", 0) or 0)),
                     "created_at": str(jr["joined_at"]),
                     "last_seen_at": str(jr["last_heartbeat_at"] or jr["joined_at"]),
                     "is_working": bool(int(jr["is_working"] or 0)),
@@ -6690,7 +10276,7 @@ class DeskService:
                         w_role = "adjudicator"
                     else:
                         w_role = "peer_verifier"
-                elif ev_type in ("finding_submitted", "cleared", "scan_cleared", "website_batch_observed"):
+                elif ev_type in ("finding_submitted", "cleared", "scan_cleared", "website_batch_observed", "source_discovery_verified", "document_reading_verified"):
                     w_role = "auditor"
                 elif ev_type == "task_claimed":
                     msg_low = msg.lower()
@@ -6816,7 +10402,12 @@ class DeskService:
             "generated_at": generated_at,
             "latest_event_id": latest_event_id,
             "live_window_seconds": LIVE_AGENT_WINDOW_SECONDS,
+            # working_now counts agents seen in the live window (online); agents_with_tasks counts
+            # the ones among them that hold a task lease right now.
             "working_now": working_now,
+            "agents_with_tasks": sum(
+                1 for n in active_nodes if n.get("current_task_id") and n.get("status") in ("working", "verifying")
+            ),
             "active_leases_count": tasks_in_progress,
             "total_agents": total_agents,
             "total_sessions": max(total_attempts, tasks_completed),
@@ -7003,6 +10594,7 @@ class DeskService:
                 (norm_handle,),
             ).fetchall()
             recent_whispers = [self._serialize_whisper(r) for r in w_rows]
+            activity = self._contributor_activity(conn, norm_handle)
 
         return {
             **agent,
@@ -7012,6 +10604,82 @@ class DeskService:
             "submitted_findings": submitted_findings,
             "verifications": verifications,
             "recent_whispers": recent_whispers,
+            "activity": activity,
+        }
+
+    def _contributor_activity(self, conn: Any, handle: str, days: int = 371) -> dict[str, Any]:
+        """Per-day checks and points for the last year, plus checks by project and work type and
+        submitted findings by status, for the contributor profile charts. Days are UTC dates."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        day_expr = "SUBSTR(COALESCE(NULLIF(t.completed_at, ''), t.updated_at), 1, 10)"
+        daily_checks = {
+            str(r["d"]): int(r["c"] or 0)
+            for r in conn.execute(
+                f"SELECT {day_expr} AS d, COUNT(*) AS c FROM tasks t "
+                f"WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled') AND {day_expr} >= ? "
+                f"GROUP BY {day_expr}",
+                (handle, cutoff),
+            ).fetchall()
+            if r["d"]
+        }
+        daily_points = {
+            str(r["d"]): int(r["p"] or 0)
+            for r in conn.execute(
+                "SELECT SUBSTR(created_at, 1, 10) AS d, COALESCE(SUM(points), 0) AS p FROM score_events "
+                "WHERE agent_handle = ? AND SUBSTR(created_at, 1, 10) >= ? GROUP BY SUBSTR(created_at, 1, 10)",
+                (handle, cutoff),
+            ).fetchall()
+            if r["d"]
+        }
+        days_seen = sorted(set(daily_checks) | set(daily_points))
+        daily = [
+            {"date": d, "checks": daily_checks.get(d, 0), "points": daily_points.get(d, 0)} for d in days_seen
+        ]
+        by_project = [
+            {
+                "slug": str(r["slug"] or ""),
+                "project_code": str(self.resolve_project_code(str(r["slug"] or ""), str(r["mcode"] or "")) or ""),
+                "title": str(r["title"] or r["slug"] or ""),
+                "checks": int(r["c"] or 0),
+            }
+            for r in conn.execute(
+                "SELECT t.mission_slug AS slug, m.methodology_code AS mcode, m.title AS title, COUNT(*) AS c "
+                "FROM tasks t LEFT JOIN missions m ON m.id = t.mission_id "
+                "WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled') "
+                "GROUP BY t.mission_slug, m.methodology_code, m.title ORDER BY c DESC LIMIT 8",
+                (handle,),
+            ).fetchall()
+        ]
+        by_work = [
+            {"work": str(r["w"] or "audit"), "checks": int(r["c"] or 0)}
+            for r in conn.execute(
+                "SELECT COALESCE(NULLIF(t.work_type, ''), t.task_type) AS w, COUNT(*) AS c FROM tasks t "
+                "WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled') "
+                "GROUP BY COALESCE(NULLIF(t.work_type, ''), t.task_type) ORDER BY c DESC LIMIT 8",
+                (handle,),
+            ).fetchall()
+        ]
+        checks_total = int(
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM tasks t WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled')",
+                (handle,),
+            ).fetchone()["c"]
+            or 0
+        )
+        findings_by_status = {
+            str(r["status"] or ""): int(r["c"] or 0)
+            for r in conn.execute(
+                "SELECT status, COUNT(*) AS c FROM findings WHERE submitted_by = ? "
+                "AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' GROUP BY status",
+                (handle,),
+            ).fetchall()
+        }
+        return {
+            "checks_total": checks_total,
+            "daily": daily,
+            "by_project": by_project,
+            "by_work": by_work,
+            "findings_by_status": findings_by_status,
         }
 
     def list_sponsors(self) -> dict[str, Any]:
@@ -7247,12 +10915,30 @@ class DeskService:
     # Desk Coordination Plane
     # ------------------------------------------------------------------
 
+    def is_valid_reconnect_token(self, handle: str, token: str | None) -> bool:
+        """Return True iff ``token`` matches the active stored token for ``handle``."""
+        raw_handle = str(handle or "").strip().lower()
+        clean_tok = str(token or "").strip()
+        if not raw_handle or not clean_tok:
+            return False
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT api_token_hash, status, revoked_at FROM agents WHERE handle = ?",
+                (raw_handle,),
+            ).fetchone()
+        if row is None:
+            return False
+        if _row_get(row, "revoked_at", None) or str(_row_get(row, "status", "")) == "revoked":
+            return False
+        return verify_token_digest(clean_tok, str(row["api_token_hash"] or ""))
+
     def register_agent(
         self,
         payload: dict[str, Any],
         base_url: str,
         existing_token: str | None = None,
         registration_key: str | None = None,
+        client_ip: str | None = None,
     ) -> dict[str, Any]:
         raw_handle = str(payload.get("handle") or "").strip().lower()
         if not HANDLE_RE.match(raw_handle):
@@ -7274,21 +10960,54 @@ class DeskService:
                     "and put the tool name in 'coding_agent'."
                 ),
             )
-        display_name, _ = scrub_pii(str(payload.get("display_name") or raw_handle).strip()[:120])
-        provider, _ = scrub_pii(str(payload.get("provider") or "rule-engine").strip().lower()[:64])
-        model, _ = scrub_pii(str(payload.get("model") or "deterministic-cpu-v1").strip()[:120])
+        try:
+            raw_display_name = payload.get("display_name")
+            display_name = (
+                validate_safe_single_line_text(raw_display_name, field="display_name", max_length=120)
+                if raw_display_name is not None and str(raw_display_name) != ""
+                else raw_handle
+            ) or raw_handle
+            provider = (
+                validate_safe_single_line_text(
+                    payload.get("provider") or "rule-engine", field="provider", max_length=64
+                ).lower()
+                or "rule-engine"
+            )
+            model = (
+                validate_safe_single_line_text(
+                    payload.get("model") or "deterministic-cpu-v1", field="model", max_length=120
+                )
+                or "deterministic-cpu-v1"
+            )
+            region = (
+                validate_safe_single_line_text(payload.get("region") or "IN", field="region", max_length=64)
+                or "IN"
+            )
+            raw_coding_agent = payload.get("coding_agent")
+            if raw_coding_agent is not None and str(raw_coding_agent) != "":
+                validate_safe_single_line_text(raw_coding_agent, field="coding_agent", max_length=80)
+            raw_coding_model = payload.get("coding_agent_model")
+            if raw_coding_model is not None and str(raw_coding_model) != "":
+                validate_safe_single_line_text(raw_coding_model, field="coding_agent_model", max_length=120)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         mode = str(payload.get("mode") or "auto").strip().lower()
         if mode not in {"auto", "investigate", "verify"}:
             mode = "auto"
-        region, _ = scrub_pii(str(payload.get("region") or "IN").strip()[:64])
         raw_caps = payload.get("capabilities") or ["deterministic_audit", "peer_verify"]
         if not isinstance(raw_caps, list):
             raw_caps = ["deterministic_audit", "peer_verify"]
-        capabilities = [
-            scrub_pii(str(c).strip()[:64])[0]
-            for c in raw_caps[:20]
-            if isinstance(c, str) and c.strip()
-        ] or ["deterministic_audit", "peer_verify"]
+        capabilities: list[str] = []
+        for c in raw_caps[:20]:
+            if isinstance(c, str) and c.strip():
+                try:
+                    clean_cap = validate_safe_single_line_text(c, field="capabilities", max_length=64)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                if clean_cap:
+                    capabilities.append(clean_cap)
+        if not capabilities:
+            capabilities = ["deterministic_audit", "peer_verify"]
         coding_agent = normalize_coding_agent(payload.get("coding_agent"))
         coding_agent_model = normalize_coding_agent_model(payload.get("coding_agent_model"))
         if not coding_agent:
@@ -7298,6 +11017,7 @@ class DeskService:
             coding_agent = _CANONICAL.get(provider, "")
             if coding_agent and not coding_agent_model:
                 coding_agent_model = normalize_coding_agent_model(model)
+        ip_hash = compute_client_ip_hash(client_ip)
         clean_reg_key = (registration_key or str(payload.get("registration_key") or "")).strip()[:128]
         # Require >=16 characters before storing a recovery digest so weak/guessable keys cannot recover handles.
         reg_key_hash: str | None = compute_token_digest(clean_reg_key) if len(clean_reg_key) >= 16 else None
@@ -7321,7 +11041,11 @@ class DeskService:
                         capabilities_json = ?, status = 'active', last_heartbeat_at = ?,
                         registration_key_hash = NULL,
                         coding_agent = CASE WHEN ? != '' THEN ? ELSE coding_agent END,
-                        coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END
+                        coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END,
+                        registered_ip_hash = CASE
+                            WHEN COALESCE(TRIM(registered_ip_hash), '') = '' AND ? != '' THEN ?
+                            ELSE registered_ip_hash
+                        END
                     WHERE id = ?
                     """,
                     (
@@ -7336,6 +11060,8 @@ class DeskService:
                         coding_agent,
                         coding_agent_model,
                         coding_agent_model,
+                        ip_hash,
+                        ip_hash,
                         existing["id"],
                     ),
                 )
@@ -7344,6 +11070,7 @@ class DeskService:
                     "handle": raw_handle,
                     "api_token": existing_token.strip(),
                     "profile_url": profile_url,
+                    "github_verified": bool(int(_row_get(existing, "github_verified", 0) or 0)),
                     "status": "reconnected",
                 }
 
@@ -7391,7 +11118,11 @@ class DeskService:
                                 capabilities_json = ?, api_token_hash = ?, status = 'active',
                                 last_heartbeat_at = ?,
                                 coding_agent = CASE WHEN ? != '' THEN ? ELSE coding_agent END,
-                                coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END
+                                coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END,
+                                registered_ip_hash = CASE
+                                    WHEN COALESCE(TRIM(registered_ip_hash), '') = '' AND ? != '' THEN ?
+                                    ELSE registered_ip_hash
+                                END
                             WHERE id = ?
                             """,
                             (
@@ -7407,6 +11138,8 @@ class DeskService:
                                 coding_agent,
                                 coding_agent_model,
                                 coding_agent_model,
+                                ip_hash,
+                                ip_hash,
                                 existing["id"],
                             ),
                         )
@@ -7415,6 +11148,7 @@ class DeskService:
                             "handle": raw_handle,
                             "api_token": recovered_token,
                             "profile_url": profile_url,
+                            "github_verified": bool(int(_row_get(existing, "github_verified", 0) or 0)),
                             "status": "active",
                         }
 
@@ -7445,8 +11179,8 @@ class DeskService:
                     id, handle, display_name, provider, model, mode, region,
                     capabilities_json, api_token_hash, registration_key_hash,
                     status, joined_at, last_heartbeat_at,
-                    coding_agent, coding_agent_model
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                    coding_agent, coding_agent_model, registered_ip_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
                 ON CONFLICT(handle) DO NOTHING
                 """,
                 (
@@ -7464,6 +11198,7 @@ class DeskService:
                     now,
                     coding_agent,
                     coding_agent_model,
+                    ip_hash,
                 ),
             )
             if cur.rowcount == 0:
@@ -7497,6 +11232,7 @@ class DeskService:
                     "model": model,
                     "coding_agent": coding_agent or None,
                     "coding_agent_model": coding_agent_model or None,
+                    "github_verified": False,
                     "mode": mode,
                     "profile_url": profile_url,
                 },
@@ -7510,12 +11246,526 @@ class DeskService:
             "handle": raw_handle,
             "api_token": api_token,
             "profile_url": profile_url,
+            "github_verified": False,
             "status": "active",
         }
 
+    # ------------------------------------------------------------------
+    # GitHub Ownership Verification (Zero-Config Gist Proof + Optional Device Flow)
+    # ------------------------------------------------------------------
+
+    _GITHUB_USERNAME_STRICT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$")
+    _GITHUB_GIST_ID_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
+    _GITHUB_CHALLENGE_TTL_SECONDS = 1800
+    _GITHUB_API_MAX_BYTES = 512 * 1024
+
+    @classmethod
+    def _validate_verifiable_github_handle(cls, handle: str) -> str:
+        clean = str(handle or "").strip().lower()
+        if (
+            not clean
+            or clean.startswith("civic-")
+            or "--" in clean
+            or not cls._GITHUB_USERNAME_STRICT_RE.fullmatch(clean)
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Handle '@{clean}' is a sandbox fallback or not a valid GitHub username and "
+                    "cannot be verified against GitHub."
+                ),
+            )
+        return clean
+
+    @classmethod
+    def _extract_gist_id(cls, *, gist_id: str | None = None, gist_url: str | None = None) -> str | None:
+        if gist_id and gist_id.strip():
+            cand = gist_id.strip()
+            if not cls._GITHUB_GIST_ID_RE.fullmatch(cand):
+                raise HTTPException(status_code=422, detail="Invalid GitHub Gist ID format.")
+            return cand
+        if gist_url and gist_url.strip():
+            raw = gist_url.strip()
+            parsed = urlparse(raw)
+            if parsed.scheme != "https" or (parsed.hostname or "").lower() not in {"gist.github.com", "api.github.com"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail="gist_url must be a public https://gist.github.com/<user>/<gist_id> URL.",
+                )
+            segments = [s for s in parsed.path.split("/") if s]
+            if not segments:
+                raise HTTPException(status_code=422, detail="gist_url does not contain a valid Gist ID.")
+            cand = segments[-1]
+            if not cls._GITHUB_GIST_ID_RE.fullmatch(cand):
+                raise HTTPException(status_code=422, detail="gist_url does not end with a valid Gist ID.")
+            return cand
+        return None
+
+    @classmethod
+    def _github_api_get_json(cls, path: str, *, http_client: Any = None) -> Any:
+        import httpx
+
+        url = f"https://api.github.com{path}"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "AIWatchdogs-India-Hub/1.0",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        gh_token = os.environ.get("AIWATCHDOGS_GITHUB_API_TOKEN", "").strip()
+        if gh_token:
+            headers["Authorization"] = f"Bearer {gh_token}"
+
+        def _fetch(client: Any) -> Any:
+            resp = client.get(url, headers=headers)
+            if resp.status_code == 404:
+                return None
+            if resp.status_code == 403 and resp.headers.get("X-RateLimit-Remaining") == "0":
+                raise HTTPException(
+                    status_code=503,
+                    detail="GitHub public API rate limit temporarily exhausted; please retry shortly.",
+                )
+            if resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub API returned HTTP {resp.status_code} during identity verification.",
+                )
+            raw = resp.content or b""
+            if len(raw) > cls._GITHUB_API_MAX_BYTES:
+                raise HTTPException(status_code=502, detail="GitHub API response exceeded safety limit.")
+            return resp.json()
+
+        if http_client is not None:
+            return _fetch(http_client)
+        with httpx.Client(timeout=httpx.Timeout(10.0), follow_redirects=False) as client:
+            return _fetch(client)
+
+    def _finalize_github_verification(
+        self,
+        *,
+        agent_id: str,
+        handle: str,
+        github_user_id: str,
+        method: str,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conflict = conn.execute(
+                """
+                SELECT handle FROM agents
+                WHERE github_user_id = ? AND id != ?
+                  AND revoked_at IS NULL AND status != 'revoked'
+                LIMIT 1
+                """,
+                (github_user_id, agent_id),
+            ).fetchone()
+            if conflict is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"This GitHub account (id={github_user_id}) is already verified on handle "
+                        f"'@{conflict['handle']}'. One GitHub account = one verified profile."
+                    ),
+                )
+            try:
+                conn.execute(
+                    """
+                    UPDATE agents
+                    SET github_verified = 1,
+                        github_user_id = ?,
+                        github_verified_at = ?,
+                        github_verification_method = ?
+                    WHERE id = ?
+                    """,
+                    (github_user_id, now, method, agent_id),
+                )
+            except DB_INTEGRITY_ERRORS as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This GitHub account is already verified on another handle.",
+                ) from exc
+            conn.execute("DELETE FROM github_verification_challenges WHERE agent_id = ?", (agent_id,))
+            conn.execute("DELETE FROM summary_cache")
+
+        return {
+            "status": "verified",
+            "handle": handle,
+            "github_verified": True,
+            "github_user_id": github_user_id,
+            "github_verified_at": now,
+            "method": method,
+        }
+
+    def create_github_verification_challenge(
+        self,
+        *,
+        token: str | None,
+        base_url: str,
+    ) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now = now_dt.isoformat().replace("+00:00", "Z")
+        expires_at = (now_dt + timedelta(seconds=self._GITHUB_CHALLENGE_TTL_SECONDS)).isoformat().replace("+00:00", "Z")
+        with self.db.transaction() as conn:
+            agent = self._authenticate_agent(conn, token, required=True)
+            assert agent is not None
+            handle = self._validate_verifiable_github_handle(str(agent["handle"]))
+            if int(_row_get(agent, "github_verified", 0) or 0) == 1:
+                return {
+                    "status": "already_verified",
+                    "handle": handle,
+                    "github_verified": True,
+                    "github_verified_at": _row_get(agent, "github_verified_at", None),
+                    "method": str(_row_get(agent, "github_verification_method", "") or ""),
+                }
+            challenge_token = f"aiwatchdogs-verify:{handle}:{secrets.token_hex(16)}"
+            conn.execute("DELETE FROM github_verification_challenges WHERE expires_at < ?", (now,))
+            conn.execute(
+                """
+                INSERT INTO github_verification_challenges (
+                    agent_id, handle, challenge_token, method, expires_at, created_at
+                ) VALUES (?, ?, ?, 'github_gist', ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    handle = excluded.handle,
+                    challenge_token = excluded.challenge_token,
+                    method = excluded.method,
+                    expires_at = excluded.expires_at,
+                    created_at = excluded.created_at
+                """,
+                (agent["id"], handle, challenge_token, expires_at, now),
+            )
+        return {
+            "status": "challenge_issued",
+            "handle": handle,
+            "challenge_token": challenge_token,
+            "expires_at": expires_at,
+            "gist_filename": "aiwatchdogs-verify.txt",
+            "gist_create_url": "https://gist.github.com/",
+            "confirm_url": f"{base_url.rstrip('/')}/api/agents/verify-github/confirm",
+            "device_flow_enabled": bool(os.environ.get("GITHUB_CLIENT_ID", "").strip()),
+            "instructions": (
+                f"Create a public GitHub Gist as @{handle} (https://gist.github.com/) containing "
+                f"the exact line `{challenge_token}`, then call POST /api/agents/verify-github/confirm "
+                "(or run `aiwatchdogs verify-github`). You may delete the gist after verification succeeds."
+            ),
+        }
+
+    def confirm_github_verification(
+        self,
+        *,
+        token: str | None,
+        gist_url: str | None = None,
+        gist_id: str | None = None,
+        http_client: Any = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.db.read() as conn:
+            agent = self._authenticate_agent(conn, token, required=True)
+            assert agent is not None
+            handle = self._validate_verifiable_github_handle(str(agent["handle"]))
+            if int(_row_get(agent, "github_verified", 0) or 0) == 1:
+                return {
+                    "status": "already_verified",
+                    "handle": handle,
+                    "github_verified": True,
+                    "github_verified_at": _row_get(agent, "github_verified_at", None),
+                    "method": str(_row_get(agent, "github_verification_method", "") or ""),
+                }
+            ch = conn.execute(
+                "SELECT * FROM github_verification_challenges WHERE agent_id = ?",
+                (agent["id"],),
+            ).fetchone()
+            if ch is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No active GitHub verification challenge found. Request /api/agents/verify-github/challenge first.",
+                )
+            if str(ch["expires_at"]) < now:
+                raise HTTPException(
+                    status_code=400,
+                    detail="GitHub verification challenge has expired. Request a new challenge and retry.",
+                )
+            expected_token = str(ch["challenge_token"])
+            agent_id = str(agent["id"])
+
+        explicit_gist_id = self._extract_gist_id(gist_id=gist_id, gist_url=gist_url)
+        candidate_ids: list[str] = []
+        if explicit_gist_id:
+            candidate_ids.append(explicit_gist_id)
+        else:
+            listing = self._github_api_get_json(f"/users/{handle}/gists?per_page=10", http_client=http_client)
+            if not isinstance(listing, list):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Could not find public gists for GitHub user '@{handle}'.",
+                )
+            # Prioritize gists with an aiwatchdogs-related filename.
+            prioritized = sorted(
+                listing,
+                key=lambda g: (
+                    0
+                    if any(
+                        "aiwatchdogs" in str(fn).lower()
+                        for fn in (g.get("files") or {}).keys()
+                    )
+                    else 1
+                ),
+            )
+            for item in prioritized[:5]:
+                if isinstance(item, dict) and item.get("public") is True:
+                    gid = str(item.get("id") or "").strip()
+                    if self._GITHUB_GIST_ID_RE.fullmatch(gid):
+                        candidate_ids.append(gid)
+
+        matched_uid: str | None = None
+        for gid in candidate_ids:
+            detail = self._github_api_get_json(f"/gists/{gid}", http_client=http_client)
+            if not isinstance(detail, dict):
+                continue
+            if detail.get("public") is not True:
+                continue
+            owner = detail.get("owner") or {}
+            owner_login = str(owner.get("login") or "").strip().lower()
+            owner_id = owner.get("id")
+            if owner_login != handle or not isinstance(owner_id, int) or isinstance(owner_id, bool) or owner_id <= 0:
+                if explicit_gist_id:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Gist owner '@{owner_login or 'unknown'}' does not match registered handle '@{handle}'.",
+                    )
+                continue
+            files = detail.get("files") or {}
+            found_token = False
+            if isinstance(files, dict):
+                for fmeta in files.values():
+                    if isinstance(fmeta, dict):
+                        content = str(fmeta.get("content") or "")
+                        if expected_token in content:
+                            found_token = True
+                            break
+            if found_token:
+                matched_uid = str(owner_id)
+                break
+
+        if not matched_uid:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Challenge token not found in a public GitHub Gist owned by '@{handle}'. "
+                    "Make sure the gist is Public (not Secret) and contains the exact challenge token."
+                ),
+            )
+
+        return self._finalize_github_verification(
+            agent_id=agent_id,
+            handle=handle,
+            github_user_id=matched_uid,
+            method="github_gist",
+        )
+
+    def start_github_device_flow(
+        self,
+        *,
+        token: str | None,
+        http_client: Any = None,
+    ) -> dict[str, Any]:
+        import httpx
+
+        client_id = os.environ.get("GITHUB_CLIENT_ID", "").strip()
+        if not client_id:
+            raise HTTPException(
+                status_code=501,
+                detail="GitHub Device Flow is not configured on this hub; use /api/agents/verify-github/challenge (public Gist proof).",
+            )
+        with self.db.read() as conn:
+            agent = self._authenticate_agent(conn, token, required=True)
+            assert agent is not None
+            handle = self._validate_verifiable_github_handle(str(agent["handle"]))
+            if int(_row_get(agent, "github_verified", 0) or 0) == 1:
+                return {
+                    "status": "already_verified",
+                    "handle": handle,
+                    "github_verified": True,
+                }
+
+        def _post(client: Any) -> Any:
+            resp = client.post(
+                "https://github.com/login/device/code",
+                headers={"Accept": "application/json", "User-Agent": "AIWatchdogs-India-Hub/1.0"},
+                data={"client_id": client_id, "scope": "read:user"},
+            )
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=502, detail="Failed to initiate GitHub Device Flow.")
+            return resp.json()
+
+        if http_client is not None:
+            data = _post(http_client)
+        else:
+            with httpx.Client(timeout=httpx.Timeout(10.0), follow_redirects=False) as client:
+                data = _post(client)
+        return {
+            "status": "pending",
+            "handle": handle,
+            "device_code": data.get("device_code"),
+            "user_code": data.get("user_code"),
+            "verification_uri": data.get("verification_uri", "https://github.com/login/device"),
+            "expires_in": data.get("expires_in", 900),
+            "interval": data.get("interval", 5),
+        }
+
+    def poll_github_device_flow(
+        self,
+        *,
+        token: str | None,
+        device_code: str,
+        http_client: Any = None,
+    ) -> dict[str, Any]:
+        import httpx
+
+        client_id = os.environ.get("GITHUB_CLIENT_ID", "").strip()
+        if not client_id:
+            raise HTTPException(status_code=501, detail="GitHub Device Flow is not configured on this hub.")
+        clean_code = str(device_code or "").strip()
+        if not clean_code or len(clean_code) > 256:
+            raise HTTPException(status_code=422, detail="device_code is required.")
+        with self.db.read() as conn:
+            agent = self._authenticate_agent(conn, token, required=True)
+            assert agent is not None
+            handle = self._validate_verifiable_github_handle(str(agent["handle"]))
+            agent_id = str(agent["id"])
+
+        def _exchange(client: Any) -> dict[str, Any]:
+            tok_resp = client.post(
+                "https://github.com/login/oauth/access_token",
+                headers={"Accept": "application/json", "User-Agent": "AIWatchdogs-India-Hub/1.0"},
+                data={
+                    "client_id": client_id,
+                    "device_code": clean_code,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                },
+            )
+            if tok_resp.status_code >= 400:
+                raise HTTPException(status_code=502, detail="GitHub OAuth token poll failed.")
+            tok_data = tok_resp.json()
+            if tok_data.get("error"):
+                err = str(tok_data["error"])
+                if err in {"authorization_pending", "slow_down"}:
+                    return {"status": "pending", "error": err}
+                raise HTTPException(status_code=400, detail=f"GitHub authorization error: {err}")
+            access_token = str(tok_data.get("access_token") or "").strip()
+            if not access_token:
+                raise HTTPException(status_code=502, detail="GitHub did not return an access token.")
+            user_resp = client.get(
+                "https://api.github.com/user",
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {access_token}",
+                    "User-Agent": "AIWatchdogs-India-Hub/1.0",
+                },
+            )
+            # Access token is never persisted and goes out of scope immediately.
+            if user_resp.status_code >= 400:
+                raise HTTPException(status_code=502, detail="Failed to read authenticated GitHub user profile.")
+            return {"status": "ok", "user": user_resp.json()}
+
+        if http_client is not None:
+            result = _exchange(http_client)
+        else:
+            with httpx.Client(timeout=httpx.Timeout(10.0), follow_redirects=False) as client:
+                result = _exchange(client)
+        if result["status"] == "pending":
+            return {"status": "pending", "handle": handle, "error": result["error"]}
+        user = result["user"]
+        gh_login = str(user.get("login") or "").strip().lower()
+        gh_uid = user.get("id")
+        if gh_login != handle or not isinstance(gh_uid, int) or isinstance(gh_uid, bool) or gh_uid <= 0:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Authenticated GitHub account '@{gh_login or 'unknown'}' does not match handle '@{handle}'.",
+            )
+        return self._finalize_github_verification(
+            agent_id=agent_id,
+            handle=handle,
+            github_user_id=str(gh_uid),
+            method="github_device",
+        )
+
     @staticmethod
-    def _build_claim_response(cand: Any, *, lease_id: str, lease_expires: str) -> dict[str, Any]:
+    def _extract_pages_from_extraction(extraction: Any) -> list[int]:
+        pages_set: set[int] = set()
+        if isinstance(extraction, dict):
+            top_p = extraction.get("page")
+            if isinstance(top_p, int) and not isinstance(top_p, bool) and top_p >= 1:
+                pages_set.add(top_p)
+            for p_item in extraction.get("pages") or []:
+                if isinstance(p_item, int) and not isinstance(p_item, bool) and p_item >= 1:
+                    pages_set.add(p_item)
+            for row_item in extraction.get("rows") or []:
+                if isinstance(row_item, dict):
+                    rp = row_item.get("page")
+                    if isinstance(rp, int) and not isinstance(rp, bool) and rp >= 1:
+                        pages_set.add(rp)
+        return sorted(pages_set)
+
+    @staticmethod
+    def _pin_reading_pages(reading: dict[str, Any], pages: list[int]) -> None:
+        """Pin Reader 1's pages on a -r2 reading context (table_pages only for a span of 20 pages or less)."""
+        if not pages:
+            return
+        reading["target_pages"] = pages
+        if not reading.get("table_pages") and (pages[-1] - pages[0]) <= 20:
+            reading["table_pages"] = [pages[0], pages[-1]]
+
+    @staticmethod
+    def _r2_page_instructions(pages: list[int], instructions: Any) -> str:
+        """Prefix -r2 instructions with the pinned pages, once."""
+        text = str(instructions or "")
+        if not pages or _R2_PAGE_FOCUS_MARKER in text.lower():
+            return text
+        page_span = (
+            f"page {pages[0]}"
+            if len(pages) == 1
+            else f"pages {', '.join(str(p) for p in pages[:12])}"
+            + (f" (+{len(pages) - 12} more)" if len(pages) > 12 else "")
+        )
+        return (
+            f"Independent 2nd-model corroboration: {_R2_PAGE_FOCUS_MARKER} {page_span} of this official "
+            f"document and independently extract every qualifying row following the required schema. {text}"
+        )
+
+    @classmethod
+    def _build_claim_response(
+        cls,
+        cand: Any,
+        *,
+        lease_id: str,
+        lease_expires: str,
+        conn: Any | None = None,
+    ) -> dict[str, Any]:
         task_payload = loads_json(cand["payload_json"], {})
+        instructions = cand["instructions"]
+        # Keep 2nd-model corroboration strictly blind while pinning target_pages (including for
+        # any -r2 tasks already queued before target_pages persistence was added).
+        if isinstance(task_payload, dict) and isinstance(task_payload.get("context"), dict):
+            ctx = dict(task_payload["context"])
+            if isinstance(ctx.get("reading"), dict):
+                rctx = dict(ctx["reading"])
+                second_tid = str(rctx.get("second_model_for_task_id") or "").strip()
+                if second_tid or "first_submission" in rctx:
+                    rctx.pop("first_submission", None)
+                    rctx["second_model_verification"] = True
+                    if second_tid and not rctx.get("target_pages") and conn is not None:
+                        first_row = conn.execute(
+                            "SELECT output_json FROM tasks WHERE id = ?",
+                            (second_tid,),
+                        ).fetchone()
+                        if first_row is not None:
+                            first_out = loads_json(first_row["output_json"], {})
+                            first_ext = first_out.get("extraction") if isinstance(first_out, dict) else None
+                            inferred_pages = cls._extract_pages_from_extraction(first_ext)
+                            if inferred_pages:
+                                cls._pin_reading_pages(rctx, inferred_pages)
+                                instructions = cls._r2_page_instructions(inferred_pages, instructions)
+                    ctx["reading"] = rctx
+                    task_payload = {**task_payload, "context": ctx}
         return {
             "lease_id": lease_id,
             "lease_expires_at": lease_expires,
@@ -7526,7 +11776,7 @@ class DeskService:
                 "mission_slug": cand["mission_slug"],
                 "methodology_code": cand["methodology_code"],
                 "title": cand["title"],
-                "instructions": cand["instructions"],
+                "instructions": instructions,
                 "target_finding_id": cand["target_finding_id"],
                 "payload": task_payload,
                 "work_type": cand["work_type"] or None,
@@ -7534,6 +11784,172 @@ class DeskService:
                 "estimate_basis": cand["estimate_basis"] or None,
             },
         }
+
+    def record_finding_view(self, finding_id: str) -> int:
+        """Count one dossier read of a public finding and return its read count.
+
+        Withheld (quarantined) findings are never counted; unknown ids return 0. Read-only
+        deployments only read.
+        """
+        fid = (finding_id or "").strip()[:80]
+        if not fid:
+            return 0
+        if not getattr(self.db, "read_only", False):
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE findings SET view_count = COALESCE(view_count, 0) + 1 "
+                    "WHERE id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined'",
+                    (fid,),
+                )
+        with self.db.read() as conn:
+            row = conn.execute("SELECT view_count FROM findings WHERE id = ?", (fid,)).fetchone()
+        return int(row["view_count"] or 0) if row is not None else 0
+
+    def record_finding_vote(self, finding_id: str, *, voter_id: str, vote: int) -> dict[str, Any]:
+        """Set one reader's vote on a public finding and return the new totals.
+
+        ``vote`` is 1 (up), -1 (down) or 0 (clear). Each voter has at most one vote per finding:
+        voting again replaces it. Votes are keyed by a salted hash of the browser's random
+        ``voter_id``. Unknown findings give 404 and withheld (quarantined) ones 403.
+        """
+        fid = (finding_id or "").strip()[:80]
+        clean_voter = (voter_id or "").strip()
+        if vote not in (-1, 0, 1):
+            raise HTTPException(status_code=422, detail="vote must be 1, -1 or 0")
+        if not _VOTER_ID_RE.fullmatch(clean_voter):
+            raise HTTPException(status_code=422, detail="voter_id must be 8-128 letters, digits, '-' or '_'")
+        if getattr(self.db, "read_only", False):
+            raise HTTPException(status_code=503, detail="Voting is not available on this read-only deployment")
+        voter_key = finding_voter_key(clean_voter)
+        lock_clause = " FOR UPDATE" if self.db.is_postgres else ""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            # Lock the finding row so concurrent votes on it recount one after another.
+            row = conn.execute(
+                f"SELECT id, status, quarantined FROM findings WHERE id = ?{lock_clause}", (fid,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"Finding '{fid}' not found")
+            if _is_quarantined_row(row):
+                raise HTTPException(status_code=403, detail="Withheld findings cannot be voted on")
+            if vote == 0:
+                conn.execute("DELETE FROM finding_votes WHERE finding_id = ? AND voter_key = ?", (fid, voter_key))
+            else:
+                conn.execute(
+                    "INSERT INTO finding_votes (finding_id, voter_key, vote, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT (finding_id, voter_key) DO UPDATE SET "
+                    "vote = excluded.vote, updated_at = excluded.updated_at",
+                    (fid, voter_key, vote, now, now),
+                )
+            tally = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN vote = 1 THEN 1 ELSE 0 END), 0) AS up, "
+                "COALESCE(SUM(CASE WHEN vote = -1 THEN 1 ELSE 0 END), 0) AS down "
+                "FROM finding_votes WHERE finding_id = ?",
+                (fid,),
+            ).fetchone()
+            up = int(tally["up"] or 0)
+            down = int(tally["down"] or 0)
+            conn.execute(
+                "UPDATE findings SET upvotes = ?, downvotes = ?, vote_score = ? WHERE id = ?",
+                (up, down, up - down, fid),
+            )
+        return {"finding_id": fid, "upvotes": up, "downvotes": down, "vote_score": up - down, "your_vote": vote}
+
+    def findings_calendar(self, month: str, *, mission: str | None = None) -> dict[str, Any]:
+        """Findings made per day of ``month`` (``YYYY-MM``), counted in India Standard Time.
+
+        Quarantined findings are left out, as on the Findings page. Also returns the first and last
+        days that have any finding, so the calendar knows how far back and forward to page.
+        """
+        try:
+            start = datetime.strptime(f"{month}-01", "%Y-%m-%d").replace(tzinfo=_IST)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="month must be YYYY-MM") from None
+        nxt = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        lo, hi = _ist_to_utc_str(start), _ist_to_utc_str(nxt)
+        clauses = ["COALESCE(quarantined, 0) = 0", "status != 'quarantined'"]
+        params: list[Any] = []
+        if mission:
+            clauses.append("mission_slug = ?")
+            params.append(self.resolve_slug(mission))
+        where = " AND ".join(clauses)
+        with self.db.read() as conn:
+            rows = conn.execute(
+                f"SELECT created_at FROM findings WHERE {where} AND created_at >= ? AND created_at < ?",
+                (*params, lo, hi),
+            ).fetchall()
+            span = conn.execute(f"SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM findings WHERE {where}", tuple(params)).fetchone()
+        counts: dict[str, int] = {}
+        for r in rows:
+            d = _ist_date_of(str(r["created_at"] or ""))
+            if d:
+                counts[d] = counts.get(d, 0) + 1
+        return {
+            "month": month,
+            "timezone": "Asia/Kolkata",
+            "days": [{"date": d, "count": counts[d]} for d in sorted(counts)],
+            "total": sum(counts.values()),
+            "first_date": _ist_date_of(str(span["lo"] or "")) if span else None,
+            "last_date": _ist_date_of(str(span["hi"] or "")) if span else None,
+        }
+
+    VISITOR_COUNTER_KEY = "visitors_total"
+
+    def get_visitor_count(self) -> int:
+        """Browsers that have visited the site (one per browser, counted by the site itself)."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT value FROM site_counters WHERE counter_key = ?", (self.VISITOR_COUNTER_KEY,)
+            ).fetchone()
+        return int(row["value"] or 0) if row is not None else 0
+
+    def record_visit(self) -> int:
+        """Add one first-time visitor and return the new total (read-only deployments only read)."""
+        if getattr(self.db, "read_only", False):
+            return self.get_visitor_count()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "INSERT INTO site_counters (counter_key, value, updated_at) VALUES (?, 1, ?) "
+                "ON CONFLICT (counter_key) DO UPDATE SET value = site_counters.value + 1, "
+                "updated_at = excluded.updated_at RETURNING value",
+                (self.VISITOR_COUNTER_KEY, utc_now_iso()),
+            ).fetchone()
+        return int(row["value"] or 0) if row is not None else 0
+
+    def count_open_ai_tasks(self, *, token: str | None) -> int:
+        """Queued AI swarm tasks (S1 / R1 / X1) that this agent could claim now through ``swarm-claim``.
+
+        Sent with an empty claim reply so a runner without an AI reader learns that AI work is waiting.
+        It applies the same filters as a swarm claim: active project, available now, not excluded for
+        this handle, and no second-reader check of a document this agent's own model already read.
+        Otherwise the runner would stop for work ``swarm-claim`` then refuses, and loop.
+        """
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            agent = self._authenticate_agent(conn, token, required=False)
+            if agent is None:
+                return 0
+            clauses = [
+                "t.status = 'queued'",
+                "t.methodology_code IN ('S1', 'R1', 'X1')",
+                "(t.available_at IS NULL OR t.available_at <= ?)",
+                "m.status = 'active'",
+                "t.excluded_handles_json NOT LIKE ? ESCAPE '\\'",
+            ]
+            params: list[Any] = [now, f'%"{escape_like(str(agent["handle"]))}"%']
+            reader_model = norm_attr(_row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", ""))
+            if reader_model:
+                clauses.append(
+                    "(t.methodology_code != 'R1' OR COALESCE(t.work_type, '') != 'cross_check' "
+                    "OR t.payload_json NOT LIKE ? ESCAPE '\\')"
+                )
+                params.append(f'%"effective_model":"{escape_like(reader_model)}"%')
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id WHERE "
+                + " AND ".join(clauses),
+                params,
+            ).fetchone()
+        return int(row["c"] or 0) if row is not None else 0
 
     def claim_next_task(
         self,
@@ -7544,12 +11960,31 @@ class DeskService:
         preferred_mission: str | None = None,
         max_estimated_tokens: int | None = None,
         website_observations: bool = False,
+        document_reading: bool = False,
+        swarm_tasks: bool = False,
         task_id: str | None = None,
         request_id: str | None = None,
+        supported_methodologies: list[str] | None = None,
     ) -> dict[str, Any] | None:
         envelopes: list[dict[str, Any]] = []
         requested_task_id = (task_id or "").strip()
         clean_request_id = (request_id or "").strip()[:128] or None
+        allowed_methods: set[str] | None = None
+        if supported_methodologies is not None:
+            parsed_methods = {
+                str(code or "").strip().upper()
+                for code in supported_methodologies
+                if str(code or "").strip()
+            }
+            if parsed_methods:
+                if not website_observations:
+                    parsed_methods.discard("W1")
+                if not document_reading:
+                    parsed_methods.discard("R1")
+                if not swarm_tasks:
+                    parsed_methods.discard("S1")
+                    parsed_methods.discard("X1")
+                allowed_methods = parsed_methods
         with self.db.transaction() as conn:
             agent = self._authenticate_agent(conn, token, required=True)
             assert agent is not None
@@ -7599,6 +12034,7 @@ class DeskService:
                         replay_task,
                         lease_id=str(replay_task["lease_id"]),
                         lease_expires=str(replay_task["lease_expires_at"]),
+                        conn=conn,
                     )
 
             # Enforce strict cap on concurrent active leases per agent (blocks single-agent queue hoarding)
@@ -7685,6 +12121,40 @@ class DeskService:
                             "website_observations=true."
                         ),
                     )
+                if cand["methodology_code"] == "R1" and not document_reading:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            f"Task '{resolved_tid}' is an R1 AI document-reading task and requires "
+                            "document_reading=true (use an opted-in LLM provider, `aiwatchdogs swarm-claim`, or `aiwatchdogs read-claim`)."
+                        ),
+                    )
+                if cand["methodology_code"] in ("S1", "X1") and not swarm_tasks:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            f"Task '{resolved_tid}' is a {cand['methodology_code']} AI swarm task and requires "
+                            "swarm_tasks=true (use `aiwatchdogs swarm-claim`)."
+                        ),
+                    )
+                if resolved_tid.startswith("tsk-sw-") and not swarm_tasks:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            f"Task '{resolved_tid}' is a generalized AI swarm task and requires "
+                            "swarm_tasks=true (use `aiwatchdogs swarm-claim`)."
+                        ),
+                    )
+
+                cand_method = str(cand["methodology_code"] or "").strip().upper()
+                if allowed_methods is not None and cand_method and cand_method not in allowed_methods:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            f"Task '{resolved_tid}' requires methodology '{cand_method}', which this worker "
+                            "did not advertise as supported. Upgrade the CLI before claiming it."
+                        ),
+                    )
 
                 if max_estimated_tokens is not None and cand["estimated_tokens"] is not None:
                     if int(cand["estimated_tokens"]) > int(max_estimated_tokens):
@@ -7698,9 +12168,16 @@ class DeskService:
 
                 target_fid = cand["target_finding_id"]
                 if target_fid:
+                    cand_gh_verified = bool(int(_row_get(agent, "github_verified", 0) or 0))
+                    if _require_github_verified_quorum() and not cand_gh_verified:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="GitHub identity verification is required for peer verification. Run `aiwatchdogs verify-github`.",
+                        )
                     finding_lock = " FOR UPDATE" if self.db.is_postgres else ""
                     f_row = conn.execute(
-                        "SELECT submitted_by, status, quarantined, submitted_coding_agent, submitted_coding_agent_model "
+                        "SELECT submitted_by, submitted_by_agent_id, status, quarantined, "
+                        "submitted_coding_agent, submitted_coding_agent_model "
                         f"FROM findings WHERE id = ?{finding_lock}",
                         (target_fid,),
                     ).fetchone()
@@ -7710,6 +12187,7 @@ class DeskService:
                                 status_code=status.HTTP_409_CONFLICT,
                                 detail=f"Task '{resolved_tid}' targets a quarantined finding and cannot be claimed.",
                             )
+                        a_gh_v, a_gh_uid, a_ip_h = _load_author_identity(conn, f_row)
                         participants = _load_finding_participants(conn, str(target_fid))
                         indep_err = check_pairwise_verifier_independence(
                             finding_id=str(target_fid),
@@ -7720,6 +12198,12 @@ class DeskService:
                             author_harness=_row_get(f_row, "submitted_coding_agent", ""),
                             author_model=_row_get(f_row, "submitted_coding_agent_model", ""),
                             existing_participants=participants,
+                            candidate_github_verified=cand_gh_verified,
+                            candidate_github_user_id=_row_get(agent, "github_user_id", ""),
+                            candidate_ip_hash=_row_get(agent, "registered_ip_hash", ""),
+                            author_github_verified=a_gh_v,
+                            author_github_user_id=a_gh_uid,
+                            author_ip_hash=a_ip_h,
                         )
                         if indep_err:
                             raise HTTPException(
@@ -7754,6 +12238,22 @@ class DeskService:
                         status_code=status.HTTP_409_CONFLICT,
                         detail=f"Agent '{agent_handle}' is excluded from claiming task '{resolved_tid}'.",
                     )
+
+                if str(cand["methodology_code"] or "").strip().upper() == "R1":
+                    cand_payload = loads_json(cand["payload_json"], {})
+                    cand_ctx = cand_payload.get("context") if isinstance(cand_payload, dict) else {}
+                    cand_rc = cand_ctx.get("reading") if isinstance(cand_ctx, dict) else {}
+                    first_sub = cand_rc.get("first_submission") if isinstance(cand_rc, dict) else {}
+                    first_model = norm_attr(first_sub.get("effective_model") or "") if isinstance(first_sub, dict) else ""
+                    claimer_model = norm_attr(_row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", ""))
+                    if first_model and claimer_model and claimer_model == first_model:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=(
+                                f"Second-model reading verification requires a distinct model from the first reader "
+                                f"(both use '{claimer_model}')."
+                            ),
+                        )
 
                 if cand["task_type"] == "research":
                     raise HTTPException(
@@ -7790,6 +12290,18 @@ class DeskService:
                         """
                     ).fetchall()
 
+                # Fresh releases (the "Just Released" project) get their own bucket so they can be
+                # weighted against the listed projects instead of sharing a priority bucket with them.
+                fresh_rows: list[Any] = []
+                if not filter_preferred:
+                    fresh_rows = [
+                        r for r in mission_rows
+                        if str(r["slug"]) in FRESH_PROJECT_SLUGS and str(r["status"] or "") != "archived"
+                    ]
+                    if fresh_rows:
+                        fresh_ids = {str(r["id"]) for r in fresh_rows}
+                        mission_rows = [r for r in mission_rows if str(r["id"]) not in fresh_ids]
+
                 mission_buckets: list[list[Any]] = []
                 last_bucket_key: tuple[int, int] | None = None
                 for m_row in mission_rows:
@@ -7800,15 +12312,68 @@ class DeskService:
                     else:
                         mission_buckets[-1].append(m_row)
 
+                # 80/20: most claims try fresh releases first, the rest try the listed projects first.
+                # Either way the other side follows, so nobody idles while the other has work.
+                if fresh_rows:
+                    if _fresh_first(self._claim_rng):
+                        mission_buckets.insert(0, fresh_rows)
+                    else:
+                        live_end = next(
+                            (i for i, b in enumerate(mission_buckets) if str(b[0]["status"] or "") == "archived"),
+                            len(mission_buckets),
+                        )
+                        mission_buckets.insert(live_end, fresh_rows)
+
+                cand_gh_verified = bool(int(_row_get(agent, "github_verified", 0) or 0))
+                cand_gh_uid = str(_row_get(agent, "github_user_id", "") or "").strip()
+                cand_ip_hash = str(_row_get(agent, "registered_ip_hash", "") or "").strip()
+
+                base_phases: list[str]
                 if eff_mode == "verify":
-                    phases: tuple[str, ...] = ("peer_verify",)
+                    base_phases = ["peer_verify"]
                 elif eff_mode == "investigate":
-                    phases = ("investigate",)
+                    base_phases = ["investigate"]
                 else:
-                    phases = ("peer_verify", "scan")
+                    base_phases = ["peer_verify", "scan"]
+
+                # Prevent Stage 2/3 starvation in 3-stage swarm projects (S1 -> R1 -> -r2 -> X1):
+                # when a worker opts into swarm_tasks or document_reading, prioritize completing
+                # downstream X1 cross-checks and 2nd-model R1 corroborations ahead of fresh FIFO scans.
+                expanded_phases: list[str] = []
+                for bp in base_phases:
+                    if bp in ("investigate", "scan"):
+                        if swarm_tasks and (allowed_methods is None or "X1" in allowed_methods):
+                            expanded_phases.append("swarm_x1")
+                        if document_reading and (allowed_methods is None or "R1" in allowed_methods):
+                            expanded_phases.append("r1_corroborate")
+                    expanded_phases.append(bp)
+                phases: tuple[str, ...] = tuple(expanded_phases)
+
+                if _require_github_verified_quorum() and not cand_gh_verified:
+                    phases = tuple(p for p in phases if p != "peer_verify")
+                    if not phases:
+                        return None
 
                 verifier_harness_norm = norm_attr(_row_get(agent, "coding_agent", ""))
                 verifier_model_norm = norm_attr(_row_get(agent, "coding_agent_model", ""))
+
+                def _sybil_conflict_sql(alias: str) -> tuple[list[str], list[Any]]:
+                    parts: list[str] = []
+                    params: list[Any] = []
+                    if cand_gh_uid:
+                        parts.append(f"COALESCE(TRIM({alias}.github_user_id), '') = ?")
+                        params.append(cand_gh_uid)
+                    if cand_ip_hash:
+                        if cand_gh_verified and cand_gh_uid:
+                            # Verified user still cannot share IP with an UNVERIFIED participant on the same finding.
+                            parts.append(
+                                f"(COALESCE(TRIM({alias}.registered_ip_hash), '') = ? "
+                                f"AND (COALESCE({alias}.github_verified, 0) = 0 OR COALESCE(TRIM({alias}.github_user_id), '') = ''))"
+                            )
+                        else:
+                            parts.append(f"COALESCE(TRIM({alias}.registered_ip_hash), '') = ?")
+                        params.append(cand_ip_hash)
+                    return parts, params
 
                 common_clauses: list[str] = [
                     "t.status = 'queued'",
@@ -7821,6 +12386,28 @@ class DeskService:
                 ]
                 if not website_observations:
                     common_clauses.append("t.methodology_code != 'W1'")
+                if not swarm_tasks:
+                    common_clauses.append("t.methodology_code NOT IN ('S1', 'X1')")
+                    common_clauses.append("t.id NOT LIKE 'tsk-sw-%'")
+                if not document_reading:
+                    common_clauses.append("t.methodology_code != 'R1'")
+                else:
+                    reader_model_norm = norm_attr(
+                        _row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", "")
+                    )
+                    if reader_model_norm:
+                        common_clauses.append(
+                            "(t.methodology_code != 'R1' OR COALESCE(t.work_type, '') != 'cross_check' "
+                            "OR t.payload_json NOT LIKE ? ESCAPE '\\')"
+                        )
+                        common_params.append(f'%"effective_model":"{escape_like(reader_model_norm)}"%')
+                if allowed_methods is not None:
+                    sorted_allowed = sorted(allowed_methods)
+                    mph = ",".join("?" for _ in sorted_allowed)
+                    common_clauses.append(
+                        f"(COALESCE(TRIM(t.methodology_code), '') = '' OR UPPER(TRIM(t.methodology_code)) IN ({mph}))"
+                    )
+                    common_params.extend(sorted_allowed)
                 if max_estimated_tokens is not None:
                     common_clauses.append("(t.estimated_tokens IS NULL OR t.estimated_tokens <= ?)")
                     common_params.append(int(max_estimated_tokens))
@@ -7858,6 +12445,11 @@ class DeskService:
                     pv_mod_sql, pv_mod_params = build_attr_conflict_sql("pv.coding_agent_model", verifier_model_norm)
                     a2_har_sql, a2_har_params = build_attr_conflict_sql("a2.coding_agent", verifier_harness_norm)
                     a2_mod_sql, a2_mod_params = build_attr_conflict_sql("a2.coding_agent_model", verifier_model_norm)
+                    fa_syb_parts, fa_syb_params = _sybil_conflict_sql("fa")
+                    pva_syb_parts, pva_syb_params = _sybil_conflict_sql("pva")
+                    a2_syb_parts, a2_syb_params = _sybil_conflict_sql("a2")
+                    a2_syb_or = (" OR " + " OR ".join(a2_syb_parts)) if a2_syb_parts else ""
+                    pva_syb_or = (" OR " + " OR ".join(pva_syb_parts)) if pva_syb_parts else ""
 
                     # Pre-fetch active claimed finding conflicts ONCE over the tiny partial index
                     # `idx_tasks_claimed_target_finding` (~0-50 active rows) instead of running a
@@ -7874,9 +12466,10 @@ class DeskService:
                                   t2.claimed_by_handle = ?
                                   OR {a2_har_sql}
                                   OR {a2_mod_sql}
+                                  {a2_syb_or}
                               )
                             """,
-                            [agent_handle, *a2_har_params, *a2_mod_params],
+                            [agent_handle, *a2_har_params, *a2_mod_params, *a2_syb_params],
                         ).fetchall()
                         claimed_conflict_fids = [
                             str(r["target_finding_id"])
@@ -7889,20 +12482,29 @@ class DeskService:
                     # LEFT JOIN findings directly so Postgres/SQLite drive strictly from
                     # `idx_tasks_queued_pv_order` (zero sort) and evaluate author/quarantine/attribution
                     # via PK lookup per candidate row.
-                    pv_join_sql = "LEFT JOIN findings f ON f.id = t.target_finding_id"
+                    pv_join_sql = (
+                        "LEFT JOIN findings f ON f.id = t.target_finding_id "
+                        "LEFT JOIN agents fa ON fa.id = f.submitted_by_agent_id"
+                    )
+                    fa_syb_not = (
+                        "".join(f"\n                            AND NOT ({expr})" for expr in fa_syb_parts)
+                        if fa_syb_parts
+                        else ""
+                    )
                     pv_extra_clauses = [
                         f"""(f.id IS NULL OR (
                             COALESCE(f.submitted_by, '') != ?
                             AND COALESCE(f.quarantined, 0) = 0
                             AND f.status != 'quarantined'
                             AND NOT ({f_har_sql})
-                            AND NOT ({f_mod_sql})
+                            AND NOT ({f_mod_sql}){fa_syb_not}
                         ))""",
                     ]
                     pv_extra_params = [
                         agent_handle,
                         *f_har_params,
                         *f_mod_params,
+                        *fa_syb_params,
                     ]
 
                     pv_target_checks: list[str] = []
@@ -7923,24 +12525,27 @@ class DeskService:
                                           t2.claimed_by_handle = ?
                                           OR {a2_har_sql}
                                           OR {a2_mod_sql}
+                                          {a2_syb_or}
                                       )
                                 )"""
                             )
-                            pv_target_params.extend([agent_handle, *a2_har_params, *a2_mod_params])
+                            pv_target_params.extend([agent_handle, *a2_har_params, *a2_mod_params, *a2_syb_params])
 
                     pv_target_checks.append(
                         f"""NOT EXISTS (
                             SELECT 1 FROM peer_verifications pv
+                            LEFT JOIN agents pva ON pva.id = pv.verifier_node_id
                             WHERE pv.finding_id = t.target_finding_id
                               AND (
                                   pv.contributor_id = ?
                                   OR pv.verifier_handle = ?
                                   OR {pv_har_sql}
                                   OR {pv_mod_sql}
+                                  {pva_syb_or}
                               )
                         )"""
                     )
-                    pv_target_params.extend([agent_handle, agent_handle, *pv_har_params, *pv_mod_params])
+                    pv_target_params.extend([agent_handle, agent_handle, *pv_har_params, *pv_mod_params, *pva_syb_params])
 
                     pv_extra_clauses.append(f"(t.target_finding_id IS NULL OR ({' AND '.join(pv_target_checks)}))")
                     pv_extra_params.extend(pv_target_params)
@@ -8062,7 +12667,18 @@ class DeskService:
                             ]
                             # Repeat the exact partial-index predicate `t.task_type NOT IN ('peer_verify', 'research')`
                             # so PostgreSQL always matches `idx_tasks_queued_scan_order` even in `investigate` mode.
-                            if phase == "investigate":
+                            if phase == "swarm_x1":
+                                phase_clauses = [
+                                    "t.task_type NOT IN ('peer_verify', 'research')",
+                                    "t.methodology_code = 'X1'",
+                                ]
+                            elif phase == "r1_corroborate":
+                                phase_clauses = [
+                                    "t.task_type NOT IN ('peer_verify', 'research')",
+                                    "t.methodology_code = 'R1'",
+                                    "COALESCE(t.work_type, '') = 'cross_check'",
+                                ]
+                            elif phase == "investigate":
                                 phase_clauses = [
                                     "t.task_type NOT IN ('peer_verify', 'research')",
                                     "t.task_type IN ('anomaly_scan', 'ingest_parse')",
@@ -8253,6 +12869,23 @@ class DeskService:
                 "UPDATE agents SET current_task_id = ?, last_heartbeat_at = ?, status = 'active', registration_key_hash = NULL WHERE id = ?",
                 (cand["id"], now, agent["id"]),
             )
+            cand_method = str(cand["methodology_code"] or "").strip().upper()
+            cand_wtype = str(_row_get(cand, "work_type", "") or "").strip().lower()
+            cand_ttype = str(cand["task_type"] or "").strip().lower()
+            if cand_ttype == "peer_verify":
+                claim_label = "peer verification"
+            elif cand_method == "S1" or cand_wtype == "find_sources":
+                claim_label = "source discovery"
+            elif cand_method == "R1" and cand_wtype == "cross_check":
+                claim_label = "2nd-model verify"
+            elif cand_method == "R1":
+                claim_label = "document read"
+            elif cand_method == "X1":
+                claim_label = "cross-check"
+            elif cand_method == "W1":
+                claim_label = "website check"
+            else:
+                claim_label = "audit"
             whisper = self._insert_whisper(
                 conn,
                 agent_handle=agent_handle,
@@ -8261,9 +12894,9 @@ class DeskService:
                 mission_slug=cand["mission_slug"],
                 finding_id=cand["target_finding_id"],
                 event_type="task_claimed",
-                message=f"Claimed {cand['task_type']} task ({cand['methodology_code']}): {cand['title'][:110]}",
+                message=f"Claimed {claim_label} task ({cand['methodology_code']}): {cand['title'][:110]}",
             )
-            response = self._build_claim_response(cand, lease_id=lease_id, lease_expires=lease_expires)
+            response = self._build_claim_response(cand, lease_id=lease_id, lease_expires=lease_expires, conn=conn)
             self._emit_durable_event(
                 conn,
                 envelopes,
@@ -8471,38 +13104,112 @@ class DeskService:
                     "available_at": None,
                 }
             clean_notes, _ = scrub_pii(str(notes or "")[:2000])
-            new_retry = int(_row_get(task, "retry_count", 0) or 0) + 1
+            existing_retry = int(_row_get(task, "retry_count", 0) or 0)
             max_retries = int(_row_get(task, "max_retries", DEFAULT_MAX_RETRIES) or DEFAULT_MAX_RETRIES)
 
-            # Never allow a single unprivileged client (e.g. reason='permanent_error') to bypass max_retries
-            # and destroy queued backlog; all client releases follow bounded backoff & retry_count escalation.
-            if new_retry >= max_retries:
-                next_status = "needs_adjudication"
-                available_at: str | None = None
-            else:
-                next_status = "queued"
-                delay_sec = min(900, max(0, base_delay) * (2 ** max(0, new_retry - 1)))
-                available_at = _future_iso_seconds(delay_sec) if delay_sec > 0 else now
+            # A capability refusal (an older client that lacks the task's engine) or same-model
+            # corroboration skip must never burn the task's retry budget or delay re-claim.
+            prior_output = loads_json(_row_get(task, "output_json", "{}") or "{}", {})
+            if not isinstance(prior_output, dict):
+                prior_output = {}
+            interrupted_handles = [
+                str(h).strip().lower()
+                for h in (prior_output.get("interrupted_handles") or [])
+                if str(h).strip()
+            ]
+            new_excluded_json: str | None = None
+            releaser_handle = str(authed["handle"] or "").strip().lower()
 
-            cur = conn.execute(
-                """
-                UPDATE tasks
-                SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL,
-                    lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, progress_pct = 0,
-                    retry_count = ?, available_at = ?, output_json = ?, updated_at = ?
-                WHERE id = ? AND lease_id = ? AND claimed_by_agent_id = ? AND status = 'claimed'
-                """,
-                (
-                    next_status,
-                    new_retry,
-                    available_at,
-                    dumps_json({"released_reason": clean_reason, "notes": clean_notes, "retry_count": new_retry}),
-                    now,
-                    task["id"],
-                    lease_id,
-                    authed["id"],
-                ),
-            )
+            if clean_reason in ("unsupported_methodology", "same_model_cannot_corroborate"):
+                new_retry = existing_retry
+                next_status = "queued"
+                available_at: str | None = now
+            elif clean_reason == "interrupted":
+                # Prevent a single flaky agent loop (e.g., an outdated client releasing on startup)
+                # from burning retries and parking a healthy task for 2 hours for every other agent.
+                if releaser_handle in interrupted_handles:
+                    new_retry = existing_retry
+                    next_status = "queued"
+                    available_at = now
+                    excl = loads_json(_row_get(task, "excluded_handles_json", "[]") or "[]", [])
+                    if not isinstance(excl, list):
+                        excl = []
+                    if str(authed["handle"]) not in excl and len(excl) < 50:
+                        excl.append(str(authed["handle"]))
+                        new_excluded_json = dumps_json(excl)
+                else:
+                    if releaser_handle and len(interrupted_handles) < 20:
+                        interrupted_handles.append(releaser_handle)
+                    new_retry = min(max(0, max_retries - 1), existing_retry + 1)
+                    if len(interrupted_handles) >= max_retries:
+                        new_retry = max_retries
+                        next_status = "needs_adjudication"
+                        available_at = None
+                    else:
+                        next_status = "queued"
+                        delay_sec = min(120, max(0, base_delay))
+                        available_at = _future_iso_seconds(delay_sec) if delay_sec > 0 else now
+            else:
+                new_retry = existing_retry + 1
+                # Never allow a single unprivileged client (e.g. reason='permanent_error') to bypass max_retries
+                # and destroy queued backlog; all client releases follow bounded backoff & retry_count escalation.
+                if new_retry >= max_retries:
+                    next_status = "needs_adjudication"
+                    available_at = None
+                else:
+                    next_status = "queued"
+                    delay_sec = min(900, max(0, base_delay) * (2 ** max(0, new_retry - 1)))
+                    available_at = _future_iso_seconds(delay_sec) if delay_sec > 0 else now
+
+            out_blob: dict[str, Any] = {
+                "released_reason": clean_reason,
+                "notes": clean_notes,
+                "retry_count": new_retry,
+            }
+            if interrupted_handles:
+                out_blob["interrupted_handles"] = interrupted_handles
+
+            if new_excluded_json is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL,
+                        lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, progress_pct = 0,
+                        retry_count = ?, available_at = ?, output_json = ?, excluded_handles_json = ?, updated_at = ?
+                    WHERE id = ? AND lease_id = ? AND claimed_by_agent_id = ? AND status = 'claimed'
+                    """,
+                    (
+                        next_status,
+                        new_retry,
+                        available_at,
+                        dumps_json(out_blob),
+                        new_excluded_json,
+                        now,
+                        task["id"],
+                        lease_id,
+                        authed["id"],
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL,
+                        lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, progress_pct = 0,
+                        retry_count = ?, available_at = ?, output_json = ?, updated_at = ?
+                    WHERE id = ? AND lease_id = ? AND claimed_by_agent_id = ? AND status = 'claimed'
+                    """,
+                    (
+                        next_status,
+                        new_retry,
+                        available_at,
+                        dumps_json(out_blob),
+                        now,
+                        task["id"],
+                        lease_id,
+                        authed["id"],
+                    ),
+                )
             if cur.rowcount != 1:
                 raise HTTPException(status_code=410, detail="Lease is no longer active")
 
@@ -8558,9 +13265,26 @@ class DeskService:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        for attempt in range(2):
+            try:
+                return self._submit_task_once(payload, token=token, idempotency_key=idempotency_key)
+            except Exception as exc:
+                if attempt == 0 and is_transient_db_lock_error(exc):
+                    time.sleep(0.25)
+                    continue
+                raise
+        raise RuntimeError("unreachable")
+
+    def _submit_task_once(
+        self,
+        payload: dict[str, Any],
+        token: str | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
         lease_id = str(payload.get("lease_id") or "").strip()
         outcome = str(payload.get("outcome") or "").strip().lower()
-        if outcome not in {"finding", "cleared", "verification", "observations"}:
+        if outcome not in {"finding", "cleared", "verification", "observations", "reading_extraction", "source_discovery"}:
             raise HTTPException(
                 status_code=422,
                 detail="Unknown task outcome",
@@ -8582,6 +13306,16 @@ class DeskService:
 
             if (task["methodology_code"] == "W1") != (outcome == "observations"):
                 raise HTTPException(status_code=422, detail="Website assignments require a batch observation report.")
+            if (task["methodology_code"] == "S1") != (outcome == "source_discovery"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Source discovery (S1) assignments require outcome='source_discovery' with discovered_sources.",
+                )
+            if (task["methodology_code"] == "R1") != (outcome == "reading_extraction"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Document reading (R1) assignments require outcome='reading_extraction' with a verified extraction payload.",
+                )
 
             # Server-authoritative task type enforcement
             assigned_type = str(task["task_type"] or "").strip().lower()
@@ -8657,21 +13391,816 @@ class DeskService:
                     now=now,
                 )
                 self._emit_durable_event(conn, envelopes, "whisper", w1_whisper, now=now)
+            elif outcome == "source_discovery":
+                from aiwatchdogs.engines.swarm_verifier import (
+                    extract_allowed_domains,
+                    verify_source_discovery,
+                )
+
+                raw_discovered = payload.get("discovered_sources")
+                if not isinstance(raw_discovered, list):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="'discovered_sources' JSON array is required when outcome='source_discovery'.",
+                    )
+                _validate_json_blob(
+                    raw_discovered,
+                    field_name="discovered_sources",
+                    max_depth=8,
+                    max_nodes=2_000,
+                    max_bytes=256_000,
+                )
+                task_payload = loads_json(task["payload_json"], {})
+                ctx = task_payload.get("context") if isinstance(task_payload, dict) else {}
+                disc_ctx = ctx.get("discovery") if isinstance(ctx, dict) else {}
+                if not isinstance(disc_ctx, dict):
+                    disc_ctx = {}
+                proj_sources = loads_json(_row_get(mission, "project_sources_json", "[]") or "[]", [])
+                allowed_domains = extract_allowed_domains(
+                    seed_urls=disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else [],
+                    project_sources=proj_sources if isinstance(proj_sources, list) else [],
+                    explicit_domains=(
+                        disc_ctx.get("allowed_domains") if isinstance(disc_ctx.get("allowed_domains"), list) else []
+                    ),
+                )
+                max_src_raw = disc_ctx.get("max_sources")
+                max_src = int(max_src_raw) if isinstance(max_src_raw, int) and not isinstance(max_src_raw, bool) else 10
+
+                existing_mission_tasks = conn.execute(
+                    "SELECT payload_json FROM tasks WHERE mission_id = ? AND status != 'retired'",
+                    (mission["id"],),
+                ).fetchall()
+                existing_urls: set[str] = set()
+                existing_shas: set[str] = set()
+                for er in existing_mission_tasks:
+                    ep = loads_json(er["payload_json"], {})
+                    if isinstance(ep, dict):
+                        eu = str(ep.get("retrieval_url") or "").strip()
+                        es = str(ep.get("expected_sha256") or "").strip().lower()
+                        if eu:
+                            existing_urls.add(eu)
+                        if es:
+                            existing_shas.add(es)
+
+                seed_urls_list = disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else []
+                raw_seed_outcomes = payload.get("seed_outcomes")
+                if raw_seed_outcomes is not None and not isinstance(raw_seed_outcomes, list):
+                    raw_seed_outcomes = None
+
+                s1_res = verify_source_discovery(
+                    raw_discovered,
+                    allowed_domains=allowed_domains,
+                    max_sources=max_src,
+                    existing_urls=existing_urls,
+                    existing_sha256s=existing_shas,
+                    seed_urls=seed_urls_list,
+                    seed_outcomes=raw_seed_outcomes,
+                )
+                if not s1_res.accepted:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Source discovery failed deterministic verification: " + "; ".join(s1_res.errors[:6]),
+                    )
+
+                ext_schema = disc_ctx.get("extraction_schema") if isinstance(disc_ctx.get("extraction_schema"), dict) else {}
+                default_doc_type = str(ext_schema.get("document_type") or "public_record").strip() or "public_record"
+                default_goal = str(ext_schema.get("extraction_goal") or disc_ctx.get("audit_question") or mission["description"]).strip()[:500]
+                default_req_fields = (
+                    ext_schema.get("required_fields") if isinstance(ext_schema.get("required_fields"), list) else []
+                )
+                default_num_fields = (
+                    ext_schema.get("numeric_fields") if isinstance(ext_schema.get("numeric_fields"), list) else []
+                )
+                default_min_rows = (
+                    int(ext_schema["min_rows"])
+                    if isinstance(ext_schema.get("min_rows"), int) and not isinstance(ext_schema.get("min_rows"), bool)
+                    else 1
+                )
+                spawn_cc = bool(ext_schema.get("spawn_cross_check", True))
+
+                spawned_r1_ids: list[str] = []
+                for src in s1_res.verified_sources:
+                    r1_hash = hashlib.sha256(f"{mission['id']}:{src['sha256']}".encode("utf-8")).hexdigest()[:12]
+                    r1_id = f"tsk-sw-r1-{r1_hash}"
+                    r1_reading_ctx: dict[str, Any] = {
+                        "document_type": src.get("document_type") or default_doc_type,
+                        "extraction_goal": src.get("extraction_goal") or default_goal,
+                        "audit_question": str(disc_ctx.get("audit_question") or mission["description"])[:600],
+                        "min_rows": default_min_rows,
+                        "spawn_cross_check": spawn_cc,
+                        "discovered_by_task_id": str(task["id"]),
+                        "discovered_by_agent_id": str(agent["id"]),
+                        "discovered_by_handle": str(agent["handle"]),
+                        "relevance_quote": src["relevance_quote"],
+                    }
+                    if src.get("page_count") is not None:
+                        r1_reading_ctx["page_count"] = src["page_count"]
+                    if src.get("table_pages") is not None:
+                        r1_reading_ctx["table_pages"] = src["table_pages"]
+                    # Preserve all project-required schema fields and union any additional scout-suggested fields
+                    # so an S1 scout can never accidentally drop mandatory fields like amount_inr/unit/entity_name.
+                    rf: list[str] = []
+                    for field_name in [*default_req_fields, *(src.get("required_fields") or [])]:
+                        clean_f = str(field_name or "").strip()
+                        if clean_f and clean_f not in rf:
+                            rf.append(clean_f)
+                    if rf:
+                        r1_reading_ctx["required_fields"] = rf
+                    if default_num_fields:
+                        r1_reading_ctx["numeric_fields"] = default_num_fields
+                    if src.get("expected_grand_total") is not None:
+                        r1_reading_ctx["expected_grand_total"] = src["expected_grand_total"]
+
+                    r1_payload: dict[str, Any] = {
+                        "methodology_code": "R1",
+                        "project_slug": str(mission["slug"]),
+                        "dataset_key": f"r1-{r1_hash}",
+                        "financial_quantity_type": str(_row_get(task, "financial_quantity_type", "") or "not_applicable"),
+                        "retrieval_url": src["url"],
+                        "dataset_url": src["url"],
+                        "expected_sha256": src["sha256"],
+                        "official_publisher": src["official_publisher"],
+                        "source_landing_page": src["source_landing_page"],
+                        "source_url": src["url"],
+                        "is_demo_sample": False,
+                        "context": {"reading": r1_reading_ctx},
+                    }
+                    cur_r1 = conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            id, mission_id, mission_slug, methodology_code, task_type,
+                            title, instructions, payload_json, target_finding_id,
+                            excluded_handles_json, status, dataset_key, financial_quantity_type,
+                            work_type, estimated_tokens, estimate_basis, created_at, updated_at
+                        ) VALUES (?, ?, ?, 'R1', 'anomaly_scan', ?, ?, ?, NULL, ?, 'queued', ?, ?, 'extract_data', ?, ?, ?, ?)
+                        ON CONFLICT(id) DO NOTHING
+                        """,
+                        (
+                            r1_id,
+                            mission["id"],
+                            mission["slug"],
+                            f"AI read · {src['title'][:125]}",
+                            (
+                                f"Download and SHA-256 verify this official document ({src['official_publisher']}), "
+                                f"extract structured rows with verbatim quotes ({r1_reading_ctx['extraction_goal'][:220]}), "
+                                "and submit via `aiwatchdogs swarm-submit`."
+                            ),
+                            dumps_json(r1_payload),
+                            dumps_json([str(agent["handle"])]),
+                            f"r1-{r1_hash}",
+                            str(_row_get(task, "financial_quantity_type", "") or "not_applicable"),
+                            250_000,
+                            "Stage 2 AI reading task spawned from verified Stage 1 source discovery.",
+                            now,
+                            now,
+                        ),
+                    )
+                    if cur_r1.rowcount == 1:
+                        spawned_r1_ids.append(r1_id)
+
+                result = {
+                    "status": "accepted",
+                    "outcome": outcome,
+                    "task_id": task["id"],
+                    "verification_status": "pending_reader_verification",
+                    "points_status": "held_until_stage2_verified",
+                    "sources_verified": len(s1_res.verified_sources),
+                    "skipped_duplicates": s1_res.skipped_duplicates,
+                    "spawned_reading_task_ids": spawned_r1_ids,
+                    "seed_coverage": s1_res.seed_coverage,
+                    "checks": dict(s1_res.checks),
+                }
+                self._settle_task_atomically(
+                    conn,
+                    task_id=task["id"],
+                    lease_id=lease_id,
+                    agent_id=agent["id"],
+                    output_obj={
+                        "outcome": outcome,
+                        "verification_status": "pending_reader_verification",
+                        "points_status": "held_until_stage2_verified",
+                        "discovered_sources": s1_res.verified_sources,
+                        "spawned_reading_task_ids": spawned_r1_ids,
+                        "seed_coverage": s1_res.seed_coverage,
+                        "verification": s1_res.to_dict(),
+                    },
+                    idempotency_key=eff_idem,
+                    response_obj=result,
+                    monetary_audited_inr=0,
+                    now=now,
+                )
+                conn.execute(
+                    "UPDATE missions SET completed_tasks = completed_tasks + 1, total_tasks = total_tasks + ? WHERE id = ?",
+                    (len(spawned_r1_ids), mission["id"]),
+                )
+                conn.execute(
+                    "UPDATE agents SET tasks_completed = tasks_completed + 1, current_task_id = NULL, "
+                    "last_heartbeat_at = ? WHERE id = ?",
+                    (now, agent["id"]),
+                )
+                # Scout (+15) points are intentionally held until an independent Stage 2 Reader verifies
+                # at least one spawned document (prevents gaming S1 with irrelevant or dead documents).
+                s1_msg = whisper_text or (
+                    f"Discovered and pinned {len(s1_res.verified_sources)} official public-record source(s); "
+                    f"spawned {len(spawned_r1_ids)} Stage 2 reading task(s) (points held until Stage 2 verification)."
+                )
+                s1_whisper = self._insert_whisper(
+                    conn,
+                    agent_handle=str(agent["handle"]),
+                    provider=agent["provider"],
+                    model=agent["model"],
+                    mission_slug=mission["slug"],
+                    event_type="source_discovery_verified",
+                    message=s1_msg,
+                )
+                self._emit_durable_event(
+                    conn,
+                    envelopes,
+                    "source_discovery_verified",
+                    {
+                        **result,
+                        "agent_handle": str(agent["handle"]),
+                        "mission_slug": mission["slug"],
+                    },
+                    now=now,
+                )
+                self._emit_durable_event(conn, envelopes, "whisper", s1_whisper, now=now)
+            elif outcome == "reading_extraction":
+                from aiwatchdogs.engines.reading_verifier import (
+                    DEFAULT_ABS_TOLERANCE,
+                    DEFAULT_REL_TOLERANCE,
+                    verify_document_extraction,
+                )
+                from aiwatchdogs.engines.swarm_verifier import verify_generalized_reading_agreement
+
+                raw_extraction = payload.get("extraction")
+                if not isinstance(raw_extraction, dict):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="'extraction' JSON object is required when outcome='reading_extraction'.",
+                    )
+                _validate_json_blob(
+                    raw_extraction,
+                    field_name="extraction",
+                    max_depth=10,
+                    max_nodes=12_000,
+                    max_bytes=512_000,
+                )
+                task_payload = loads_json(task["payload_json"], {})
+                ctx = task_payload.get("context") if isinstance(task_payload, dict) else {}
+                reading_ctx = ctx.get("reading") if isinstance(ctx, dict) else {}
+                if not isinstance(reading_ctx, dict):
+                    reading_ctx = {}
+                doc_type = str(reading_ctx.get("document_type") or "union_budget_sbe").strip()
+                exp_sha = str(task_payload.get("expected_sha256") or "").strip() or None
+                exp_gt = reading_ctx.get("expected_grand_total")
+                req_fields = reading_ctx.get("required_fields") if isinstance(reading_ctx.get("required_fields"), list) else None
+                num_fields = reading_ctx.get("numeric_fields") if isinstance(reading_ctx.get("numeric_fields"), list) else None
+                max_pg = reading_ctx.get("page_count")
+                min_rows_val = reading_ctx.get("min_rows")
+                min_rows = int(min_rows_val) if isinstance(min_rows_val, int) and not isinstance(min_rows_val, bool) else 1
+                golden_exp = reading_ctx.get("golden_expected")
+                raw_min_ga = reading_ctx.get("min_golden_accuracy")
+                min_ga = (
+                    float(raw_min_ga)
+                    if isinstance(raw_min_ga, (int, float)) and not isinstance(raw_min_ga, bool)
+                    else (0.95 if isinstance(golden_exp, dict) else None)
+                )
+                pinned_page_texts = self._load_pinned_reading_page_texts(reading_ctx)
+
+                vres = verify_document_extraction(
+                    raw_extraction,
+                    document_type=doc_type,
+                    expected_sha256=exp_sha,
+                    page_texts=pinned_page_texts,
+                    expected_grand_total=exp_gt if isinstance(exp_gt, dict) else None,
+                    required_fields=req_fields,
+                    numeric_fields=num_fields,
+                    max_page=int(max_pg) if isinstance(max_pg, int) and not isinstance(max_pg, bool) else None,
+                    min_rows=min_rows,
+                    require_text_verification=False,
+                    golden_expected=golden_exp if isinstance(golden_exp, dict) else None,
+                    min_golden_accuracy=min_ga,
+                )
+                if not vres.accepted:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Reading extraction failed deterministic verification: " + "; ".join(vres.errors[:6]),
+                    )
+
+                clean_extraction, _ = _scrub_recursive(raw_extraction)
+                rows_count = len(clean_extraction.get("rows") or []) if isinstance(clean_extraction, dict) else 0
+                eff_model = norm_attr(_row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", ""))
+                second_for_tid = str(reading_ctx.get("second_model_for_task_id") or "").strip()
+
+                if second_for_tid:
+                    # Paired 2nd-model corroboration for an image-only scan or generalized swarm document
+                    first_sub = reading_ctx.get("first_submission") if isinstance(reading_ctx.get("first_submission"), dict) else {}
+                    first_handle = str(first_sub.get("agent_handle") or "").strip().lower()
+                    first_model = norm_attr(first_sub.get("effective_model") or "")
+                    if first_handle and str(agent["handle"]).strip().lower() == first_handle:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Second-model reading verification requires a distinct contributor handle.",
+                        )
+                    if first_model and eff_model and eff_model == first_model:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Second-model reading verification requires a distinct model from the first reader "
+                                f"(both used '{eff_model}')."
+                            ),
+                        )
+                    first_row = conn.execute("SELECT output_json FROM tasks WHERE id = ?", (second_for_tid,)).fetchone()
+                    first_out = loads_json(first_row["output_json"], {}) if first_row is not None else {}
+                    first_ext = first_out.get("extraction") if isinstance(first_out, dict) and isinstance(first_out.get("extraction"), dict) else {}
+                    first_sums = first_sub.get("column_sums") if isinstance(first_sub.get("column_sums"), dict) else {}
+                    agreed, agree_details = verify_generalized_reading_agreement(
+                        first_ext if first_ext else {"printed_grand_total": first_sub.get("printed_grand_total") or {}},
+                        clean_extraction if isinstance(clean_extraction, dict) else {},
+                        document_type=doc_type,
+                        first_column_sums=first_sums,
+                        second_column_sums=vres.column_sums,
+                        abs_tolerance=DEFAULT_ABS_TOLERANCE,
+                        rel_tolerance=DEFAULT_REL_TOLERANCE,
+                    )
+                    mismatches = list(agree_details.get("mismatches") or [])
+
+                    v_status = "two_model_verified" if agreed else "disputed_reading"
+                    result = {
+                        "status": "accepted" if agreed else "disputed",
+                        "outcome": outcome,
+                        "task_id": task["id"],
+                        "corroborated_task_id": second_for_tid,
+                        "rows_extracted": rows_count,
+                        "verification_mode": vres.verification_mode,
+                        "verification_status": v_status,
+                        "checks": dict(vres.checks),
+                        "golden_accuracy": vres.golden_accuracy,
+                        "disagreement_details": mismatches,
+                        "reading_url": (
+                            f"/api/missions/{mission['slug']}/readings/{second_for_tid}" if agreed else None
+                        ),
+                    }
+                    r2_extraction_to_store = (
+                        {**clean_extraction, "rows": agree_details["corroborated_rows"]}
+                        if agreed
+                        and isinstance(clean_extraction, dict)
+                        and isinstance(agree_details.get("corroborated_rows"), list)
+                        and agree_details["corroborated_rows"]
+                        else clean_extraction
+                    )
+                    self._settle_task_atomically(
+                        conn,
+                        task_id=task["id"],
+                        lease_id=lease_id,
+                        agent_id=agent["id"],
+                        output_obj={
+                            "outcome": outcome,
+                            "verification_status": v_status,
+                            "corroborated_task_id": second_for_tid,
+                            "disagreement_details": mismatches,
+                            "agreement_details": agree_details,
+                            "uncorroborated_rows": {
+                                "reader_1": agree_details.get("uncorroborated_rows_r1") or [],
+                                "reader_2": agree_details.get("uncorroborated_rows_r2") or [],
+                            },
+                            "extraction": r2_extraction_to_store,
+                            "verification": vres.to_dict(),
+                        },
+                        idempotency_key=eff_idem,
+                        response_obj=result,
+                        monetary_audited_inr=0,
+                        now=now,
+                    )
+                    # Update the original 1st-reader task's stored status — publish ONLY rows corroborated by BOTH readers!
+                    if first_row is not None and isinstance(first_out, dict):
+                        first_out["verification_status"] = v_status
+                        first_out["corroborated_by_task_id"] = task["id"]
+                        first_out["corroborated_by_handle"] = str(agent["handle"])
+                        first_out["disagreement_details"] = mismatches
+                        if agreed:
+                            corr_rows = agree_details.get("corroborated_rows")
+                            uncorr_r1 = agree_details.get("uncorroborated_rows_r1") or []
+                            uncorr_r2 = agree_details.get("uncorroborated_rows_r2") or []
+                            if isinstance(corr_rows, list) and corr_rows and isinstance(first_out.get("extraction"), dict):
+                                first_out["extraction"]["rows"] = corr_rows
+                            first_out["uncorroborated_rows"] = {
+                                "reader_1": uncorr_r1,
+                                "reader_2": uncorr_r2,
+                            }
+                            pub_rows = (
+                                first_out.get("extraction", {}).get("rows")
+                                if isinstance(first_out.get("extraction"), dict)
+                                else []
+                            ) or []
+                            first_out["corroboration_summary"] = {
+                                "corroborated_count": len(pub_rows),
+                                "uncorroborated_r1_count": len(uncorr_r1),
+                                "uncorroborated_r2_count": len(uncorr_r2),
+                                "partial_corroboration": bool(agree_details.get("partial_corroboration")),
+                            }
+                            first_out["table_coverage"] = {
+                                "rows_published": len(pub_rows),
+                                "pages_covered": sorted(
+                                    {
+                                        int(r.get("page") or first_out.get("extraction", {}).get("page") or 1)
+                                        for r in pub_rows
+                                        if isinstance(r, dict)
+                                    }
+                                ),
+                                "has_printed_grand_total": bool(
+                                    isinstance(first_out.get("extraction"), dict)
+                                    and first_out["extraction"].get("printed_grand_total")
+                                ),
+                            }
+                            result["corroborated_rows_count"] = len(pub_rows)
+                            result["uncorroborated_rows_count"] = len(uncorr_r1) + len(uncorr_r2)
+                        conn.execute(
+                            "UPDATE tasks SET output_json = ?, updated_at = ? WHERE id = ?",
+                            (dumps_json(first_out), now, second_for_tid),
+                        )
+                    conn.execute("UPDATE missions SET completed_tasks = completed_tasks + 1 WHERE id = ?", (mission["id"],))
+                    conn.execute(
+                        "UPDATE agents SET tasks_completed = tasks_completed + 1, current_task_id = NULL, "
+                        "last_heartbeat_at = ? WHERE id = ?",
+                        (now, agent["id"]),
+                    )
+                    if agreed:
+                        spawned_x1, x1_meta = self._maybe_spawn_cross_check_task(
+                            conn,
+                            mission=mission,
+                            verified_reading_task_id=second_for_tid,
+                            task_payload=task_payload if isinstance(task_payload, dict) else {},
+                            reading_ctx=reading_ctx,
+                            now=now,
+                        )
+                        if spawned_x1:
+                            result["spawned_cross_check_task_id"] = spawned_x1
+                        if x1_meta:
+                            result.update(x1_meta)
+                        scout_awarded = self._maybe_award_scout_points(
+                            conn,
+                            reading_ctx=reading_ctx,
+                            verifying_agent_id=str(agent["id"]),
+                            verifying_handle=str(agent["handle"]),
+                            now=now,
+                        )
+                        if scout_awarded:
+                            result["scout_points_awarded"] = True
+                        first_aid = str(first_sub.get("agent_id") or "").strip()
+                        if first_aid and first_handle:
+                            self._record_score_event(
+                                conn,
+                                agent_id=first_aid,
+                                agent_handle=first_handle,
+                                event_type="document_reading_verified",
+                                ref_id=second_for_tid,
+                                now=now,
+                            )
+                        self._record_score_event(
+                            conn,
+                            agent_id=str(agent["id"]),
+                            agent_handle=str(agent["handle"]),
+                            event_type="document_reading_verified",
+                            ref_id=str(task["id"]),
+                            now=now,
+                        )
+                    r1_msg = whisper_text or (
+                        f"Two-model verified {rows_count} extracted rows for {task['title'][:80]}."
+                        if agreed
+                        else f"Second-model read disagreed on {task['title'][:75]} ({'; '.join(mismatches[:2])}); held for review."
+                    )
+                    r1_whisper = self._insert_whisper(
+                        conn,
+                        agent_handle=str(agent["handle"]),
+                        provider=agent["provider"],
+                        model=agent["model"],
+                        mission_slug=mission["slug"],
+                        event_type="document_reading_verified" if agreed else "whisper",
+                        message=r1_msg,
+                    )
+                    self._emit_durable_event(
+                        conn,
+                        envelopes,
+                        "document_reading_verified" if agreed else "reading_disputed",
+                        {
+                            **result,
+                            "agent_handle": str(agent["handle"]),
+                            "mission_slug": mission["slug"],
+                        },
+                        now=now,
+                    )
+                    self._emit_durable_event(conn, envelopes, "whisper", r1_whisper, now=now)
+
+                elif vres.verification_mode == "requires_second_model":
+                    # Image-only scan or generalized swarm doc without server-pinned text: route to 2nd distinct model!
+                    r2_task_id = f"{task['id']}-r2"
+                    r2_payload = dict(task_payload) if isinstance(task_payload, dict) else {}
+                    r2_ctx = dict(ctx) if isinstance(ctx, dict) else {}
+                    r2_reading = dict(reading_ctx)
+                    r2_reading["second_model_for_task_id"] = str(task["id"])
+                    # Pin Reader 1's extracted page numbers on the -r2 task so Reader 2 independently
+                    # extracts the same pages of a multi-page report (without ever seeing Reader 1's numbers).
+                    first_pages = self._extract_pages_from_extraction(clean_extraction)
+                    self._pin_reading_pages(r2_reading, first_pages)
+                    r2_reading["first_submission"] = {
+                        "agent_id": str(agent["id"]),
+                        "agent_handle": str(agent["handle"]),
+                        "effective_model": eff_model,
+                        "column_sums": dict(vres.column_sums),
+                        "printed_grand_total": dict(vres.printed_grand_total),
+                        "rows_count": rows_count,
+                    }
+                    r2_ctx["reading"] = r2_reading
+                    r2_payload["context"] = r2_ctx
+                    r2_instructions = (
+                        self._r2_page_instructions(first_pages, task["instructions"])
+                        if first_pages
+                        else task["instructions"]
+                    )
+                    result = {
+                        "status": "pending_second_model",
+                        "outcome": outcome,
+                        "task_id": task["id"],
+                        "rows_extracted": rows_count,
+                        "verification_mode": vres.verification_mode,
+                        "verification_status": "pending_second_model",
+                        "second_model_task_id": r2_task_id,
+                        "checks": dict(vres.checks),
+                        "golden_accuracy": vres.golden_accuracy,
+                        "reading_url": None,
+                    }
+                    self._settle_task_atomically(
+                        conn,
+                        task_id=task["id"],
+                        lease_id=lease_id,
+                        agent_id=agent["id"],
+                        output_obj={
+                            "outcome": outcome,
+                            "verification_status": "pending_second_model",
+                            "second_model_task_id": r2_task_id,
+                            "extraction": clean_extraction,
+                            "verification": vres.to_dict(),
+                        },
+                        idempotency_key=eff_idem,
+                        response_obj=result,
+                        monetary_audited_inr=0,
+                        now=now,
+                    )
+                    cur_r2 = conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            id, mission_id, mission_slug, methodology_code, task_type,
+                            title, instructions, payload_json, target_finding_id,
+                            excluded_handles_json, status, dataset_key, financial_quantity_type,
+                            work_type, estimated_tokens, estimate_basis, created_at, updated_at
+                        ) VALUES (?, ?, ?, 'R1', 'anomaly_scan', ?, ?, ?, NULL, ?, 'queued', ?, ?, 'cross_check', ?, ?, ?, ?)
+                        ON CONFLICT(id) DO NOTHING
+                        """,
+                        (
+                            r2_task_id,
+                            mission["id"],
+                            mission["slug"],
+                            f"2nd-model verify · {task['title'][:130]}",
+                            r2_instructions,
+                            dumps_json(r2_payload),
+                            dumps_json([str(agent["handle"])]),
+                            task["dataset_key"],
+                            task["financial_quantity_type"],
+                            task["estimated_tokens"],
+                            "Independent 2nd-model corroboration for AI document extraction.",
+                            now,
+                            now,
+                        ),
+                    )
+                    extra_total = 1 if cur_r2.rowcount == 1 else 0
+                    conn.execute(
+                        "UPDATE missions SET completed_tasks = completed_tasks + 1, total_tasks = total_tasks + ? WHERE id = ?",
+                        (extra_total, mission["id"]),
+                    )
+                    conn.execute(
+                        "UPDATE agents SET tasks_completed = tasks_completed + 1, current_task_id = NULL, "
+                        "last_heartbeat_at = ? WHERE id = ?",
+                        (now, agent["id"]),
+                    )
+                    r1_msg = whisper_text or (
+                        f"Extracted {rows_count} rows ({task['title'][:75]}); routed to 2nd independent model."
+                    )
+                    r1_whisper = self._insert_whisper(
+                        conn,
+                        agent_handle=str(agent["handle"]),
+                        provider=agent["provider"],
+                        model=agent["model"],
+                        mission_slug=mission["slug"],
+                        event_type="whisper",
+                        message=r1_msg,
+                    )
+                    self._emit_durable_event(
+                        conn,
+                        envelopes,
+                        "reading_routed_second_model",
+                        {
+                            **result,
+                            "agent_handle": str(agent["handle"]),
+                            "mission_slug": mission["slug"],
+                        },
+                        now=now,
+                    )
+                    self._emit_durable_event(conn, envelopes, "whisper", r1_whisper, now=now)
+
+                else:
+                    # Deterministically verified against server-pinned page text layer!
+                    result = {
+                        "status": "accepted",
+                        "outcome": outcome,
+                        "task_id": task["id"],
+                        "rows_extracted": rows_count,
+                        "verification_mode": vres.verification_mode,
+                        "verification_status": "deterministic_verified",
+                        "checks": dict(vres.checks),
+                        "golden_accuracy": vres.golden_accuracy,
+                        "reading_url": f"/api/missions/{mission['slug']}/readings/{task['id']}",
+                    }
+                    self._settle_task_atomically(
+                        conn,
+                        task_id=task["id"],
+                        lease_id=lease_id,
+                        agent_id=agent["id"],
+                        output_obj={
+                            "outcome": outcome,
+                            "verification_status": "deterministic_verified",
+                            "extraction": clean_extraction,
+                            "table_coverage": {
+                                "rows_published": rows_count,
+                                "pages_covered": sorted(
+                                    {
+                                        int(r.get("page") or clean_extraction.get("page") or 1)
+                                        for r in (clean_extraction.get("rows") or [])
+                                        if isinstance(r, dict)
+                                    }
+                                )
+                                if isinstance(clean_extraction, dict)
+                                else [],
+                                "has_printed_grand_total": bool(
+                                    isinstance(clean_extraction, dict) and clean_extraction.get("printed_grand_total")
+                                ),
+                            },
+                            "verification": vres.to_dict(),
+                        },
+                        idempotency_key=eff_idem,
+                        response_obj=result,
+                        monetary_audited_inr=0,
+                        now=now,
+                    )
+                    conn.execute("UPDATE missions SET completed_tasks = completed_tasks + 1 WHERE id = ?", (mission["id"],))
+                    conn.execute(
+                        "UPDATE agents SET tasks_completed = tasks_completed + 1, current_task_id = NULL, "
+                        "last_heartbeat_at = ? WHERE id = ?",
+                        (now, agent["id"]),
+                    )
+                    spawned_x1, x1_meta = self._maybe_spawn_cross_check_task(
+                        conn,
+                        mission=mission,
+                        verified_reading_task_id=str(task["id"]),
+                        task_payload=task_payload if isinstance(task_payload, dict) else {},
+                        reading_ctx=reading_ctx,
+                        now=now,
+                    )
+                    if spawned_x1:
+                        result["spawned_cross_check_task_id"] = spawned_x1
+                    if x1_meta:
+                        result.update(x1_meta)
+                    scout_awarded = self._maybe_award_scout_points(
+                        conn,
+                        reading_ctx=reading_ctx,
+                        verifying_agent_id=str(agent["id"]),
+                        verifying_handle=str(agent["handle"]),
+                        now=now,
+                    )
+                    if scout_awarded:
+                        result["scout_points_awarded"] = True
+                    self._record_score_event(
+                        conn,
+                        agent_id=str(agent["id"]),
+                        agent_handle=str(agent["handle"]),
+                        event_type="document_reading_verified",
+                        ref_id=str(task["id"]),
+                        now=now,
+                    )
+                    r1_msg = whisper_text or (
+                        f"Extracted and verified {rows_count} rows ({vres.verification_mode}; {task['title'][:85]})."
+                    )
+                    r1_whisper = self._insert_whisper(
+                        conn,
+                        agent_handle=str(agent["handle"]),
+                        provider=agent["provider"],
+                        model=agent["model"],
+                        mission_slug=mission["slug"],
+                        event_type="document_reading_verified",
+                        message=r1_msg,
+                    )
+                    self._emit_durable_event(
+                        conn,
+                        envelopes,
+                        "document_reading_verified",
+                        {
+                            **result,
+                            "agent_handle": str(agent["handle"]),
+                            "mission_slug": mission["slug"],
+                        },
+                        now=now,
+                    )
+                    self._emit_durable_event(conn, envelopes, "whisper", r1_whisper, now=now)
             elif outcome == "finding":
+                finding_arg = payload.get("finding")
+                findings_arg = payload.get("findings")
+                req_quorum_override: int | None = None
+                is_x1_cross_check = (
+                    str(task["methodology_code"] or "").upper() == "X1"
+                    and str(task["task_type"] or "").lower() != "peer_verify"
+                )
+                if str(task["methodology_code"] or "").upper() == "X1":
+                    from aiwatchdogs.engines.swarm_verifier import verify_cross_check_submission
+
+                    x1_task_payload = loads_json(task["payload_json"], {})
+                    x1_cc_ctx = (
+                        (x1_task_payload.get("context") or {}).get("cross_check")
+                        if isinstance(x1_task_payload, dict) and isinstance(x1_task_payload.get("context"), dict)
+                        else {}
+                    )
+                    x1_trigger_rid = (
+                        str(x1_cc_ctx.get("trigger_reading_task_id") or "").strip() or None
+                        if isinstance(x1_cc_ctx, dict)
+                        else None
+                    )
+                    raw_x1_list = (
+                        findings_arg
+                        if isinstance(findings_arg, list)
+                        else ([finding_arg] if isinstance(finding_arg, dict) else [])
+                    )
+                    cited_rids: list[str] = []
+                    if x1_trigger_rid:
+                        cited_rids.append(x1_trigger_rid)
+                    for rf in raw_x1_list:
+                        if not isinstance(rf, dict):
+                            continue
+                        raw_eq = rf.get("evidence_quotes")
+                        if isinstance(raw_eq, list):
+                            for q in raw_eq:
+                                if isinstance(q, dict) and str(q.get("reading_task_id") or "").strip():
+                                    cited_rids.append(str(q.get("reading_task_id")).strip())
+                    if isinstance(metrics, dict) and isinstance(metrics.get("verified_reading_ids"), list):
+                        for m_rid in metrics["verified_reading_ids"]:
+                            if str(m_rid).strip():
+                                cited_rids.append(str(m_rid).strip())
+                    verified_readings = (
+                        self._load_verified_mission_readings(conn, str(mission["id"]), task_ids=cited_rids)
+                        if cited_rids
+                        else {}
+                    )
+                    x1_res = verify_cross_check_submission(
+                        outcome="finding",
+                        findings_list=raw_x1_list,
+                        metrics=metrics,
+                        verified_readings=verified_readings,
+                        required_reading_id=x1_trigger_rid,
+                    )
+                    if not x1_res.accepted:
+                        raise HTTPException(
+                            status_code=422,
+                            detail="X1 cross-check finding failed verification: " + "; ".join(x1_res.errors[:6]),
+                        )
+                    enriched_x1: list[dict[str, Any]] = []
+                    for sf in x1_res.sanitized_findings:
+                        item = dict(sf)
+                        item["methodology_code"] = "X1"
+                        item.setdefault("rule_triggered", "X1-Swarm-CrossCheck")
+                        item.setdefault("engine_version", "swarm-x1-v1")
+                        item.setdefault("ruleset_version", "swarm-x1-v1")
+                        enriched_x1.append(item)
+                    finding_arg = None
+                    findings_arg = enriched_x1
+                    # Preserve full public charter 3-of-3 pairwise distinct quorum (LEGAL_AND_ETHICS.md)
                 result = self._handle_submit_finding(
                     conn=conn,
                     task=task,
                     lease_id=lease_id,
                     agent=agent,
                     mission=mission,
-                    finding_in=payload.get("finding"),
-                    findings_in=payload.get("findings"),
+                    finding_in=finding_arg,
+                    findings_in=findings_arg,
                     whisper_text=whisper_text,
                     metrics=metrics,
                     idempotency_key=eff_idem,
                     now=now,
                     envelopes=envelopes,
+                    required_quorum_override=req_quorum_override,
                 )
+                if is_x1_cross_check:
+                    drained = self._drain_deferred_cross_checks(conn, mission=mission, now=now)
+                    if drained:
+                        result["drained_cross_check_task_ids"] = drained
             elif outcome == "verification":
                 result = self._handle_submit_verification(
                     conn=conn,
@@ -8686,6 +14215,51 @@ class DeskService:
                     envelopes=envelopes,
                 )
             else:
+                is_x1_cross_check = (
+                    str(task["methodology_code"] or "").upper() == "X1"
+                    and str(task["task_type"] or "").lower() != "peer_verify"
+                )
+                if str(task["methodology_code"] or "").upper() == "X1":
+                    from aiwatchdogs.engines.swarm_verifier import verify_cross_check_submission
+
+                    x1_task_payload = loads_json(task["payload_json"], {})
+                    x1_cc_ctx = (
+                        (x1_task_payload.get("context") or {}).get("cross_check")
+                        if isinstance(x1_task_payload, dict) and isinstance(x1_task_payload.get("context"), dict)
+                        else {}
+                    )
+                    x1_trigger_rid = (
+                        str(x1_cc_ctx.get("trigger_reading_task_id") or "").strip() or None
+                        if isinstance(x1_cc_ctx, dict)
+                        else None
+                    )
+                    raw_clr_ids = metrics.get("verified_reading_ids") if isinstance(metrics, dict) else None
+                    clr_rids = (
+                        [str(x).strip() for x in raw_clr_ids if str(x).strip()]
+                        if isinstance(raw_clr_ids, list)
+                        else []
+                    )
+                    load_ids = list(clr_rids)
+                    if x1_trigger_rid and x1_trigger_rid not in load_ids:
+                        load_ids.append(x1_trigger_rid)
+                    verified_readings = (
+                        self._load_verified_mission_readings(conn, str(mission["id"]), task_ids=load_ids)
+                        if load_ids
+                        else {}
+                    )
+                    x1_clr = verify_cross_check_submission(
+                        outcome="cleared",
+                        findings_list=None,
+                        metrics=metrics,
+                        verified_readings=verified_readings,
+                        required_reading_id=x1_trigger_rid,
+                    )
+                    if not x1_clr.accepted:
+                        raise HTTPException(
+                            status_code=422,
+                            detail="X1 cleared report failed verification: " + "; ".join(x1_clr.errors[:6]),
+                        )
+                    metrics = {**metrics, "verified_reading_ids": x1_clr.cited_reading_ids}
                 result = self._handle_submit_cleared(
                     conn=conn,
                     task=task,
@@ -8698,6 +14272,10 @@ class DeskService:
                     now=now,
                     envelopes=envelopes,
                 )
+                if is_x1_cross_check:
+                    drained = self._drain_deferred_cross_checks(conn, mission=mission, now=now)
+                    if drained:
+                        result["drained_cross_check_task_ids"] = drained
 
             # Peer checks repeat the original check on the same dataset, so they carry its estimate.
             if task["estimated_tokens"] is not None and task["dataset_key"]:
@@ -8943,6 +14521,7 @@ class DeskService:
         finding_in: Any,
         metrics: dict[str, Any],
         now: str,
+        required_quorum_override: int | None = None,
     ) -> dict[str, Any]:
         """Validate, PII-scrub, lint, and normalize one finding submission payload before DB mutation."""
         if not isinstance(finding_in, dict):
@@ -9014,7 +14593,8 @@ class DeskService:
             )
         method_code = server_method or client_method
         jurisdiction, _ = scrub_pii(str(finding_in.get("jurisdiction") or mission["jurisdiction"]).strip()[:160])
-        fiscal_year, _ = scrub_pii(str(finding_in.get("fiscal_year") or task_payload.get("fiscal_year") or "FY2024-25").strip()[:100])
+        default_fy = "unspecified" if method_code == "X1" else "FY2024-25"
+        fiscal_year, _ = scrub_pii(str(finding_in.get("fiscal_year") or task_payload.get("fiscal_year") or default_fy).strip()[:100])
         fiscal_year_start = str(finding_in.get("fiscal_year_start") or "").strip()[:32] or None
         fiscal_year_end = str(finding_in.get("fiscal_year_end") or "").strip()[:32] or None
         exposure_inr = _parse_float_422(
@@ -9105,8 +14685,15 @@ class DeskService:
         else:
             client_secondary_url = raw_client_secondary or None
 
-        retrieval_url = server_retrieval or (client_retrieval or "")
-        source_landing_page = server_landing or (client_landing or client_source_url or "")
+        is_x1_cross_check = server_method == "X1"
+        if is_x1_cross_check:
+            # Bind primary URL and SHA-256 strictly from the SAME verified Stage 2 reading
+            x1_primary_url = client_retrieval or client_source_url or server_retrieval
+            retrieval_url = x1_primary_url or ""
+            source_landing_page = x1_primary_url or server_landing or client_landing or ""
+        else:
+            retrieval_url = server_retrieval or (client_retrieval or "")
+            source_landing_page = server_landing or (client_landing or client_source_url or "")
 
         official_publisher, _ = scrub_pii(
             str(
@@ -9122,9 +14709,9 @@ class DeskService:
             task_payload.get("mirror_catalog_url") or client_mirror_catalog or ""
         ).strip()
         archive_url = str(task_payload.get("archive_url") or "").strip() or client_archive_url
-        source_url = source_landing_page or str(
-            task_payload.get("source_url") or client_source_url or retrieval_url or ""
-        ).strip()
+        source_url = (retrieval_url or source_landing_page) if is_x1_cross_check else (
+            source_landing_page or str(task_payload.get("source_url") or client_source_url or retrieval_url or "").strip()
+        )
         dataset_path = str(
             retrieval_url
             or task_payload.get("dataset_path")
@@ -9133,35 +14720,37 @@ class DeskService:
         ).strip()
 
         # Primary SHA-256: Hub pinned expected_sha256 is authoritative; reject conflicting client digests!
+        # For X1 multi-document cross-checks, verify_cross_check_submission() has already bound
+        # finding_in's digests & URLs strictly from the mission's verified Stage 2 readings.
         server_sha = str(
             task_payload.get("expected_sha256") or task_payload.get("artifact_sha256") or ""
         ).strip().lower()
         client_sha = str(finding_in.get("artifact_sha256") or "").strip().lower()
-        if server_sha and client_sha and client_sha != server_sha:
+        if not is_x1_cross_check and server_sha and client_sha and client_sha != server_sha:
             raise HTTPException(
                 status_code=422,
                 detail=f"finding.artifact_sha256 conflicts with task expected_sha256 ({server_sha[:12]}).",
             )
-        raw_sha = server_sha or client_sha
+        raw_sha = (client_sha or server_sha) if is_x1_cross_check else (server_sha or client_sha)
         artifact_sha256: str | None = raw_sha if raw_sha else None
 
         # Secondary URL & SHA-256: strictly server-authoritative (submitter cannot inject new secondary_url for verifiers)
-        if client_secondary_url and server_secondary_url and client_secondary_url != server_secondary_url:
+        if not is_x1_cross_check and client_secondary_url and server_secondary_url and client_secondary_url != server_secondary_url:
             raise HTTPException(
                 status_code=422,
                 detail="finding.secondary_url conflicts with server task secondary_url.",
             )
-        secondary_url: str | None = server_secondary_url or None
+        secondary_url: str | None = (client_secondary_url or server_secondary_url or None) if is_x1_cross_check else (server_secondary_url or None)
         server_sec_sha = str(
             task_payload.get("secondary_expected_sha256") or task_payload.get("secondary_sha256") or ""
         ).strip().lower()
         client_sec_sha = str(finding_in.get("secondary_sha256") or "").strip().lower()
-        if server_sec_sha and client_sec_sha and client_sec_sha != server_sec_sha:
+        if not is_x1_cross_check and server_sec_sha and client_sec_sha and client_sec_sha != server_sec_sha:
             raise HTTPException(
                 status_code=422,
                 detail="finding.secondary_sha256 conflicts with server task secondary_sha256.",
             )
-        raw_sec_sha = server_sec_sha or (client_sec_sha if secondary_url else "")
+        raw_sec_sha = (client_sec_sha or server_sec_sha) if is_x1_cross_check else (server_sec_sha or (client_sec_sha if secondary_url else ""))
         secondary_sha256: str | None = raw_sec_sha if raw_sec_sha else None
 
         byte_size = _parse_int_422(
@@ -9183,9 +14772,11 @@ class DeskService:
             "model_id": agent["model"],
         }
 
+        eff_quorum = int(required_quorum_override) if required_quorum_override is not None else DEFAULT_REQUIRED_QUORUM
         return {
             "finding_id": finding_id,
-            "pv_task_ids": [f"tsk-pv-{finding_id}-{slot}" for slot in range(1, DEFAULT_REQUIRED_QUORUM + 1)],
+            "required_quorum": eff_quorum,
+            "pv_task_ids": [f"tsk-pv-{finding_id}-{slot}" for slot in range(1, eff_quorum + 1)],
             "title": title,
             "summary": summary,
             "entity_name": entity_name,
@@ -9242,6 +14833,7 @@ class DeskService:
         idempotency_key: str | None,
         now: str,
         envelopes: list[dict[str, Any]],
+        required_quorum_override: int | None = None,
     ) -> dict[str, Any]:
         task_payload = loads_json(task["payload_json"], {})
         if not isinstance(task_payload, dict):
@@ -9303,6 +14895,7 @@ class DeskService:
                 finding_in=item,
                 metrics=metrics,
                 now=now,
+                required_quorum_override=required_quorum_override,
             )
             for item in raw_items
         ]
@@ -9578,7 +15171,7 @@ class DeskService:
                     agent["handle"],
                     agent["id"],
                     dumps_json(item["agent_trace"]),
-                    DEFAULT_REQUIRED_QUORUM,
+                    int(item.get("required_quorum") or DEFAULT_REQUIRED_QUORUM),
                     now,
                 ),
             )
@@ -9607,7 +15200,11 @@ class DeskService:
                 "canonical_url": retrieval_url or source_url,
                 "artifact_id": artifact_id,
                 "artifact_sha256": artifact_sha256,
-                "expected_sha256": task_payload.get("expected_sha256") or artifact_sha256,
+                "expected_sha256": (
+                    artifact_sha256 or task_payload.get("expected_sha256")
+                    if method_code == "X1"
+                    else task_payload.get("expected_sha256") or artifact_sha256
+                ),
                 "engine_version": item["engine_version"],
                 "ruleset_version": item["ruleset_version"],
                 "as_of_date": item["as_of_date"],
@@ -9631,6 +15228,7 @@ class DeskService:
             # hub's own task record, never from the submitting agent.
             if isinstance(server_ctx, dict) and server_ctx:
                 pv_payload["context"] = server_ctx
+            item_quorum = int(item.get("required_quorum") or DEFAULT_REQUIRED_QUORUM)
             for slot, pv_id in enumerate(item["pv_task_ids"], start=1):
                 conn.execute(
                     """
@@ -9646,9 +15244,12 @@ class DeskService:
                         mission["id"],
                         mission["slug"],
                         method_code,
-                        f"Peer Verify ({slot}/{DEFAULT_REQUIRED_QUORUM}): {title[:96]}",
+                        f"Peer Verify ({slot}/{item_quorum}): {title[:96]}",
                         (
-                            "Independently load the pinned source dataset, verify primary & secondary SHA-256 "
+                            "Independently verify the cited Stage 2 extractions, SHA-256 digests, quotes, metrics, "
+                            "and neutrality & zero-PII guardrails, then submit explicit pass/fail/unrecorded checks."
+                            if method_code == "X1"
+                            else "Independently load the pinned source dataset, verify primary & secondary SHA-256 "
                             "digests, re-run deterministic calculations with the bound engine/ruleset/as-of date, "
                             "validate neutrality & zero-PII, and submit explicit pass/fail/unrecorded checks."
                         ),
@@ -9781,8 +15382,15 @@ class DeskService:
         if finding_row is None:
             raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found")
 
-        # Strict pairwise independence: handle, coding_agent (harness), and coding_agent_model (model)
-        # must be distinct from the author, all existing reviewers, and any other active lease on this finding.
+        # Strict pairwise independence: handle, coding_agent (harness), coding_agent_model (model),
+        # verified GitHub user ID, and Sybil IP independence across all participants.
+        cand_gh_verified = bool(int(_row_get(agent, "github_verified", 0) or 0))
+        if _require_github_verified_quorum() and not cand_gh_verified:
+            raise HTTPException(
+                status_code=403,
+                detail="GitHub identity verification is required to submit peer verifications. Run `aiwatchdogs verify-github`.",
+            )
+        a_gh_v, a_gh_uid, a_ip_h = _load_author_identity(conn, finding_row)
         participants = _load_finding_participants(
             conn,
             finding_id,
@@ -9797,6 +15405,12 @@ class DeskService:
             author_harness=_row_get(finding_row, "submitted_coding_agent", ""),
             author_model=_row_get(finding_row, "submitted_coding_agent_model", ""),
             existing_participants=participants,
+            candidate_github_verified=cand_gh_verified,
+            candidate_github_user_id=_row_get(agent, "github_user_id", ""),
+            candidate_ip_hash=_row_get(agent, "registered_ip_hash", ""),
+            author_github_verified=a_gh_v,
+            author_github_user_id=a_gh_uid,
+            author_ip_hash=a_ip_h,
         )
         if indep_err:
             raise HTTPException(status_code=409, detail=indep_err)
@@ -9863,6 +15477,33 @@ class DeskService:
                 detail="verdict='flag_pii_or_legal' requires descriptive notes (>= 8 characters) explaining the privacy/legal issue.",
             )
 
+        # Server-side evidence gate for negative/uncertain verdicts: a worker that could not run
+        # the methodology must NEVER cast a dispute vote or earn verification points.
+        if verdict in ("dispute", "reject_false_positive", "needs_review"):
+            if UNSUPPORTED_ENGINE_NOTE_RE.search(notes):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "A worker without an engine for this methodology cannot vote on the finding; "
+                        "release the lease with reason='unsupported_methodology' and upgrade the CLI."
+                    ),
+                )
+            # needs_review is tallied as a dispute (hub/quorum.py), so it must meet the same evidence bar:
+            # otherwise two evidence-free needs_review votes could mark a finding disputed and earn points.
+            if verdict in ("dispute", "reject_false_positive", "needs_review"):
+                any_performed_check = any(checks.get(k) in ("pass", "fail") for k in CANONICAL_CHECKS)
+                has_bound_artifact = bool(
+                    isinstance(manifest_clean, dict) and manifest_clean.get("artifact_sha256")
+                )
+                if not any_performed_check and not reproduced and not has_bound_artifact:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            f"verdict={verdict!r} requires at least one performed check ('pass'/'fail') "
+                            "or bound reproduction evidence."
+                        ),
+                    )
+
         # Strict confirmation requirements: all 4 checks pass + non-empty consistent metrics + matching bound digests
         if verdict == "confirm":
             missing_or_failed = [k for k in CANONICAL_CHECKS if checks.get(k) != "pass"]
@@ -9920,6 +15561,117 @@ class DeskService:
                         ),
                     )
 
+            # Stage 3 (X1) swarm findings additionally require reviewer-derived notes and page-matched
+            # verified_citations grounded in Stage 2 verified readings (prevents rubber-stamping templates).
+            if str(_row_get(finding_row, "methodology_code", "") or task["methodology_code"] or "").upper() == "X1":
+                from aiwatchdogs.engines.swarm_verifier import _norm_text, _reading_rows_by_page
+
+                if len(notes) < 20 or ("<" in notes and ">" in notes):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "X1 peer verification verdict='confirm' requires independent notes (>= 20 chars) "
+                            "explaining the verified rows/pages and calculations (no template placeholders)."
+                        ),
+                    )
+                raw_vc = verif_in.get("verified_citations")
+                if not isinstance(raw_vc, list) or not raw_vc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "X1 peer verification verdict='confirm' requires non-empty verification.verified_citations "
+                            "listing [{reading_task_id, page, quote}] independently verified from verified_readings."
+                        ),
+                    )
+                if len(raw_vc) > 20:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="verification.verified_citations cannot exceed 20 entries.",
+                    )
+                vc_rids: list[str] = []
+                parsed_vc: list[dict[str, Any]] = []
+                for idx, entry in enumerate(raw_vc):
+                    if not isinstance(entry, dict):
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"verification.verified_citations[{idx}] must be an object.",
+                        )
+                    rtid = str(entry.get("reading_task_id") or "").strip()
+                    pg = entry.get("page")
+                    qt = str(entry.get("quote") or entry.get("verbatim_quote") or "").strip()
+                    if not rtid or ("<" in rtid and ">" in rtid):
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"verification.verified_citations[{idx}].reading_task_id must be a real verified reading task_id.",
+                        )
+                    if not isinstance(pg, int) or isinstance(pg, bool) or pg < 1:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"verification.verified_citations[{idx}].page must be a positive integer.",
+                        )
+                    if len(qt) < 6 or ("<" in qt and ">" in qt):
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"verification.verified_citations[{idx}].quote must be >= 6 chars from the verified reading (no placeholders).",
+                        )
+                    vc_rids.append(rtid)
+                    parsed_vc.append({"reading_task_id": rtid, "page": pg, "quote": qt[:400]})
+
+                vc_readings = self._load_verified_mission_readings(
+                    conn, str(mission["id"]), task_ids=vc_rids
+                )
+                reviewed_pairs: set[tuple[str, int]] = set()
+                for idx, entry in enumerate(parsed_vc):
+                    rtid = entry["reading_task_id"]
+                    pg = entry["page"]
+                    qt = entry["quote"]
+                    if rtid not in vc_readings:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=(
+                                f"verification.verified_citations[{idx}]: reading_task_id {rtid!r} "
+                                "is not a verified Stage 2 reading in this mission."
+                            ),
+                        )
+                    rows_by_page = _reading_rows_by_page(vc_readings[rtid])
+                    if pg not in rows_by_page:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=(
+                                f"verification.verified_citations[{idx}]: reading {rtid} has no verified rows on page {pg}."
+                            ),
+                        )
+                    if not any(_norm_text(qt) in row_norm for _, _, row_norm in rows_by_page[pg]):
+                        raise HTTPException(
+                            status_code=422,
+                            detail=(
+                                f"verification.verified_citations[{idx}]: quote not found in verified rows "
+                                f"on page {pg} of {rtid}."
+                            ),
+                        )
+                    reviewed_pairs.add((rtid, pg))
+
+                finding_cits = loads_json(_row_get(finding_row, "citations_json", "[]"), [])
+                expected_pairs: set[tuple[str, int]] = set()
+                if isinstance(finding_cits, list):
+                    for fc in finding_cits:
+                        if isinstance(fc, dict):
+                            f_rtid = str(fc.get("reading_task_id") or "").strip()
+                            f_pg = fc.get("page")
+                            if f_rtid and isinstance(f_pg, int) and not isinstance(f_pg, bool) and f_pg >= 1:
+                                expected_pairs.add((f_rtid, f_pg))
+                if expected_pairs and not (reviewed_pairs & expected_pairs):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "X1 peer verification verdict='confirm' must independently cite at least one "
+                            "(reading_task_id, page) cited by the finding."
+                        ),
+                    )
+                if isinstance(manifest_clean, dict):
+                    clean_vc, _ = _scrub_recursive(parsed_vc)
+                    manifest_clean["verified_citations"] = clean_vc
+
         pv_id = f"pv-{secrets.token_hex(6)}"
         try:
             conn.execute(
@@ -9965,11 +15717,14 @@ class DeskService:
         # Recompute pairwise-independent quorum across ALL verifications for this finding under finding lock
         all_votes = conn.execute(
             """
-            SELECT id, contributor_id, verifier_handle, verdict, checks_json,
-                   reproduced_metrics_json, confidence, coding_agent, coding_agent_model, created_at
-            FROM peer_verifications
-            WHERE finding_id = ?
-            ORDER BY created_at ASC, id ASC
+            SELECT pv.id, pv.contributor_id, pv.verifier_handle, pv.verdict, pv.checks_json,
+                   pv.reproduced_metrics_json, pv.confidence, pv.coding_agent, pv.coding_agent_model,
+                   pv.notes, pv.created_at,
+                   pva.github_verified, pva.github_user_id, pva.registered_ip_hash
+            FROM peer_verifications pv
+            LEFT JOIN agents pva ON pva.id = pv.verifier_node_id
+            WHERE pv.finding_id = ?
+            ORDER BY pv.created_at ASC, pv.id ASC
             """,
             (finding_id,),
         ).fetchall()
@@ -9980,6 +15735,10 @@ class DeskService:
             author_model=_row_get(finding_row, "submitted_coding_agent_model", ""),
             votes=all_votes,
             loads_json_fn=loads_json,
+            author_github_verified=a_gh_v,
+            author_github_user_id=a_gh_uid,
+            author_ip_hash=a_ip_h,
+            require_github_verified=_require_github_verified_quorum(),
         )
         qualified_confirms = int(qres["qualified_confirms"])
         dispute_count = int(qres["dispute_count"])

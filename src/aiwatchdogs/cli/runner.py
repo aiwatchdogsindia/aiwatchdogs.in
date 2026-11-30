@@ -61,11 +61,41 @@ CHECK_UNRECORDED = "unrecorded"
 
 MAX_HUB_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB cap on Hub JSON responses
 # Sent with every Hub request so the Hub can tell an out-of-date official CLI to refresh.
-CLI_USER_AGENT = "AIWatchdogs-India-AgentCLI/0.7"
+CLI_USER_AGENT = "AIWatchdogs-India-AgentCLI/0.9"
+
+
+def supported_methodology_codes(
+    *,
+    include_website: bool = True,
+    include_reading: bool = False,
+    include_swarm: bool = False,
+) -> list[str]:
+    """Return the sorted list of methodology codes this CLI build can actually execute."""
+    codes = sorted(METHODOLOGY_CATALOG.keys())
+    if include_website and "W1" not in codes:
+        codes.append("W1")
+    if include_reading and "R1" not in codes:
+        codes.append("R1")
+    if include_swarm:
+        for swarm_code in ("S1", "X1"):
+            if swarm_code not in codes:
+                codes.append(swarm_code)
+    return sorted(codes)
+
+
+class UnsupportedMethodology(ValueError):
+    """Raised when this CLI build has no engine for the task's methodology.
+
+    The task is released back to the queue without downloading or voting: a build that cannot
+    run a check must never submit a dispute verdict on it.
+    """
 # How patiently the runner waits out the Hub's per-IP rate limit (many nodes can share one address).
 MAX_RATE_LIMIT_WAITS = 12
 MAX_RATE_LIMIT_WAIT_SECONDS = 75.0
 MAX_CLAIM_429_BACKOFFS = 4
+# Continuous mode: while the queue stays empty, idle waits grow exponentially from the Hub's
+# Retry-After hint (or poll_interval) up to this cap, so idle runners do not hammer /api/desk/next.
+EMPTY_QUEUE_MAX_WAIT_SECONDS = 120.0
 MAX_TRANSPORT_RETRIES = 3
 RETRYABLE_HUB_STATUS = frozenset({502, 503, 504})
 # After this many consecutive source-fetch failures in a row the node stops claiming:
@@ -204,7 +234,9 @@ _ALLOWED_TASK_CONTEXT_KEYS: frozenset[str] = frozenset(
         "budget_lines",
         "canonical_url",
         "comparisons",
+        "cross_check",
         "dataset_url",
+        "discovery",
         "electoral_award_cutoff_inr",
         "escalation_cutoff_pct",
         "expected_sha256",
@@ -214,6 +246,7 @@ _ALLOWED_TASK_CONTEXT_KEYS: frozenset[str] = frozenset(
         "fiscal_year_start",
         "flag_re_equals_be",
         "hhi_threshold",
+        "innocent_but_locked_up",
         "jurisdiction",
         "lower_ratio",
         "mad_cutoff",
@@ -240,6 +273,7 @@ _ALLOWED_TASK_CONTEXT_KEYS: frozenset[str] = frozenset(
         "pac_note_threshold_inr",
         "parliaments_to_do_list",
         "q4_ceiling_pct",
+        "reading",
         "retrieval_url",
         "secondary_dataset_url",
         "secondary_document",
@@ -251,6 +285,8 @@ _ALLOWED_TASK_CONTEXT_KEYS: frozenset[str] = frozenset(
         "single_bid_share_threshold",
         "source_landing_page",
         "source_url",
+        "sovereign_lies",
+        "auditing_government_exams",
         "suggested_authority",
         "union_budget",
         "upper_ratio",
@@ -283,6 +319,24 @@ CRITICAL_SEMANTIC_METRIC_KEYS: frozenset[str] = frozenset(
         "verdict",
         "exemption_status",
         "single_bid_mechanism",
+        "walkback_mechanism",
+        "retroactive_impact",
+        "scheme_category",
+        "jurisdiction_level",
+        "disruption_type",
+        "disruption_reason_category",
+        "authority_type",
+        "exam_category",
+        "students_took_exam_before_cancellation",
+        "overrun_mechanism",
+        "portal_category",
+        "court_tier",
+        "chain_status",
+        "stage_1_acquittal_verified",
+        "stage_2_continued_detention_verified",
+        "stage_3_contempt_verified",
+        "stage_4_release_verified",
+        "release_verified",
     }
 )
 
@@ -294,6 +348,10 @@ RECORD_IDENTIFIER_KEYS: tuple[str, ...] = (
     "assurance_key",
     "assurance_ref",
     "case_key",
+    "scheme_slug",
+    "exam_slug",
+    "acquittal_case_number",
+    "contempt_case_number",
     "normalized_winner_key",
     "source_locator",
     "ocid",
@@ -739,16 +797,6 @@ def _build_task_context(
     return ctx
 
 
-def _select_top_lead(leads: list[Any]) -> Any:
-    return max(
-        leads,
-        key=lambda lead: (
-            SEVERITY_RANK.get(str(getattr(lead, "severity", "low")).lower(), 0),
-            float(getattr(lead, "monetary_exposure_inr", 0.0) or 0.0),
-        ),
-    )
-
-
 def _extract_source_locator(lead: Any, dataset: LoadedDataset | None = None) -> str | None:
     loc = getattr(lead, "source_locator", None)
     if isinstance(loc, str) and loc.strip():
@@ -1192,29 +1240,6 @@ def _match_reproduced_lead_strict(
     }
 
 
-def _match_reproduced_lead(
-    submitted: dict[str, Any],
-    reproduced_leads: list[Any],
-) -> tuple[Any | None, bool, dict[str, Any]]:
-    """Backwards-compatible strict wrapper returning (matched_lead, metrics_passed, reproduced_summary)."""
-    method = str(submitted.get("methodology_code", "")).strip().upper()
-    trace = submitted.get("agent_trace") if isinstance(submitted.get("agent_trace"), dict) else {}
-    res = _match_reproduced_lead_strict(
-        submitted,
-        reproduced_leads,
-        submitted_methodology=method,
-        repro_engine_version=str(submitted.get("engine_version") or trace.get("engine_version") or "") or None,
-        repro_ruleset_version=str(submitted.get("ruleset_version") or trace.get("ruleset_version") or "") or None,
-        repro_script_hash=str(trace.get("verifier_script_hash") or "") or None,
-    )
-    ok = (
-        res["matched_lead"] is not None
-        and res["deterministic_reproduction"] != CHECK_FAIL
-        and res["metric_tolerance"] == CHECK_PASS
-    )
-    return res["matched_lead"], ok, res["reproduced_summary"]
-
-
 def _is_digest_mismatch_exception(exc: Exception) -> bool:
     if isinstance(exc, DigestMismatchFailure):
         return True
@@ -1242,9 +1267,16 @@ class AgentRunner:
         allow_insecure_http: bool = False,
         budget_tracker: BudgetTracker | None = None,
         keepalive_interval: float = LEASE_KEEPALIVE_INTERVAL_SECONDS,
+        enable_document_reading: bool = False,
+        enable_swarm_tasks: bool = False,
+        llm_http_client: httpx.Client | None = None,
+        record_lease_note: bool = True,
     ) -> None:
         self.config = config
         self.allow_local_files = bool(allow_local_files)
+        self.enable_document_reading = bool(enable_document_reading)
+        self._enable_swarm_tasks = bool(enable_swarm_tasks)
+        self.llm_http_client = llm_http_client
         if http_client is None:
             validate_hub_url(config.normalized_hub_url, allow_insecure_http=allow_insecure_http)
         self.provider_cfg = provider_cfg or resolve_provider_config(
@@ -1281,7 +1313,10 @@ class AgentRunner:
         self._task_input_tokens = 0
         self._task_output_tokens = 0
         self._sleep: Callable[[float], None] = time.sleep
-        self._lease_note_enabled = True
+        self._empty_retry_after: float | None = None
+        # AI swarm tasks the Hub reported waiting when it last had nothing for this runner.
+        self._open_ai_tasks: int = 0
+        self._lease_note_enabled = bool(record_lease_note)
         self.last_summary: RunSummary | None = None
 
     # ------------------------------------------------------------------
@@ -1472,6 +1507,17 @@ class AgentRunner:
             raise ValueError(f"Hub response exceeded maximum size limit ({MAX_HUB_RESPONSE_BYTES} bytes).")
         return resp.json()
 
+    def _can_run_document_reading(self) -> bool:
+        """Return True when this runner has an enabled AI reader capable of executing R1 tasks."""
+        if self.enable_document_reading:
+            return True
+        prov = str(self.provider_cfg.provider or "").strip().lower()
+        if not prov or prov == "rule-engine":
+            return False
+        if is_paid_provider(self.provider_cfg):
+            return bool(self.config.allow_paid_provider and self.config.max_usd > 0.0)
+        return True
+
     def register(
         self,
         *,
@@ -1482,6 +1528,10 @@ class AgentRunner:
         """Register/reconnect handle with Hub and atomically persist config ONLY on HTTP 2xx."""
         normalized_handle = self.config.handle.strip().lstrip("@").lower()
         self.config.handle = normalized_handle
+        can_read = self._can_run_document_reading()
+        caps = ["anomaly_scan", "peer_verify", "deterministic_audit"]
+        if can_read:
+            caps.append("document_reading")
         payload = {
             "handle": normalized_handle,
             "display_name": display_name or normalized_handle,
@@ -1489,7 +1539,11 @@ class AgentRunner:
             "model": self.config.model,
             "mode": self.config.mode,
             "region": region,
-            "capabilities": ["anomaly_scan", "peer_verify", "deterministic_audit"],
+            "capabilities": caps,
+            "supported_methodologies": supported_methodology_codes(
+                include_website=True,
+                include_reading=can_read,
+            ),
             "coding_agent": getattr(self.config, "coding_agent", "") or "",
             "coding_agent_model": getattr(self.config, "coding_agent_model", "") or "",
         }
@@ -1551,15 +1605,33 @@ class AgentRunner:
         self,
         preferred_mission: str | None = None,
         task_id: str | None = None,
+        *,
+        document_reading: bool | None = None,
+        swarm_tasks: bool | None = None,
+        supported_methodologies: list[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Claim the next available audit or verification task via POST /api/desk/next."""
+        """Claim the next available audit, verification, document-reading, or swarm task via POST /api/desk/next."""
         claim_request_id = f"claim-{secrets.token_hex(12)}"
+        eff_reading = self._can_run_document_reading() if document_reading is None else bool(document_reading)
+        eff_swarm = self._enable_swarm_tasks if swarm_tasks is None else bool(swarm_tasks)
+        eff_methods = (
+            list(supported_methodologies)
+            if supported_methodologies is not None
+            else supported_methodology_codes(
+                include_website=True,
+                include_reading=eff_reading,
+                include_swarm=eff_swarm,
+            )
+        )
         body: dict[str, Any] = {
             "handle": self.config.handle,
             "mode": self.config.mode,
             "request_id": claim_request_id,
+            "supported_methodologies": eff_methods,
+            "website_observations": True,
+            "document_reading": eff_reading,
+            "swarm_tasks": eff_swarm,
         }
-        body["website_observations"] = True
         if preferred_mission:
             body["preferred_mission"] = preferred_mission
         cleaned_task_id = (task_id or "").strip()
@@ -1574,7 +1646,20 @@ class AgentRunner:
             what="claim",
         )
         if resp.status_code == 204:
-            self._emit("queue_empty", {"handle": self.config.handle})
+            # The Hub may hint how long to wait before asking again (Retry-After on the 204).
+            self._empty_retry_after = _retry_after_seconds(resp)
+            try:
+                self._open_ai_tasks = max(0, int(resp.headers.get("X-AIW-Open-AI-Tasks") or 0))
+            except ValueError:
+                self._open_ai_tasks = 0
+            self._emit(
+                "queue_empty",
+                {
+                    "handle": self.config.handle,
+                    "retry_after_seconds": self._empty_retry_after,
+                    "open_ai_tasks": self._open_ai_tasks,
+                },
+            )
             return None
         resp.raise_for_status()
         if not resp.content.strip():
@@ -1584,6 +1669,18 @@ class AgentRunner:
             self._note_lease(str(lease["lease_id"]))
         self._emit("task_claimed", lease)
         return lease
+
+    def _empty_queue_delay(self, consecutive_empty: int) -> float:
+        """Idle wait after the Nth consecutive empty claim in continuous mode.
+
+        Never shorter than the Hub's Retry-After hint; doubles per consecutive empty poll up to
+        EMPTY_QUEUE_MAX_WAIT_SECONDS; adds 0-25% jitter so idle runners do not poll in lockstep.
+        """
+        hint = self._empty_retry_after or 0.0
+        base = max(self.poll_interval, hint)
+        exponent = min(max(consecutive_empty, 1) - 1, 16)
+        wait = max(hint, min(EMPTY_QUEUE_MAX_WAIT_SECONDS, base * (2**exponent)))
+        return wait * random.uniform(1.0, 1.25)
 
     def heartbeat(
         self,
@@ -1762,11 +1859,14 @@ class AgentRunner:
         finding: dict[str, Any] | None = None,
         findings: list[dict[str, Any]] | None = None,
         observations: list[dict[str, Any]] | None = None,
+        extraction: dict[str, Any] | None = None,
+        discovered_sources: list[dict[str, Any]] | None = None,
+        seed_outcomes: list[dict[str, Any]] | None = None,
         verification: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Submit task outcome (finding | cleared | verification) to POST /api/desk/submit."""
+        """Submit task outcome (finding | cleared | verification | observations | reading_extraction | source_discovery) to POST /api/desk/submit."""
         self._stop_active_keepalive()
         idem_key = idempotency_key or f"settle-{lease_id}-{outcome}"
         body: dict[str, Any] = {
@@ -1783,6 +1883,12 @@ class AgentRunner:
                 body["whisper"] = safe_whisper
         if observations is not None:
             body["observations"] = observations
+        if extraction is not None:
+            body["extraction"] = extraction
+        if discovered_sources is not None:
+            body["discovered_sources"] = discovered_sources
+        if seed_outcomes is not None:
+            body["seed_outcomes"] = seed_outcomes
         if finding is not None:
             body["finding"] = finding
         if findings is not None:
@@ -2004,6 +2110,11 @@ class AgentRunner:
         task_id = task.get("id")
         mission_slug = str(task.get("mission_slug", ""))
         methodology_code = str(task.get("methodology_code", "")).upper().strip()
+        if methodology_code and methodology_code not in {"W1", "R1"} and methodology_code not in METHODOLOGY_CATALOG:
+            raise UnsupportedMethodology(
+                f"This CLI build has no engine for methodology {methodology_code!r}; "
+                "update the CLI (uvx --refresh ...) to run it."
+            )
         payload = task.get("payload") or {}
         artifact_label = str(
             payload.get("artifact_title") or task.get("title") or mission_slug or methodology_code
@@ -2061,6 +2172,83 @@ class AgentRunner:
                     rows.extend(pool.map(observe_site, dataset.records[index:index + 13]))
             response = self.submit(lease_id, outcome="observations", observations=rows)
             return {"status": "completed", "task_id": task_id, "outcome": "observations", "response": response}
+
+        if methodology_code == "R1":
+            from aiwatchdogs.cli.reading_runner import (
+                ReadingExtractionError,
+                extract_pdf_pages_for_reading,
+                run_llm_budget_extraction,
+            )
+
+            if primary_matched is not True:
+                raise DigestMismatchFailure("R1 document reading requires verified primary PDF SHA-256.")
+            if not self._can_run_document_reading():
+                raise UnsupportedMethodology(
+                    "R1 document reading requires an opted-in LLM provider (or `aiwatchdogs read-claim`)."
+                )
+            ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+            reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
+            table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
+            target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
+            page_texts = extract_pdf_pages_for_reading(
+                dataset.records, table_pages=table_pages, target_pages=target_pages
+            )
+            if not page_texts and dataset.records:
+                # Non-PDF structured files (CSV/JSON/HTML): serialize records into numbered page text for reading
+                chunks = [
+                    f"Row {r_i}: {json.dumps(rec, ensure_ascii=False)}"
+                    for r_i, rec in enumerate(dataset.records[:500], start=1)
+                ]
+                page_texts = {1: "\n".join(chunks)}
+            if not page_texts:
+                raise ReadingExtractionError("No readable PDF pages or structured records were extracted for R1 document reading.")
+            if not self.heartbeat(
+                lease_id,
+                whisper=(
+                    f"Downloaded {artifact_label} ({len(page_texts)} table page(s), sha256:{dataset.sha256[:8]} matched); "
+                    f"extracting structured budget table with {self.provider_cfg.provider}/{self.provider_cfg.model}"
+                ),
+                progress_pct=45,
+            ):
+                return {"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}
+            submission, vres, reading_stats = run_llm_budget_extraction(
+                task,
+                page_texts=page_texts,
+                expected_sha256=dataset.sha256,
+                provider_cfg=self.provider_cfg,
+                budget_tracker=self.budget_tracker,
+                http_client=self.llm_http_client,
+            )
+            self._task_input_tokens += int(reading_stats.get("input_tokens") or 0)
+            self._task_output_tokens += int(reading_stats.get("output_tokens") or 0)
+            rows_extracted = len(submission.get("rows") or [])
+            if not self.heartbeat(
+                lease_id,
+                whisper=(
+                    f"Verified {rows_extracted} extracted rows locally ({vres.verification_mode}; "
+                    f"{reading_stats.get('attempts', 1)} attempt(s)); submitting to Hub"
+                ),
+                progress_pct=90,
+            ):
+                return {"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}
+            response = self.submit(
+                lease_id,
+                outcome="reading_extraction",
+                extraction=submission,
+                whisper=(
+                    f"R1 extracted and verified {rows_extracted} rows for {artifact_label[:80]} "
+                    f"({vres.verification_mode})"
+                ),
+            )
+            return {
+                "status": "completed",
+                "task_id": task_id,
+                "outcome": "reading_extraction",
+                "extraction": submission,
+                "verification": vres.to_dict(),
+                "reading_stats": reading_stats,
+                "response": response,
+            }
 
         sha_note = (
             f"sha256:{dataset.sha256[:8]} matched"
@@ -2376,6 +2564,13 @@ class AgentRunner:
             finding.get("methodology_code") or task.get("methodology_code") or ""
         ).upper().strip()
 
+        # A build without this engine cannot reproduce the finding, so it must release without voting.
+        if methodology_code not in METHODOLOGY_CATALOG:
+            raise UnsupportedMethodology(
+                f"This CLI build has no engine for methodology {methodology_code!r}; "
+                "update the CLI (uvx --refresh ...) to verify it."
+            )
+
         # Check 4: Neutrality & recursive PII safety across ALL finding fields (including nested metrics/citations/editorial)
         title = str(finding.get("title", ""))
         summary = str(finding.get("summary", ""))
@@ -2533,10 +2728,6 @@ class AgentRunner:
                 "records_scanned": records_count,
                 "aborted_due_to_digest_mismatch": True,
             }
-        elif methodology_code not in METHODOLOGY_CATALOG:
-            reproduction_state = CHECK_FAIL
-            metric_tolerance_state = CHECK_FAIL
-            notes_parts.append(f"Unknown methodology_code {methodology_code!r}.")
         elif dataset is not None:
             repro = self._invoke_engine(
                 methodology_code,
@@ -2725,6 +2916,12 @@ class AgentRunner:
             elif isinstance(exc, UnevaluableSourceFailure):
                 release_reason = "unevaluable_source"
                 safe_release_note = "The check could not read the figures it was asked to compare."
+            elif isinstance(exc, UnsupportedMethodology):
+                release_reason = "unsupported_methodology"
+                safe_release_note = "This CLI build has no engine for the task's methodology; update the CLI."
+            elif type(exc).__name__ == "ReadingExtractionError":
+                release_reason = "reading_verification_failed"
+                safe_release_note = "AI document reading extraction failed deterministic verification."
             elif isinstance(exc, PermissionError):
                 exc_msg = str(exc)
                 if "returned HTTP 403" in exc_msg or "returned HTTP 401" in exc_msg:
@@ -2807,6 +3004,7 @@ class AgentRunner:
         source_failures = 0
         consecutive_task_errors = 0
         consecutive_claim_429 = 0
+        consecutive_empty = 0
 
         self._emit(
             "run_started",
@@ -2880,11 +3078,22 @@ class AgentRunner:
                     raise
                 consecutive_claim_429 = 0
                 if lease is None:
+                    if self._open_ai_tasks > 0 and not self._can_run_document_reading():
+                        # This runner cannot read documents, but AI swarm tasks are waiting: stop polling
+                        # so the coding agent driving it goes back to `swarm-claim` (join.txt Step 1A).
+                        summary.stopped_reason = "ai_tasks_waiting"
+                        self._emit(
+                            "ai_tasks_waiting",
+                            {"handle": self.config.handle, "open_ai_tasks": self._open_ai_tasks},
+                        )
+                        break
                     if continuous and not target_task_id:
-                        self._sleep(self.poll_interval)
+                        consecutive_empty += 1
+                        self._sleep(self._empty_queue_delay(consecutive_empty))
                         continue
                     summary.stopped_reason = "queue_empty"
                     break
+                consecutive_empty = 0
 
                 summary.tasks_claimed += 1
                 role = role_of(lease)
