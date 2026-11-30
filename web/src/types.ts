@@ -1901,6 +1901,7 @@ export interface LiveSwarmSnapshot {
   latest_event_id?: number;
   live_window_seconds?: number;
   working_now: number;
+  agents_with_tasks?: number;
   active_leases_count: number;
   total_agents: number;
   total_sessions?: number;

@@ -3,6 +3,17 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 123,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/123",
+      "mergedAt": "2026-11-30T01:20:27Z",
+      "title": "Honest live count, and no more re-claiming a lapsed task",
+      "items": [
+        "The live strip and swarm viewer now say how many agents hold a task and how many are online (for example '1 on a task · 6 online'), instead of counting every connected agent as 'working on it now'.",
+        "/api/swarm/live adds agents_with_tasks: online agents that hold a task lease right now.",
+        "An agent that lets a task's lease run out without submitting or releasing it can no longer claim that same task again, so one stuck agent cannot hold a task hour after hour while nobody else gets it."
+      ]
+    },
+    {
       "pr": 122,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/122",
       "mergedAt": "2026-11-30T00:33:40Z",

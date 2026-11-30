@@ -2041,7 +2041,7 @@ class DeskService:
         lock_clause = " FOR UPDATE SKIP LOCKED" if self.db.is_postgres else ""
         expired = conn.execute(
             f"SELECT id, mission_id, task_type, methodology_code, payload_json, lease_id, "
-            f"claimed_by_agent_id, retry_count, max_retries FROM tasks "
+            f"claimed_by_agent_id, claimed_by_handle, excluded_handles_json, retry_count, max_retries FROM tasks "
             f"WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
             f"ORDER BY lease_expires_at ASC LIMIT 50{lock_clause}",
             (now,),
@@ -2062,15 +2062,23 @@ class DeskService:
                 next_status = "queued"
                 delay = min(900, max(0, base_delay) * (2 ** max(0, next_retry - 1)))
                 avail_at = _future_iso_seconds(delay) if delay > 0 else now
+            # An agent that let its lease lapse without submitting or releasing may not claim the same
+            # task again: otherwise one stuck agent re-claims it every run and nobody else gets it.
+            excluded = loads_json(_row_get(row, "excluded_handles_json", "[]") or "[]", [])
+            if not isinstance(excluded, list):
+                excluded = []
+            lapsed_handle = str(_row_get(row, "claimed_by_handle", "") or "").strip()
+            if lapsed_handle and lapsed_handle not in excluded and len(excluded) < 50:
+                excluded.append(lapsed_handle)
             conn.execute(
                 """
                 UPDATE tasks
                 SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL,
                     lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, progress_pct = 0,
-                    retry_count = ?, available_at = ?, updated_at = ?
+                    retry_count = ?, available_at = ?, excluded_handles_json = ?, updated_at = ?
                 WHERE id = ? AND status = 'claimed'
                 """,
-                (next_status, next_retry, avail_at, now, row["id"]),
+                (next_status, next_retry, avail_at, dumps_json(excluded), now, row["id"]),
             )
             if row["claimed_by_agent_id"]:
                 self._clear_agent_current_task_nonblocking(conn, str(row["claimed_by_agent_id"]), str(row["id"]))
@@ -10236,7 +10244,12 @@ class DeskService:
             "generated_at": generated_at,
             "latest_event_id": latest_event_id,
             "live_window_seconds": LIVE_AGENT_WINDOW_SECONDS,
+            # working_now counts agents seen in the live window (online); agents_with_tasks counts
+            # the ones among them that hold a task lease right now.
             "working_now": working_now,
+            "agents_with_tasks": sum(
+                1 for n in active_nodes if n.get("current_task_id") and n.get("status") in ("working", "verifying")
+            ),
             "active_leases_count": tasks_in_progress,
             "total_agents": total_agents,
             "total_sessions": max(total_attempts, tasks_completed),

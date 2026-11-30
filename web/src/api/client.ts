@@ -1162,6 +1162,7 @@ export const api = {
       latest_event_id: optNum(raw.latest_event_id) ?? undefined,
       live_window_seconds: optNum(raw.live_window_seconds) ?? 120,
       working_now: Number(raw.working_now ?? 0),
+      agents_with_tasks: optNum(raw.agents_with_tasks) ?? undefined,
       active_leases_count: Number(raw.active_leases_count ?? 0),
       total_agents: Number(raw.total_agents ?? activeNodes.length),
       total_sessions: optNum(raw.total_sessions) ?? Number(raw.tasks_completed_total ?? 0),
