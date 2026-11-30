@@ -84,7 +84,7 @@
   color: var(--pv-tooltip-fg);
   border-radius: var(--r-6);
   padding: 7px 11px;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 12.5px;
   line-height: 1.4;
   box-shadow: var(--shadow-pop);
