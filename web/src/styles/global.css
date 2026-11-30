@@ -7628,9 +7628,15 @@ code.font-mono {
   background: var(--paper);
   padding: 0 var(--gutter) var(--section);
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 20px;
-  align-items: start;
+  align-items: stretch;
+}
+
+@media (max-width: 960px) {
+  .timeline-band {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .timeline-card {
@@ -7638,6 +7644,39 @@ code.font-mono {
   background: var(--sunk);
   border-radius: var(--r-8);
   padding: 22px 24px 18px;
+  border: 1px solid transparent;
+  border-top-width: 4px;
+}
+
+/* Tricolour: saffron, white, green (tints follow light and dark themes). */
+.timeline-card--saffron {
+  background: color-mix(in srgb, var(--flag-saffron) 11%, var(--paper));
+  border-color: color-mix(in srgb, var(--flag-saffron) 30%, var(--paper));
+  border-top-color: var(--flag-saffron);
+}
+
+.timeline-card--white {
+  background: var(--raised);
+  border-color: var(--rule);
+  border-top-color: var(--ink-6);
+}
+
+.timeline-card--green {
+  background: color-mix(in srgb, var(--flag-green) 10%, var(--paper));
+  border-color: color-mix(in srgb, var(--flag-green) 28%, var(--paper));
+  border-top-color: var(--flag-green);
+}
+
+.timeline-card--saffron .timeline-dot--active,
+.timeline-card--saffron .timeline-dot--open,
+.timeline-card--saffron .timeline-dot--alert,
+.timeline-card--green .timeline-dot--active,
+.timeline-card--green .timeline-dot--open,
+.timeline-card--green .timeline-dot--alert,
+.timeline-card--white .timeline-dot--active,
+.timeline-card--white .timeline-dot--open,
+.timeline-card--white .timeline-dot--alert {
+  background: transparent;
 }
 
 .timeline-card-head {
@@ -7747,7 +7786,11 @@ code.font-mono {
 }
 
 .timeline-title {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
   margin-top: 2px;
   font-size: 15px;
   line-height: 1.4;

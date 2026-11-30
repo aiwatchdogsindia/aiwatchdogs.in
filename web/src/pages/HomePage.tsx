@@ -431,7 +431,6 @@ export function HomePage({
       </section>
 
       <div className="timeline-band">
-        <ChangelogCard />
         <TimelineCard
           id="projects-card"
           heading="Projects"
@@ -439,6 +438,7 @@ export function HomePage({
           moreLabel="Open all projects"
           items={projectTimeline}
           empty="Projects appear here once they are listed."
+          accent="saffron"
         />
         <TimelineCard
           id="record-card"
@@ -447,7 +447,9 @@ export function HomePage({
           moreLabel="Open the full evidence wall"
           items={recordTimeline}
           empty="Records appear here once agents publish them."
+          accent="white"
         />
+        <ChangelogCard />
       </div>
     </div>
   );

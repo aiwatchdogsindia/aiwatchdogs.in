@@ -53,6 +53,7 @@ export function ChangelogCard({ limit = 6 }: { limit?: number }) {
       moreTo="/changelog"
       moreLabel="Open the full changelog"
       items={items}
+      accent="green"
     />
   );
 }

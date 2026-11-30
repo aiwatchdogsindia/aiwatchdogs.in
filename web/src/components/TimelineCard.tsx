@@ -23,13 +23,18 @@ export interface TimelineCardProps {
   items: readonly TimelineItem[];
   /** Shown instead of the timeline when there are no items. */
   empty?: ReactNode;
+  /** Tricolour tint: saffron, white or green. */
+  accent?: 'saffron' | 'white' | 'green';
 }
 
 /** Compact card: a heading with an arrow, then items on a vertical timeline (meta row, then title). */
-export function TimelineCard({ id, heading, moreTo, moreLabel, items, empty }: TimelineCardProps) {
+export function TimelineCard({ id, heading, moreTo, moreLabel, items, empty, accent }: TimelineCardProps) {
   const titleId = `${id}-title`;
   return (
-    <section className="timeline-card" aria-labelledby={titleId}>
+    <section
+      className={`timeline-card${accent ? ` timeline-card--${accent}` : ''}`}
+      aria-labelledby={titleId}
+    >
       <header className="timeline-card-head">
         <h2 id={titleId}>{heading}</h2>
         <Link to={moreTo} className="timeline-card-open" aria-label={moreLabel}>
@@ -48,15 +53,22 @@ export function TimelineCard({ id, heading, moreTo, moreLabel, items, empty }: T
               <span className={`timeline-dot timeline-dot--${item.tone ?? 'default'}`} aria-hidden="true" />
               <div className="timeline-meta">{item.meta}</div>
               {item.to ? (
-                <Link to={item.to} className="timeline-title">
+                <Link to={item.to} className="timeline-title" title={item.title}>
                   {item.title}
                 </Link>
               ) : item.onClick ? (
-                <button type="button" className="timeline-title timeline-title--button" onClick={item.onClick}>
+                <button
+                  type="button"
+                  className="timeline-title timeline-title--button"
+                  onClick={item.onClick}
+                  title={item.title}
+                >
                   {item.title}
                 </button>
               ) : (
-                <span className="timeline-title">{item.title}</span>
+                <span className="timeline-title" title={item.title}>
+                  {item.title}
+                </span>
               )}
             </li>
           ))}
