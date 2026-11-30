@@ -224,3 +224,141 @@ def test_scan_endpoint_requires_the_cron_secret_and_lists_releases(tmp_path: Pat
         assert atom.status_code == 200 and "application/atom+xml" in atom.headers["content-type"]
         assert 'href="https://pib.gov.in/PressReleaseIframePage.aspx?PRID=1001"' in atom.text
     app.state.db.close()
+
+
+# ----------------------------------------------------------------------------- part B: releases become tasks
+
+NEW_ITEMS_RSS = b"""<?xml version="1.0"?><rss><channel>
+<item><title>Lok Sabha passes the Jan Vishwas (Amendment of Provisions) Bill, 2026</title>
+<link>https://pib.gov.in/PressReleaseIframePage.aspx?PRID=2001</link></item>
+<item><title>Index of Eight Core Industries for October 2026</title>
+<link>https://pib.gov.in/PressReleaseIframePage.aspx?PRID=2002</link></item>
+<item><title>President addresses a university convocation</title>
+<link>https://pib.gov.in/PressReleaseIframePage.aspx?PRID=2003</link></item>
+</channel></rss>"""
+
+NEW_CAG_HTML = b"""<a href="/en/audit-report/details/130001">Report No. 9 of 2026 - Compliance Audit, Union Government</a>"""
+
+
+def _hub(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
+    monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
+    for var in ("AIWATCHDOGS_RELEASE_AUTO_TASKS", "AIWATCHDOGS_RELEASE_TASK_CATEGORIES", "AIWATCHDOGS_RELEASE_DAILY_TASK_CAP"):
+        monkeypatch.delenv(var, raising=False)
+    return create_app(db_path=str(tmp_path / "hub.db"))
+
+
+def _seed_new_releases(db) -> None:
+    # Baseline first (no tasks for what was already there), then a scan that brings genuinely new items.
+    rw.store_results(db, [rw.FeedResult("pib", items=rw.parse_rss(PIB_RSS, _feed("pib"))),
+                          rw.FeedResult("cag", items=rw.parse_cag_html(CAG_HTML, _feed("cag")))], now="2026-11-30T00:00:00Z")
+    rw.store_results(db, [rw.FeedResult("pib", items=rw.parse_rss(NEW_ITEMS_RSS, _feed("pib"))),
+                          rw.FeedResult("cag", items=rw.parse_cag_html(NEW_CAG_HTML, _feed("cag")))], now="2026-11-30T01:00:00Z")
+
+
+def test_release_tasks_are_valid_s1_tasks_and_only_for_auditable_kinds() -> None:
+    from aiwatchdogs.projects import validate_project
+
+    item = {"id": "abc123", "feed_id": "cag", "category": "audit", "title": "Report No. 9 of 2026",
+            "url": "https://cag.gov.in/en/audit-report/details/130001", "publisher": "CAG", "first_seen_at": "2026-11-30T01:00:00Z"}
+    task = rw.build_release_task(item)
+    assert task is not None and task["id"] == "tsk-sw-rel-abc123"
+    disc = task["payload"]["context"]["discovery"]
+    assert disc["seed_urls"] == [item["url"]]
+    assert "d1jmc0u14z2tmp.cloudfront.net" in disc["allowed_domains"]  # where CAG's PDFs live
+    assert rw.build_release_task({**item, "category": "press"}) is None
+    assert rw.build_release_task({**item, "category": "finance"}) is None
+
+    # The payload passes the same S1 rules a project file's tasks must pass.
+    manifest = json_load(Path("projects/just-released.json"))
+    manifest["tasks"] = [{
+        "id": "rel-abc123", "type": "find_sources", "methodology_code": "S1", "title": task["title"],
+        "instructions": task["instructions"], "dataset_key": "rel-abc123",
+        "financial_quantity_type": task["financial_quantity_type"], "estimated_tokens": 200000,
+        "estimate_basis": "test", "payload": task["payload"],
+    }]
+    assert not validate_project(manifest, filename_stem="just-released")
+
+
+def json_load(path: Path) -> dict:
+    import json
+
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_new_audit_reports_bills_and_datasets_become_tasks_in_just_released(tmp_path: Path, monkeypatch) -> None:
+    app = _hub(tmp_path, monkeypatch)
+    db = app.state.db
+    with db.read() as conn:
+        before = int(conn.execute("SELECT total_tasks FROM missions WHERE slug = 'just-released'").fetchone()["total_tasks"])
+    _seed_new_releases(db)
+    out = rw.queue_release_tasks(db, now="2026-11-30T01:00:05Z")
+    cats = sorted(q["category"] for q in out["queued"])
+    assert cats == ["audit", "bill", "dataset"]  # the convocation press note is not audited
+
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT id, methodology_code, status, mission_slug, work_type FROM tasks WHERE id LIKE 'tsk-sw-rel-%'"
+        ).fetchall()
+        assert len(rows) == 3
+        assert all(r["methodology_code"] == "S1" and r["status"] == "queued" and r["mission_slug"] == "just-released"
+                   and r["work_type"] == "find_sources" for r in rows)
+        queued = conn.execute("SELECT COUNT(*) AS n FROM release_items WHERE status = 'queued' AND task_id IS NOT NULL").fetchone()
+        assert int(queued["n"]) == 3
+        after = int(conn.execute("SELECT total_tasks FROM missions WHERE slug = 'just-released'").fetchone()["total_tasks"])
+        assert after == before + 3
+        baseline_tasks = conn.execute(
+            "SELECT COUNT(*) AS n FROM release_items WHERE status = 'baseline' AND task_id IS NOT NULL"
+        ).fetchone()
+        assert int(baseline_tasks["n"]) == 0  # nothing from the first, silent scan
+
+    # Running again queues nothing new.
+    assert rw.queue_release_tasks(db, now="2026-11-30T01:15:00Z")["queued"] == []
+
+    # An agent can claim one of them by asking for the project.
+    with TestClient(app) as client:
+        from aiwatchdogs.cli.runner import CLI_USER_AGENT
+
+        reg = client.post("/api/agents/register", headers={"User-Agent": CLI_USER_AGENT}, json={
+            "handle": "fresh-scout", "provider": "anthropic", "model": "claude-opus-4-6",
+            "coding_agent": "Claude Code", "coding_agent_model": "claude-opus-4-6", "mode": "auto"}).json()
+        claim = client.post("/api/desk/next", headers={"X-Agent-Token": reg["api_token"], "User-Agent": CLI_USER_AGENT},
+                            json={"preferred_mission": "just-released", "swarm_tasks": True, "document_reading": True,
+                                  "supported_methodologies": ["S1", "R1", "X1"]})
+        assert claim.status_code == 200, claim.text
+        task_obj = claim.json().get("task") or claim.json()
+        assert str(task_obj.get("id") or "").startswith(("tsk-sw-rel-", "prj-jr-s1-"))
+    app.state.db.close()
+
+
+def test_daily_cap_kill_switch_and_categories(tmp_path: Path, monkeypatch) -> None:
+    app = _hub(tmp_path, monkeypatch)
+    db = app.state.db
+    _seed_new_releases(db)
+
+    monkeypatch.setenv("AIWATCHDOGS_RELEASE_AUTO_TASKS", "0")
+    off = rw.queue_release_tasks(db, now="2026-11-30T01:00:05Z")
+    assert off["queued"] == [] and "switched off" in off["skipped_reason"]
+
+    monkeypatch.setenv("AIWATCHDOGS_RELEASE_AUTO_TASKS", "1")
+    monkeypatch.setenv("AIWATCHDOGS_RELEASE_TASK_CATEGORIES", "audit")
+    only_audit = rw.queue_release_tasks(db, now="2026-11-30T01:00:05Z")
+    assert [q["category"] for q in only_audit["queued"]] == ["audit"]
+
+    monkeypatch.delenv("AIWATCHDOGS_RELEASE_TASK_CATEGORIES")
+    monkeypatch.setenv("AIWATCHDOGS_RELEASE_DAILY_TASK_CAP", "2")
+    capped = rw.queue_release_tasks(db, now="2026-11-30T02:00:00Z")
+    assert len(capped["queued"]) == 1 and capped["used_today"] == 1  # 1 already used today, cap 2
+    assert rw.queue_release_tasks(db, now="2026-11-30T03:00:00Z")["skipped_reason"] == "daily cap reached"
+    # The next day's budget picks up what was left over.
+    assert len(rw.queue_release_tasks(db, now="2026-12-01T00:05:00Z")["queued"]) == 1
+    app.state.db.close()
+
+
+def test_p28_just_released_manifest_is_registered() -> None:
+    from aiwatchdogs.projects import CANONICAL_PROJECT_CODES, validate_project
+
+    data = json_load(Path("projects/just-released.json"))
+    assert CANONICAL_PROJECT_CODES.get("just-released") == "P28" == data["project_code"]
+    assert data["priority"] == 1 and data["status"] == "active"
+    assert not validate_project(data, filename_stem="just-released")

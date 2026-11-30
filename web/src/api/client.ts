@@ -1537,6 +1537,8 @@ export interface ReleaseItem {
   published_at: string | null;
   first_seen_at: string;
   status: string;
+  /** Set once the release has been turned into an audit task in the Just Released project. */
+  task_id: string | null;
 }
 
 export interface ReleaseFeedStatus {

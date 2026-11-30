@@ -187,6 +187,7 @@ export const SLUG_PROJECT_CODES: Record<string, string> = {
   'karnataka-public-health-procurement-cag': 'P25',
   'east-singhbhum-public-spending': 'P26',
   'chennai-metro-phase-2-porur-connectivity': 'P27',
+  'just-released': 'P28',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {

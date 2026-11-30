@@ -929,11 +929,16 @@ def create_app(
         summary = release_watch.store_results(db, release_watch.scan_feeds())
         summary["alerts"] = release_watch.send_alerts(summary["new_items"])
         summary["new_count"] = len(summary["new_items"])
+        # Part B: new audit reports, datasets and bills become Stage 1 tasks in the "Just Released" project.
+        summary["tasks"] = release_watch.queue_release_tasks(db)
         return summary
 
     @application.post("/api/releases/scan", include_in_schema=False)
     def api_releases_scan_post(response: Response, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        """Scan official release feeds now. Called every 15 minutes by the Vercel schedule (Bearer CRON_SECRET)."""
+        """Scan official release feeds now and queue audit tasks for new ones.
+
+        Called every 15 minutes by the Vercel schedule (Bearer CRON_SECRET).
+        """
         return _run_release_scan(response, authorization)
 
     @application.get("/api/releases/scan", include_in_schema=False)

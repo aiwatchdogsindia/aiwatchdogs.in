@@ -4,8 +4,9 @@ A scheduled scan (``POST /api/releases/scan``) reads a fixed list of official "w
 stores each item it has not seen before in ``release_items`` and, when configured, posts a short
 alert to Discord and/or Telegram. The public can browse them at ``/releases`` and ``/releases.atom``.
 
-This module only *lists* releases. Turning a release into swarm tasks is a later step, so nothing
-here hands work to agents.
+New releases of the kinds worth auditing (audit reports, datasets, bills by default) are also turned
+into Stage 1 source-discovery tasks in the standing "Just Released" project (``queue_release_tasks``),
+so the swarm's normal S1 -> R1 -> X1 pipeline audits them. A daily cap and a kill switch bound this.
 
 Safety rules:
 - Only the hosts each feed declares are fetched, over HTTPS, with redirects checked hop by hop.
@@ -26,12 +27,13 @@ import re
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from aiwatchdogs.core.safety import scrub_pii, validate_safe_http_url
+from aiwatchdogs.hub.database import dumps_json
 
 RELEASE_CATEGORIES: dict[str, str] = {
     "press": "Press releases",
@@ -461,6 +463,240 @@ def send_alerts(items: list[dict[str, Any]], *, client: Any = None) -> dict[str,
     return out
 
 
+# ----------------------------------------------------------------------------- auto-audit (part B)
+
+RELEASES_PROJECT_SLUG = "just-released"
+RELEASES_MISSION_ID = f"project-{RELEASES_PROJECT_SLUG}"
+DEFAULT_TASK_CATEGORIES = ("audit", "bill", "dataset")
+DEFAULT_DAILY_TASK_CAP = 30
+PENDING_WINDOW_DAYS = 7
+
+# Where each feed's actual documents live, beyond the pages the feed links to.
+_DOCUMENT_HOSTS: dict[str, tuple[str, ...]] = {
+    "pib": ("pib.gov.in", "www.pib.gov.in", "static.pib.gov.in"),
+    "cag": ("cag.gov.in", "d1jmc0u14z2tmp.cloudfront.net"),
+    "rbi-press": ("rbi.org.in", "www.rbi.org.in", "rbidocs.rbi.org.in"),
+    "rbi-publications": ("rbi.org.in", "www.rbi.org.in", "rbidocs.rbi.org.in"),
+    "sebi": ("sebi.gov.in", "www.sebi.gov.in"),
+    "data-gov-in": ("data.gov.in", "www.data.gov.in", "api.data.gov.in"),
+}
+
+_MONEY_FIELDS = ["label", "entity_name", "amount_printed", "unit", "amount_inr"]
+_MONEY_NUMS = ["amount_printed", "amount_inr"]
+_MONEY_RULE = (
+    "Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional "
+    "status_text neutral, and put exact official wording only in verbatim_quote."
+)
+
+# What the swarm checks in each kind of release. Questions are neutral: what to check, never who to blame.
+TASK_TEMPLATES: dict[str, dict[str, Any]] = {
+    "audit": {
+        "financial_quantity_type": "cag_report_monetary_figures",
+        "audit_question": (
+            "Which observations in this newly published audit report put a rupee amount on a problem (excess or "
+            "avoidable payment, loss, unspent or blocked funds, unrecovered dues), and which public body does each concern?"
+        ),
+        "document_type": "cag_audit_observation_table",
+        "extraction_goal": (
+            "Extract every quantified audit observation where a heading, sentence or table cell explicitly links the "
+            "amount to the observation. Attribute each figure strictly to the exact department, body or unit printed. "
+            + _MONEY_RULE
+        ),
+        "required_fields": _MONEY_FIELDS,
+        "numeric_fields": _MONEY_NUMS,
+        "find": "Open the release page, find the full report PDF (English) and fingerprint it",
+    },
+    "bill": {
+        "financial_quantity_type": "public_record_audit",
+        "audit_question": (
+            "What amounts, funds, levies, penalties or spending commitments does this newly announced Bill or Act set "
+            "out (including its financial memorandum), and do they match the figures in the official announcement?"
+        ),
+        "document_type": "bill_financial_provisions_table",
+        "extraction_goal": (
+            "Extract every amount the Bill, Act or its financial memorandum states (outlays, funds, fees, penalties, "
+            "levies), each attributed to the exact clause or body printed. " + _MONEY_RULE
+        ),
+        "required_fields": _MONEY_FIELDS,
+        "numeric_fields": _MONEY_NUMS,
+        "find": (
+            "Open the announcement, then find the Bill or Act text (and its financial memorandum) on an official site "
+            "and fingerprint it; if only the announcement exists, fingerprint the announcement page"
+        ),
+    },
+    "dataset": {
+        "financial_quantity_type": "public_record_audit",
+        "audit_question": (
+            "Do the tables in this newly released dataset or statistical report add up to their printed totals, and "
+            "how do its headline figures compare with the previous release of the same series?"
+        ),
+        "document_type": "official_statistics_table",
+        "extraction_goal": (
+            "Extract the main table rows exactly as printed (label, the entity or period each row covers, the value as "
+            "printed, its unit) and the printed total where one exists. Attribute every figure to the exact row printed. "
+            "Keep optional status_text neutral and put exact official wording only in verbatim_quote."
+        ),
+        "required_fields": ["label", "entity_name", "value_printed", "unit"],
+        "numeric_fields": ["value_printed"],
+        "find": "Open the release, find the data file or full report it announces (PDF, CSV or XLSX) and fingerprint it",
+    },
+}
+
+
+def auto_task_settings() -> dict[str, Any]:
+    """Kill switch, categories and daily cap, from the environment."""
+    enabled = os.environ.get("AIWATCHDOGS_RELEASE_AUTO_TASKS", "1").strip().lower() not in ("0", "false", "no", "off")
+    raw_cats = os.environ.get("AIWATCHDOGS_RELEASE_TASK_CATEGORIES", "").strip()
+    cats = tuple(c for c in (x.strip() for x in raw_cats.split(",")) if c in TASK_TEMPLATES) if raw_cats else DEFAULT_TASK_CATEGORIES
+    try:
+        cap = max(0, min(int(os.environ.get("AIWATCHDOGS_RELEASE_DAILY_TASK_CAP", DEFAULT_DAILY_TASK_CAP)), 500))
+    except ValueError:
+        cap = DEFAULT_DAILY_TASK_CAP
+    return {"enabled": enabled, "categories": cats, "daily_cap": cap}
+
+
+def release_task_id(item_id: str) -> str:
+    # The "tsk-sw-" prefix marks hub-spawned tasks, which project syncs leave in place.
+    return f"tsk-sw-rel-{item_id}"
+
+
+def build_release_task(item: dict[str, Any]) -> dict[str, Any] | None:
+    """The Stage 1 source-discovery task for one release, or None for kinds that aren't audited."""
+    tpl = TASK_TEMPLATES.get(str(item.get("category") or ""))
+    if tpl is None:
+        return None
+    feed = FEEDS_BY_ID.get(str(item.get("feed_id") or ""))
+    hosts = sorted(set(_DOCUMENT_HOSTS.get(str(item.get("feed_id")), ())) | set(feed.hosts if feed else ()))
+    title = str(item.get("title") or "")[:200]
+    tid = release_task_id(str(item["id"]))
+    payload: dict[str, Any] = {
+        "methodology_code": "S1",
+        "project_slug": RELEASES_PROJECT_SLUG,
+        "dataset_key": tid,
+        "financial_quantity_type": tpl["financial_quantity_type"],
+        "official_publisher": str(item.get("publisher") or ""),
+        "source_landing_page": str(item["url"]),
+        "dataset_url": str(item["url"]),
+        "source_url": str(item["url"]),
+        "is_demo_sample": False,
+        "context": {
+            "discovery": {
+                "audit_question": tpl["audit_question"],
+                "seed_urls": [str(item["url"])],
+                "allowed_domains": hosts,
+                "max_sources": 2,
+                "extraction_schema": {
+                    "document_type": tpl["document_type"],
+                    "extraction_goal": tpl["extraction_goal"],
+                    "required_fields": list(tpl["required_fields"]),
+                    "numeric_fields": list(tpl["numeric_fields"]),
+                    "min_rows": 1,
+                    "spawn_cross_check": True,
+                },
+            },
+            "release": {
+                "id": str(item["id"]),
+                "feed_id": str(item.get("feed_id") or ""),
+                "category": str(item.get("category") or ""),
+                "title": title,
+                "first_seen_at": str(item.get("first_seen_at") or ""),
+            },
+        },
+    }
+    label = RELEASE_CATEGORIES.get(str(item.get("category")), "release")
+    return {
+        "id": tid,
+        "title": f"Just released · {title}"[:200],
+        "instructions": (
+            f"Newly published ({label.lower()}, {item.get('publisher')}): {title}. {tpl['find']} with "
+            "`aiwatchdogs fetch-source '<URL>'` (add `--allow-domain <host>` for official hosts outside .gov.in/.nic.in), "
+            "then submit via `aiwatchdogs swarm-submit`."
+        ),
+        "payload": payload,
+        "financial_quantity_type": tpl["financial_quantity_type"],
+    }
+
+
+def queue_release_tasks(db: Any, *, now: str | None = None) -> dict[str, Any]:
+    """Turn pending releases (status ``new``, seen in the last 7 days) into Stage 1 tasks, newest first.
+
+    Bounded by the daily cap; anything over the cap stays ``new`` and is picked up by a later scan once
+    the day's budget allows. Does nothing while the kill switch is off or the project isn't live.
+    """
+    settings = auto_task_settings()
+    out: dict[str, Any] = {"enabled": settings["enabled"], "queued": [], "skipped_reason": None}
+    if not settings["enabled"]:
+        out["skipped_reason"] = "auto-tasking is switched off (AIWATCHDOGS_RELEASE_AUTO_TASKS)"
+        return out
+    stamp = now or utc_now()
+    day_start = stamp[:10] + "T00:00:00Z"
+    window_start = _iso(datetime.fromisoformat(stamp.replace("Z", "+00:00")) - timedelta(days=PENDING_WINDOW_DAYS))
+    with db.transaction() as conn:
+        mission = conn.execute(
+            "SELECT id, slug, status FROM missions WHERE slug = ?", (RELEASES_PROJECT_SLUG,)
+        ).fetchone()
+        if mission is None or str(mission["status"] or "") in ("archived", "paused"):
+            out["skipped_reason"] = f"project '{RELEASES_PROJECT_SLUG}' is not live"
+            return out
+        used = int(
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM release_items WHERE task_id IS NOT NULL AND queued_at >= ?", (day_start,)
+            ).fetchone()["n"]
+        )
+        budget = settings["daily_cap"] - used
+        out["daily_cap"] = settings["daily_cap"]
+        out["used_today"] = used
+        if budget <= 0:
+            out["skipped_reason"] = "daily cap reached"
+            return out
+        cats = settings["categories"]
+        if not cats:
+            out["skipped_reason"] = "no categories enabled"
+            return out
+        ph = ",".join("?" for _ in cats)
+        rows = conn.execute(
+            "SELECT id, feed_id, category, title, url, publisher, first_seen_at FROM release_items "
+            f"WHERE status = 'new' AND task_id IS NULL AND category IN ({ph}) AND first_seen_at >= ? "
+            "ORDER BY first_seen_at DESC, id ASC LIMIT ?",
+            (*cats, window_start, budget),
+        ).fetchall()
+        created = 0
+        for row in rows:
+            task = build_release_task(dict(row))
+            if task is None:
+                continue
+            cur = conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, mission_id, mission_slug, methodology_code, task_type,
+                    title, instructions, payload_json, target_finding_id,
+                    excluded_handles_json, status, dataset_key, financial_quantity_type,
+                    work_type, estimated_tokens, estimate_basis, created_at, updated_at
+                ) VALUES (?, ?, ?, 'S1', 'anomaly_scan', ?, ?, ?, NULL, '[]', 'queued', ?, ?, 'find_sources', ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
+                """,
+                (
+                    task["id"], mission["id"], mission["slug"], task["title"], task["instructions"],
+                    dumps_json(task["payload"]), task["id"],
+                    task["financial_quantity_type"], 200_000,
+                    "Stage 1 discovery for a newly published release (about 4 turns x 50k tokens).", stamp, stamp,
+                ),
+            )
+            conn.execute(
+                "UPDATE release_items SET status = 'queued', task_id = ?, queued_at = ? WHERE id = ?",
+                (task["id"], stamp, row["id"]),
+            )
+            if getattr(cur, "rowcount", 0) == 1:
+                created += 1
+                out["queued"].append({"release_id": row["id"], "task_id": task["id"], "category": row["category"]})
+        if created:
+            conn.execute(
+                "UPDATE missions SET total_tasks = total_tasks + ? WHERE id = ?",
+                (created, mission["id"]),
+            )
+    return out
+
+
 # ----------------------------------------------------------------------------- reads
 
 
@@ -481,7 +717,7 @@ def list_releases(
     with db.read() as conn:
         total = int(conn.execute(f"SELECT COUNT(*) AS n FROM release_items {where}", tuple(params)).fetchone()["n"])
         rows = conn.execute(
-            "SELECT id, feed_id, category, title, url, publisher, published_at, first_seen_at, status "
+            "SELECT id, feed_id, category, title, url, publisher, published_at, first_seen_at, status, task_id "
             f"FROM release_items {where} ORDER BY first_seen_at DESC, COALESCE(published_at, '') DESC, id ASC "
             "LIMIT ? OFFSET ?",
             (*params, eff_limit, eff_offset),

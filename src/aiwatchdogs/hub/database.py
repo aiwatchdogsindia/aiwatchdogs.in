@@ -75,7 +75,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 22
+LATEST_SCHEMA_VERSION = 23
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -145,7 +145,9 @@ CREATE TABLE IF NOT EXISTS release_items (
     publisher TEXT NOT NULL,
     published_at TEXT,
     first_seen_at TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'new'
+    status TEXT NOT NULL DEFAULT 'new',
+    task_id TEXT,
+    queued_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_release_items_seen ON release_items(first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_release_items_category_seen ON release_items(category, first_seen_at);
@@ -2703,6 +2705,14 @@ def _migrate_v22_release_watch(conn: Any, *, is_postgres: bool) -> None:
     _execute_statements(conn, RELEASE_WATCH_SQL)
 
 
+def _migrate_v23_release_tasks(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v23: release_items.task_id / queued_at, linking a release to the audit task made for it."""
+    cache: dict[str, set[str]] = {}
+    _ensure_column(conn, "release_items", "task_id", "TEXT", is_postgres=is_postgres, column_cache=cache)
+    _ensure_column(conn, "release_items", "queued_at", "TEXT", is_postgres=is_postgres, column_cache=cache)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_release_items_status_seen ON release_items(status, first_seen_at)")
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2726,6 +2736,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (20, "020_finding_view_count", _migrate_v20_finding_view_count),
     (21, "021_finding_votes", _migrate_v21_finding_votes),
     (22, "022_release_watch", _migrate_v22_release_watch),
+    (23, "023_release_tasks", _migrate_v23_release_tasks),
 )
 
 

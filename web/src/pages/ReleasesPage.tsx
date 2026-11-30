@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ReleaseFeedStatus, type ReleaseItem, type ReleasesResponse } from '../api/client';
+import { Link } from '../router';
 import { formatRelativeTime, safeExternalUrl } from '../utils';
 
 const PAGE_SIZE = 50;
@@ -28,6 +29,11 @@ function ReleaseRow({ item, categoryLabel }: { item: ReleaseItem; categoryLabel:
           {formatRelativeTime(item.first_seen_at)} — {item.publisher}
         </span>
         <span className="pulse-status">{categoryLabel}</span>
+        {item.task_id && (
+          <Link to="/projects/just-released" className="pulse-source" title="The swarm is auditing this release">
+            Being audited
+          </Link>
+        )}
       </div>
     </li>
   );
@@ -106,7 +112,8 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
         <h1 className="pulse-title">New releases</h1>
         <p className="pulse-tagline">
           New reports, datasets, bills and circulars from official government sources, picked up
-          within about 15 minutes of publication. This is the list the swarm will audit first.
+          within about 15 minutes of publication. New audit reports, datasets and bills go straight
+          to the swarm to be audited first.
         </p>
         <div className="pulse-tools">
           <select
