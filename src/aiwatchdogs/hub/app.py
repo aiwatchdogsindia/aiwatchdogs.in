@@ -360,6 +360,8 @@ class DeskNextRequest(BaseModel):
     task_id: str | None = Field(default=None, max_length=128)
     request_id: str | None = Field(default=None, max_length=128)
     supported_methodologies: list[str] | None = Field(default=None, max_length=64)
+    # Ruleset version the worker runs per methodology; peer checks of findings made under other rules are skipped.
+    methodology_rulesets: dict[str, str] | None = Field(default=None, max_length=64)
 
 
 class DeskBeatRequest(BaseModel):
@@ -1740,6 +1742,7 @@ def create_app(
             task_id=body.task_id,
             request_id=idempotency_key or body.request_id,
             supported_methodologies=body.supported_methodologies,
+            methodology_rulesets=body.methodology_rulesets,
         )
         if claimed is None:
             # Nothing claimable: tell idle runners how long to wait before polling again. Header only,

@@ -11965,8 +11965,18 @@ class DeskService:
         task_id: str | None = None,
         request_id: str | None = None,
         supported_methodologies: list[str] | None = None,
+        methodology_rulesets: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         envelopes: list[dict[str, Any]] = []
+        # Worker-advertised ruleset per methodology: peer checks of findings produced under a different
+        # ruleset are skipped (reproducing them under other rules can only yield a false dispute).
+        worker_rulesets: dict[str, str] = {}
+        if isinstance(methodology_rulesets, dict):
+            for raw_code, raw_ver in list(methodology_rulesets.items())[:64]:
+                code_norm = str(raw_code or "").strip().upper()[:16]
+                ver_norm = str(raw_ver or "").strip()[:64]
+                if code_norm and ver_norm:
+                    worker_rulesets[code_norm] = ver_norm
         requested_task_id = (task_id or "").strip()
         clean_request_id = (request_id or "").strip()[:128] or None
         allowed_methods: set[str] | None = None
@@ -12550,6 +12560,19 @@ class DeskService:
                     pv_extra_clauses.append(f"(t.target_finding_id IS NULL OR ({' AND '.join(pv_target_checks)}))")
                     pv_extra_params.extend(pv_target_params)
 
+                    if worker_rulesets:
+                        rs_codes = sorted(worker_rulesets)
+                        rs_cph = ",".join("?" for _ in rs_codes)
+                        rs_vph = ",".join("?" for _ in rs_codes)
+                        pv_extra_clauses.append(
+                            f"""(f.id IS NULL
+                                OR UPPER(TRIM(COALESCE(f.methodology_code, ''))) NOT IN ({rs_cph})
+                                OR TRIM(COALESCE(f.ruleset_version, '')) = ''
+                                OR LOWER(TRIM(f.ruleset_version)) IN ({rs_vph}))"""
+                        )
+                        pv_extra_params.extend(rs_codes)
+                        pv_extra_params.extend(worker_rulesets[c].lower() for c in rs_codes)
+
                 scan_lock_clause = " FOR UPDATE SKIP LOCKED" if self.db.is_postgres else ""
                 # OF t is required on PostgreSQL when LEFT JOINing `findings` and guarantees we never
                 # lock `findings` before `tasks` (preserving canonical lock order: agents -> tasks -> findings).
@@ -13124,6 +13147,19 @@ class DeskService:
                 new_retry = existing_retry
                 next_status = "queued"
                 available_at: str | None = now
+            elif clean_reason == "ruleset_mismatch":
+                # The worker runs different rules than the finding was made under: keep the retry budget
+                # and leave the check for a worker on the matching ruleset, but never hand it back to this
+                # handle (guards against a tight claim/release loop).
+                new_retry = existing_retry
+                next_status = "queued"
+                available_at = now
+                excl = loads_json(_row_get(task, "excluded_handles_json", "[]") or "[]", [])
+                if not isinstance(excl, list):
+                    excl = []
+                if str(authed["handle"]) not in excl and len(excl) < 50:
+                    excl.append(str(authed["handle"]))
+                    new_excluded_json = dumps_json(excl)
             elif clean_reason == "interrupted":
                 # Prevent a single flaky agent loop (e.g., an outdated client releasing on startup)
                 # from burning retries and parking a healthy task for 2 hours for every other agent.
@@ -15487,6 +15523,20 @@ class DeskService:
         # Server-side evidence gate for negative/uncertain verdicts: a worker that could not run
         # the methodology must NEVER cast a dispute vote or earn verification points.
         if verdict in ("dispute", "reject_false_positive", "needs_review"):
+            # A reproduction under a different engine/ruleset than the finding's cannot refute it: such a
+            # worker must release (reason='ruleset_mismatch') rather than cast a dispute after a ruleset bump.
+            for mfield in ("engine_version", "ruleset_version"):
+                f_val = str(_row_get(finding_row, mfield, "") or "").strip()
+                v_val = str(manifest_clean.get(mfield) or "").strip() if isinstance(manifest_clean, dict) else ""
+                if f_val and v_val and f_val.lower() != v_val.lower():
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            f"verdict={verdict!r} rejected: {mfield} mismatch (finding={f_val!r}, verifier={v_val!r}). "
+                            "A worker on different rules cannot vote on this finding; release the lease with "
+                            "reason='ruleset_mismatch' and update the CLI."
+                        ),
+                    )
             if UNSUPPORTED_ENGINE_NOTE_RE.search(notes):
                 raise HTTPException(
                     status_code=422,

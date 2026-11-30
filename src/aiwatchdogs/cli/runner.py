@@ -43,7 +43,7 @@ from aiwatchdogs.cli.providers import (
 )
 from aiwatchdogs.connectors.loader import LoadedDataset, load_dataset
 from aiwatchdogs.core.safety import compute_sha256, lint_neutrality, scan_forbidden_terms, scrub_pii, scrub_pii_in_obj
-from aiwatchdogs.engines.registry import METHODOLOGY_CATALOG, run_engine
+from aiwatchdogs.engines.registry import ENGINE_VERSION, METHODOLOGY_CATALOG, RULESET_VERSIONS, run_engine
 
 SEVERITY_RANK: dict[str, int] = {
     "critical": 4,
@@ -89,6 +89,32 @@ class UnsupportedMethodology(ValueError):
     The task is released back to the queue without downloading or voting: a build that cannot
     run a check must never submit a dispute verdict on it.
     """
+
+
+class RulesetMismatch(ValueError):
+    """Raised when a finding was produced under a different engine/ruleset version than this build runs.
+
+    Reproducing it with different rules cannot confirm or refute it, so the task is released without
+    voting instead of casting a false dispute after a ruleset bump.
+    """
+
+
+def methodology_rulesets() -> dict[str, str]:
+    """Ruleset version this build runs for each deterministic methodology (advertised at claim time)."""
+    return {code: RULESET_VERSIONS[code] for code in sorted(METHODOLOGY_CATALOG) if code in RULESET_VERSIONS}
+
+
+def _finding_version_mismatch(finding: dict[str, Any], methodology_code: str) -> str | None:
+    """Describe an explicit engine/ruleset version conflict between a finding and this build, if any."""
+    trace = finding.get("agent_trace") if isinstance(finding.get("agent_trace"), dict) else {}
+    local_ruleset = RULESET_VERSIONS.get(methodology_code)
+    found_ruleset = str(finding.get("ruleset_version") or trace.get("ruleset_version") or "").strip()
+    if local_ruleset and found_ruleset and found_ruleset.lower() != local_ruleset.lower():
+        return f"ruleset {found_ruleset!r} (this CLI runs {local_ruleset!r})"
+    found_engine = str(finding.get("engine_version") or trace.get("engine_version") or "").strip()
+    if local_ruleset and found_engine and found_engine.lower() != ENGINE_VERSION.lower():
+        return f"engine {found_engine!r} (this CLI runs {ENGINE_VERSION!r})"
+    return None
 # How patiently the runner waits out the Hub's per-IP rate limit (many nodes can share one address).
 MAX_RATE_LIMIT_WAITS = 12
 MAX_RATE_LIMIT_WAIT_SECONDS = 75.0
@@ -1628,6 +1654,7 @@ class AgentRunner:
             "mode": self.config.mode,
             "request_id": claim_request_id,
             "supported_methodologies": eff_methods,
+            "methodology_rulesets": methodology_rulesets(),
             "website_observations": True,
             "document_reading": eff_reading,
             "swarm_tasks": eff_swarm,
@@ -2571,6 +2598,13 @@ class AgentRunner:
                 "update the CLI (uvx --refresh ...) to verify it."
             )
 
+        # A finding made under different rules cannot be confirmed or refuted by this build's rules.
+        version_conflict = _finding_version_mismatch(finding, methodology_code)
+        if version_conflict:
+            raise RulesetMismatch(
+                f"Finding {finding_id or '?'} was produced under {version_conflict}; releasing without a vote."
+            )
+
         # Check 4: Neutrality & recursive PII safety across ALL finding fields (including nested metrics/citations/editorial)
         title = str(finding.get("title", ""))
         summary = str(finding.get("summary", ""))
@@ -2919,6 +2953,9 @@ class AgentRunner:
             elif isinstance(exc, UnsupportedMethodology):
                 release_reason = "unsupported_methodology"
                 safe_release_note = "This CLI build has no engine for the task's methodology; update the CLI."
+            elif isinstance(exc, RulesetMismatch):
+                release_reason = "ruleset_mismatch"
+                safe_release_note = "The finding was produced under a different engine/ruleset version than this CLI runs."
             elif type(exc).__name__ == "ReadingExtractionError":
                 release_reason = "reading_verification_failed"
                 safe_release_note = "AI document reading extraction failed deterministic verification."
