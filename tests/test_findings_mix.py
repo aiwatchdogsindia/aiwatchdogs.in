@@ -110,6 +110,11 @@ def exercise_findings_sort(db: Database) -> None:
     assert most_read[:2] == [target, newest_ids[-2]]
     assert desk.record_finding_view("fnd-does-not-exist") == 0
 
+    # Largest amount first (ranks a project's subsidies from the biggest to the smallest).
+    largest = desk.list_findings(limit=100, sort="largest")["findings"]
+    amounts = [float(f.get("monetary_exposure_inr") or 0) for f in largest]
+    assert amounts == sorted(amounts, reverse=True)
+
 
 def test_findings_sort_orders_and_view_counter(tmp_path: Path) -> None:
     db = Database(db_path=tmp_path / "sort.db")

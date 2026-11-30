@@ -181,6 +181,7 @@ export const SLUG_PROJECT_CODES: Record<string, string> = {
   'deadly-highways': 'P19',
   'smart-on-paper': 'P20',
   'empty-lecture-halls': 'P21',
+  'subsidies-ranked': 'P22',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {

@@ -3,6 +3,19 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 136,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/136",
+      "mergedAt": "2026-11-30T05:42:09Z",
+      "title": "Enlist P22 Subsidies, Ranked; Largest amount sort; wider homepage video",
+      "items": [
+        "New project P22 'Subsidies, Ranked': a 3-stage AI swarm that reads the Union Budget statement on subsidies, RBI's State Finances subsidy table, CAG State Finances Audit Reports, RBI's Report on Municipal Finances, cityfinance.in municipal budgets and DFPD food subsidy releases, and files every verified subsidy as a finding with its rupee amount.",
+        "Findings can now be sorted by Largest amount, so P22's subsidies list from the biggest to the smallest.",
+        "The Findings project dropdown lists every live project with its number (P1 to P22), in order.",
+        "The homepage video now spans the full width of the cards below it, without the separate heading.",
+        "The Projects page area filter is one plain row of labels without a box."
+      ]
+    },
+    {
       "pr": 135,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/135",
       "mergedAt": "2026-11-30T05:28:50Z",

@@ -61,6 +61,7 @@ CANONICAL_PROJECT_CODES: dict[str, str] = {
     "deadly-highways": "P19",
     "smart-on-paper": "P20",
     "empty-lecture-halls": "P21",
+    "subsidies-ranked": "P22",
 }
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PINNED_GITHUB_RAW_PATH_RE = re.compile(r"^/[^/]+/[^/]+/[0-9a-f]{40}/.+$")

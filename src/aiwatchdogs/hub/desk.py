@@ -8528,8 +8528,9 @@ class DeskService:
     ) -> dict[str, Any]:
         """List public findings, best status first and newest first within it.
 
-        ``sort`` overrides that order: ``"latest"`` (newest first), ``"oldest"`` or ``"most_read"``
-        (most opened dossiers first, newest first among equals).
+        ``sort`` overrides that order: ``"latest"`` (newest first), ``"oldest"``, ``"most_read"``
+        (most opened dossiers first, newest first among equals) or ``"largest"`` (biggest rupee amount
+        first, which ranks P22's subsidies from the largest to the smallest).
 
         ``mix="projects"`` interleaves projects round-robin within each status: every project's
         newest finding, then every project's second newest, and so on. Without it one project that
@@ -8537,7 +8538,7 @@ class DeskService:
         """
         eff_limit = max(1, min(int(limit), 100))
         eff_offset = max(0, min(int(offset), 50_000))
-        sort_key = sort if sort in ("latest", "oldest", "most_read") else None
+        sort_key = sort if sort in ("latest", "oldest", "most_read", "largest") else None
         mix_projects = mix == "projects" and not (methodology and methodology != "all") and sort_key is None
         clauses: list[str] = []
         params: list[Any] = []
@@ -8612,6 +8613,7 @@ class DeskService:
                     "latest": "COALESCE(verified_at, created_at) DESC, id ASC",
                     "oldest": "COALESCE(verified_at, created_at) ASC, id ASC",
                     "most_read": "COALESCE(view_count, 0) DESC, COALESCE(verified_at, created_at) DESC, id ASC",
+                    "largest": "COALESCE(monetary_exposure_inr, 0) DESC, COALESCE(verified_at, created_at) DESC, id ASC",
                 }[sort_key]
                 list_sql = f"""
                 SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings {where_sql}

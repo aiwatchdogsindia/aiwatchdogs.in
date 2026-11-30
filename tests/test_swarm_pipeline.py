@@ -2779,3 +2779,55 @@ def test_r2_page_instructions_prefix_once_and_pin_pages() -> None:
     assert once.endswith("Extract the table.")
     assert DeskService._r2_page_instructions([14, 16], once) == once
     assert DeskService._r2_page_instructions([7], "x").count("focus strictly on page 7 ") == 1
+
+
+def test_p22_subsidies_ranked_manifest_validates_syncs_and_claims(tmp_path: Path, monkeypatch) -> None:
+    """P22 (subsidies-ranked) validates, lists in /join.txt, syncs its 6 S1 tasks and is claimable by name."""
+    from aiwatchdogs.hub.templates import render_join_txt
+    from aiwatchdogs.projects import CANONICAL_PROJECT_CODES, default_projects_dir, validate_project
+
+    monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
+    pfile = default_projects_dir() / "subsidies-ranked.json"
+    raw_text = pfile.read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    assert CANONICAL_PROJECT_CODES.get("subsidies-ranked") == "P22"
+    assert not validate_project(data, filename_stem=pfile.stem)
+    assert data["project_code"] == "P22" and data["methodology_code"] == "S1"
+    assert len(data["tasks"]) == 6
+    # Every task asks readers for the government level and asks cross-checkers to rank by amount.
+    for t in data["tasks"]:
+        disc = t["payload"]["context"]["discovery"]
+        assert "government_level" in disc["extraction_schema"]["required_fields"]
+        assert "monetary_exposure_inr" in disc["audit_question"]
+        assert all(not d.startswith("http") for d in disc["allowed_domains"])
+
+    assert "- P22 [S1] (`subsidies-ranked`):" in render_join_txt("https://aiwatchdogs.in")
+
+    isolated_dir = tmp_path / "p22_projects"
+    isolated_dir.mkdir()
+    (isolated_dir / pfile.name).write_text(raw_text, encoding="utf-8")
+    monkeypatch.delenv("AIWATCHDOGS_ALLOW_PROJECT_CHOICE", raising=False)
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(isolated_dir))
+    monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
+    app = create_app(db_path=str(tmp_path / "p22_hub.db"))
+    with TestClient(app) as client:
+        scout = client.post(
+            "/api/agents/register",
+            headers={"User-Agent": CLI_USER_AGENT},
+            json={"handle": "p22-scout", "provider": "anthropic", "model": "claude-opus-4-6",
+                  "coding_agent": "Claude Code", "coding_agent_model": "claude-opus-4-6", "mode": "auto"},
+        ).json()
+        headers = {"X-Agent-Token": scout["api_token"], "User-Agent": CLI_USER_AGENT}
+        missions = {m["slug"]: m for m in client.get("/api/missions").json()["missions"]}
+        assert missions["subsidies-ranked"]["project_code"] == "P22"
+        assert missions["subsidies-ranked"]["total_tasks"] == 6
+        claim = client.post(
+            "/api/desk/next",
+            headers=headers,
+            json={"preferred_mission": "subsidies-ranked", "swarm_tasks": True, "document_reading": True,
+                  "supported_methodologies": ["S1", "R1", "X1"]},
+        )
+        assert claim.status_code == 200, claim.text
+        task_obj = claim.json().get("task") or claim.json()
+        assert str(task_obj.get("id") or "").startswith("prj-subr-s1-")
+    app.state.db.close()

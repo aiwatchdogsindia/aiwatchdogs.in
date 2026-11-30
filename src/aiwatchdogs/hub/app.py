@@ -1298,7 +1298,7 @@ def create_app(
         limit: int = Query(default=24, ge=1, le=100),
         offset: int = Query(default=0, ge=0, le=50_000),
         mix: Literal["projects"] | None = Query(default=None),
-        sort: Literal["latest", "oldest", "most_read"] | None = Query(default=None),
+        sort: Literal["latest", "oldest", "most_read", "largest"] | None = Query(default=None),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
         return read_cache.get_or_compute(

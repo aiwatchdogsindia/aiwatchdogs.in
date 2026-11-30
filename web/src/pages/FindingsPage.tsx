@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { FINDING_FILTER_OPTIONS, getFindingTag } from '../lib/tags';
 import type { FindingItem, MissionItem } from '../types';
-import { formatRelativeTime, safeExternalUrl } from '../utils';
+import { formatRelativeTime, isProposalMission, projectCodeFor, safeExternalUrl } from '../utils';
 
 interface FindingsPageProps {
   onSelectFinding: (id: string | number) => void;
@@ -12,12 +12,13 @@ interface FindingsPageProps {
 
 const PAGE_SIZE = 30;
 
-type SortKey = 'latest' | 'oldest' | 'most_read';
+type SortKey = 'latest' | 'oldest' | 'most_read' | 'largest';
 
 const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
   { value: 'latest', label: 'Latest' },
   { value: 'oldest', label: 'Oldest' },
   { value: 'most_read', label: 'Most read' },
+  { value: 'largest', label: 'Largest amount' },
 ];
 
 // Each live project, keyed by mission slug (so multi-stage S1/X1 projects P11–P21 never collide),
@@ -54,22 +55,30 @@ function shortEntity(name: string): string {
 
 interface ProjectTrend {
   slug: string;
+  code: string;
   label: string;
   /** Verified findings, or null when the projects API could not be reached. */
   count: number | null;
 }
 
 /** Live projects with published findings, named the way the Projects page names them. */
+/** Project number for ordering: P7 -> 7; codes without a number sort last. */
+function codeNumber(code: string): number {
+  const m = code.match(/(\d+)/);
+  return m ? Number(m[1]) : 9999;
+}
+
+/** Every live project, numbered the way the Projects page numbers it, in project order. */
 function projectTrends(missions: MissionItem[]): ProjectTrend[] {
   const out: ProjectTrend[] = [];
   for (const m of missions) {
     const slug = (m.slug || '').trim();
-    const count = Number(m.verified_findings_count || 0);
-    if (!slug || count <= 0 || m.status === 'archived') continue;
-    const label = TOPIC_LABELS[slug] || (m.title || slug).split(':')[0].trim();
-    out.push({ slug, label, count });
+    if (!slug || m.status === 'archived' || isProposalMission(m)) continue;
+    const name = TOPIC_LABELS[slug] || (m.title || slug).split(':')[0].trim();
+    const code = projectCodeFor(m);
+    out.push({ slug, code, label: code ? `${code} · ${name}` : name, count: Number(m.verified_findings_count || 0) });
   }
-  return out.sort((a, b) => a.label.localeCompare(b.label));
+  return out.sort((a, b) => codeNumber(a.code) - codeNumber(b.code) || a.label.localeCompare(b.label));
 }
 
 function PulseItem({
@@ -146,7 +155,8 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
         if (!cancelled) setProjects(projectTrends(missions));
       })
       .catch(() => {
-        if (!cancelled) setProjects(TOPICS.map((t) => ({ ...t, count: null })));
+        if (!cancelled)
+          setProjects(TOPICS.map((t) => ({ ...t, label: `${t.code} · ${t.label}`, count: null })));
       });
     return () => {
       cancelled = true;
@@ -227,7 +237,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
             {projects.map((p) => (
               <option key={p.slug} value={p.slug}>
                 {p.label}
-                {p.count != null ? ` (${p.count.toLocaleString('en-IN')})` : ''}
+                {p.count ? ` (${p.count.toLocaleString('en-IN')})` : ''}
               </option>
             ))}
           </select>

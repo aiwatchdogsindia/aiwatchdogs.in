@@ -1007,7 +1007,7 @@ export const api = {
       /** 'projects' interleaves projects so no single one fills a page. */
       mix?: 'projects';
       /** Order: newest first, oldest first, or most-read dossiers first. */
-      sort?: 'latest' | 'oldest' | 'most_read';
+      sort?: 'latest' | 'oldest' | 'most_read' | 'largest';
     } = {},
   ): Promise<PaginatedFindings> {
     const sp = new URLSearchParams();

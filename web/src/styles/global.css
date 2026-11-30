@@ -7504,35 +7504,11 @@ a.timeline-title:focus-visible,
 }
 
 /* =================================================================
-   HOMEPAGE JOIN VIDEO — between the leaderboard and the timeline cards
+   HOMEPAGE JOIN VIDEO — full content width, matching the timeline cards below
    ================================================================= */
 .join-video-band {
   background: var(--paper);
   padding: 0 var(--gutter) 28px;
-}
-
-.join-video {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
-  gap: 28px;
-  align-items: center;
-}
-
-.join-video-copy h2 {
-  margin: 0 0 10px;
-  font-family: var(--font-serif);
-  font-weight: 400;
-  font-size: clamp(26px, 2.6vw, 34px);
-  line-height: 1.15;
-  color: var(--ink);
-}
-
-.join-video-copy p {
-  margin: 0;
-  font-size: 15px;
-  line-height: 1.55;
-  color: var(--ink-3);
-  max-width: 42ch;
 }
 
 .join-video-player {
@@ -7544,9 +7520,27 @@ a.timeline-title:focus-visible,
   border: 1px solid var(--rule);
 }
 
-@media (max-width: 960px) {
-  .join-video {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
-  }
+/* Projects page area filter: one plain row of labels, no box. Scrolls sideways on narrow screens. */
+.filter-bar.project-pillar-filter {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.filter-bar.project-pillar-filter::-webkit-scrollbar {
+  display: none;
+}
+
+.filter-bar.project-pillar-filter .btn {
+  flex: none;
+  white-space: nowrap;
+  padding-left: 9px;
+  padding-right: 9px;
 }
