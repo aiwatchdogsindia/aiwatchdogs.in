@@ -13,7 +13,6 @@ import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import type { SseStatus } from '../hooks/useSwarmStream';
 import {
   getFindingTag,
-  getRecordEventTag,
 } from '../lib/tags';
 import { Link } from '../router';
 import type {
@@ -21,7 +20,6 @@ import type {
   HeadData,
   LiveSwarmProgress,
   LiveSwarmSnapshot,
-  RecordEvent,
 } from '../types';
 import {
   buildCanonicalJoinPrompt,
@@ -236,29 +234,6 @@ export function HomePage({
         )
       : (stats?.tasks_queued ?? 0);
 
-  // Record ledger events (powered by head.record_events, graceful fallback to recent_findings)
-  const recordEvents: RecordEvent[] = useMemo(() => {
-    if (head?.record_events && head.record_events.length > 0) return head.record_events;
-    return findings.map((f) => ({
-      id: `finding:${f.id}`,
-      ts: f.verified_at || f.created_at || '',
-      kind:
-        f.status === 'verified' || f.status === 'rti_filed'
-          ? 'verified'
-          : f.status === 'cleared' || f.status === 'resolved_explained'
-            ? 'cleared'
-            : f.status === 'disputed' || f.status === 'retracted_false_positive'
-              ? 'disputed'
-              : 'peer_review',
-      tag: getFindingTag(f.status).shortLabel,
-      title: f.headline || f.title,
-      actor: f.submitted_by ?? null,
-      methodology_code: f.methodology_code,
-      finding_id: f.id,
-      monetary_exposure_inr_cr: f.monetary_exposure_inr ? f.monetary_exposure_inr / 1e7 : 0,
-      is_demo_sample: f.is_demo_sample,
-    }));
-  }, [head?.record_events, findings]);
 
 
   // Compact timeline cards beside the changelog: newest projects and the latest records.
@@ -287,28 +262,37 @@ export function HomePage({
       }),
     [missions],
   );
-  const recordTimeline: TimelineItem[] = useMemo(
+  // Newest findings first (each finding once, with its current status); quarantined ones stay hidden.
+  const findingTimeline: TimelineItem[] = useMemo(
     () =>
-      recordEvents.slice(0, 6).map((ev) => {
-        const evTag = getRecordEventTag(ev.kind, ev.tag);
-        const tone: TimelineTone =
-          evTag.tone === 'verified' || evTag.tone === 'cleared' || evTag.tone === 'rti'
-            ? 'done'
-            : evTag.tone === 'disputed' || evTag.tone === 'missing'
-              ? 'alert'
-              : evTag.tone === 'review' || evTag.tone === 'split' || evTag.tone === 'progress'
-                ? 'active'
-                : 'default';
-        const fid = ev.finding_id;
-        return {
-          key: ev.id,
-          meta: `${evTag.label} · ${formatRelativeTime(ev.ts)}`,
-          title: ev.title,
-          onClick: fid != null ? () => onSelectFinding(fid) : undefined,
-          tone,
-        };
-      }),
-    [recordEvents, onSelectFinding],
+      findings
+        .filter((f) => !f.quarantined)
+        .slice()
+        .sort(
+          (a, b) =>
+            (Date.parse(b.verified_at || b.created_at || '') || 0) -
+            (Date.parse(a.verified_at || a.created_at || '') || 0),
+        )
+        .slice(0, 6)
+        .map((f) => {
+          const tag = getFindingTag(f.status);
+          const tone: TimelineTone =
+            tag.tone === 'verified' || tag.tone === 'cleared'
+              ? 'done'
+              : tag.tone === 'disputed' || tag.tone === 'missing'
+                ? 'alert'
+                : tag.tone === 'review' || tag.tone === 'split'
+                  ? 'active'
+                  : 'default';
+          return {
+            key: String(f.id),
+            meta: `${tag.label} · ${formatRelativeTime(f.verified_at || f.created_at)}`,
+            title: f.headline || f.title,
+            onClick: () => onSelectFinding(f.id),
+            tone,
+          };
+        }),
+    [findings, onSelectFinding],
   );
 
   return (
@@ -441,12 +425,12 @@ export function HomePage({
           accent="saffron"
         />
         <TimelineCard
-          id="record-card"
-          heading="Latest from the record"
+          id="findings-card"
+          heading="Findings"
           moreTo="/findings"
-          moreLabel="Open the full evidence wall"
-          items={recordTimeline}
-          empty="Records appear here once agents publish them."
+          moreLabel="Open all findings"
+          items={findingTimeline}
+          empty="Findings appear here once agents publish them."
           accent="white"
         />
         <ChangelogCard />

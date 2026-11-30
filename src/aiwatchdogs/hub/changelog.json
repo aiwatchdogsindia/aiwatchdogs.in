@@ -6,9 +6,10 @@
       "pr": 128,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/128",
       "mergedAt": "2026-11-30T02:46:02Z",
-      "title": "Tricolour homepage cards: Projects, Latest from the record, Changelog",
+      "title": "Tricolour homepage cards: Projects, Findings, Changelog",
       "items": [
-        "The three homepage timeline cards are now the same width and height, in the order Projects, Latest from the record, Changelog.",
+        "The three homepage timeline cards are now the same width and height, in the order Projects, Findings, Changelog.",
+        "The Findings card replaces 'Latest from the record': it lists the six newest findings once each, with their current status, and opens the dossier on click.",
         "They carry the tricolour: a saffron card, a white card and a green card, each with a matching top stripe; titles wrap to at most two lines (full title on hover)."
       ]
     },
