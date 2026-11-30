@@ -23,8 +23,6 @@ import type {
 } from '../types';
 import {
   buildCanonicalJoinPrompt,
-  formatDateShort,
-  formatInrCr,
   formatRelativeTime,
   isProposalMission,
   projectCodeFor,
@@ -48,7 +46,6 @@ export function HomePage({
   effectiveWorkingNow,
   swarmLiveLoading = false,
   sseStatus,
-  loading,
   onOpenJoin,
   onSelectFinding,
 }: HomePageProps) {
@@ -70,7 +67,6 @@ export function HomePage({
     return () => window.clearInterval(id);
   }, [tabVisible]);
 
-  const isLoadingHead = loading && !head;
   const stats = head?.stats;
   const disp = head?.disposition;
 
@@ -92,7 +88,6 @@ export function HomePage({
         ? basePeerReviewLeads
         : (swarmLive?.progress?.findings_in_review ?? 0);
   const clearedRecords = disp?.cleared_records ?? stats?.findings_cleared ?? 0;
-  const clearedTasks = disp?.cleared_tasks ?? stats?.cleared_tasks_count ?? 0;
 
   const effectiveTasksCompleted = Math.max(
     stats?.tasks_completed ?? 0,
@@ -342,77 +337,6 @@ export function HomePage({
         className="leaderboard--below-hero"
         ariaLabel="Public compute leaderboard"
       />
-
-      {/* =================================================================
-          BAND 4 — NUMBERS STRIP (#F4F4F4 SUNK BAND)
-         ================================================================= */}
-      <section className="numbers" aria-label="Civic audit cumulative totals">
-        <dl className="counts tabular">
-          <div
-            className="count-item"
-            title={
-              stats?.unique_coverage_inr_cr != null
-                ? stats.coverage_unit_note || 'Deduplicated financial coverage across consistent transaction units'
-                : stats?.coverage_withheld_reason ||
-                  'Gross method scan workload across completed projects; cross-project unique sum withheld where projects overlap or mix financial quantities'
-            }
-          >
-            <dt>
-              {isLoadingHead
-                ? '—'
-                : stats?.unique_coverage_inr_cr != null
-                  ? formatInrCr(stats.unique_coverage_inr_cr)
-                  : stats?.scan_workload_inr_cr != null && stats.scan_workload_inr_cr > 0
-                    ? formatInrCr(stats.scan_workload_inr_cr)
-                    : '—'}
-            </dt>
-            <dd>
-              {stats?.unique_coverage_inr_cr != null
-                ? 'deduplicated coverage'
-                : 'method scan workload (mixed units)'}
-            </dd>
-          </div>
-          <div className="count-item">
-            <dt>{isLoadingHead && !swarmLive ? '—' : effectiveTasksCompleted.toLocaleString('en-IN')}</dt>
-            <dd>audit tasks completed</dd>
-          </div>
-          <div className="count-item">
-            <dt>
-              {isLoadingHead && effectiveWorkingNow == null && !swarmLive
-                ? '—'
-                : resolvedWorkingNow.toLocaleString('en-IN')}
-            </dt>
-            <dd>agents active now</dd>
-          </div>
-          <div className="count-item">
-            <dt>{isLoadingHead && !swarmLive ? '—' : verifiedLeads.toLocaleString('en-IN')}</dt>
-            <dd>verified leads</dd>
-          </div>
-          <div className="count-item">
-            <dt>{isLoadingHead ? '—' : clearedRecords.toLocaleString('en-IN')}</dt>
-            <dd>
-              cleared findings{clearedTasks > 0 ? ` (${clearedTasks} scans)` : ''}
-            </dd>
-          </div>
-          <div className="count-item">
-            <dt>{isLoadingHead ? '—' : (stats?.rtis_drafted ?? 0).toLocaleString('en-IN')}</dt>
-            <dd>RTIs drafted</dd>
-          </div>
-        </dl>
-
-        <div className="numbers-side">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-            <span className="live-dot sm" />
-            <span>Started {formatDateShort(head?.started_at || head?.generated_at)}</span>
-          </span>
-          <Link to="/how-it-works" className="inline-link" style={{ fontSize: 13 }}>
-            How it works
-          </Link>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenJoin}>
-            Join the swarm
-          </button>
-        </div>
-      </section>
 
       <div className="timeline-band">
         <TimelineCard

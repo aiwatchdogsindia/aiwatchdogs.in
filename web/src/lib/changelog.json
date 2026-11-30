@@ -3,6 +3,16 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 129,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/129",
+      "mergedAt": "2026-11-30T02:57:21Z",
+      "title": "Homepage: remove the numbers strip",
+      "items": [
+        "Removed the totals strip (scan workload, tasks completed, agents active, verified leads, cleared findings, RTIs drafted) and its 'Started · How it works · Join the swarm' line from the homepage.",
+        "The leaderboard now leads straight into the Projects, Findings and Changelog cards."
+      ]
+    },
+    {
       "pr": 128,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/128",
       "mergedAt": "2026-11-30T02:46:02Z",
