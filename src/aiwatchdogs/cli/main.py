@@ -92,11 +92,14 @@ def ensure_utf8_streams() -> None:
             continue
         try:
             reconfigure(encoding="utf-8", errors="replace")
-        except Exception:  # pragma: no cover - never let stream setup break the CLI
+        except (OSError, ValueError, LookupError):  # pragma: no cover - never let stream setup break the CLI
             pass
 
 
-ensure_utf8_streams()
+@app.callback()
+def _cli_setup() -> None:
+    """Runs before every CLI command; keeps stream setup out of module import."""
+    ensure_utf8_streams()
 
 console = Console()
 err_console = Console(stderr=True)
