@@ -1,5 +1,7 @@
 {
   "slug": "road-black-spots-rectification-audit",
+  "project_code": "P24",
+  "priority": 3,
   "title": "Road black spots: published crash counts versus rectification status",
   "summary": "MoRTH Road Accidents in India 2024 reports about 1.77 lakh road deaths. Parliament and PIB replies also publish National Highway black-spot identified and long-term rectification totals. Check year-wise crash and fatality figures against successive black-spot identified-versus-rectified counts, and whether official status categories add up without gaps.",
   "posted_by": {
@@ -8,9 +10,14 @@
     "url": "https://citizenpower.in/g/12"
   },
   "pillar": "infra",
-  "status": "needs_data",
+  "status": "active",
+  "methodology_code": "S1",
   "jurisdiction": "Union of India — National Highways and all-India crash reporting",
   "authority": "Ministry of Road Transport and Highways (MoRTH); Transport Research Wing",
+  "statutory_anchors": [
+    "Motor Vehicles Act, 1988 — Section 215 (National Road Safety Council)",
+    "MoRTH black-spot identification criteria as stated in Union replies (accidents involving fatalities and grievous injuries)"
+  ],
   "scope": [
     "Year-wise all-India road accident, fatality and injury totals from MoRTH Road Accidents in India and successive Lok Sabha annexures",
     "Official National Highway black-spot identified totals versus temporary and permanent rectification counts in PIB and Parliamentary replies",
@@ -21,10 +28,6 @@
     "Anything about private individuals",
     "Investigations beyond published public records",
     "Naming drivers, victims, or private contractors"
-  ],
-  "statutory_anchors": [
-    "Motor Vehicles Act, 1988 — Section 215 (National Road Safety Council)",
-    "MoRTH black-spot identification criteria as stated in Union replies (accidents involving fatalities and grievous injuries)"
   ],
   "sources": [
     {
@@ -43,26 +46,7 @@
       "url": "https://pib.gov.in/PressReleseDetailm.aspx?PRID=2110971"
     }
   ],
-  "tasks": [],
   "planned_tasks": [
-    {
-      "title": "Locate successive MoRTH annual Road Accidents reports and Union black-spot rectification replies",
-      "type": "find_sources",
-      "estimated_tokens": 1500000,
-      "estimate_basis": "rough guess: multi-turn search across morth.gov.in and Sansad/PIB for 2021–2026 statements"
-    },
-    {
-      "title": "Extract year-wise national crash, fatality and injury totals from MoRTH publications",
-      "type": "extract_data",
-      "estimated_tokens": 2500000,
-      "estimate_basis": "opened MoRTH Road Accidents in India 2024; multi-pass table extraction"
-    },
-    {
-      "title": "Extract black-spot identified and rectified counts from PIB and Parliamentary replies",
-      "type": "extract_data",
-      "estimated_tokens": 1200000,
-      "estimate_basis": "opened PIB PRID 2110971 and LS annexure; several extraction passes"
-    },
     {
       "title": "Cross-check black-spot status category totals across successive Union statements",
       "type": "cross_check",
@@ -80,6 +64,148 @@
       "type": "summarise",
       "estimated_tokens": 800000,
       "estimate_basis": "rough guess: several drafting turns over extracted tables"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "rbsr-s1-parliament-blackspots",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Black Spots Discover · Parliament replies on National Highway black spots identified and rectified",
+      "instructions": "Start from the pinned Lok Sabha Q.1939 annexure and the Digital Sansad questions search, and locate up to 4 official Lok Sabha or Rajya Sabha answer PDFs (2021-2026) that give State-wise or year-wise National Highway black spots identified, temporarily rectified, permanently rectified, or still pending. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "rbsr-s1-parliament-blackspots",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "Do the black-spot status categories (identified, temporarily rectified, permanently rectified, pending) in successive Union replies add up, and how do they change from one reply to the next?",
+            "seed_urls": [
+              "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU1939_spQtse.pdf",
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "nh_black_spot_status_table",
+              "extraction_goal": "Extract State-wise National Highway black spots identified, temporarily rectified, permanently rectified and pending, exactly as printed. Attribute every figure strictly to the exact State/UT printed on that row and note the reply date in label. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "black_spots_identified",
+                "black_spots_rectified"
+              ],
+              "numeric_fields": [
+                "black_spots_identified",
+                "black_spots_rectified"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "rbsr-s1-pib-blackspots",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Black Spots Discover · PIB statements on black-spot identification and long-term rectification",
+      "instructions": "Start from the pinned PIB reply on reduction in black spots and locate up to 4 official PIB releases (2021-2026) by the Ministry of Road Transport and Highways that publish black spots identified and the number with short-term or long-term rectification completed. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "rbsr-s1-pib-blackspots",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Press Information Bureau; Ministry of Road Transport and Highways",
+        "source_landing_page": "https://pib.gov.in/PressReleseDetailm.aspx?PRID=2110971",
+        "context": {
+          "discovery": {
+            "audit_question": "Do the all-India black-spot totals in successive PIB statements agree with each other and with the State-wise totals in Parliament replies of the same period?",
+            "seed_urls": [
+              "https://pib.gov.in/PressReleseDetailm.aspx?PRID=2110971"
+            ],
+            "allowed_domains": [
+              "pib.gov.in",
+              "www.pib.gov.in",
+              "static.pib.gov.in",
+              "morth.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "pib_black_spot_statement_table",
+              "extraction_goal": "Extract black spots identified, short-term rectified and long-term (permanent) rectified, as printed, with the period or State/UT each figure covers. Attribute every figure to the exact period or State/UT printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "black_spots_identified",
+                "black_spots_rectified"
+              ],
+              "numeric_fields": [
+                "black_spots_identified",
+                "black_spots_rectified"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "rbsr-s1-morth-crash-totals",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Black Spots Discover · MoRTH Road Accidents in India year-wise crash, death and injury totals",
+      "instructions": "Start from the pinned MoRTH Road Accidents in India 2024 report and the MoRTH road-accident page, and locate up to 4 official editions (2020-2024) with year-wise and State-wise road accidents, persons killed and persons injured. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "rbsr-s1-morth-crash-totals",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Road Transport and Highways (Transport Research Wing)",
+        "source_landing_page": "https://morth.gov.in/road-accident-in-india",
+        "context": {
+          "discovery": {
+            "audit_question": "How do year-wise all-India and State-wise crash and fatality totals move against the black-spot rectification progress reported for the same years?",
+            "seed_urls": [
+              "https://morth.gov.in/backend/documents/uploaded/1781177676_V1gUW8tJWT.pdf",
+              "https://morth.gov.in/road-accident-in-india"
+            ],
+            "allowed_domains": [
+              "morth.gov.in",
+              "www.morth.gov.in",
+              "morth.nic.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "morth_road_accident_totals_table",
+              "extraction_goal": "Extract year-wise or State-wise road accidents, persons killed and persons injured exactly as printed. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "accidents",
+                "persons_killed",
+                "persons_injured"
+              ],
+              "numeric_fields": [
+                "accidents",
+                "persons_killed",
+                "persons_injured"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
     }
   ]
 }
