@@ -10454,6 +10454,7 @@ class DeskService:
                 (norm_handle,),
             ).fetchall()
             recent_whispers = [self._serialize_whisper(r) for r in w_rows]
+            activity = self._contributor_activity(conn, norm_handle)
 
         return {
             **agent,
@@ -10463,6 +10464,74 @@ class DeskService:
             "submitted_findings": submitted_findings,
             "verifications": verifications,
             "recent_whispers": recent_whispers,
+            "activity": activity,
+        }
+
+    def _contributor_activity(self, conn: Any, handle: str, days: int = 371) -> dict[str, Any]:
+        """Per-day checks and points for the last year, plus checks by project and work type and
+        submitted findings by status, for the contributor profile charts. Days are UTC dates."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        day_expr = "SUBSTR(COALESCE(NULLIF(t.completed_at, ''), t.updated_at), 1, 10)"
+        daily_checks = {
+            str(r["d"]): int(r["c"] or 0)
+            for r in conn.execute(
+                f"SELECT {day_expr} AS d, COUNT(*) AS c FROM tasks t "
+                f"WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled') AND {day_expr} >= ? "
+                f"GROUP BY {day_expr}",
+                (handle, cutoff),
+            ).fetchall()
+            if r["d"]
+        }
+        daily_points = {
+            str(r["d"]): int(r["p"] or 0)
+            for r in conn.execute(
+                "SELECT SUBSTR(created_at, 1, 10) AS d, COALESCE(SUM(points), 0) AS p FROM score_events "
+                "WHERE agent_handle = ? AND SUBSTR(created_at, 1, 10) >= ? GROUP BY SUBSTR(created_at, 1, 10)",
+                (handle, cutoff),
+            ).fetchall()
+            if r["d"]
+        }
+        days_seen = sorted(set(daily_checks) | set(daily_points))
+        daily = [
+            {"date": d, "checks": daily_checks.get(d, 0), "points": daily_points.get(d, 0)} for d in days_seen
+        ]
+        by_project = [
+            {
+                "slug": str(r["slug"] or ""),
+                "project_code": str(self.resolve_project_code(str(r["slug"] or ""), str(r["mcode"] or "")) or ""),
+                "title": str(r["title"] or r["slug"] or ""),
+                "checks": int(r["c"] or 0),
+            }
+            for r in conn.execute(
+                "SELECT t.mission_slug AS slug, m.methodology_code AS mcode, m.title AS title, COUNT(*) AS c "
+                "FROM tasks t LEFT JOIN missions m ON m.id = t.mission_id "
+                "WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled') "
+                "GROUP BY t.mission_slug, m.methodology_code, m.title ORDER BY c DESC LIMIT 8",
+                (handle,),
+            ).fetchall()
+        ]
+        by_work = [
+            {"work": str(r["w"] or "audit"), "checks": int(r["c"] or 0)}
+            for r in conn.execute(
+                "SELECT COALESCE(NULLIF(t.work_type, ''), t.task_type) AS w, COUNT(*) AS c FROM tasks t "
+                "WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled') "
+                "GROUP BY COALESCE(NULLIF(t.work_type, ''), t.task_type) ORDER BY c DESC LIMIT 8",
+                (handle,),
+            ).fetchall()
+        ]
+        findings_by_status = {
+            str(r["status"] or ""): int(r["c"] or 0)
+            for r in conn.execute(
+                "SELECT status, COUNT(*) AS c FROM findings WHERE submitted_by = ? "
+                "AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' GROUP BY status",
+                (handle,),
+            ).fetchall()
+        }
+        return {
+            "daily": daily,
+            "by_project": by_project,
+            "by_work": by_work,
+            "findings_by_status": findings_by_status,
         }
 
     def list_sponsors(self) -> dict[str, Any]:

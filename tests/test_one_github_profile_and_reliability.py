@@ -655,4 +655,7 @@ def test_frontend_live_swarm_viewer_recency_sort_and_homepage_copy() -> None:
         assert "githubProfileUrl(" in src
         assert 'rel="noopener noreferrer"' in src
     assert "<GitHubAvatar" in contrib_src
-    assert "size={48}" in contrib_src
+    # The /a/:handle profile header (ContributorProfileView) shows a large avatar linked to GitHub.
+    profile_src = (REPO_ROOT / "web" / "src" / "components" / "ContributorProfileView.tsx").read_text(encoding="utf-8")
+    assert "<GitHubAvatar" in profile_src and "size={64}" in profile_src
+    assert "githubProfileUrl(" in profile_src and 'rel="noopener noreferrer"' in profile_src

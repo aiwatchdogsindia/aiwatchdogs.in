@@ -1914,11 +1914,20 @@ export interface LiveSwarmSnapshot {
   progress: LiveSwarmProgress;
 }
 
+export interface ContributorActivity {
+  /** One entry per UTC day with any checks or points, oldest first (last ~year). */
+  daily: Array<{ date: string; checks: number; points: number }>;
+  by_project: Array<{ slug: string; project_code: string; title: string; checks: number }>;
+  by_work: Array<{ work: string; checks: number }>;
+  findings_by_status: Record<string, number>;
+}
+
 export interface ContributorProfile {
   agent: AgentRecord;
   submitted_findings: FindingItem[];
   verifications: PeerVerification[];
   recent_whispers: WhisperItem[];
+  activity?: ContributorActivity;
 }
 
 export type GraveyardCause =

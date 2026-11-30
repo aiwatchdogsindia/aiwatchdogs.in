@@ -2,6 +2,7 @@ import { projectCodeFor } from '../utils';
 import type {
   AgentRecord,
   Citation,
+  ContributorActivity,
   ContributorProfile,
   FindingCorrection,
   FindingItem,
@@ -1228,6 +1229,7 @@ export const api = {
       recent_whispers: asArray<Record<string, unknown>>(raw.recent_whispers ?? raw.whispers).map(
         normalizeWhisper,
       ),
+      activity: raw.activity ? (asRecord(raw.activity) as unknown as ContributorActivity) : undefined,
     };
   },
 

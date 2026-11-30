@@ -3,6 +3,18 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 138,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/138",
+      "mergedAt": "2026-11-30T06:01:07Z",
+      "title": "Simpler contributor profiles with a GitHub-style activity grid and charts",
+      "items": [
+        "Contributor profiles (/a/handle) are rebuilt: a clean header, four totals (points, checks, verified findings, peer reviews), a GitHub-style grid of checks per day over the last year with active days and the longest streak, points over the last 30 days, findings by status, checks by project and checks by type of work.",
+        "Findings and peer reviews on a profile are short one-line lists; Share profile copies the link.",
+        "In the contributors list, the name itself opens the profile (no separate 'profile' link); a small icon next to it opens GitHub.",
+        "/api/contributors/{handle} adds an activity block: checks and points per day, checks by project and work type, and findings by status."
+      ]
+    },
+    {
       "pr": 136,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/136",
       "mergedAt": "2026-11-30T05:42:09Z",
