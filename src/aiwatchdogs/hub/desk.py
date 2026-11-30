@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import secrets
 import threading
@@ -447,6 +448,26 @@ def verified_exposure_total(findings: list[dict[str, Any]]) -> float:
         if key not in staged or rank < staged[key][0]:
             staged[key] = (rank, amount)
     return total + sum(amount for _, amount in staged.values())
+
+
+# Projects whose tasks are new government releases (part C of auditing releases first).
+FRESH_PROJECT_SLUGS: frozenset[str] = frozenset({"just-released"})
+DEFAULT_FRESH_SHARE = 0.8
+
+
+def fresh_share() -> float:
+    """Share of task claims that try fresh releases before the listed projects (AIWATCHDOGS_FRESH_SHARE)."""
+    raw = os.environ.get("AIWATCHDOGS_FRESH_SHARE", "").strip()
+    try:
+        val = float(raw) if raw else DEFAULT_FRESH_SHARE
+    except ValueError:
+        return DEFAULT_FRESH_SHARE
+    return min(1.0, max(0.0, val)) if math.isfinite(val) else DEFAULT_FRESH_SHARE
+
+
+def _fresh_first(rng: random.Random) -> bool:
+    share = fresh_share()
+    return share >= 1.0 or (share > 0.0 and rng.random() < share)
 
 
 # A peer check of a lead that is held for privacy or legal review is not listed.
@@ -970,6 +991,9 @@ class DeskService:
         self._last_rate_limit_prune: float = 0.0
         self._w1_cache_lock = threading.Lock()
         self._w1_visual_cache: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        # Picks, per claim, whether fresh releases or listed projects are tried first (fresh_share()).
+        # Not security-sensitive; tests replace it with a seeded generator.
+        self._claim_rng = random.Random()
 
     # ------------------------------------------------------------------
     # Row serializers
@@ -12266,6 +12290,18 @@ class DeskService:
                         """
                     ).fetchall()
 
+                # Fresh releases (the "Just Released" project) get their own bucket so they can be
+                # weighted against the listed projects instead of sharing a priority bucket with them.
+                fresh_rows: list[Any] = []
+                if not filter_preferred:
+                    fresh_rows = [
+                        r for r in mission_rows
+                        if str(r["slug"]) in FRESH_PROJECT_SLUGS and str(r["status"] or "") != "archived"
+                    ]
+                    if fresh_rows:
+                        fresh_ids = {str(r["id"]) for r in fresh_rows}
+                        mission_rows = [r for r in mission_rows if str(r["id"]) not in fresh_ids]
+
                 mission_buckets: list[list[Any]] = []
                 last_bucket_key: tuple[int, int] | None = None
                 for m_row in mission_rows:
@@ -12275,6 +12311,18 @@ class DeskService:
                         last_bucket_key = bkey
                     else:
                         mission_buckets[-1].append(m_row)
+
+                # 80/20: most claims try fresh releases first, the rest try the listed projects first.
+                # Either way the other side follows, so nobody idles while the other has work.
+                if fresh_rows:
+                    if _fresh_first(self._claim_rng):
+                        mission_buckets.insert(0, fresh_rows)
+                    else:
+                        live_end = next(
+                            (i for i, b in enumerate(mission_buckets) if str(b[0]["status"] or "") == "archived"),
+                            len(mission_buckets),
+                        )
+                        mission_buckets.insert(live_end, fresh_rows)
 
                 cand_gh_verified = bool(int(_row_get(agent, "github_verified", 0) or 0))
                 cand_gh_uid = str(_row_get(agent, "github_user_id", "") or "").strip()
