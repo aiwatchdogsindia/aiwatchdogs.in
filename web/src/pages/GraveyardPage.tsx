@@ -33,6 +33,18 @@ function shortProject(title: string, slug: string): string {
   return (title || slug).split(':')[0].trim();
 }
 
+/** Lead with what tells leads apart: many titles share a long "Category (kind):" prefix. */
+function headlineOf(title: string): string {
+  const clean = (title || '').replace(/\s+/g, ' ').trim();
+  const cut = clean.indexOf(': ');
+  return cut >= 20 && clean.length - cut > 12 ? clean.slice(cut + 2) : clean;
+}
+
+/** A reason reads better without raw URLs in it; the source link sits in the meta line. */
+function plainReason(text: string): string {
+  return (text || '').replace(/https?:\/\/\S+/g, 'the official source');
+}
+
 function causeTag(entry: GraveyardEntry) {
   return entry.cause === 'withdrawn_review' ? FINDING_TAGS.in_review : getFindingTag(entry.status);
 }
@@ -42,7 +54,7 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
   const evidence = safeExternalUrl(entry.source_evidence_url);
   const tag = causeTag(entry);
   return (
-    <li className="pulse-item">
+    <li className="pulse-item" title={entry.title}>
       <a
         className="pulse-headline"
         href={`/findings/${encodeURIComponent(entry.id)}`}
@@ -52,9 +64,9 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
           onSelect(entry.id);
         }}
       >
-        {clip(entry.title, 140)}
+        {clip(headlineOf(entry.title), 90)}
       </a>
-      {entry.cause_detail && <p className="pulse-brief">{clip(entry.cause_detail, 220)}</p>}
+      {entry.cause_detail && <p className="pulse-brief">{clip(plainReason(entry.cause_detail), 160)}</p>}
       <div className="pulse-meta">
         <span className="pulse-when">
           {formatRelativeTime(entry.ended_at)} —{' '}

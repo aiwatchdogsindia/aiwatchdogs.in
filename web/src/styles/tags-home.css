@@ -384,6 +384,11 @@
   font-size: 13px;
 }
 
+.pulse-tools .pulse-status-filter {
+  width: auto;
+  max-width: 220px;
+}
+
 .pulse-trending {
   margin-top: 26px;
   padding-bottom: 18px;

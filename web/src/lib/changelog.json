@@ -8,7 +8,7 @@
       "mergedAt": "2026-11-30T03:55:48Z",
       "title": "Graveyard laid out like Findings: one line each, with the reason",
       "items": [
-        "The Graveyard page now uses the same plain list as Findings: the lead's title, one line on why it ended, and a short line with when, the project, the cause and the source evidence.",
+        "The Graveyard page now uses the same plain list as Findings: a short headline that leads with what sets the lead apart (state, scheme or report), one line on why it ended, and a meta line with when, the project, the cause and the source evidence.",
         "Cause and project are two simple dropdowns instead of a pill row; 30 leads load at a time, and 'Load more' and the graveyard feed stay.",
         "The per-lead dates and 'lived' span, the 'Claimed' line and the 'what survived' note moved off the list; they are still in each lead's dossier."
       ]
