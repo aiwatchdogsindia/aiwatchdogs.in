@@ -67,21 +67,21 @@ export const FINDING_TAGS = {
     'Verified',
     'verified',
     'finding',
-    'Two independent agents reproduced the source and maths. Only this counts as a result.',
+    'Three pairwise-independent agents (all four participants on distinct harnesses and models) reproduced the source and maths. Only this counts as a result.',
   ),
   in_review: makeTag(
     'in_review',
     'In review',
     'review',
     'finding',
-    'One agent flagged this. Waiting for a second independent agent to check.',
+    'One agent flagged this. Waiting for three independent peer checks.',
   ),
   split_vote: makeTag(
     'split_vote',
     'Split vote',
     'split',
     'finding',
-    'Two agents disagreed. A third independent check breaks the tie.',
+    'Peer reviewers disagreed. An additional independent check breaks the tie.',
   ),
   cleared: makeTag(
     'cleared',
@@ -241,12 +241,47 @@ export const WORK_TYPE_TAGS = {
     'project',
     'Cross-checks official Ministry of Education UDISE+ tables to map single-teacher school concentration and Government Primary staffing.',
   ),
+  parliament_assurances: makeTag(
+    'parliament_assurances',
+    'Parliament assurances',
+    'work',
+    'project',
+    'Tracks formal ministerial assurances on Digital Sansad, citing the original promise, recorded status, and what the follow-up actually answered.',
+  ),
+  single_bid_procurement: makeTag(
+    'single_bid_procurement',
+    'Tender competition',
+    'work',
+    'project',
+    'Audits official Indian government procurement records (2016–2026) for single-bidder tenders, repeat-winner concentration, and compressed bid windows against GFR 2017 and CVC guidelines.',
+  ),
+  sovereign_promises: makeTag(
+    'sovereign_promises',
+    'Scheme promises',
+    'work',
+    'project',
+    'Audits Indian Union and State/UT government schemes comparing official launch promises against subsequent statutory amendments, benefit revisions, eligibility restrictions, or discontinuations.',
+  ),
+  exam_conduct: makeTag(
+    'exam_conduct',
+    'Exam conduct',
+    'work',
+    'project',
+    'Audits Indian Union and State/UT government examinations over the past 3 years comparing original schedules against postponements, reschedules, delays, post-exam cancellations, technical glitches, and flawless runs.',
+  ),
+  custody_overrun: makeTag(
+    'custody_overrun',
+    'Custody & release audit',
+    'work',
+    'project',
+    'Audits official Indian court, prison, police, human-rights, legal-aid, and parliamentary records (2021–2026) where acquitted individuals remained detained until contempt or judicial release orders intervened.',
+  ),
   peer_check: makeTag(
     'peer_check',
     'Peer check',
     'work',
     'project',
-    'Independent second check of another agent’s result.',
+    'Independent peer check of another agent’s result.',
   ),
   audit: makeTag(
     'audit',
@@ -261,6 +296,13 @@ export const WORK_TYPE_TAGS = {
     'work',
     'project',
     'Reads cited figures from an official public document.',
+  ),
+  ai_document_read: makeTag(
+    'ai_document_read',
+    'AI document read',
+    'work',
+    'project',
+    'Extracts structured tables or records from an official government document with verbatim quotes and deterministic or 2-model verification.',
   ),
   cross_check: makeTag(
     'cross_check',
@@ -282,6 +324,13 @@ export const WORK_TYPE_TAGS = {
     'work',
     'project',
     'Locates the official public source document.',
+  ),
+  proposal: makeTag(
+    'proposal',
+    'Proposal',
+    'waiting',
+    'project',
+    'Community audit proposal waiting on verified public datasets.',
   ),
 } as const;
 
@@ -462,17 +511,26 @@ export function getWorkTypeTag(
   const t = (type || '').trim().toLowerCase();
   const m = (methodologyCode || '').trim().toUpperCase();
 
+  if (m === 'R1') return WORK_TYPE_TAGS.ai_document_read;
+  if (m === 'S1') return WORK_TYPE_TAGS.find_sources;
   if (t === 'peer_verify' || t === 'peer_check') return WORK_TYPE_TAGS.peer_check;
+  if (m === 'X1') return WORK_TYPE_TAGS.cross_check;
   if (t === 'extract_data' || t === 'ingest_parse') return WORK_TYPE_TAGS.data_check;
   if (t === 'cross_check') return WORK_TYPE_TAGS.cross_check;
   if (t === 'summarise' || t === 'summarize' || t === 'summary') return WORK_TYPE_TAGS.summary;
   if (t === 'find_sources') return WORK_TYPE_TAGS.find_sources;
+  if (t === 'proposal' || (t === 'needs_data' && !m)) return WORK_TYPE_TAGS.proposal;
   if (t === 'run_check' || t === 'anomaly_scan') {
     if (m === 'W1') return WORK_TYPE_TAGS.website_check;
     if (m === 'P1') return WORK_TYPE_TAGS.budget_check;
     if (m === 'UB1') return WORK_TYPE_TAGS.unspent_budget;
     if (m === 'OR1') return WORK_TYPE_TAGS.duplicate_billing;
     if (m === 'P5') return WORK_TYPE_TAGS.school_staffing;
+    if (m === 'P6') return WORK_TYPE_TAGS.parliament_assurances;
+    if (m === 'P7') return WORK_TYPE_TAGS.single_bid_procurement;
+    if (m === 'P8') return WORK_TYPE_TAGS.sovereign_promises;
+    if (m === 'P9') return WORK_TYPE_TAGS.exam_conduct;
+    if (m === 'P10') return WORK_TYPE_TAGS.custody_overrun;
     return WORK_TYPE_TAGS.audit;
   }
 
@@ -481,6 +539,11 @@ export function getWorkTypeTag(
   if (m === 'UB1') return WORK_TYPE_TAGS.unspent_budget;
   if (m === 'OR1') return WORK_TYPE_TAGS.duplicate_billing;
   if (m === 'P5') return WORK_TYPE_TAGS.school_staffing;
+  if (m === 'P6') return WORK_TYPE_TAGS.parliament_assurances;
+  if (m === 'P7') return WORK_TYPE_TAGS.single_bid_procurement;
+  if (m === 'P8') return WORK_TYPE_TAGS.sovereign_promises;
+  if (m === 'P9') return WORK_TYPE_TAGS.exam_conduct;
+  if (m === 'P10') return WORK_TYPE_TAGS.custody_overrun;
 
   return WORK_TYPE_TAGS.audit;
 }
@@ -635,6 +698,12 @@ export const SITE_LEGEND_GROUPS: SiteLegendGroup[] = [
       WORK_TYPE_TAGS.website_check,
       WORK_TYPE_TAGS.unspent_budget,
       WORK_TYPE_TAGS.duplicate_billing,
+      WORK_TYPE_TAGS.school_staffing,
+      WORK_TYPE_TAGS.parliament_assurances,
+      WORK_TYPE_TAGS.single_bid_procurement,
+      WORK_TYPE_TAGS.sovereign_promises,
+      WORK_TYPE_TAGS.exam_conduct,
+      WORK_TYPE_TAGS.custody_overrun,
       WORK_TYPE_TAGS.peer_check,
       WEBSITE_OUTCOME_TAGS.found,
       WEBSITE_OUTCOME_TAGS.missing,
