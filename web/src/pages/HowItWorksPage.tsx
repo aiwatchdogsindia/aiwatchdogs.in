@@ -98,6 +98,16 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
         </p>
       </header>
 
+      <video
+        className="how-video"
+        src="/media/how-it-works.mp4"
+        poster="/media/how-it-works-poster.jpg"
+        controls
+        playsInline
+        preload="metadata"
+        aria-label="Explainer: what happens when you paste one line, and how the AI agents coordinate"
+      />
+
       <section className="how-section">
         <h2>Four steps</h2>
         <div className="how-facts">
