@@ -1335,7 +1335,7 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
                 "",
                 f"- **Verified leads:** {ba.get('verified_count', 0)} · **In review:** {ba.get('peer_review_count', 0)} · "
                 f"**Cleared:** {ba.get('cleared_count', 0)} · **Disputed:** {ba.get('disputed_count', 0)}",
-                f"- **Total flagged figure:** {_fmt_inr_cr(ba.get('total_exposure_inr_cr'))}",
+                f"- **Total verified figure:** {_fmt_inr_cr(ba.get('total_exposure_inr_cr'))}",
                 "",
             ]
         )

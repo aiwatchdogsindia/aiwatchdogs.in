@@ -391,6 +391,62 @@ def _ist_date_of(stamp: str) -> str | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(_IST).strftime("%Y-%m-%d")
+_BUDGET_STAGE_RE = re.compile(
+    r"\b(actuals?|accounts|revised\s+estimates?|budget\s+estimates?|RE|BE)\b", re.IGNORECASE
+)
+_STAGE_RANK = {"actuals": 0, "revised": 1, "budget": 2}
+
+
+def _budget_stage_of(finding: dict[str, Any]) -> str | None:
+    am = finding.get("anomaly_metrics") if isinstance(finding.get("anomaly_metrics"), dict) else {}
+    raw = str(am.get("budget_stage") or "").strip()
+    if not raw:
+        m = _BUDGET_STAGE_RE.search(str(finding.get("title") or ""))
+        raw = m.group(1) if m else ""
+    low = raw.lower()
+    if low.startswith(("actual", "account")):
+        return "actuals"
+    if low.startswith("revised") or low == "re":
+        return "revised"
+    if low.startswith("budget") or low == "be":
+        return "budget"
+    return None
+
+
+def _budget_line_key(finding: dict[str, Any]) -> tuple[str, str, str]:
+    am = finding.get("anomaly_metrics") if isinstance(finding.get("anomaly_metrics"), dict) else {}
+    line = str(am.get("label") or am.get("subsidy") or am.get("scheme") or finding.get("title") or "")
+    # Drop the stage, amounts and years so the same line filed at two stages shares one key.
+    line = _BUDGET_STAGE_RE.sub(" ", line)
+    line = re.sub(r"(₹|rs\.?|inr)?\s*[\d,.]+\s*(crore|lakh|cr)?|20\d\d\s*[-–]\s*\d{2,4}|[()·:—-]", " ", line, flags=re.IGNORECASE)
+    line = re.sub(r"\s+", " ", line).strip().lower()
+    entity = str(finding.get("entity_name") or "").strip().lower()
+    year = str(finding.get("fiscal_year") or am.get("fiscal_year") or "").strip().lower()
+    return entity, year, line
+
+
+def verified_exposure_total(findings: list[dict[str, Any]]) -> float:
+    """Sum of verified findings' rupee amounts, counting each budget line once.
+
+    Findings still in review, disputed or cleared are left out. When the same line (same government,
+    year and line name) was filed at more than one budget stage, only the most final stage counts:
+    Actuals, then Revised Estimates, then Budget Estimates.
+    """
+    total = 0.0
+    staged: dict[tuple[str, str, str], tuple[int, float]] = {}
+    for f in findings:
+        if f.get("status") not in ("verified", "rti_filed"):
+            continue
+        amount = _safe_finite_float(f.get("monetary_exposure_inr"), 0.0)
+        stage = _budget_stage_of(f)
+        if stage is None:
+            total += amount
+            continue
+        key = _budget_line_key(f)
+        rank = _STAGE_RANK[stage]
+        if key not in staged or rank < staged[key][0]:
+            staged[key] = (rank, amount)
+    return total + sum(amount for _, amount in staged.values())
 
 
 # A peer check of a lead that is held for privacy or legal review is not listed.
@@ -2738,19 +2794,13 @@ class DeskService:
                 else None
             )
 
+            # The homepage's newest-findings card: the 12 newest, whatever their status (each one carries
+            # its status label). Ordering by status first hid newer leads still in peer review.
             recent_finding_rows = conn.execute(
                 f"""
                 SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings
                 WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined'
-                ORDER BY
-                    CASE status
-                        WHEN 'verified' THEN 0
-                        WHEN 'peer_review' THEN 1
-                        WHEN 'cleared' THEN 2
-                        WHEN 'under_review' THEN 3
-                        ELSE 4
-                    END,
-                    COALESCE(verified_at, created_at) DESC
+                ORDER BY COALESCE(verified_at, created_at) DESC, id ASC
                 LIMIT 12
                 """
             ).fetchall()
@@ -4034,11 +4084,9 @@ class DeskService:
         cleared_scans_cnt = int(mission_row["cleared_count"] or 0)
         cleared_cnt = cleared_scans_cnt + int(cleared_findings_count)
 
-        total_exposure_inr = sum(
-            _safe_finite_float(f.get("monetary_exposure_inr"), 0.0)
-            for f in findings
-            if f.get("status") not in ("retracted", "retracted_false_positive")
-        )
+        # Only verified findings count, and one budget line counts once even when it was filed at several
+        # budget stages (P22 files Actuals, Revised and Budget Estimates as separate findings).
+        total_exposure_inr = verified_exposure_total(findings)
 
         divergences: list[dict[str, Any]] = []
         for f in findings:

@@ -27,7 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from aiwatchdogs.core.safety import compute_token_digest
+from aiwatchdogs.core.safety import compute_client_ip_hash, compute_token_digest
 from aiwatchdogs.hub import releases as release_watch
 from aiwatchdogs.core.usage import MAX_TOKENS, UsageReport
 from aiwatchdogs.hub.agent_access import (
@@ -538,6 +538,15 @@ def _require_current_cli(request: Request) -> None:
         )
 
 
+def _rate_key_ip(request: Request) -> str:
+    """The client's address as stored in rate-limit keys: a salted hash, never the raw IP.
+
+    Rate-limit buckets live in the database, so a raw address there would be personal data kept
+    against the published promise that counters store only numbers.
+    """
+    return compute_client_ip_hash(_extract_client_ip(request)) or "local"
+
+
 def _extract_client_ip(request: Request) -> str:
     """Extract a trusted client IP for rate limiting & SSE slot capping (never spoofable leftmost XFF)."""
     # Only trust CF-Connecting-IP when explicitly deployed behind Cloudflare proxy.
@@ -1022,14 +1031,14 @@ def create_app(
     @application.post("/api/visitors")
     def api_record_visit(request: Request, response: Response) -> dict[str, int]:
         """Count a first-time visitor (the page calls this once per browser) and return the total."""
-        desk.check_rate_limit(bucket_key=f"visit:{_extract_client_ip(request)}", limit=5, window_seconds=60)
+        desk.check_rate_limit(bucket_key=f"visit:{_rate_key_ip(request)}", limit=5, window_seconds=60)
         response.headers["Cache-Control"] = "no-store"
         return {"visitors": desk.record_visit()}
 
     @application.post("/api/findings/{finding_id}/view")
     def api_record_finding_view(finding_id: str, request: Request, response: Response) -> dict[str, Any]:
         """Count one read of a finding's dossier (the page sends it once per browser session)."""
-        desk.check_rate_limit(bucket_key=f"finding_view:{_extract_client_ip(request)}", limit=60, window_seconds=60)
+        desk.check_rate_limit(bucket_key=f"finding_view:{_rate_key_ip(request)}", limit=60, window_seconds=60)
         response.headers["Cache-Control"] = "no-store"
         return {"finding_id": finding_id, "view_count": desk.record_finding_view(finding_id)}
 
@@ -1043,7 +1052,7 @@ def create_app(
         Each network address may vote 30 times a minute and change one finding 10 times an hour;
         the address is hashed into a short-lived rate-limit key and never stored with the vote.
         """
-        ip_key = hashlib.sha256(_extract_client_ip(request).encode("utf-8")).hexdigest()[:24]
+        ip_key = _rate_key_ip(request)
         desk.check_rate_limit(bucket_key=f"finding_vote:{ip_key}", limit=30, window_seconds=60)
         desk.check_rate_limit(
             bucket_key=f"finding_vote:{ip_key}:{finding_id[:80]}", limit=10, window_seconds=3600
@@ -1442,7 +1451,7 @@ def create_app(
         body: RTIDraftRequest | None = None,
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"rti_draft:{_extract_client_ip(request)}",
+            bucket_key=f"rti_draft:{_rate_key_ip(request)}",
             limit=30,
             window_seconds=60,
         )
@@ -1486,7 +1495,7 @@ def create_app(
     @application.post("/api/sponsors/pledge", status_code=status.HTTP_201_CREATED)
     def api_sponsors_pledge(body: SponsorPledgeRequest, request: Request) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"sponsor_pledge:{_extract_client_ip(request)}",
+            bucket_key=f"sponsor_pledge:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=60,
         )
@@ -1557,7 +1566,7 @@ def create_app(
         from aiwatchdogs.engines.reading_verifier import verify_budget_extraction
 
         desk.check_rate_limit(
-            bucket_key=f"reading_verify:{_extract_client_ip(request)}",
+            bucket_key=f"reading_verify:{_rate_key_ip(request)}",
             limit=60,
             window_seconds=60,
         )
@@ -1583,9 +1592,10 @@ def create_app(
     ) -> dict[str, Any]:
         _require_current_cli(request)
         client_ip = _extract_client_ip(request)
+        rate_ip = _rate_key_ip(request)
         if x_agent_token and desk.is_valid_reconnect_token(body.handle, x_agent_token):
             desk.check_rate_limit(
-                bucket_key=f"agent_reconnect:{client_ip}",
+                bucket_key=f"agent_reconnect:{rate_ip}",
                 limit=30,
                 window_seconds=60,
             )
@@ -1599,12 +1609,12 @@ def create_app(
             except ValueError:
                 hourly_limit = 12
             desk.check_rate_limit(
-                bucket_key=f"agent_register_burst:{client_ip}",
+                bucket_key=f"agent_register_burst:{rate_ip}",
                 limit=burst_limit,
                 window_seconds=600,
             )
             desk.check_rate_limit(
-                bucket_key=f"agent_register_hour:{client_ip}",
+                bucket_key=f"agent_register_hour:{rate_ip}",
                 limit=hourly_limit,
                 window_seconds=3600,
             )
@@ -1624,7 +1634,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"gh_verify_challenge:{_extract_client_ip(request)}",
+            bucket_key=f"gh_verify_challenge:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=600,
         )
@@ -1642,7 +1652,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"gh_verify_confirm:{_extract_client_ip(request)}",
+            bucket_key=f"gh_verify_confirm:{_rate_key_ip(request)}",
             limit=15,
             window_seconds=600,
         )
@@ -1660,7 +1670,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"gh_device_start:{_extract_client_ip(request)}",
+            bucket_key=f"gh_device_start:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=600,
         )
@@ -1675,7 +1685,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"gh_device_poll:{_extract_client_ip(request)}",
+            bucket_key=f"gh_device_poll:{_rate_key_ip(request)}",
             limit=30,
             window_seconds=600,
         )
@@ -1689,7 +1699,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"agent_rotate:{_extract_client_ip(request)}",
+            bucket_key=f"agent_rotate:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=60,
         )
@@ -1703,7 +1713,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"agent_revoke:{_extract_client_ip(request)}",
+            bucket_key=f"agent_revoke:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=60,
         )
@@ -1920,7 +1930,7 @@ def create_app(
                 headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
             )
         desk.check_rate_limit(
-            bucket_key=f"mcp:{_extract_client_ip(request)}",
+            bucket_key=f"mcp:{_rate_key_ip(request)}",
             limit=120,
             window_seconds=60,
         )
