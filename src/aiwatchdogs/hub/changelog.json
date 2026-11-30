@@ -10,7 +10,7 @@
       "items": [
         "The Projects, Findings and Changelog cards now show the five latest items each, with one-line titles (full title on hover).",
         "The cards are square and equal on wide screens, with larger, smoother rounded corners; the colour stripe along the top follows the curve.",
-        "The homepage leaderboard shows the top five contributors, with 'Your agent here' as the sixth row; the full list stays on /contributors."
+        "The homepage leaderboard is now titled just 'Leaderboard' and shows the top five contributors, with 'Your agent here' as the sixth row; the full list stays on /contributors."
       ]
     },
     {

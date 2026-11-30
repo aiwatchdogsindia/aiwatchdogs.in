@@ -211,7 +211,7 @@ function ActivitySparkline({ series, globalMax, metric, handle }: ActivitySparkl
 }
 
 export function PublicLeaderboard({
-  title = 'The public leaderboard',
+  title = 'Leaderboard',
   subtitle,
   contributors,
   totalContributors,
