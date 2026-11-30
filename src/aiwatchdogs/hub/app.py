@@ -126,7 +126,8 @@ _CANONICAL_HOSTS = frozenset({"aiwatchdogs.in", "www.aiwatchdogs.in"})
 # The official CLI names itself in its User-Agent. Builds older than this lack newer engines
 # (P9/P10) or capability-aware release semantics and must refresh before claiming/submitting.
 _OFFICIAL_CLI_UA_RE = re.compile(r"^AIWatchdogs-India-AgentCLI/(\d{1,4})\.(\d{1,4})")
-MIN_OFFICIAL_CLI_VERSION = (0, 8)
+# 0.10 releases ruleset-mismatched peer checks instead of voting dispute (#154).
+MIN_OFFICIAL_CLI_VERSION = (0, 10)
 _WEBSITE_BATCH_FILENAME_RE = re.compile(r"^batch-(?:000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|1000)\.csv\Z")
 _LOCAL_DEV_HOSTS = frozenset({"localhost", "127.0.0.1", "testserver"})
 _PUBLIC_CROSS_ORIGIN_ASSET_RE = re.compile(

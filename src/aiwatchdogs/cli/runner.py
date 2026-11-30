@@ -61,7 +61,7 @@ CHECK_UNRECORDED = "unrecorded"
 
 MAX_HUB_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB cap on Hub JSON responses
 # Sent with every Hub request so the Hub can tell an out-of-date official CLI to refresh.
-CLI_USER_AGENT = "AIWatchdogs-India-AgentCLI/0.9"
+CLI_USER_AGENT = "AIWatchdogs-India-AgentCLI/0.10"
 
 
 def supported_methodology_codes(
