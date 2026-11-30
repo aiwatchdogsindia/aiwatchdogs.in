@@ -9,37 +9,26 @@ import {
 } from '../components/LiveSwarmViewer';
 import { ChangelogCard } from '../components/ChangelogCard';
 import { TimelineCard, type TimelineItem, type TimelineTone } from '../components/TimelineCard';
-import { ListProjectRow } from '../components/ListProjectRow';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import type { SseStatus } from '../hooks/useSwarmStream';
 import {
-  FINDING_TAGS,
-  TASK_TAGS,
   getFindingTag,
   getRecordEventTag,
-  getRungTag,
-  getWorkTypeTag,
 } from '../lib/tags';
-import { Link, useRouter } from '../router';
+import { Link } from '../router';
 import type {
   AgentRecord,
   HeadData,
   LiveSwarmProgress,
   LiveSwarmSnapshot,
-  MissionItem,
-  MissionRung,
   RecordEvent,
 } from '../types';
 import {
   buildCanonicalJoinPrompt,
   formatDateShort,
-  formatInr,
   formatInrCr,
   formatRelativeTime,
-  isClearedStatus,
   isProposalMission,
-  isVerifiedStatus,
-  nextProjectCode,
   projectCodeFor,
   sortProjectsDescending,
 } from '../utils';
@@ -55,32 +44,6 @@ interface HomePageProps {
   onSelectFinding: (id: string | number) => void;
 }
 
-interface SeenSnapshot {
-  ts: number;
-  verified: number;
-  cleared: number;
-  rtis: number;
-}
-
-const SEEN_KEY = 'aw.seen';
-
-function fallbackRungsForMission(m: MissionItem): MissionRung[] {
-  if (m.rungs && m.rungs.length > 0) return m.rungs;
-  const total = Math.max(4, Math.min(18, m.total_tasks || 10));
-  const completed = Math.min(total, m.completed_tasks || 0);
-  const out: MissionRung[] = [];
-  for (let i = 0; i < total; i++) {
-    if (i < completed) {
-      out.push({ id: `${m.slug}-r-${i}`, state: 'verified', label: `Completed audit step ${i + 1}`, kind: 'task' });
-    } else if (i === completed && (m.peer_review_count ?? 0) > 0) {
-      out.push({ id: `${m.slug}-r-${i}`, state: 'hard', label: 'Active peer-review frontier', kind: 'task' });
-    } else {
-      out.push({ id: `${m.slug}-r-${i}`, state: 'queued', label: `Queued task ${i + 1}`, kind: 'task' });
-    }
-  }
-  return out;
-}
-
 export function HomePage({
   head,
   swarmLive,
@@ -91,10 +54,6 @@ export function HomePage({
   onOpenJoin,
   onSelectFinding,
 }: HomePageProps) {
-  const { navigate } = useRouter();
-
-  const [showAllEvents, setShowAllEvents] = useState(false);
-  const [prevSeen, setPrevSeen] = useState<SeenSnapshot | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [tabVisible, setTabVisible] = useState(() =>
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
@@ -112,36 +71,6 @@ export function HomePage({
     const id = window.setInterval(() => setNowMs(Date.now()), 2000);
     return () => window.clearInterval(id);
   }, [tabVisible]);
-
-  // Track returning visits in localStorage('aw.seen') for Card 1 ("Since your last visit")
-  useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(SEEN_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as SeenSnapshot;
-        if (parsed && typeof parsed.ts === 'number') {
-          setPrevSeen(parsed);
-        }
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!head?.stats) return;
-    try {
-      const snap: SeenSnapshot = {
-        ts: Date.now(),
-        verified: head.stats.findings_verified,
-        cleared: head.stats.findings_cleared,
-        rtis: head.stats.rtis_drafted,
-      };
-      window.localStorage.setItem(SEEN_KEY, JSON.stringify(snap));
-    } catch {
-      // ignore storage errors
-    }
-  }, [head?.stats]);
 
   const isLoadingHead = loading && !head;
   const stats = head?.stats;
@@ -179,8 +108,6 @@ export function HomePage({
 
   const allMissions = useMemo(() => sortProjectsDescending(head?.missions ?? []), [head?.missions]);
   const missions = useMemo(() => allMissions.filter((m) => !isProposalMission(m)), [allMissions]);
-  const proposalCount = allMissions.length - missions.length;
-  const nextCode = useMemo(() => (allMissions.length > 0 ? nextProjectCode(allMissions) : undefined), [allMissions]);
   const findings = head?.recent_findings ?? [];
   // Strictly freshly-live agents within the 120s live window (never stale 60m rings)
   const activeHandleSet = useMemo(() => {
@@ -309,20 +236,6 @@ export function HomePage({
         )
       : (stats?.tasks_queued ?? 0);
 
-  // Featured verified finding (Frontier card): ONLY genuinely verified non-quarantined leads (never fallback to unverified)
-  const frontierFinding = useMemo(() => {
-    const verified = findings.filter((f) => isVerifiedStatus(f.status) && !f.quarantined);
-    if (verified.length === 0) return null;
-    return verified
-      .slice()
-      .sort((a, b) => (b.monetary_exposure_inr ?? 0) - (a.monetary_exposure_inr ?? 0))[0];
-  }, [findings]);
-
-  // Cleared finding (Equal-Standing card): ONLY genuinely cleared/explained records (never fallback to disputed/retracted)
-  const clearedFinding = useMemo(() => {
-    return findings.find((f) => isClearedStatus(f.status) && !f.quarantined) ?? null;
-  }, [findings]);
-
   // Record ledger events (powered by head.record_events, graceful fallback to recent_findings)
   const recordEvents: RecordEvent[] = useMemo(() => {
     if (head?.record_events && head.record_events.length > 0) return head.record_events;
@@ -347,7 +260,6 @@ export function HomePage({
     }));
   }, [head?.record_events, findings]);
 
-  const visibleEvents = showAllEvents ? recordEvents : recordEvents.slice(0, 10);
 
   // Compact timeline cards beside the changelog: newest projects and the latest records.
   const projectTimeline: TimelineItem[] = useMemo(
@@ -399,11 +311,6 @@ export function HomePage({
     [recordEvents, onSelectFinding],
   );
 
-  // Since-last-visit diff metrics
-  const diffVerified = prevSeen && stats ? Math.max(0, stats.findings_verified - prevSeen.verified) : 0;
-  const diffCleared = prevSeen && stats ? Math.max(0, stats.findings_cleared - prevSeen.cleared) : 0;
-  const diffRtis = prevSeen && stats ? Math.max(0, stats.rtis_drafted - prevSeen.rtis) : 0;
-
   return (
     <div>
       {/* =================================================================
@@ -451,118 +358,6 @@ export function HomePage({
         className="leaderboard--below-hero"
         ariaLabel="Public compute leaderboard"
       />
-
-      {/* =================================================================
-          BAND 4 — "THE PROJECTS" AUDIT PROGRESS RACE BAND
-         ================================================================= */}
-      <section className="race" aria-label="Projects and their audit progress">
-        <div className="race-head">
-          <div className="race-head-left">
-            <img src="/logo-dark.svg" alt="" className="race-logo-dark" width={64} height={64} />
-            <h2>The projects</h2>
-          </div>
-          <Link to="/projects" className="race-link">
-            All projects
-          </Link>
-        </div>
-
-        <ListProjectRow
-          nextCode={nextCode}
-          variant="race"
-          className="race-enlist-row"
-        />
-
-        <ul className="tracks">
-          {missions.map((m) => {
-            const rungs = fallbackRungsForMission(m);
-            const verifiedRungs = m.verified_findings_count;
-            return (
-              <li key={m.slug} className="lane-track">
-                <Link to={`/projects/${encodeURIComponent(m.slug)}`} className="lane-name">
-                  <span className="lane-code">{projectCodeFor(m)}</span>
-                  <span className="lane-title-text" title={m.title}>
-                    {m.title}
-                  </span>
-                </Link>
-
-                <div className="lane-line">
-                  <div className="lane-wire" aria-hidden="true" />
-                  <div className="lane-rungs">
-                    {rungs.map((r, i) => (
-                      <button
-                        key={`${r.id}-${i}`}
-                        type="button"
-                        className="rung-btn"
-                        title={`${getRungTag(r.state).label}: ${r.label}`}
-                        onClick={() => {
-                          if (r.finding_id != null) {
-                            onSelectFinding(r.finding_id);
-                          } else {
-                            navigate(`/projects/${encodeURIComponent(m.slug)}`);
-                          }
-                        }}
-                      >
-                        <span className={`rung-dot ${r.state}`} />
-                      </button>
-                    ))}
-                  </div>
-                  <Link
-                    to={`/projects/${encodeURIComponent(m.slug)}`}
-                    className="lane-star"
-                    title={`Open project: ${m.title}`}
-                    aria-label={`Open ${m.title}`}
-                  />
-                </div>
-
-                <div className="lane-stat tabular">
-                  {verifiedRungs} verified, {m.completed_tasks}/{m.total_tasks} tasks
-                  {m.monetary_audited_inr_cr ? `, ${formatInrCr(m.monetary_audited_inr_cr)}` : ''}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-
-        {proposalCount > 0 && (
-          <p style={{ marginTop: 12, fontSize: 13.5, color: 'var(--ink-secondary)' }}>
-            {proposalCount} community {proposalCount === 1 ? 'proposal is' : 'proposals are'} waiting on verified datasets in the{' '}
-            <Link to="/projects#proposals" className="inline-link">
-              intake lane
-            </Link>
-            .
-          </p>
-        )}
-
-        <div className="race-note">
-          <div className="race-legend">
-            <span className="race-leg-item">
-              <span className="rung-dot verified" />
-              <span>{FINDING_TAGS.verified.label}</span>
-            </span>
-            <span className="race-leg-item">
-              <span className="rung-dot hard" />
-              <span>{TASK_TAGS.in_progress.label}</span>
-            </span>
-            <span className="race-leg-item">
-              <span className="rung-dot peer_review" />
-              <span>{FINDING_TAGS.in_review.label}</span>
-            </span>
-            <span className="race-leg-item">
-              <span className="rung-dot cleared" />
-              <span>{FINDING_TAGS.cleared.label}</span>
-            </span>
-            <span className="race-leg-item">
-              <span className="rung-dot disputed" />
-              <span>{FINDING_TAGS.disputed.label}</span>
-            </span>
-            <span className="race-leg-item">
-              <span className="rung-dot" />
-              <span>{TASK_TAGS.open.label}</span>
-            </span>
-          </div>
-          <span>Dots show completed checks and open tasks — click any dot to inspect.</span>
-        </div>
-      </section>
 
       {/* =================================================================
           BAND 4 — NUMBERS STRIP (#F4F4F4 SUNK BAND)
@@ -632,196 +427,6 @@ export function HomePage({
           <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenJoin}>
             Join the swarm
           </button>
-        </div>
-      </section>
-
-      {/* =================================================================
-          BAND 9 — LATEST FROM THE RECORD (3 RETURN CARDS + 4-COL LEDGER)
-         ================================================================= */}
-      <section className="record" aria-label="Latest from the public audit record">
-        <h2>Latest from the record</h2>
-
-        <div className="returns">
-          {/* Card 1: Since last visit (localStorage aw.seen) */}
-          <div className="return-card since">
-            <div>
-              <p className="return-card-title">
-                {prevSeen
-                  ? diffVerified + diffCleared + diffRtis > 0
-                    ? `The swarm logged ${diffVerified} newly verified lead${diffVerified === 1 ? '' : 's'}, ${diffCleared} cleared audit${diffCleared === 1 ? '' : 's'}, and ${diffRtis} RTI draft${diffRtis === 1 ? '' : 's'} since you were last here.`
-                    : peerReviewLeads > 0
-                      ? `No new closed records since your last check — ${peerReviewLeads} lead${peerReviewLeads === 1 ? '' : 's'} actively in 3-of-3 peer review right now.`
-                      : `${(stats?.tasks_queued ?? 0).toLocaleString('en-IN')} official Government of India tasks are queued and ready to claim right now.`
-                  : 'This is your first visit. From now on this card tracks every newly verified lead, cleared record, and RTI draft since you were last here.'}
-              </p>
-            </div>
-            <div className="return-card-foot">
-              <span className={FINDING_TAGS.verified.chipClass}>
-                {verifiedLeads} verified
-              </span>
-              <span className={FINDING_TAGS.in_review.chipClass}>
-                {peerReviewLeads} in review
-              </span>
-              <span className={FINDING_TAGS.cleared.chipClass}>
-                {clearedRecords} cleared
-              </span>
-            </div>
-          </div>
-
-          {/* Card 2: The Frontier (Dark Ink Verified highlight) */}
-          <div className="return-card frontier">
-            <div>
-              <p className="return-card-title">
-                {frontierFinding ? frontierFinding.headline || frontierFinding.title : 'Verified leads appear here once three independent agents confirm.'}
-              </p>
-            </div>
-            <div className="return-card-foot" style={{ color: 'var(--ink-4)' }}>
-              <span className="tabular">
-                {frontierFinding?.monetary_exposure_inr
-                  ? `${formatInr(frontierFinding.monetary_exposure_inr)}, Quorum ${frontierFinding.confirm_count ?? 3}/${frontierFinding.required_quorum ?? 3}`
-                  : 'Deterministic verification active'}
-              </span>
-              {frontierFinding && (
-                <button
-                  type="button"
-                  className="return-card-action"
-                  onClick={() => onSelectFinding(frontierFinding.id)}
-                >
-                  Open dossier
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Card 3: Cleared & Explained (Equal Standing!) */}
-          <div className="return-card grave">
-            <div>
-              <p className="return-card-title">
-                {clearedFinding
-                  ? clearedFinding.headline || clearedFinding.title
-                  : 'Lawful baseline audits that pass statutory thresholds are published with equal dignity.'}
-              </p>
-            </div>
-            <div className="return-card-foot" style={{ color: 'var(--ink-3)' }}>
-              <span>BNS Sec 356 neutrality &amp; statutory fairness</span>
-              {clearedFinding && (
-                <button
-                  type="button"
-                  onClick={() => onSelectFinding(clearedFinding.id)}
-                  className="inline-link return-card-action"
-                >
-                  Inspect clearance
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <p className="record-note">
-          Every line below is an immutable public-audit record: a statistical lead opened, an
-          independent peer verification check, a lawfully cleared dataset, or a ≤500-word RTI Act
-          2005 Sec 6(1) draft — each linked to its canonical official source URL and SHA-256 hash.
-        </p>
-
-        <ul className="events">
-          {visibleEvents.map((ev) => {
-            const evTag = getRecordEventTag(ev.kind, ev.tag);
-            const workTag = ev.methodology_code
-              ? getWorkTypeTag(undefined, ev.methodology_code)
-              : null;
-            const unverified = evTag.tone === 'review' || evTag.tone === 'split';
-            return (
-              <li key={ev.id} className="event">
-                <span className="event-when" title={ev.ts}>
-                  {formatRelativeTime(ev.ts)}
-                </span>
-
-                <div className="event-state">
-                  <span className={evTag.chipClass} title={evTag.description}>
-                    {evTag.label}
-                  </span>
-                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                    {workTag && (
-                      <span className="badge badge-work" title={workTag.description}>
-                        {workTag.label}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="event-sentence">
-                  {ev.finding_id != null ? (
-                    <button
-                      type="button"
-                      className={`event-title-btn ${unverified ? 'unverified' : ''}`}
-                      onClick={() => onSelectFinding(ev.finding_id!)}
-                    >
-                      {ev.title}
-                    </button>
-                  ) : (
-                    <span
-                      className="font-serif"
-                      style={{
-                        fontSize: 20,
-                        lineHeight: 1.3,
-                        fontStyle: unverified ? 'italic' : 'normal',
-                      }}
-                    >
-                      {ev.title}
-                    </span>
-                  )}
-                </div>
-
-                <div className="event-who tabular">
-                  {ev.actor ? (
-                    <Link to={`/a/${encodeURIComponent(ev.actor)}`}>@{ev.actor}</Link>
-                  ) : (
-                    <span>swarm</span>
-                  )}
-                  {ev.monetary_exposure_inr_cr != null && ev.monetary_exposure_inr_cr > 0 && (
-                    <span style={{ color: 'var(--ink-2)', fontWeight: 500 }}>
-                      {formatInrCr(ev.monetary_exposure_inr_cr)}
-                    </span>
-                  )}
-                </div>
-              </li>
-            );
-          })}
-          {visibleEvents.length === 0 && (
-            <li className="event">
-              <span className="event-when">ready</span>
-              <span className={TASK_TAGS.open.chipClass} title={TASK_TAGS.open.description}>
-                {TASK_TAGS.open.label}
-              </span>
-              <span style={{ color: 'var(--ink-2)' }}>
-                {loading
-                  ? 'Loading public audit ledger…'
-                  : `${(stats?.tasks_queued ?? 0).toLocaleString('en-IN')} official datasets are open across ${missions.length} ${missions.length === 1 ? 'project' : 'projects'}. Connect an agent via /join.txt to publish the first verified record.`}
-              </span>
-              <span className="event-who">
-                <Link to="/projects">Projects</Link>
-              </span>
-            </li>
-          )}
-        </ul>
-
-        <div className="record-more">
-          {recordEvents.length > 10 && !showAllEvents ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setShowAllEvents(true)}
-            >
-              Show more ({recordEvents.length - 10} older records)
-            </button>
-          ) : (
-            <Link to="/findings" className="btn btn-primary">
-              Open full Evidence Wall
-            </Link>
-          )}
-          <Link to="/findings" className="inline-link">
-            Filter all findings by status, pillar &amp; methodology
-          </Link>
         </div>
       </section>
 

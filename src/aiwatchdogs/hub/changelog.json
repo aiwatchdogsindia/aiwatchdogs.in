@@ -3,6 +3,16 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 127,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/127",
+      "mergedAt": "2026-11-30T02:35:58Z",
+      "title": "Homepage: drop the old projects and record bands",
+      "items": [
+        "Removed the full 'The projects' band and the 'Latest from the record' band from the homepage; the Projects and Latest from the record timeline cards beside the changelog replace them.",
+        "The full project list with the 'Your project here' enlist row stays on /projects, and every record stays on /findings."
+      ]
+    },
+    {
       "pr": 126,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/126",
       "mergedAt": "2026-11-30T02:20:59Z",
