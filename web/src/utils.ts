@@ -181,6 +181,14 @@ export const SLUG_PROJECT_CODES: Record<string, string> = {
   'deadly-highways': 'P19',
   'smart-on-paper': 'P20',
   'empty-lecture-halls': 'P21',
+  'subsidies-ranked': 'P22',
+  'sewer-deaths-vs-manual-scavenging-count': 'P23',
+  'road-black-spots-rectification-audit': 'P24',
+  'karnataka-public-health-procurement-cag': 'P25',
+  'east-singhbhum-public-spending': 'P26',
+  'chennai-metro-phase-2-porur-connectivity': 'P27',
+  'just-released': 'P28',
+  'ap-liquor-procurement': 'P29',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {
@@ -556,7 +564,22 @@ export function isOfficialGovUrl(url?: string | null): boolean {
       host === 'jhalsa.org' ||
       host.endsWith('.jhalsa.org') ||
       host === 'pshrc.net' ||
-      host.endsWith('.pshrc.net')
+      host.endsWith('.pshrc.net') ||
+      host === 'd1jmc0u14z2tmp.cloudfront.net' ||
+      host === 'nhsrcindia.org' ||
+      host.endsWith('.nhsrcindia.org') ||
+      host === 'niua.in' ||
+      host.endsWith('.niua.in') ||
+      host === 'sbmurban.org' ||
+      host.endsWith('.sbmurban.org') ||
+      host === 'cert-in.org.in' ||
+      host.endsWith('.cert-in.org.in') ||
+      host === 'mahalegislature.org.in' ||
+      host.endsWith('.mahalegislature.org.in') ||
+      host === 'arunachalbudget.in' ||
+      host.endsWith('.arunachalbudget.in') ||
+      host === 'mls.org.in' ||
+      host.endsWith('.mls.org.in')
     );
   } catch {
     return false;

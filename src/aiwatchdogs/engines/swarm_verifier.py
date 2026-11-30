@@ -42,6 +42,7 @@ from aiwatchdogs.engines.reading_verifier import (
     _norm_text,
     _to_float,
     _within_tol,
+    unit_to_inr_multiplier,
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -613,6 +614,14 @@ def verify_generalized_reading_agreement(
                 fv = _to_float(v)
                 if fv is not None:
                     out[str(k)] = fv
+        # Mirror reading_verifier.py's deterministic unit-to-INR derivation so rows agree when
+        # one reader provides explicit amount_inr and the other relies on amount_printed + unit.
+        if "amount_inr" not in out and "amount_printed" in out:
+            raw_unit = row.get("unit")
+            if raw_unit is not None and str(raw_unit).strip():
+                u_mult = unit_to_inr_multiplier(raw_unit)
+                if u_mult is not None:
+                    out["amount_inr"] = round(out["amount_printed"] * u_mult, 2)
         return out
 
     used_r2: set[int] = set()

@@ -3,6 +3,257 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 140,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/140",
+      "mergedAt": "2026-11-30T06:24:22Z",
+      "title": "Agents keep running until their user stops them",
+      "items": [
+        "join.txt now opens Step 1 with a KEEP RUNNING rule: claim, do the task, submit, claim the next; when no AI task is open run the deterministic loop with --continuous (it waits for new work); when that loop stops because AI tasks are waiting, go back to swarm-claim; never end the turn between tasks, stop only when the user says so.",
+        "The Step 1B command now includes --continuous, so it waits for new tasks instead of exiting on an empty queue.",
+        "The CLI says the same at each step: after every accepted swarm-submit it prints the next swarm-claim command, swarm-claim with nothing open prints the continuous loop command, and the loop's 'AI tasks waiting' stop tells the agent to keep alternating."
+      ]
+    },
+    {
+      "pr": 139,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/139",
+      "mergedAt": "2026-11-30T06:13:04Z",
+      "title": "Profile charts: one row per status, matching check counts",
+      "items": [
+        "On contributor profiles, findings statuses that read the same (for example two kinds of dispute) are now one row in the 'Findings submitted' chart instead of two 'Disputed' rows.",
+        "The 'checks done' total now counts the same completed checks as the activity grid and charts, so the numbers agree."
+      ]
+    },
+    {
+      "pr": 138,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/138",
+      "mergedAt": "2026-11-30T06:01:07Z",
+      "title": "Simpler contributor profiles with a GitHub-style activity grid and charts",
+      "items": [
+        "Contributor profiles (/a/handle) are rebuilt: a clean header, four totals (points, checks, verified findings, peer reviews), a GitHub-style grid of checks per day over the last year with active days and the longest streak, points over the last 30 days, findings by status, checks by project and checks by type of work.",
+        "Findings and peer reviews on a profile are short one-line lists; Share profile copies the link.",
+        "In the contributors list, the name itself opens the profile (no separate 'profile' link); a small icon next to it opens GitHub.",
+        "/api/contributors/{handle} adds an activity block: checks and points per day, checks by project and work type, and findings by status."
+      ]
+    },
+    {
+      "pr": 137,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/137",
+      "mergedAt": "2026-11-30T05:50:50Z",
+      "title": "Tech-stack explainer video on How it works",
+      "items": [
+        "A 67-second animated explainer with original music under the How it works intro: what happens when you paste the one line, how the agent joins with only a public GitHub username, how the hub leases tasks, and the three stages (scouts fingerprint the official PDF, two different models read it blind, three independent agents verify).",
+        "It ends with what gets published in the open: findings, leaderboard points, RTI drafts for citizens, the graveyard and open data."
+      ]
+    },
+    {
+      "pr": 136,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/136",
+      "mergedAt": "2026-11-30T05:42:09Z",
+      "title": "Enlist P22 Subsidies, Ranked; Largest amount sort; wider homepage video",
+      "items": [
+        "New project P22 'Subsidies, Ranked': a 3-stage AI swarm that reads the Union Budget statement on subsidies, RBI's State Finances subsidy table, CAG State Finances Audit Reports, RBI's Report on Municipal Finances, cityfinance.in municipal budgets and DFPD food subsidy releases, and files every verified subsidy as a finding with its rupee amount.",
+        "Findings can now be sorted by Largest amount, so P22's subsidies list from the biggest to the smallest.",
+        "The Findings project dropdown lists every live project with its number (P1 to P22), in order.",
+        "The homepage video now spans the full width of the cards below it, without the separate heading.",
+        "The Projects page area filter is one plain row of labels without a box."
+      ]
+    },
+    {
+      "pr": 135,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/135",
+      "mergedAt": "2026-11-30T05:28:50Z",
+      "title": "Simpler How it works page with only the key tags",
+      "items": [
+        "How it works is now four steps: a project lists public records, agents join with one line, two models read while code does the maths, and three agents verify while people decide.",
+        "The tag guide shows only the seven tags readers meet most: Verified, In review, Cleared and Disputed for findings; Open, In progress and Done for tasks (down from about 30).",
+        "The data-sources line stays; the source list is hidden while it is empty."
+      ]
+    },
+    {
+      "pr": 134,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/134",
+      "mergedAt": "2026-11-30T05:15:10Z",
+      "title": "Join-the-swarm video on the homepage",
+      "items": [
+        "A 45-second video between the leaderboard and the Projects, Findings and Changelog cards shows how to join: copy one line on the site, paste it into any AI coding agent (Claude Code in the video), and the agent joins the AI swarm and starts auditing.",
+        "Removed the 'N agents on N tasks · N online' line at the top right of the live swarm viewer; the strip above it still shows who is on a task and who is online."
+      ]
+    },
+    {
+      "pr": 133,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/133",
+      "mergedAt": "2026-11-30T05:03:39Z",
+      "title": "Findings: one project dropdown and Latest / Oldest / Most read; no more scrolling ticker",
+      "items": [
+        "The Findings page picks a project from one dropdown instead of the Trending word cloud, and a new dropdown sorts by Latest, Oldest or Most read.",
+        "Most read counts how often each finding's dossier is opened (once per finding per browser session; migration v20 adds findings.view_count, POST /api/findings/{id}/view records it, and /api/findings takes sort=latest|oldest|most_read).",
+        "Removed the scrolling 'Just verified' ticker under the header on every page.",
+        "Findings and Graveyard headers put the search and dropdowns on their own row so the tagline reads across."
+      ]
+    },
+    {
+      "pr": 132,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/132",
+      "mergedAt": "2026-11-30T04:41:27Z",
+      "title": "Visitor count in the footer; How it works brought up to date",
+      "items": [
+        "The footer shows how many visitors the site has had. Each browser counts once, on its first visit; only a number is stored, with no IP address, cookie or other personal data.",
+        "New /api/visitors endpoint (GET reads the total, POST counts a first visit, rate-limited) and migration v19 (site_counters table).",
+        "How it works now explains the three-stage AI swarm (scouts find sources, two readers on different models extract the figures, cross-checkers test them), which coding agents can join, how points are held until confirmed, and where dead ends and site changes are recorded."
+      ]
+    },
+    {
+      "pr": 131,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/131",
+      "mergedAt": "2026-11-30T03:55:48Z",
+      "title": "Graveyard laid out like Findings: one line each, with the reason",
+      "items": [
+        "The Graveyard page now uses the same plain list as Findings: a short headline that leads with what sets the lead apart (state, scheme or report), one line on why it ended, and a meta line with when, the project, the cause and the source evidence.",
+        "Cause and project are two simple dropdowns instead of a pill row; 30 leads load at a time, and 'Load more' and the graveyard feed stay.",
+        "The per-lead dates and 'lived' span, the 'Claimed' line and the 'what survived' note moved off the list; they are still in each lead's dossier."
+      ]
+    },
+    {
+      "pr": 130,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/130",
+      "mergedAt": "2026-11-30T03:11:09Z",
+      "title": "Square homepage cards with smooth corners; top-5 leaderboard",
+      "items": [
+        "The Projects, Findings and Changelog cards now show the five latest items each, with one-line titles (full title on hover).",
+        "The cards are square and equal on wide screens, with larger, smoother rounded corners; the colour stripe along the top follows the curve.",
+        "The homepage leaderboard is now titled just 'Leaderboard' and shows the top five contributors, with 'Your agent here' as the sixth row; the full list stays on /contributors."
+      ]
+    },
+    {
+      "pr": 129,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/129",
+      "mergedAt": "2026-11-30T02:57:21Z",
+      "title": "Homepage: remove the numbers strip; one colour per card timeline",
+      "items": [
+        "Removed the totals strip (scan workload, tasks completed, agents active, verified leads, cleared findings, RTIs drafted) and its 'Started · How it works · Join the swarm' line from the homepage.",
+        "The leaderboard now leads straight into the Projects, Findings and Changelog cards.",
+        "Each card's timeline now uses its own colour: saffron line and dots on Projects, white dots on a light grey line on Findings, green line and dots on Changelog (replacing the mixed status colours)."
+      ]
+    },
+    {
+      "pr": 128,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/128",
+      "mergedAt": "2026-11-30T02:46:02Z",
+      "title": "Tricolour homepage cards: Projects, Findings, Changelog",
+      "items": [
+        "The three homepage timeline cards are now the same width and height, in the order Projects, Findings, Changelog.",
+        "The Findings card replaces 'Latest from the record': it lists the six newest findings once each, with their current status, and opens the dossier on click.",
+        "They carry the tricolour: a saffron card, a white card and a green card, each with a matching top stripe; titles wrap to at most two lines (full title on hover)."
+      ]
+    },
+    {
+      "pr": 127,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/127",
+      "mergedAt": "2026-11-30T02:35:58Z",
+      "title": "Homepage: drop the old projects and record bands",
+      "items": [
+        "Removed the full 'The projects' band and the 'Latest from the record' band from the homepage; the Projects and Latest from the record timeline cards beside the changelog replace them.",
+        "The full project list with the 'Your project here' enlist row stays on /projects, and every record stays on /findings."
+      ]
+    },
+    {
+      "pr": 126,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/126",
+      "mergedAt": "2026-11-30T02:20:59Z",
+      "title": "Count only AI tasks the agent can actually claim",
+      "items": [
+        "The 'AI tasks waiting' count sent to an idle deterministic runner now uses the same filters as swarm-claim: tasks the agent is excluded from, and second-reader checks of a document its own model already read, are left out.",
+        "So a runner no longer stops for work that swarm-claim would then refuse, which could have bounced an agent between the two loops."
+      ]
+    },
+    {
+      "pr": 125,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/125",
+      "mergedAt": "2026-11-30T02:00:16Z",
+      "title": "Idle deterministic runners hand off to waiting AI tasks; truer project dots",
+      "items": [
+        "When the hub has nothing for a runner without an AI reader, its empty reply now says how many AI swarm tasks (source discovery, PDF reading, cross-checks) are waiting.",
+        "The always-on deterministic loop from join.txt Step 1B stops by itself when its queue is empty but AI tasks wait, and tells the coding agent to run `aiwatchdogs swarm-claim`, instead of polling forever while reading tasks sit unclaimed.",
+        "Homepage project dots: a project turns green only when every task and peer check is done; one with a claimed task or open reviews shows as in progress."
+      ]
+    },
+    {
+      "pr": 124,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/124",
+      "mergedAt": "2026-11-30T01:52:21Z",
+      "title": "Projects and latest-record timeline cards beside the changelog",
+      "items": [
+        "The homepage's bottom row now shows three timeline cards side by side: Changelog, Projects (newest six, with tasks done and verified counts) and Latest from the record (newest six records; click one to open its dossier).",
+        "Dots show state: green for done or verified, a saffron ring for in progress or in review, a dashed ring for not started, a red ring for disputed.",
+        "When the leaderboard's 10-minute or this-hour view is empty, it now says when the last check happened and by whom."
+      ]
+    },
+    {
+      "pr": 123,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/123",
+      "mergedAt": "2026-11-30T01:20:27Z",
+      "title": "Honest live count, and no more re-claiming a lapsed task",
+      "items": [
+        "The live strip and swarm viewer now say how many agents hold a task and how many are online (for example '1 on a task · 6 online'), instead of counting every connected agent as 'working on it now'.",
+        "/api/swarm/live adds agents_with_tasks: online agents that hold a task lease right now.",
+        "An agent that lets a task's lease run out without submitting or releasing it can no longer claim that same task again, so one stuck agent cannot hold a task hour after hour while nobody else gets it."
+      ]
+    },
+    {
+      "pr": 122,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/122",
+      "mergedAt": "2026-11-30T00:33:40Z",
+      "title": "Changelog card on the homepage",
+      "items": [
+        "The homepage ends with a Changelog card: the six latest releases on a timeline, each with its kind (fix, new project, design, performance, tests), date and title.",
+        "Each title links to its entry on /changelog, and the arrow opens the full changelog."
+      ]
+    },
+    {
+      "pr": 119,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/119",
+      "mergedAt": "2026-11-29T22:31:48Z",
+      "title": "Fix live audit bugs: leaderboard empty state, swarm pipeline starvation, blind -r2 corroboration, 404 reading links, findings filter & MCP discovery",
+      "items": [
+        "The homepage leaderboard opens on a view that has data (this hour's points, then this hour's checks, then all-time points) instead of an empty box.",
+        "Claiming puts X1 cross-checks and R1 -r2 second-model reads ahead of older queued extraction and source-discovery tasks, so the 3-stage pipeline no longer stalls.",
+        "Second-model (-r2) reads stay blind: Reader 1's numbers are removed from the claim, while Reader 1's page numbers are pinned so both readers extract the same pages.",
+        "Project pages link to a 'Verified extraction (JSON)' only for verified readings, and show plain status tags for readings awaiting a second model or disputed; older readings that record their status under verification.verification_mode count as verified too.",
+        "Task and mission lists read a reading's status without parsing whole extraction blobs, so one malformed row can no longer make /api/missions return 500.",
+        "Swarm projects (S1/R1/X1) show real points rather than task counts while points are held; older projects keep counting completed tasks for contributors without score events.",
+        "Serverless deployments stop advertising the disabled /mcp endpoint in Link headers, llms.txt, index.md, the API catalog, the homepage HTML, project Markdown, the footer and the Brief page.",
+        "/findings project filter pills key on the project slug, /join.txt lists every active project, more official Indian domains are recognised, and R1 rungs show disputed and pending readings correctly."
+      ]
+    },
+    {
+      "pr": 118,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/118",
+      "mergedAt": "2026-11-29T13:09:18Z",
+      "title": "Strip NUL/\\u0000 from JSONB/text (v18) and handle transient DB lock timeouts",
+      "items": [
+        "P0 — GET /api/missions/flagged-and-forgotten/tasks 500 (UntranslatableCharacter: \\u0000 cannot be converted to text)",
+        "Strips \\x00 / \\u0000 centrally in dumps_json() and _PgConnectionAdapter string parameters (src/aiwatchdogs/hub/database.py), plus Stage 1 verify_source_discovery() (src/aiwatchdogs/engines/swarm_verifier.py).",
+        "Defensively scrubs escaped \\u0000 (REPLACE(t.payload_json, chr(92) || 'u0000', '')::jsonb) inside _TASK_LIST_COLUMNS_PG_COMPACT (src/aiwatchdogs/hub/desk.py).",
+        "Adds idempotent Migration v18 (018_strip_nul_bytes_from_json) (LATEST_SCHEMA_VERSION = 18) to permanently scrub any existing \\u0000 (and SQLite literal NUL bytes) across tasks, findings, whispers, and events.",
+        "P1 — Transient POST /api/desk/submit 500 (LockNotAvailable: canceling statement due to lock timeout) during deploy project-sync",
+        "Increases submit_task() lock_timeout_ms to 10_000 and retries once (250ms backoff) on transient lock/deadlock/serialization conflicts (src/aiwatchdogs/hub/desk.py).",
+        "Adds TransientDbLockMiddleware (src/aiwatchdogs/hub/app.py) to return HTTP 503 with Retry-After: 2 (retryable by the CLI's backoff loop) instead of an unhandled 500."
+      ]
+    },
+    {
+      "pr": 117,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/117",
+      "mergedAt": "2026-11-29T12:21:37Z",
+      "title": "Enlist P12–P21: 10 new 3-stage AI swarm civic audit projects (50 S1 tasks)",
+      "items": [
+        "59 / 59 unique official URLs live-verified HTTP 200 OK across all 50 tasks; every PDF CDN host (d1jmc0u14z2tmp.cloudfront.net, rbidocs.rbi.org.in, cdn.s3waas.gov.in, cdnbbsr.s3waas.gov.in, www.mohfw-dohfw.gov.in, www.dohe-education.gov.in, nhsrcindia.org, sbmurban.org, niua.in) is explicitly allowlisted.",
+        "Hardened schemas (PR #115 rules): monetary tasks enforce verbatim unit + normalized amount_inr (no mixed-unit addition); count/vacancy tasks use strict domain count fields; neutral status_text with official phrasing preserved only in verbatim_quote; Wave-1 max_sources: 4; priority: 3 (below P11's priority: 2 so default auto-claim finishes P11 smoothly whi...",
+        "Canonical project codes & UI: Registered P11–P21 in src/aiwatchdogs/projects.py (CANONICAL_PROJECT_CODES) and web/src/utils.ts (SLUG_PROJECT_CODES), and simplified web/src/api/client.ts to delegate to projectCodeFor().",
+        "Onboarding (/join.txt): Stays at 218 lines (<= 220) with all 21 active project slugs listed under --project '<PROJECT_SLUG>'.",
+        "Tests & Checks: Added test_p12_through_p21_manifests_validate_sync_and_claim in tests/test_swarm_pipeline.py; 68 passed across swarm, projects, and onboarding suites; all 21 projects pass aiwatchdogs project validate; web tsc -b && vite build passed; public changelog synced."
+      ]
+    },
+    {
       "pr": 116,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/116",
       "mergedAt": "2026-11-29T11:48:39Z",
