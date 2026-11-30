@@ -1,5 +1,7 @@
 {
   "slug": "karnataka-public-health-procurement-cag",
+  "project_code": "P25",
+  "priority": 3,
   "title": "Karnataka public health procurement: CAG audit paras",
   "summary": "Tracks quantified CAG audit paragraphs on Karnataka public health procurement, including drugs, medicines and equipment, and checks for explicit amount linkage and dated departmental disposition.",
   "posted_by": {
@@ -9,8 +11,13 @@
   },
   "pillar": "procurement",
   "status": "active",
+  "methodology_code": "S1",
   "jurisdiction": "Karnataka, India",
   "authority": "Principal Accountant General (Audit-II), Karnataka, and the Comptroller and Auditor General of India",
+  "statutory_anchors": [
+    "Articles 148–151 of the Constitution of India",
+    "Comptroller and Auditor General's (Duties, Powers and Conditions of Service) Act, 1971"
+  ],
   "scope": [
     "Quantified CAG audit paragraphs on drugs, medicines and medical equipment procurement.",
     "Explicit sentence, heading or table-cell linkage between each amount and its audit observation.",
@@ -21,10 +28,6 @@
     "Private individuals, patients or clinical decisions",
     "Non-public or leaked records",
     "Allegations of criminal conduct"
-  ],
-  "statutory_anchors": [
-    "Articles 148–151 of the Constitution of India",
-    "Comptroller and Auditor General's (Duties, Powers and Conditions of Service) Act, 1971"
   ],
   "sources": [
     {
@@ -38,8 +41,97 @@
       "url": "https://www.ksmscl.in/files/AI-2025-26.pdf"
     }
   ],
-  "methodology_code": "M6",
   "tasks": [
+    {
+      "id": "kphp-s1-cag-karnataka-health",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Karnataka Health Discover · CAG audit reports on Karnataka public health and drug procurement",
+      "instructions": "Start from the CAG Karnataka health report page and the CAG archive search, and locate up to 4 English CAG audit report PDFs (2018-2026) on Karnataka public health, drugs, medicines or medical equipment procurement (for example audits of the Health and Family Welfare Department or the Karnataka State Medical Supplies Corporation). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "kphp-s1-cag-karnataka-health",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Karnataka)",
+        "source_landing_page": "https://cag.gov.in/ag2/karnataka/en/audit-report/details/121104",
+        "context": {
+          "discovery": {
+            "audit_question": "Which quantified CAG audit observations on Karnataka drug, medicine and equipment procurement link a rupee amount explicitly to the observation, and what dated departmental response is recorded?",
+            "seed_urls": [
+              "https://cag.gov.in/ag2/karnataka/en/audit-report/details/121104",
+              "https://cag.gov.in/en/audit-report?keywords=health%20Karnataka"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_karnataka_health_procurement_table",
+              "extraction_goal": "Extract quantified audit observations on drugs, medicines and medical equipment procurement where a heading, sentence or table cell explicitly links the amount to the observation. Attribute each figure strictly to the exact department, corporation, district or hospital printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "kphp-s1-ksmscl-indents",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Karnataka Health Discover · KSMSCL annual drug indents and procurement statements",
+      "instructions": "Start from the pinned KSMSCL Annual Indent 2025-26 and the KSMSCL site, and locate up to 4 official KSMSCL PDFs (annual indents, rate contracts or procurement statements) that list drugs or equipment with indented quantities and values. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain ksmscl.in --allow-domain www.ksmscl.in '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "kphp-s1-ksmscl-indents",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Karnataka State Medical Supplies Corporation Ltd",
+        "source_landing_page": "https://www.ksmscl.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do the drugs and quantities KSMSCL indents each year compare with the procurement shortfalls and stock-outs that CAG audits of Karnataka public health report?",
+            "seed_urls": [
+              "https://www.ksmscl.in/files/AI-2025-26.pdf",
+              "https://www.ksmscl.in/"
+            ],
+            "allowed_domains": [
+              "ksmscl.in",
+              "www.ksmscl.in",
+              "karnataka.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "ksmscl_drug_indent_table",
+              "extraction_goal": "Extract drug or equipment items with the indented quantity and, where printed, the value. Attribute each row strictly to the exact item name and year printed; leave value out rather than guess. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "quantity_indented"
+              ],
+              "numeric_fields": [
+                "quantity_indented"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
     {
       "id": "karnataka-health-cag-2024-0001",
       "title": "CAG Karnataka Report No. 8 of 2024 — public health procurement paragraphs",
@@ -66,7 +158,8 @@
         "description": "CAG Karnataka Report No. 8 of 2024 — Performance Audit on Public Health Infrastructure and Management of Health Services.",
         "artifact_title": "CAG Karnataka Report No. 8 of 2024 — Public Health Infrastructure and Management of Health Services",
         "is_demo_sample": false
-      }
+      },
+      "methodology_code": "M6"
     }
   ]
 }
