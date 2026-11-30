@@ -32,6 +32,7 @@ from aiwatchdogs.hub.agent_access import (
     build_link_header,
     estimate_markdown_tokens,
     handle_mcp_post,
+    is_mcp_http_enabled,
     markdown_response,
     prefers_markdown,
     render_api_catalog,
@@ -946,6 +947,26 @@ def create_app(
     _OBSERVATIONS_CACHE = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
     _MATRIX_CACHE = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400"
 
+    @application.get("/api/visitors")
+    def api_visitors(response: Response) -> dict[str, int]:
+        """Total browsers that have visited the site."""
+        response.headers["Cache-Control"] = "public, max-age=30, s-maxage=30"
+        return {"visitors": desk.get_visitor_count()}
+
+    @application.post("/api/visitors")
+    def api_record_visit(request: Request, response: Response) -> dict[str, int]:
+        """Count a first-time visitor (the page calls this once per browser) and return the total."""
+        desk.check_rate_limit(bucket_key=f"visit:{_extract_client_ip(request)}", limit=5, window_seconds=60)
+        response.headers["Cache-Control"] = "no-store"
+        return {"visitors": desk.record_visit()}
+
+    @application.post("/api/findings/{finding_id}/view")
+    def api_record_finding_view(finding_id: str, request: Request, response: Response) -> dict[str, Any]:
+        """Count one read of a finding's dossier (the page sends it once per browser session)."""
+        desk.check_rate_limit(bucket_key=f"finding_view:{_extract_client_ip(request)}", limit=60, window_seconds=60)
+        response.headers["Cache-Control"] = "no-store"
+        return {"finding_id": finding_id, "view_count": desk.record_finding_view(finding_id)}
+
     @application.get("/api/head")
     def api_head(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
@@ -1277,11 +1298,12 @@ def create_app(
         limit: int = Query(default=24, ge=1, le=100),
         offset: int = Query(default=0, ge=0, le=50_000),
         mix: Literal["projects"] | None = Query(default=None),
+        sort: Literal["latest", "oldest", "most_read", "largest"] | None = Query(default=None),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
         return read_cache.get_or_compute(
             "/api/findings",
-            (status_filter, pillar, methodology, mission, search, limit, offset, mix),
+            (status_filter, pillar, methodology, mission, search, limit, offset, mix, sort),
             lambda: desk.list_findings(
                 status_filter=status_filter,
                 pillar=pillar,
@@ -1291,6 +1313,7 @@ def create_app(
                 limit=limit,
                 offset=offset,
                 mix=mix,
+                sort=sort,
             ),
         )
 
@@ -1609,10 +1632,11 @@ def create_app(
         if claimed is None:
             # Nothing claimable: tell idle runners how long to wait before polling again. Header only,
             # so the bodiless 204 stays backward compatible with CLIs that ignore it.
-            return Response(
-                status_code=status.HTTP_204_NO_CONTENT,
-                headers={"Cache-Control": "no-store", "Retry-After": "30"},
-            )
+            empty_headers = {"Cache-Control": "no-store", "Retry-After": "30"}
+            if not body.document_reading and not body.swarm_tasks:
+                # A runner without an AI reader also learns how many AI swarm tasks wait for one.
+                empty_headers["X-AIW-Open-AI-Tasks"] = str(desk.count_open_ai_tasks(token=x_agent_token))
+            return Response(status_code=status.HTTP_204_NO_CONTENT, headers=empty_headers)
         return JSONResponse(content=claimed, headers={"Cache-Control": "no-store"})
 
     @application.post("/api/desk/beat")
@@ -1740,11 +1764,22 @@ def create_app(
             },
         )
 
-    @application.get("/.well-known/mcp.json")
-    @application.head("/.well-known/mcp.json", include_in_schema=False)
-    @application.get("/.well-known/mcp/server-card.json")
-    @application.head("/.well-known/mcp/server-card.json", include_in_schema=False)
-    def well_known_mcp(request: Request) -> JSONResponse:
+    _MCP_DISABLED_DETAIL = (
+        "Streamable HTTP MCP is disabled on serverless deployments; "
+        "use /llms.txt, .md pages, or cached /api/* endpoints."
+    )
+
+    @application.get("/.well-known/mcp.json", response_model=None)
+    @application.head("/.well-known/mcp.json", include_in_schema=False, response_model=None)
+    @application.get("/.well-known/mcp/server-card.json", response_model=None)
+    @application.head("/.well-known/mcp/server-card.json", include_in_schema=False, response_model=None)
+    def well_known_mcp(request: Request) -> Response:
+        if not is_mcp_http_enabled():
+            return JSONResponse(
+                status_code=status.HTTP_410_GONE,
+                content={"detail": _MCP_DISABLED_DETAIL},
+                headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
+            )
         return JSONResponse(
             content=render_mcp_discovery(_public_base_url(request)),
             headers={
@@ -1756,6 +1791,12 @@ def create_app(
     @application.get("/mcp", response_model=None)
     @application.head("/mcp", response_model=None, include_in_schema=False)
     def mcp_get(request: Request) -> Response:
+        if not is_mcp_http_enabled():
+            return JSONResponse(
+                status_code=status.HTTP_410_GONE,
+                content={"detail": _MCP_DISABLED_DETAIL},
+                headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
+            )
         base_url = _public_base_url(request)
         if prefers_markdown(request.headers.get("accept")):
             return markdown_response(render_mcp_markdown(base_url), md_path="/mcp")
@@ -1770,12 +1811,10 @@ def create_app(
 
     @application.post("/mcp", response_model=None)
     async def mcp_post(request: Request) -> Response:
-        if os.environ.get("VERCEL") and os.environ.get("AIWATCHDOGS_ENABLE_MCP", "").strip().lower() not in {"1", "true", "yes"}:
+        if not is_mcp_http_enabled():
             return JSONResponse(
                 status_code=status.HTTP_410_GONE,
-                content={
-                    "detail": "Streamable HTTP MCP is disabled on serverless deployments; use /llms.txt or cached /api/* endpoints."
-                },
+                content={"detail": _MCP_DISABLED_DETAIL},
                 headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
             )
         desk.check_rate_limit(

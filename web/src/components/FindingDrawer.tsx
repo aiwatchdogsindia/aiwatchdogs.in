@@ -145,6 +145,16 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
       .then((data) => {
         if (cancelled) return;
         setFinding(data);
+        // Count a read for "Most read", once per finding per browser session.
+        try {
+          const seenKey = `aw.read.${String(findingId)}`;
+          if (!window.sessionStorage.getItem(seenKey)) {
+            window.sessionStorage.setItem(seenKey, '1');
+            void api.recordFindingView(findingId).catch(() => {});
+          }
+        } catch {
+          // storage blocked: skip counting rather than count every open
+        }
         setRtiDraft(data.rti_draft ?? null);
         setRtiAuthority((data.rti_draft?.public_authority || data.entity_name || '').slice(0, 160));
       })

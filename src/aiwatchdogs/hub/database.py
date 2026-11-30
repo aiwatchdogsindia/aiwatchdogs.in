@@ -61,6 +61,7 @@ HUB_TABLES: frozenset[str] = frozenset(
         "rate_limit_buckets",
         "summary_cache",
         "github_verification_challenges",
+        "site_counters",
     }
 )
 
@@ -71,7 +72,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 18
+LATEST_SCHEMA_VERSION = 20
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -100,6 +101,16 @@ CREATE TABLE IF NOT EXISTS summary_cache (
     cache_key TEXT PRIMARY KEY,
     version_stamp TEXT NOT NULL,
     payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+# Site-wide counters (for example the total number of browsers that have visited the site).
+# Holds only numbers: no IP addresses, cookies or other personal data.
+SITE_COUNTERS_SQL = """
+CREATE TABLE IF NOT EXISTS site_counters (
+    counter_key TEXT PRIMARY KEY,
+    value BIGINT NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 """
@@ -306,7 +317,8 @@ CREATE TABLE IF NOT EXISTS findings (
     dispute_count INTEGER NOT NULL DEFAULT 0,
     required_quorum INTEGER NOT NULL DEFAULT 3,
     created_at TEXT NOT NULL,
-    verified_at TEXT
+    verified_at TEXT,
+    view_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS finding_corrections (
@@ -496,7 +508,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at)
 CREATE INDEX IF NOT EXISTS idx_tasks_claimed_agent_status ON tasks(claimed_by_agent_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_completed_amt ON tasks(mission_id, status, monetary_audited_inr);
 CREATE INDEX IF NOT EXISTS idx_findings_mission_status_quar ON findings(mission_id, status, quarantined);
-""" + RESEARCH_BATCHES_SQL + SUMMARY_CACHE_SQL + GITHUB_VERIFICATION_CHALLENGES_SQL
+""" + RESEARCH_BATCHES_SQL + SUMMARY_CACHE_SQL + GITHUB_VERIFICATION_CHALLENGES_SQL + SITE_COUNTERS_SQL
 
 # Named editorial corrections for the 4 confirmed defective published dossiers from the
 # 24 November 2026 public audit. Applied idempotently during migration v4 if those IDs exist.
@@ -2610,6 +2622,18 @@ def _migrate_v18_strip_nul_bytes_from_json(conn: Any, *, is_postgres: bool) -> N
                     )
 
 
+def _migrate_v19_site_counters(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v19: site_counters table for the public visitor count."""
+    _ = is_postgres
+    _execute_statements(conn, SITE_COUNTERS_SQL)
+
+
+def _migrate_v20_finding_view_count(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v20: findings.view_count (dossier opens) for the "Most read" sort on /findings."""
+    _ensure_column(conn, "findings", "view_count", "INTEGER NOT NULL DEFAULT 0", is_postgres=is_postgres, column_cache={})
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_view_count ON findings(view_count)")
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2629,6 +2653,8 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (16, "016_github_identity_and_sybil_guard", _migrate_v16_github_identity_and_sybil_guard),
     (17, "017_editorial_correction_cag_p168", _migrate_v17_editorial_correction_cag_p168),
     (18, "018_strip_nul_bytes_from_json", _migrate_v18_strip_nul_bytes_from_json),
+    (19, "019_site_counters", _migrate_v19_site_counters),
+    (20, "020_finding_view_count", _migrate_v20_finding_view_count),
 )
 
 

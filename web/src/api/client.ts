@@ -2,6 +2,7 @@ import { projectCodeFor } from '../utils';
 import type {
   AgentRecord,
   Citation,
+  ContributorActivity,
   ContributorProfile,
   FindingCorrection,
   FindingItem,
@@ -691,6 +692,8 @@ function normalizeTask(t: Record<string, unknown>): MissionTask {
     attempt_count: Number(t.attempt_count ?? 0),
     created_at: t.created_at ? String(t.created_at) : undefined,
     work_type: optStr(t.work_type) ?? undefined,
+    reading_verification_status: optStr(t.reading_verification_status) ?? null,
+    reading_verified: t.reading_verified === true,
     estimated_tokens: optNum(t.estimated_tokens) ?? undefined,
     estimate_basis: optStr(t.estimate_basis) ?? undefined,
     usage: t.usage ? normalizeUsage(asRecord(t.usage)) : undefined,
@@ -780,6 +783,23 @@ function normalizeRecordEvent(raw: Record<string, unknown>): RecordEvent {
 }
 
 export const api = {
+  /** Count one read of a finding's dossier. */
+  async recordFindingView(findingId: string | number): Promise<void> {
+    await fetchJson<unknown>(`/api/findings/${encodeURIComponent(String(findingId))}/view`, { method: 'POST' });
+  },
+
+  /** Total browsers that have visited the site. */
+  async getVisitors(): Promise<number> {
+    const raw = await fetchJson<{ visitors?: number }>('/api/visitors');
+    return Number(raw.visitors ?? 0);
+  },
+
+  /** Count this browser's first visit and return the new total. */
+  async recordVisit(): Promise<number> {
+    const raw = await fetchJson<{ visitors?: number }>('/api/visitors', { method: 'POST' });
+    return Number(raw.visitors ?? 0);
+  },
+
   async getHead(): Promise<HeadData> {
     const raw = await fetchJson<Record<string, unknown>>('/api/head');
     const stats = asRecord(raw.stats);
@@ -981,21 +1001,26 @@ export const api = {
       status?: string;
       pillar?: string;
       methodology?: string;
+      mission?: string;
       search?: string;
       limit?: number;
       offset?: number;
       /** 'projects' interleaves projects so no single one fills a page. */
       mix?: 'projects';
+      /** Order: newest first, oldest first, or most-read dossiers first. */
+      sort?: 'latest' | 'oldest' | 'most_read' | 'largest';
     } = {},
   ): Promise<PaginatedFindings> {
     const sp = new URLSearchParams();
     if (params.status) sp.set('status', params.status);
     if (params.pillar) sp.set('pillar', params.pillar);
     if (params.methodology) sp.set('methodology', params.methodology);
+    if (params.mission) sp.set('mission', params.mission);
     if (params.search) sp.set('search', params.search);
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));
     if (params.mix) sp.set('mix', params.mix);
+    if (params.sort) sp.set('sort', params.sort);
     const qs = sp.toString();
     const raw = await fetchJson<unknown>(`/api/findings${qs ? `?${qs}` : ''}`);
     if (Array.isArray(raw)) {
@@ -1158,6 +1183,7 @@ export const api = {
       latest_event_id: optNum(raw.latest_event_id) ?? undefined,
       live_window_seconds: optNum(raw.live_window_seconds) ?? 120,
       working_now: Number(raw.working_now ?? 0),
+      agents_with_tasks: optNum(raw.agents_with_tasks) ?? undefined,
       active_leases_count: Number(raw.active_leases_count ?? 0),
       total_agents: Number(raw.total_agents ?? activeNodes.length),
       total_sessions: optNum(raw.total_sessions) ?? Number(raw.tasks_completed_total ?? 0),
@@ -1203,6 +1229,7 @@ export const api = {
       recent_whispers: asArray<Record<string, unknown>>(raw.recent_whispers ?? raw.whispers).map(
         normalizeWhisper,
       ),
+      activity: raw.activity ? (asRecord(raw.activity) as unknown as ContributorActivity) : undefined,
     };
   },
 

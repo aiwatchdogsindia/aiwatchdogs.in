@@ -1,9 +1,9 @@
 import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
-import { type CSSProperties, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { FINDING_FILTER_OPTIONS, getFindingTag } from '../lib/tags';
 import type { FindingItem, MissionItem } from '../types';
-import { formatRelativeTime, safeExternalUrl } from '../utils';
+import { formatRelativeTime, isProposalMission, projectCodeFor, safeExternalUrl } from '../utils';
 
 interface FindingsPageProps {
   onSelectFinding: (id: string | number) => void;
@@ -12,21 +12,30 @@ interface FindingsPageProps {
 
 const PAGE_SIZE = 30;
 
-// Each live project, by the methodology code the findings API filters on, with the short name it
-// goes by on the Projects page. The order is the fallback when the projects API cannot be reached.
-const TOPICS: Array<{ code: string; label: string }> = [
-  { code: 'P7', label: 'Only One Bid' },
-  { code: 'UB1', label: 'Unspent Union Budget' },
-  { code: 'P6', label: "Parliament's To-Do List" },
-  { code: 'P10', label: 'Innocent But Locked Up' },
-  { code: 'P8', label: 'Sovereign Lies' },
-  { code: 'P9', label: 'Auditing Government Exams' },
-  { code: 'P1', label: 'Police Finances' },
-  { code: 'P5', label: 'One Teacher, Five Grades' },
-  { code: 'OR1', label: 'One Road, Two Bills' },
+type SortKey = 'latest' | 'oldest' | 'most_read' | 'largest';
+
+const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
+  { value: 'latest', label: 'Latest' },
+  { value: 'oldest', label: 'Oldest' },
+  { value: 'most_read', label: 'Most read' },
+  { value: 'largest', label: 'Largest amount' },
 ];
 
-const TOPIC_LABELS: Record<string, string> = Object.fromEntries(TOPICS.map((t) => [t.code, t.label]));
+// Each live project, keyed by mission slug (so multi-stage S1/X1 projects P11–P21 never collide),
+// with the short name it goes by on the Projects page. Fallback when the projects API cannot be reached.
+const TOPICS: Array<{ slug: string; code: string; label: string }> = [
+  { slug: 'only-one-bid', code: 'P7', label: 'Only One Bid' },
+  { slug: 'union-budget-unspent-funds', code: 'UB1', label: 'Unspent Union Budget' },
+  { slug: 'parliaments-to-do-list', code: 'P6', label: "Parliament's To-Do List" },
+  { slug: 'innocent-but-locked-up', code: 'P10', label: 'Innocent But Locked Up' },
+  { slug: 'sovereign-lies', code: 'P8', label: 'Sovereign Lies' },
+  { slug: 'auditing-government-exams', code: 'P9', label: 'Auditing Government Exams' },
+  { slug: 'police-finances', code: 'P1', label: 'Police Finances' },
+  { slug: 'one-teacher-five-grades', code: 'P5', label: 'One Teacher, Five Grades' },
+  { slug: 'one-road-two-bills', code: 'OR1', label: 'One Road, Two Bills' },
+];
+
+const TOPIC_LABELS: Record<string, string> = Object.fromEntries(TOPICS.map((t) => [t.slug, t.label]));
 
 function clip(text: string, max: number): string {
   const clean = text.replace(/\s+/g, ' ').trim();
@@ -45,6 +54,7 @@ function shortEntity(name: string): string {
 }
 
 interface ProjectTrend {
+  slug: string;
   code: string;
   label: string;
   /** Verified findings, or null when the projects API could not be reached. */
@@ -52,65 +62,23 @@ interface ProjectTrend {
 }
 
 /** Live projects with published findings, named the way the Projects page names them. */
+/** Project number for ordering: P7 -> 7; codes without a number sort last. */
+function codeNumber(code: string): number {
+  const m = code.match(/(\d+)/);
+  return m ? Number(m[1]) : 9999;
+}
+
+/** Every live project, numbered the way the Projects page numbers it, in project order. */
 function projectTrends(missions: MissionItem[]): ProjectTrend[] {
   const out: ProjectTrend[] = [];
   for (const m of missions) {
-    const code = (m.methodology_code || '').toUpperCase();
-    const count = Number(m.verified_findings_count || 0);
-    if (!code || count <= 0 || m.status === 'archived') continue;
-    const label = TOPIC_LABELS[code] || (m.title || code).split(':')[0].trim();
-    out.push({ code, label, count });
+    const slug = (m.slug || '').trim();
+    if (!slug || m.status === 'archived' || isProposalMission(m)) continue;
+    const name = TOPIC_LABELS[slug] || (m.title || slug).split(':')[0].trim();
+    const code = projectCodeFor(m);
+    out.push({ slug, code, label: code ? `${code} · ${name}` : name, count: Number(m.verified_findings_count || 0) });
   }
-  return out;
-}
-
-function Trending({
-  projects,
-  active,
-  onPick,
-}: {
-  projects: ProjectTrend[];
-  active: string;
-  onPick: (code: string) => void;
-}) {
-  if (projects.length === 0) return null;
-  // Sizes follow finding counts on a log scale, since projects range from a handful to thousands.
-  const counts = projects.map((p) => Math.log((p.count ?? 0) + 1));
-  const lo = Math.min(...counts);
-  const hi = Math.max(...counts);
-  // Mix big and small names as Pulse does, in an order that stays the same between visits.
-  const mixKey = (w: string) => [...w].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 9973, 7);
-  const ordered = [...projects].sort((x, y) => mixKey(x.label) - mixKey(y.label));
-  return (
-    <nav className="pulse-trending" aria-label="Filter findings by project">
-      <span className="pulse-trending-label">Trending</span>
-      <button
-        type="button"
-        className={active ? 'pulse-trend pulse-trend-all' : 'pulse-trend pulse-trend-all is-active'}
-        aria-pressed={!active}
-        onClick={() => onPick('')}
-      >
-        All projects
-      </button>
-      {ordered.map((p) => {
-        const scale = p.count != null && hi > lo ? (Math.log(p.count + 1) - lo) / (hi - lo) : 0.5;
-        const isActive = p.code === active;
-        return (
-          <button
-            key={p.code}
-            type="button"
-            className={isActive ? 'pulse-trend is-active' : 'pulse-trend'}
-            style={{ '--trend-scale': scale.toFixed(3) } as CSSProperties}
-            aria-pressed={isActive}
-            title={p.count != null ? `${p.count.toLocaleString('en-IN')} verified findings` : undefined}
-            onClick={() => onPick(isActive ? '' : p.code)}
-          >
-            {p.label}
-          </button>
-        );
-      })}
-    </nav>
-  );
+  return out.sort((a, b) => codeNumber(a.code) - codeNumber(b.code) || a.label.localeCompare(b.label));
 }
 
 function PulseItem({
@@ -169,6 +137,7 @@ function PulseItem({
 export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps) {
   const [status, setStatus] = useState('');
   const [topic, setTopic] = useState('');
+  const [sort, setSort] = useState<SortKey>('latest');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(0);
   const [findings, setFindings] = useState<FindingItem[]>([]);
@@ -186,7 +155,8 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
         if (!cancelled) setProjects(projectTrends(missions));
       })
       .catch(() => {
-        if (!cancelled) setProjects(TOPICS.map((t) => ({ ...t, count: null })));
+        if (!cancelled)
+          setProjects(TOPICS.map((t) => ({ ...t, label: `${t.code} · ${t.label}`, count: null })));
       });
     return () => {
       cancelled = true;
@@ -195,7 +165,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
 
   useEffect(() => {
     setPage(0);
-  }, [status, topic, search]);
+  }, [status, topic, search, sort]);
 
   useEffect(() => {
     let cancelled = false;
@@ -205,9 +175,8 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       api
         .getFindings({
           status: status || undefined,
-          methodology: topic || undefined,
-          // "All projects" takes turns between projects, so one large recent batch cannot fill the page.
-          mix: topic ? undefined : 'projects',
+          mission: topic || undefined,
+          sort,
           search: search.trim() || undefined,
           limit: PAGE_SIZE,
           offset: page * PAGE_SIZE,
@@ -230,7 +199,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [status, topic, search, page, refreshTick]);
+  }, [status, topic, search, sort, page, refreshTick]);
 
   const filtered = Boolean(status || topic || search);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
@@ -260,6 +229,20 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
           </label>
           <select
             className="select-field pulse-status-filter"
+            value={topic}
+            onChange={(e) => setTopic(e.target.value)}
+            aria-label="Filter by project"
+          >
+            <option value="">All projects</option>
+            {projects.map((p) => (
+              <option key={p.slug} value={p.slug}>
+                {p.label}
+                {p.count ? ` (${p.count.toLocaleString('en-IN')})` : ''}
+              </option>
+            ))}
+          </select>
+          <select
+            className="select-field pulse-status-filter"
             value={status}
             onChange={(e) => setStatus(e.target.value)}
             aria-label="Filter by status"
@@ -270,10 +253,20 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
               </option>
             ))}
           </select>
+          <select
+            className="select-field pulse-status-filter"
+            value={sort}
+            onChange={(e) => setSort(e.target.value as SortKey)}
+            aria-label="Sort findings"
+          >
+            {SORT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
         </div>
       </header>
-
-      <Trending projects={projects} active={topic} onPick={setTopic} />
 
       <p className="pulse-count" aria-live="polite">
         {loading
@@ -293,7 +286,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
 
       {!error && findings.length > 0 && (
         <>
-          {/* Newest first, laid out row by row; with no project picked, projects take turns. */}
+          {/* Laid out row by row in the chosen order. */}
           <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
             {findings.map((f) => (
               <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />

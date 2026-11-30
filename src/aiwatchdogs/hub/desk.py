@@ -257,11 +257,59 @@ def task_role(task_type: Any, payload: Any = None) -> dict[str, str]:
         return dict(TASK_ROLES["adjudicator" if review == "adjudication" else "peer_verifier"])
     return dict(TASK_ROLES["auditor"])
 
+# -r2 instructions carry this text once their pages are pinned; claim time checks for it.
+_R2_PAGE_FOCUS_MARKER = "focus strictly on"
+
+
+def _reading_status_expr(*, is_postgres: bool) -> str:
+    """SQL expression for an R1 reading's verification status, read from tasks.output_json.
+
+    It never parses the whole output_json: list queries run it on every row, and one malformed
+    blob must not fail the query. Postgres matches the status text (writers put the top-level
+    ``verification_status`` right after ``outcome``); SQLite checks ``json_valid`` before
+    ``json_extract``. Rows without a top-level status fall back to
+    ``verification.verification_mode``, as the readings index does.
+    """
+    if is_postgres:
+        return (
+            "COALESCE("
+            "substring(left(t.output_json, 1024) from '\"verification_status\"\\s*:\\s*\"([a-z_]{1,64})\"'), "
+            "substring(t.output_json from '\"verification_mode\"\\s*:\\s*\"([a-z_]{1,64})\"'))"
+        )
+    return (
+        "CASE WHEN json_valid(t.output_json) THEN COALESCE("
+        "json_extract(t.output_json, '$.verification_status'), "
+        "json_extract(t.output_json, '$.verification.verification_mode')) END"
+    )
+
+
+def _reading_status_col(*, is_postgres: bool, statuses: str, exclude_cross_check: bool, alias: str) -> str:
+    cross = "AND COALESCE(t.work_type, '') != 'cross_check' " if exclude_cross_check else ""
+    return (
+        f"CASE WHEN t.methodology_code = 'R1' AND t.status IN ({statuses}) {cross}"
+        f"AND t.output_json LIKE '{{%' THEN {_reading_status_expr(is_postgres=is_postgres)} "
+        f"ELSE NULL END AS {alias}"
+    )
+
+
+_PG_READING_VERIFICATION_STATUS_COL = _reading_status_col(
+    is_postgres=True, statuses="'completed'", exclude_cross_check=True, alias="reading_verification_status"
+)
+_SQLITE_READING_VERIFICATION_STATUS_COL = _reading_status_col(
+    is_postgres=False, statuses="'completed'", exclude_cross_check=True, alias="reading_verification_status"
+)
+
 _TASK_LIST_COLUMNS = (
     "t.id, t.task_type, t.methodology_code, t.title, t.status, t.claimed_by_handle, "
     "t.progress_pct, t.retry_count, t.available_at, t.target_finding_id, t.payload_json, "
     "t.created_at, t.completed_at, t.work_type, t.estimated_tokens, t.estimate_basis, "
-    "t.usage_json, t.lease_started_at, t.attempt_count"
+    f"t.usage_json, t.lease_started_at, t.attempt_count, {_SQLITE_READING_VERIFICATION_STATUS_COL}"
+)
+_TASK_LIST_COLUMNS_PG = (
+    "t.id, t.task_type, t.methodology_code, t.title, t.status, t.claimed_by_handle, "
+    "t.progress_pct, t.retry_count, t.available_at, t.target_finding_id, t.payload_json, "
+    "t.created_at, t.completed_at, t.work_type, t.estimated_tokens, t.estimate_basis, "
+    f"t.usage_json, t.lease_started_at, t.attempt_count, {_PG_READING_VERIFICATION_STATUS_COL}"
 )
 # On Postgres, strip the bulky payload.context object in SQL when listing tasks for UI pages
 # (_public_task only reads top-level payload metadata keys).
@@ -272,8 +320,14 @@ _TASK_LIST_COLUMNS_PG_COMPACT = (
     r"regexp_replace(t.payload_json, '(^|[^\\])((\\\\)*)(\\u0000)+', '\1\2', 'g')::jsonb - 'context'"
     ")::text ELSE t.payload_json END AS payload_json, "
     "t.created_at, t.completed_at, t.work_type, t.estimated_tokens, t.estimate_basis, "
-    "t.usage_json, t.lease_started_at, t.attempt_count"
+    f"t.usage_json, t.lease_started_at, t.attempt_count, {_PG_READING_VERIFICATION_STATUS_COL}"
 )
+
+
+def _task_list_columns(*, is_postgres: bool, compact_payload: bool = False) -> str:
+    if is_postgres:
+        return _TASK_LIST_COLUMNS_PG_COMPACT if compact_payload else _TASK_LIST_COLUMNS_PG
+    return _TASK_LIST_COLUMNS
 # Lightweight columns for finding list endpoints (/api/findings, /api/head, /api/missions/{slug}).
 # Heavy dossier blobs (citations_json, agent_trace_json, benign_explanations_json, source_locator_json,
 # editorial_interpretation) are fetched on demand by GET /api/findings/{finding_id}.
@@ -303,6 +357,15 @@ _TASK_NOT_QUARANTINED = (
 
 def _public_task(t: Any, t_payload: dict[str, Any]) -> dict[str, Any]:
     """One task as a project page lists it."""
+    work_type = t["work_type"] or ("peer_verify" if t["task_type"] == "peer_verify" else None)
+    raw_rvs = _row_get(t, "reading_verification_status", None)
+    rvs = str(raw_rvs).strip() if raw_rvs else None
+    is_r1_verified = bool(
+        str(t["methodology_code"] or "").upper() == "R1"
+        and str(t["status"] or "") == "completed"
+        and (work_type or "") != "cross_check"
+        and rvs in ("deterministic_verified", "two_model_verified")
+    )
     return {
         "id": t["id"],
         "task_type": t["task_type"],
@@ -324,7 +387,9 @@ def _public_task(t: Any, t_payload: dict[str, Any]) -> dict[str, Any]:
         "expected_sha256": t_payload.get("expected_sha256"),
         "created_at": t["created_at"],
         "completed_at": t["completed_at"],
-        "work_type": t["work_type"] or ("peer_verify" if t["task_type"] == "peer_verify" else None),
+        "work_type": work_type,
+        "reading_verification_status": rvs,
+        "reading_verified": is_r1_verified,
         "estimated_tokens": t["estimated_tokens"],
         "estimate_basis": t["estimate_basis"] or None,
         "usage": public_usage(
@@ -1976,7 +2041,7 @@ class DeskService:
         lock_clause = " FOR UPDATE SKIP LOCKED" if self.db.is_postgres else ""
         expired = conn.execute(
             f"SELECT id, mission_id, task_type, methodology_code, payload_json, lease_id, "
-            f"claimed_by_agent_id, retry_count, max_retries FROM tasks "
+            f"claimed_by_agent_id, claimed_by_handle, excluded_handles_json, retry_count, max_retries FROM tasks "
             f"WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
             f"ORDER BY lease_expires_at ASC LIMIT 50{lock_clause}",
             (now,),
@@ -1997,15 +2062,23 @@ class DeskService:
                 next_status = "queued"
                 delay = min(900, max(0, base_delay) * (2 ** max(0, next_retry - 1)))
                 avail_at = _future_iso_seconds(delay) if delay > 0 else now
+            # An agent that let its lease lapse without submitting or releasing may not claim the same
+            # task again: otherwise one stuck agent re-claims it every run and nobody else gets it.
+            excluded = loads_json(_row_get(row, "excluded_handles_json", "[]") or "[]", [])
+            if not isinstance(excluded, list):
+                excluded = []
+            lapsed_handle = str(_row_get(row, "claimed_by_handle", "") or "").strip()
+            if lapsed_handle and lapsed_handle not in excluded and len(excluded) < 50:
+                excluded.append(lapsed_handle)
             conn.execute(
                 """
                 UPDATE tasks
                 SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL,
                     lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, progress_pct = 0,
-                    retry_count = ?, available_at = ?, updated_at = ?
+                    retry_count = ?, available_at = ?, excluded_handles_json = ?, updated_at = ?
                 WHERE id = ? AND status = 'claimed'
                 """,
-                (next_status, next_retry, avail_at, now, row["id"]),
+                (next_status, next_retry, avail_at, dumps_json(excluded), now, row["id"]),
             )
             if row["claimed_by_agent_id"]:
                 self._clear_agent_current_task_nonblocking(conn, str(row["claimed_by_agent_id"]), str(row["id"]))
@@ -2955,6 +3028,8 @@ class DeskService:
         mission_id: str | None = None,
         max_rungs: int = 24,
         mission_ids: list[str] | None = None,
+        *,
+        is_postgres: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         stage_order = {
             ("verified", "finding"): 0,
@@ -2989,6 +3064,12 @@ class DeskService:
 
         f_rows: list[Any] = []
         t_rows: list[Any] = []
+        reading_status_sql = _reading_status_col(
+            is_postgres=is_postgres,
+            statuses="'completed', 'settled'",
+            exclude_cross_check=False,
+            alias="reading_status",
+        )
         for mid in target_mids:
             f_rows.extend(
                 conn.execute(
@@ -3000,7 +3081,8 @@ class DeskService:
             )
             t_rows.extend(
                 conn.execute(
-                    f"SELECT t.id, t.mission_id, t.title, t.task_type, t.status, t.target_finding_id, t.created_at "
+                    f"SELECT t.id, t.mission_id, t.title, t.task_type, t.status, t.target_finding_id, t.created_at, "
+                    f"{reading_status_sql} "
                     f"FROM tasks t WHERE t.mission_id = ? AND t.status != 'retired' AND {quarantine_task_guard} "
                     f"ORDER BY CASE t.status WHEN 'completed' THEN 0 WHEN 'settled' THEN 0 WHEN 'claimed' THEN 1 "
                     f"WHEN 'failed' THEN 2 WHEN 'needs_adjudication' THEN 2 ELSE 3 END, "
@@ -3034,8 +3116,14 @@ class DeskService:
         for r in t_rows:
             st = str(r["status"] or "")
             ttype = str(r["task_type"] or "")
+            r_stat = str(_row_get(r, "reading_status", "") or "").strip()
             if st in ("completed", "settled"):
-                rung_state = "verified"
+                if r_stat == "disputed_reading":
+                    rung_state = "disputed"
+                elif r_stat == "pending_second_model":
+                    rung_state = "hard"
+                else:
+                    rung_state = "verified"
             elif st == "claimed" or (st == "queued" and ttype == "peer_verify"):
                 rung_state = "hard"
             elif st in ("failed", "needs_adjudication"):
@@ -3172,7 +3260,9 @@ class DeskService:
         rows = conn.execute(
             "SELECT * FROM missions WHERE status != 'archived' ORDER BY priority ASC, id ASC"
         ).fetchall()
-        rungs_map = self._build_mission_rungs(conn, mission_ids=[str(r["id"]) for r in rows])
+        rungs_map = self._build_mission_rungs(
+            conn, mission_ids=[str(r["id"]) for r in rows], is_postgres=self.db.is_postgres
+        )
         mission_unique_inr, coverage_summary = self._compute_coverage_summary(conn, rows)
         token_summaries = self._token_summaries(conn, rows)
         missions = [
@@ -3251,6 +3341,17 @@ class DeskService:
         tasks_last_check: dict[str, str] = {}
         cleared_counts_all: dict[str, int] = {}
         cleared_counts_hour: dict[str, int] = {}
+
+        # Swarm missions (S1/R1/X1) hold points until a reading is verified, so a held task must not
+        # count as points. Older missions predate score_events: there a contributor without score
+        # events keeps their completed-task count as their score.
+        swarm_mission = (
+            conn.execute(
+                "SELECT 1 FROM tasks WHERE mission_id = ? AND methodology_code IN ('S1', 'R1', 'X1') LIMIT 1",
+                (mission_id,),
+            ).fetchone()
+            is not None
+        )
 
         # 1. Aggregate task completion counts in SQL (avoids shipping thousands of task rows over the wire).
         for tr in conn.execute(
@@ -3555,10 +3656,15 @@ class DeskService:
                 else cleared_counts_all.get(handle, 0)
             )
             all_pts = se_all.get(handle, 0)
-            all_score = all_pts if all_pts > 0 else tasks_all.get(handle, 0)
             hr_pts = se_hour.get(handle, 0)
-            hr_score = hr_pts if hr_pts > 0 else tasks_hour.get(handle, 0)
-            score_10m_val = se_10m.get(handle, 0) if all_pts > 0 else tasks_10m.get(handle, 0)
+            if swarm_mission or all_pts > 0:
+                all_score = all_pts
+                hr_score = hr_pts
+                score_10m_val = se_10m.get(handle, 0)
+            else:
+                all_score = tasks_all.get(handle, 0)
+                hr_score = tasks_hour.get(handle, 0)
+                score_10m_val = tasks_10m.get(handle, 0)
             eff_score = hr_score if hourly else all_score
             pts_36h = list(se_36h[handle]) if handle in se_36h else [0] * 36
             chk_36h = list(tasks_36h[handle]) if handle in tasks_36h else [0] * 36
@@ -4017,7 +4123,7 @@ class DeskService:
                     (mid,),
                 ).fetchone()["c"]
             )
-            rungs = self._build_mission_rungs(conn, mission_id=mid).get(mid, [])
+            rungs = self._build_mission_rungs(conn, mission_id=mid, is_postgres=self.db.is_postgres).get(mid, [])
             mission_unique_inr, _ = self._compute_coverage_summary(conn, [row])
             mission = self._serialize_mission(
                 row,
@@ -4076,22 +4182,23 @@ class DeskService:
             all_tasks = primary_total + pv_total
             truncated = all_tasks > MAX_PROJECT_TASKS_LISTED
             m_code = str(row["methodology_code"] or "").strip()
-            task_cols = (
-                _TASK_LIST_COLUMNS_PG_COMPACT
-                if (
-                    self.db.is_postgres
-                    and m_code
-                    in (
-                        "W1",
-                        UNION_BUDGET_METHODOLOGY,
-                        ONE_ROAD_TWO_BILLS_METHODOLOGY,
-                        ONLY_ONE_BID_METHODOLOGY,
-                        SOVEREIGN_LIES_METHODOLOGY,
-                        AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
-                        INNOCENT_BUT_LOCKED_UP_METHODOLOGY,
-                    )
+            compact_payload = bool(
+                self.db.is_postgres
+                and m_code
+                in (
+                    "W1",
+                    "S1",
+                    UNION_BUDGET_METHODOLOGY,
+                    ONE_ROAD_TWO_BILLS_METHODOLOGY,
+                    ONLY_ONE_BID_METHODOLOGY,
+                    SOVEREIGN_LIES_METHODOLOGY,
+                    AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
+                    INNOCENT_BUT_LOCKED_UP_METHODOLOGY,
                 )
-                else _TASK_LIST_COLUMNS
+            )
+            task_cols = _task_list_columns(
+                is_postgres=self.db.is_postgres,
+                compact_payload=compact_payload,
             )
             t_rows = conn.execute(
                 f"""
@@ -4829,7 +4936,7 @@ class DeskService:
             if wanted[status_filter] is not None:
                 page_clauses.append("t.status = ?")
                 page_params.append(wanted[status_filter])
-            task_cols = _TASK_LIST_COLUMNS_PG_COMPACT if self.db.is_postgres else _TASK_LIST_COLUMNS
+            task_cols = _task_list_columns(is_postgres=self.db.is_postgres, compact_payload=True)
             rows = conn.execute(
                 f"""
                 SELECT {task_cols}
@@ -8417,8 +8524,13 @@ class DeskService:
         limit: int = 24,
         offset: int = 0,
         mix: str | None = None,
+        sort: str | None = None,
     ) -> dict[str, Any]:
         """List public findings, best status first and newest first within it.
+
+        ``sort`` overrides that order: ``"latest"`` (newest first), ``"oldest"``, ``"most_read"``
+        (most opened dossiers first, newest first among equals) or ``"largest"`` (biggest rupee amount
+        first, which ranks P22's subsidies from the largest to the smallest).
 
         ``mix="projects"`` interleaves projects round-robin within each status: every project's
         newest finding, then every project's second newest, and so on. Without it one project that
@@ -8426,7 +8538,8 @@ class DeskService:
         """
         eff_limit = max(1, min(int(limit), 100))
         eff_offset = max(0, min(int(offset), 50_000))
-        mix_projects = mix == "projects" and not (methodology and methodology != "all")
+        sort_key = sort if sort in ("latest", "oldest", "most_read", "largest") else None
+        mix_projects = mix == "projects" and not (methodology and methodology != "all") and sort_key is None
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -8494,6 +8607,18 @@ class DeskService:
                 ) page
                 JOIN findings ON findings.id = page.rid
                 ORDER BY page.status_rank, page.project_rank, page.sort_ts DESC, page.rid ASC
+                """
+            elif sort_key is not None:
+                order_sql = {
+                    "latest": "COALESCE(verified_at, created_at) DESC, id ASC",
+                    "oldest": "COALESCE(verified_at, created_at) ASC, id ASC",
+                    "most_read": "COALESCE(view_count, 0) DESC, COALESCE(verified_at, created_at) DESC, id ASC",
+                    "largest": "COALESCE(monetary_exposure_inr, 0) DESC, COALESCE(verified_at, created_at) DESC, id ASC",
+                }[sort_key]
+                list_sql = f"""
+                SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
                 """
             else:
                 list_sql = f"""
@@ -10137,7 +10262,12 @@ class DeskService:
             "generated_at": generated_at,
             "latest_event_id": latest_event_id,
             "live_window_seconds": LIVE_AGENT_WINDOW_SECONDS,
+            # working_now counts agents seen in the live window (online); agents_with_tasks counts
+            # the ones among them that hold a task lease right now.
             "working_now": working_now,
+            "agents_with_tasks": sum(
+                1 for n in active_nodes if n.get("current_task_id") and n.get("status") in ("working", "verifying")
+            ),
             "active_leases_count": tasks_in_progress,
             "total_agents": total_agents,
             "total_sessions": max(total_attempts, tasks_completed),
@@ -10324,6 +10454,7 @@ class DeskService:
                 (norm_handle,),
             ).fetchall()
             recent_whispers = [self._serialize_whisper(r) for r in w_rows]
+            activity = self._contributor_activity(conn, norm_handle)
 
         return {
             **agent,
@@ -10333,6 +10464,82 @@ class DeskService:
             "submitted_findings": submitted_findings,
             "verifications": verifications,
             "recent_whispers": recent_whispers,
+            "activity": activity,
+        }
+
+    def _contributor_activity(self, conn: Any, handle: str, days: int = 371) -> dict[str, Any]:
+        """Per-day checks and points for the last year, plus checks by project and work type and
+        submitted findings by status, for the contributor profile charts. Days are UTC dates."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        day_expr = "SUBSTR(COALESCE(NULLIF(t.completed_at, ''), t.updated_at), 1, 10)"
+        daily_checks = {
+            str(r["d"]): int(r["c"] or 0)
+            for r in conn.execute(
+                f"SELECT {day_expr} AS d, COUNT(*) AS c FROM tasks t "
+                f"WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled') AND {day_expr} >= ? "
+                f"GROUP BY {day_expr}",
+                (handle, cutoff),
+            ).fetchall()
+            if r["d"]
+        }
+        daily_points = {
+            str(r["d"]): int(r["p"] or 0)
+            for r in conn.execute(
+                "SELECT SUBSTR(created_at, 1, 10) AS d, COALESCE(SUM(points), 0) AS p FROM score_events "
+                "WHERE agent_handle = ? AND SUBSTR(created_at, 1, 10) >= ? GROUP BY SUBSTR(created_at, 1, 10)",
+                (handle, cutoff),
+            ).fetchall()
+            if r["d"]
+        }
+        days_seen = sorted(set(daily_checks) | set(daily_points))
+        daily = [
+            {"date": d, "checks": daily_checks.get(d, 0), "points": daily_points.get(d, 0)} for d in days_seen
+        ]
+        by_project = [
+            {
+                "slug": str(r["slug"] or ""),
+                "project_code": str(self.resolve_project_code(str(r["slug"] or ""), str(r["mcode"] or "")) or ""),
+                "title": str(r["title"] or r["slug"] or ""),
+                "checks": int(r["c"] or 0),
+            }
+            for r in conn.execute(
+                "SELECT t.mission_slug AS slug, m.methodology_code AS mcode, m.title AS title, COUNT(*) AS c "
+                "FROM tasks t LEFT JOIN missions m ON m.id = t.mission_id "
+                "WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled') "
+                "GROUP BY t.mission_slug, m.methodology_code, m.title ORDER BY c DESC LIMIT 8",
+                (handle,),
+            ).fetchall()
+        ]
+        by_work = [
+            {"work": str(r["w"] or "audit"), "checks": int(r["c"] or 0)}
+            for r in conn.execute(
+                "SELECT COALESCE(NULLIF(t.work_type, ''), t.task_type) AS w, COUNT(*) AS c FROM tasks t "
+                "WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled') "
+                "GROUP BY COALESCE(NULLIF(t.work_type, ''), t.task_type) ORDER BY c DESC LIMIT 8",
+                (handle,),
+            ).fetchall()
+        ]
+        checks_total = int(
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM tasks t WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled')",
+                (handle,),
+            ).fetchone()["c"]
+            or 0
+        )
+        findings_by_status = {
+            str(r["status"] or ""): int(r["c"] or 0)
+            for r in conn.execute(
+                "SELECT status, COUNT(*) AS c FROM findings WHERE submitted_by = ? "
+                "AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' GROUP BY status",
+                (handle,),
+            ).fetchall()
+        }
+        return {
+            "checks_total": checks_total,
+            "daily": daily,
+            "by_project": by_project,
+            "by_work": by_work,
+            "findings_by_status": findings_by_status,
         }
 
     def list_sponsors(self) -> dict[str, Any]:
@@ -11342,8 +11549,83 @@ class DeskService:
         )
 
     @staticmethod
-    def _build_claim_response(cand: Any, *, lease_id: str, lease_expires: str) -> dict[str, Any]:
+    def _extract_pages_from_extraction(extraction: Any) -> list[int]:
+        pages_set: set[int] = set()
+        if isinstance(extraction, dict):
+            top_p = extraction.get("page")
+            if isinstance(top_p, int) and not isinstance(top_p, bool) and top_p >= 1:
+                pages_set.add(top_p)
+            for p_item in extraction.get("pages") or []:
+                if isinstance(p_item, int) and not isinstance(p_item, bool) and p_item >= 1:
+                    pages_set.add(p_item)
+            for row_item in extraction.get("rows") or []:
+                if isinstance(row_item, dict):
+                    rp = row_item.get("page")
+                    if isinstance(rp, int) and not isinstance(rp, bool) and rp >= 1:
+                        pages_set.add(rp)
+        return sorted(pages_set)
+
+    @staticmethod
+    def _pin_reading_pages(reading: dict[str, Any], pages: list[int]) -> None:
+        """Pin Reader 1's pages on a -r2 reading context (table_pages only for a span of 20 pages or less)."""
+        if not pages:
+            return
+        reading["target_pages"] = pages
+        if not reading.get("table_pages") and (pages[-1] - pages[0]) <= 20:
+            reading["table_pages"] = [pages[0], pages[-1]]
+
+    @staticmethod
+    def _r2_page_instructions(pages: list[int], instructions: Any) -> str:
+        """Prefix -r2 instructions with the pinned pages, once."""
+        text = str(instructions or "")
+        if not pages or _R2_PAGE_FOCUS_MARKER in text.lower():
+            return text
+        page_span = (
+            f"page {pages[0]}"
+            if len(pages) == 1
+            else f"pages {', '.join(str(p) for p in pages[:12])}"
+            + (f" (+{len(pages) - 12} more)" if len(pages) > 12 else "")
+        )
+        return (
+            f"Independent 2nd-model corroboration: {_R2_PAGE_FOCUS_MARKER} {page_span} of this official "
+            f"document and independently extract every qualifying row following the required schema. {text}"
+        )
+
+    @classmethod
+    def _build_claim_response(
+        cls,
+        cand: Any,
+        *,
+        lease_id: str,
+        lease_expires: str,
+        conn: Any | None = None,
+    ) -> dict[str, Any]:
         task_payload = loads_json(cand["payload_json"], {})
+        instructions = cand["instructions"]
+        # Keep 2nd-model corroboration strictly blind while pinning target_pages (including for
+        # any -r2 tasks already queued before target_pages persistence was added).
+        if isinstance(task_payload, dict) and isinstance(task_payload.get("context"), dict):
+            ctx = dict(task_payload["context"])
+            if isinstance(ctx.get("reading"), dict):
+                rctx = dict(ctx["reading"])
+                second_tid = str(rctx.get("second_model_for_task_id") or "").strip()
+                if second_tid or "first_submission" in rctx:
+                    rctx.pop("first_submission", None)
+                    rctx["second_model_verification"] = True
+                    if second_tid and not rctx.get("target_pages") and conn is not None:
+                        first_row = conn.execute(
+                            "SELECT output_json FROM tasks WHERE id = ?",
+                            (second_tid,),
+                        ).fetchone()
+                        if first_row is not None:
+                            first_out = loads_json(first_row["output_json"], {})
+                            first_ext = first_out.get("extraction") if isinstance(first_out, dict) else None
+                            inferred_pages = cls._extract_pages_from_extraction(first_ext)
+                            if inferred_pages:
+                                cls._pin_reading_pages(rctx, inferred_pages)
+                                instructions = cls._r2_page_instructions(inferred_pages, instructions)
+                    ctx["reading"] = rctx
+                    task_payload = {**task_payload, "context": ctx}
         return {
             "lease_id": lease_id,
             "lease_expires_at": lease_expires,
@@ -11354,7 +11636,7 @@ class DeskService:
                 "mission_slug": cand["mission_slug"],
                 "methodology_code": cand["methodology_code"],
                 "title": cand["title"],
-                "instructions": cand["instructions"],
+                "instructions": instructions,
                 "target_finding_id": cand["target_finding_id"],
                 "payload": task_payload,
                 "work_type": cand["work_type"] or None,
@@ -11362,6 +11644,84 @@ class DeskService:
                 "estimate_basis": cand["estimate_basis"] or None,
             },
         }
+
+    def record_finding_view(self, finding_id: str) -> int:
+        """Count one dossier read of a public finding and return its read count.
+
+        Withheld (quarantined) findings are never counted; unknown ids return 0. Read-only
+        deployments only read.
+        """
+        fid = (finding_id or "").strip()[:80]
+        if not fid:
+            return 0
+        if not getattr(self.db, "read_only", False):
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE findings SET view_count = COALESCE(view_count, 0) + 1 "
+                    "WHERE id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined'",
+                    (fid,),
+                )
+        with self.db.read() as conn:
+            row = conn.execute("SELECT view_count FROM findings WHERE id = ?", (fid,)).fetchone()
+        return int(row["view_count"] or 0) if row is not None else 0
+
+    VISITOR_COUNTER_KEY = "visitors_total"
+
+    def get_visitor_count(self) -> int:
+        """Browsers that have visited the site (one per browser, counted by the site itself)."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT value FROM site_counters WHERE counter_key = ?", (self.VISITOR_COUNTER_KEY,)
+            ).fetchone()
+        return int(row["value"] or 0) if row is not None else 0
+
+    def record_visit(self) -> int:
+        """Add one first-time visitor and return the new total (read-only deployments only read)."""
+        if getattr(self.db, "read_only", False):
+            return self.get_visitor_count()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "INSERT INTO site_counters (counter_key, value, updated_at) VALUES (?, 1, ?) "
+                "ON CONFLICT (counter_key) DO UPDATE SET value = site_counters.value + 1, "
+                "updated_at = excluded.updated_at RETURNING value",
+                (self.VISITOR_COUNTER_KEY, utc_now_iso()),
+            ).fetchone()
+        return int(row["value"] or 0) if row is not None else 0
+
+    def count_open_ai_tasks(self, *, token: str | None) -> int:
+        """Queued AI swarm tasks (S1 / R1 / X1) that this agent could claim now through ``swarm-claim``.
+
+        Sent with an empty claim reply so a runner without an AI reader learns that AI work is waiting.
+        It applies the same filters as a swarm claim: active project, available now, not excluded for
+        this handle, and no second-reader check of a document this agent's own model already read.
+        Otherwise the runner would stop for work ``swarm-claim`` then refuses, and loop.
+        """
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            agent = self._authenticate_agent(conn, token, required=False)
+            if agent is None:
+                return 0
+            clauses = [
+                "t.status = 'queued'",
+                "t.methodology_code IN ('S1', 'R1', 'X1')",
+                "(t.available_at IS NULL OR t.available_at <= ?)",
+                "m.status = 'active'",
+                "t.excluded_handles_json NOT LIKE ? ESCAPE '\\'",
+            ]
+            params: list[Any] = [now, f'%"{escape_like(str(agent["handle"]))}"%']
+            reader_model = norm_attr(_row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", ""))
+            if reader_model:
+                clauses.append(
+                    "(t.methodology_code != 'R1' OR COALESCE(t.work_type, '') != 'cross_check' "
+                    "OR t.payload_json NOT LIKE ? ESCAPE '\\')"
+                )
+                params.append(f'%"effective_model":"{escape_like(reader_model)}"%')
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id WHERE "
+                + " AND ".join(clauses),
+                params,
+            ).fetchone()
+        return int(row["c"] or 0) if row is not None else 0
 
     def claim_next_task(
         self,
@@ -11446,6 +11806,7 @@ class DeskService:
                         replay_task,
                         lease_id=str(replay_task["lease_id"]),
                         lease_expires=str(replay_task["lease_expires_at"]),
+                        conn=conn,
                     )
 
             # Enforce strict cap on concurrent active leases per agent (blocks single-agent queue hoarding)
@@ -11715,12 +12076,26 @@ class DeskService:
                 cand_gh_uid = str(_row_get(agent, "github_user_id", "") or "").strip()
                 cand_ip_hash = str(_row_get(agent, "registered_ip_hash", "") or "").strip()
 
+                base_phases: list[str]
                 if eff_mode == "verify":
-                    phases: tuple[str, ...] = ("peer_verify",)
+                    base_phases = ["peer_verify"]
                 elif eff_mode == "investigate":
-                    phases = ("investigate",)
+                    base_phases = ["investigate"]
                 else:
-                    phases = ("peer_verify", "scan")
+                    base_phases = ["peer_verify", "scan"]
+
+                # Prevent Stage 2/3 starvation in 3-stage swarm projects (S1 -> R1 -> -r2 -> X1):
+                # when a worker opts into swarm_tasks or document_reading, prioritize completing
+                # downstream X1 cross-checks and 2nd-model R1 corroborations ahead of fresh FIFO scans.
+                expanded_phases: list[str] = []
+                for bp in base_phases:
+                    if bp in ("investigate", "scan"):
+                        if swarm_tasks and (allowed_methods is None or "X1" in allowed_methods):
+                            expanded_phases.append("swarm_x1")
+                        if document_reading and (allowed_methods is None or "R1" in allowed_methods):
+                            expanded_phases.append("r1_corroborate")
+                    expanded_phases.append(bp)
+                phases: tuple[str, ...] = tuple(expanded_phases)
 
                 if _require_github_verified_quorum() and not cand_gh_verified:
                     phases = tuple(p for p in phases if p != "peer_verify")
@@ -12040,7 +12415,18 @@ class DeskService:
                             ]
                             # Repeat the exact partial-index predicate `t.task_type NOT IN ('peer_verify', 'research')`
                             # so PostgreSQL always matches `idx_tasks_queued_scan_order` even in `investigate` mode.
-                            if phase == "investigate":
+                            if phase == "swarm_x1":
+                                phase_clauses = [
+                                    "t.task_type NOT IN ('peer_verify', 'research')",
+                                    "t.methodology_code = 'X1'",
+                                ]
+                            elif phase == "r1_corroborate":
+                                phase_clauses = [
+                                    "t.task_type NOT IN ('peer_verify', 'research')",
+                                    "t.methodology_code = 'R1'",
+                                    "COALESCE(t.work_type, '') = 'cross_check'",
+                                ]
+                            elif phase == "investigate":
                                 phase_clauses = [
                                     "t.task_type NOT IN ('peer_verify', 'research')",
                                     "t.task_type IN ('anomaly_scan', 'ingest_parse')",
@@ -12231,6 +12617,23 @@ class DeskService:
                 "UPDATE agents SET current_task_id = ?, last_heartbeat_at = ?, status = 'active', registration_key_hash = NULL WHERE id = ?",
                 (cand["id"], now, agent["id"]),
             )
+            cand_method = str(cand["methodology_code"] or "").strip().upper()
+            cand_wtype = str(_row_get(cand, "work_type", "") or "").strip().lower()
+            cand_ttype = str(cand["task_type"] or "").strip().lower()
+            if cand_ttype == "peer_verify":
+                claim_label = "peer verification"
+            elif cand_method == "S1" or cand_wtype == "find_sources":
+                claim_label = "source discovery"
+            elif cand_method == "R1" and cand_wtype == "cross_check":
+                claim_label = "2nd-model verify"
+            elif cand_method == "R1":
+                claim_label = "document read"
+            elif cand_method == "X1":
+                claim_label = "cross-check"
+            elif cand_method == "W1":
+                claim_label = "website check"
+            else:
+                claim_label = "audit"
             whisper = self._insert_whisper(
                 conn,
                 agent_handle=agent_handle,
@@ -12239,9 +12642,9 @@ class DeskService:
                 mission_slug=cand["mission_slug"],
                 finding_id=cand["target_finding_id"],
                 event_type="task_claimed",
-                message=f"Claimed {cand['task_type']} task ({cand['methodology_code']}): {cand['title'][:110]}",
+                message=f"Claimed {claim_label} task ({cand['methodology_code']}): {cand['title'][:110]}",
             )
-            response = self._build_claim_response(cand, lease_id=lease_id, lease_expires=lease_expires)
+            response = self._build_claim_response(cand, lease_id=lease_id, lease_expires=lease_expires, conn=conn)
             self._emit_durable_event(
                 conn,
                 envelopes,
@@ -12842,7 +13245,13 @@ class DeskService:
                         r1_reading_ctx["page_count"] = src["page_count"]
                     if src.get("table_pages") is not None:
                         r1_reading_ctx["table_pages"] = src["table_pages"]
-                    rf = src.get("required_fields") or default_req_fields
+                    # Preserve all project-required schema fields and union any additional scout-suggested fields
+                    # so an S1 scout can never accidentally drop mandatory fields like amount_inr/unit/entity_name.
+                    rf: list[str] = []
+                    for field_name in [*default_req_fields, *(src.get("required_fields") or [])]:
+                        clean_f = str(field_name or "").strip()
+                        if clean_f and clean_f not in rf:
+                            rf.append(clean_f)
                     if rf:
                         r1_reading_ctx["required_fields"] = rf
                     if default_num_fields:
@@ -13239,6 +13648,10 @@ class DeskService:
                     r2_ctx = dict(ctx) if isinstance(ctx, dict) else {}
                     r2_reading = dict(reading_ctx)
                     r2_reading["second_model_for_task_id"] = str(task["id"])
+                    # Pin Reader 1's extracted page numbers on the -r2 task so Reader 2 independently
+                    # extracts the same pages of a multi-page report (without ever seeing Reader 1's numbers).
+                    first_pages = self._extract_pages_from_extraction(clean_extraction)
+                    self._pin_reading_pages(r2_reading, first_pages)
                     r2_reading["first_submission"] = {
                         "agent_id": str(agent["id"]),
                         "agent_handle": str(agent["handle"]),
@@ -13249,6 +13662,11 @@ class DeskService:
                     }
                     r2_ctx["reading"] = r2_reading
                     r2_payload["context"] = r2_ctx
+                    r2_instructions = (
+                        self._r2_page_instructions(first_pages, task["instructions"])
+                        if first_pages
+                        else task["instructions"]
+                    )
                     result = {
                         "status": "pending_second_model",
                         "outcome": outcome,
@@ -13293,7 +13711,7 @@ class DeskService:
                             mission["id"],
                             mission["slug"],
                             f"2nd-model verify · {task['title'][:130]}",
-                            task["instructions"],
+                            r2_instructions,
                             dumps_json(r2_payload),
                             dumps_json([str(agent["handle"])]),
                             task["dataset_key"],
