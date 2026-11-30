@@ -29,7 +29,7 @@ function shortDate(iso: string): string {
 }
 
 /** Homepage card: the latest releases on a vertical timeline. */
-export function ChangelogCard({ limit = 6 }: { limit?: number }) {
+export function ChangelogCard({ limit = 5 }: { limit?: number }) {
   const items: TimelineItem[] = CHANGELOG_ENTRIES.slice(0, limit).map((entry) => {
     const anchor = changelogAnchor(entry);
     return {

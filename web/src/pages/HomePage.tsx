@@ -234,7 +234,7 @@ export function HomePage({
   // Compact timeline cards beside the changelog: newest projects and the latest records.
   const projectTimeline: TimelineItem[] = useMemo(
     () =>
-      missions.slice(0, 6).map((m) => {
+      missions.slice(0, 5).map((m) => {
         const done = m.completed_tasks ?? 0;
         const total = m.total_tasks ?? 0;
         const verified = m.verified_findings_count ?? 0;
@@ -268,7 +268,7 @@ export function HomePage({
             (Date.parse(b.verified_at || b.created_at || '') || 0) -
             (Date.parse(a.verified_at || a.created_at || '') || 0),
         )
-        .slice(0, 6)
+        .slice(0, 5)
         .map((f) => {
           const tag = getFindingTag(f.status);
           const tone: TimelineTone =

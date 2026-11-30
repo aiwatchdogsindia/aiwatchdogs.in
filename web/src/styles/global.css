@@ -7630,6 +7630,8 @@ code.font-mono {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 20px;
+  /* Cards take their column's width and are square (aspect-ratio); the row stretches them all
+     to the tallest one, so they stay equal when a narrow screen makes one grow. */
   align-items: stretch;
 }
 
@@ -7641,30 +7643,57 @@ code.font-mono {
 
 .timeline-card {
   min-width: 0;
+  /* Square on wide screens; grows taller rather than clip if its content needs more room. */
+  width: 100%;
+  box-sizing: border-box;
+  aspect-ratio: 1 / 1;
   background: var(--sunk);
-  border-radius: var(--r-8);
-  padding: 22px 24px 18px;
+  border-radius: 16px;
+  padding: 26px 26px 22px;
   border: 1px solid transparent;
-  border-top-width: 4px;
+}
+
+/* Colour stripe along the top, painted as a background so the rounded corners clip it smoothly. */
+.timeline-card {
+  background-image: linear-gradient(var(--card-stripe, transparent), var(--card-stripe, transparent));
+  background-size: 100% 4px;
+  background-repeat: no-repeat;
+  background-position: top;
+}
+
+/* One-line titles keep five items inside a square card; the full title shows on hover. */
+.timeline-card .timeline-title {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+}
+
+.timeline-card .timeline-item {
+  padding-bottom: 16px;
+}
+
+@media (max-width: 960px) {
+  .timeline-card {
+    aspect-ratio: auto;
+  }
 }
 
 /* Tricolour: saffron, white, green (tints follow light and dark themes). */
 .timeline-card--saffron {
-  background: color-mix(in srgb, var(--flag-saffron) 11%, var(--paper));
+  background-color: color-mix(in srgb, var(--flag-saffron) 11%, var(--paper));
   border-color: color-mix(in srgb, var(--flag-saffron) 30%, var(--paper));
-  border-top-color: var(--flag-saffron);
+  --card-stripe: var(--flag-saffron);
 }
 
 .timeline-card--white {
-  background: var(--raised);
+  background-color: var(--raised);
   border-color: var(--rule);
-  border-top-color: var(--ink-6);
+  --card-stripe: var(--ink-6);
 }
 
 .timeline-card--green {
-  background: color-mix(in srgb, var(--flag-green) 10%, var(--paper));
+  background-color: color-mix(in srgb, var(--flag-green) 10%, var(--paper));
   border-color: color-mix(in srgb, var(--flag-green) 28%, var(--paper));
-  border-top-color: var(--flag-green);
+  --card-stripe: var(--flag-green);
 }
 
 /* Each card's timeline (line and dots) takes the card's own colour. */

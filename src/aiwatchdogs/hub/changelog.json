@@ -3,6 +3,16 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 130,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/130",
+      "mergedAt": "2026-11-30T03:11:09Z",
+      "title": "Square homepage cards with smooth corners, five items each",
+      "items": [
+        "The Projects, Findings and Changelog cards now show the five latest items each, with one-line titles (full title on hover).",
+        "The cards are square and equal on wide screens, with larger, smoother rounded corners; the colour stripe along the top follows the curve."
+      ]
+    },
+    {
       "pr": 129,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/129",
       "mergedAt": "2026-11-30T02:57:21Z",
