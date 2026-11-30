@@ -144,6 +144,7 @@ def _seed_r1_project(
     sha: str = SAMPLE_SHA,
     *,
     include_page_texts: bool = True,
+    file_backed_page_texts: bool = False,
     min_rows: int = 2,
     golden_expected: dict[str, Any] | None = None,
     min_golden_accuracy: float | None = None,
@@ -170,7 +171,16 @@ def _seed_r1_project(
         "min_rows": min_rows,
     }
     if include_page_texts:
-        reading_ctx["page_texts"] = {"1": PAGE_1_TEXT, "2": PAGE_2_TEXT}
+        pages = {"1": PAGE_1_TEXT, "2": PAGE_2_TEXT}
+        if file_backed_page_texts:
+            bundle_path = pdir / "reading_pages" / "test-bundle.json"
+            bundle_path.parent.mkdir()
+            bundle_bytes = json.dumps({"pages": pages}).encode("utf-8")
+            bundle_path.write_bytes(bundle_bytes)
+            reading_ctx["page_texts_path"] = bundle_path.relative_to(pdir).as_posix()
+            reading_ctx["page_texts_sha256"] = hashlib.sha256(bundle_bytes).hexdigest()
+        else:
+            reading_ctx["page_texts"] = pages
     if golden_expected is not None:
         reading_ctx["golden_expected"] = golden_expected
     if min_golden_accuracy is not None:
@@ -285,10 +295,11 @@ def test_multipage_reading_verifier_plan_nonplan_and_official_anchor() -> None:
     assert res_h.checks["horizontal_row_totals"] == "fail"
 
 
+@pytest.mark.parametrize("file_backed_page_texts", [False, True], ids=["inline-pages", "pinned-pages"])
 def test_r1_capability_isolation_and_server_anti_hallucination_gate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_backed_page_texts: bool
 ) -> None:
-    _seed_r1_project(tmp_path, monkeypatch)
+    _seed_r1_project(tmp_path, monkeypatch, file_backed_page_texts=file_backed_page_texts)
     app = create_app(db_path=tmp_path / "r1_gate.db", seed=True)
     with TestClient(app, base_url="http://testserver") as client:
         reg_cpu = client.post(
@@ -1091,3 +1102,160 @@ def test_summary_plus_zero_row_bypass_and_mixed_scan_and_missing_column_checks(
         assert any("missing column" in m.lower() for m in b2["disagreement_details"])
         assert client.get("/api/contributors/col-r1").json()["contributor"]["compute_score"] == 0
         assert client.get("/api/contributors/col-r2").json()["contributor"]["compute_score"] == 0
+
+
+def test_effective_max_page_honors_page_texts_and_rejects_above_limit() -> None:
+    """Both verifiers should honor loaded page_texts beyond stale max_page=1 and reject pages above the resulting limit."""
+    from aiwatchdogs.engines.reading_verifier import verify_budget_extraction, verify_document_extraction
+
+    budget_sub_p5 = {
+        "document_sha256": SAMPLE_SHA,
+        "page": 5,
+        "column_headers": ["Revenue", "Capital", "Total"],
+        "printed_grand_total": {"revenue": 100.0, "capital": 0.0, "total": 100.0},
+        "rows": [
+            {
+                "page": 5,
+                "label": "Scheme A",
+                "revenue": 100.0,
+                "capital": 0.0,
+                "total": 100.0,
+                "verbatim_quote": "1. Scheme A 100.00 0.00 100.00",
+            }
+        ],
+    }
+    budget_pages = {1: "Cover", 5: "Revenue Capital Total\n1. Scheme A 100.00 0.00 100.00"}
+    res_b_ok = verify_budget_extraction(
+        budget_sub_p5,
+        expected_sha256=SAMPLE_SHA,
+        page_texts=budget_pages,
+        max_page=1,
+    )
+    assert res_b_ok.accepted, res_b_ok.errors
+
+    budget_sub_p6 = {
+        **budget_sub_p5,
+        "page": 6,
+        "rows": [{**budget_sub_p5["rows"][0], "page": 6}],
+    }
+    res_b_bad = verify_budget_extraction(
+        budget_sub_p6,
+        expected_sha256=SAMPLE_SHA,
+        page_texts=budget_pages,
+        max_page=1,
+    )
+    assert not res_b_bad.accepted
+    assert any("exceeds document page count (5)" in e for e in res_b_bad.errors)
+
+    doc_sub_p43 = {
+        "document_sha256": SAMPLE_SHA,
+        "page": 43,
+        "rows": [
+            {
+                "page": 43,
+                "label": "1 State Universities",
+                "entity_name": "State Universities",
+                "amount_printed": 403.01,
+                "unit": "crore",
+                "amount_inr": 4030100000.0,
+                "verbatim_quote": "1 State Universities 403.01 2.23",
+            }
+        ],
+    }
+    doc_pages = {1: "Cover", 43: "(Rs. In crore)\n1 State Universities 403.01 2.23"}
+    res_d_ok = verify_document_extraction(
+        doc_sub_p43,
+        document_type="ugc_grant_finance_table",
+        expected_sha256=SAMPLE_SHA,
+        page_texts=doc_pages,
+        required_fields=["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+        numeric_fields=["amount_printed", "amount_inr"],
+        max_page=1,
+    )
+    assert res_d_ok.accepted, res_d_ok.errors
+
+    doc_sub_p44 = {
+        **doc_sub_p43,
+        "page": 44,
+        "rows": [{**doc_sub_p43["rows"][0], "page": 44}],
+    }
+    res_d_bad = verify_document_extraction(
+        doc_sub_p44,
+        document_type="ugc_grant_finance_table",
+        expected_sha256=SAMPLE_SHA,
+        page_texts=doc_pages,
+        required_fields=["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+        numeric_fields=["amount_printed", "amount_inr"],
+        max_page=1,
+    )
+    assert not res_d_bad.accepted
+    assert any("exceeds document page count (43)" in e for e in res_d_bad.errors)
+
+
+def test_generalized_reading_agreement_rejects_page_mismatch() -> None:
+    """Two readers citing different page numbers for the same row must not agree."""
+    from aiwatchdogs.engines.swarm_verifier import verify_generalized_reading_agreement
+
+    sub1 = {
+        "document_sha256": SAMPLE_SHA,
+        "page": 999,
+        "rows": [
+            {
+                "page": 999,
+                "label": "1 State Universities",
+                "entity_name": "State Universities",
+                "amount_printed": 403.01,
+                "unit": "crore",
+                "amount_inr": 4030100000.0,
+                "verbatim_quote": "1 State Universities 403.01 2.23",
+            }
+        ],
+    }
+    sub2 = {
+        "document_sha256": SAMPLE_SHA,
+        "page": 43,
+        "rows": [{**sub1["rows"][0], "page": 43}],
+    }
+    agreed, details = verify_generalized_reading_agreement(
+        sub1,
+        sub2,
+        document_type="ugc_grant_finance_table",
+        first_column_sums={"amount_printed": 403.01, "amount_inr": 4030100000.0},
+        second_column_sums={"amount_printed": 403.01, "amount_inr": 4030100000.0},
+    )
+    assert not agreed
+    assert any("reader1=999 vs reader2=43" in m for m in details["mismatches"])
+
+
+def test_generalized_reading_agreement_matches_same_page_before_label_only() -> None:
+    """Repeated labels across pages in different orders must pair by (label, page) and agree."""
+    from aiwatchdogs.engines.swarm_verifier import verify_generalized_reading_agreement
+
+    row_p1 = {
+        "page": 1,
+        "label": "State Universities",
+        "entity_name": "State Universities",
+        "amount_printed": 100.0,
+        "unit": "crore",
+        "amount_inr": 1000000000.0,
+        "verbatim_quote": "1 State Universities 100.00",
+    }
+    row_p2 = {
+        "page": 2,
+        "label": "State Universities",
+        "entity_name": "State Universities",
+        "amount_printed": 250.0,
+        "unit": "crore",
+        "amount_inr": 2500000000.0,
+        "verbatim_quote": "1 State Universities 250.00",
+    }
+    sub1 = {"document_sha256": SAMPLE_SHA, "page": 1, "rows": [row_p1, row_p2]}
+    sub2 = {"document_sha256": SAMPLE_SHA, "page": 1, "rows": [row_p2, row_p1]}
+    agreed, details = verify_generalized_reading_agreement(
+        sub1,
+        sub2,
+        document_type="ugc_grant_finance_table",
+        first_column_sums={"amount_printed": 350.0, "amount_inr": 3500000000.0},
+        second_column_sums={"amount_printed": 350.0, "amount_inr": 3500000000.0},
+    )
+    assert agreed, details["mismatches"]

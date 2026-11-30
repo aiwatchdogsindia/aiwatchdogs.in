@@ -205,6 +205,7 @@ _BLOCKED_HOSTNAMES = frozenset(
     }
 )
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _NON_CANONICAL_IPV4_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$")
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
@@ -216,6 +217,9 @@ def is_public_ip_address(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) 
         ip_obj = ip_obj.ipv4_mapped
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
         return False
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _NAT64_WELL_KNOWN_PREFIX:
+        embedded_v4 = ipaddress.IPv4Address(ip_obj.packed[-4:])
+        return is_public_ip_address(embedded_v4)
     return bool(
         ip_obj.is_global
         and not ip_obj.is_private
@@ -487,6 +491,9 @@ def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[t
                 orig_starts.append(pos)
             dropped = ("".join(parts), view_starts, orig_starts)
 
+    if dropped is None and _AADHAAR_CANDIDATE_RE.search(keep) is None:
+        return [], False  # nearly every string: no 12-digit candidate at all
+
     found: set[tuple[int, int]] = set()
 
     def _collect(view: str, to_orig: Any) -> None:
@@ -610,7 +617,10 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
     ]
 
     # 1. Aadhaar (12-digit Verhoeff-validated), skipping substrings inside whole hex digests
-    aadhaar_spans, kept_table_numbers = _aadhaar_spans(cleaned, hex_digest_spans)
+    if cleaned.isascii() and _AADHAAR_CANDIDATE_RE.search(cleaned) is None:
+        aadhaar_spans: list[tuple[int, int]] = []  # fast path: plain ASCII text with no 12-digit candidate
+    else:
+        aadhaar_spans, kept_table_numbers = _aadhaar_spans(cleaned, hex_digest_spans)
     if aadhaar_spans:
         _record_redaction(redactions, "aadhaar")
         pieces: list[str] = []

@@ -153,15 +153,17 @@ def _register(client: TestClient, handle: str, *, coding_agent: str, model: str,
     return resp.json()
 
 
-def test_min_cli_version_blocks_v07_and_allows_v08(tmp_path: Path) -> None:
-    assert MIN_OFFICIAL_CLI_VERSION == (0, 8)
-    assert CLI_USER_AGENT == "AIWatchdogs-India-AgentCLI/0.9"
+def test_min_cli_version_blocks_v09_and_allows_v010(tmp_path: Path) -> None:
+    assert MIN_OFFICIAL_CLI_VERSION == (0, 10)
+    assert CLI_USER_AGENT == "AIWatchdogs-India-AgentCLI/0.10"
 
     app = create_app(db_path=tmp_path / "ver.db", seed=True)
     with TestClient(app, base_url="http://testserver") as client:
-        old_ua = {"User-Agent": "AIWatchdogs-India-AgentCLI/0.7"}
-        assert client.post("/api/agents/register", json={"handle": "stale-07"}, headers=old_ua).status_code == 426
-        assert client.post("/api/desk/next", json={}, headers=old_ua).status_code == 426
+        # 0.9 predates the ruleset_mismatch release path (#154) and must be turned away; note 0.9 < 0.10.
+        for stale in ("0.7", "0.9"):
+            old_ua = {"User-Agent": f"AIWatchdogs-India-AgentCLI/{stale}"}
+            assert client.post("/api/agents/register", json={"handle": "stale-cli"}, headers=old_ua).status_code == 426
+            assert client.post("/api/desk/next", json={}, headers=old_ua).status_code == 426
 
         ok = client.post(
             "/api/agents/register",

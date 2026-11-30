@@ -732,7 +732,8 @@ def test_finding4_cli_strict_verifier_matching(tmp_path: Path) -> None:
         assert res_fy["verification"]["verdict"] == "dispute"
         assert res_fy["verification"]["checks"]["deterministic_reproduction"] == "fail"
 
-        # (c) Ruleset version mismatch -> dispute
+        # (c) Ruleset version mismatch -> released without a vote (a different ruleset can neither
+        #     confirm nor refute the finding; voting dispute would falsely dispute it after a ruleset bump)
         res_rule = runner.execute_task(
             {
                 "lease_id": "l-rv",
@@ -744,8 +745,9 @@ def test_finding4_cli_strict_verifier_matching(tmp_path: Path) -> None:
                 },
             }
         )
-        assert res_rule["verification"]["verdict"] == "dispute"
-        assert res_rule["verification"]["checks"]["deterministic_reproduction"] == "fail"
+        assert "verification" not in res_rule
+        assert res_rule["outcome"] == "released"
+        assert res_rule["reason"] == "ruleset_mismatch"
 
         # (d) Partial metrics (missing required numeric keys) -> dispute (NO partial-overlap pass!)
         partial_metrics = {"cluster_po_count": 4}

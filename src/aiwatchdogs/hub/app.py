@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import math
 import mimetypes
@@ -25,12 +27,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from aiwatchdogs.core.safety import compute_token_digest
+from aiwatchdogs.core.safety import compute_client_ip_hash, compute_token_digest
+from aiwatchdogs.hub import releases as release_watch
 from aiwatchdogs.core.usage import MAX_TOKENS, UsageReport
 from aiwatchdogs.hub.agent_access import (
     build_link_header,
     estimate_markdown_tokens,
     handle_mcp_post,
+    is_mcp_http_enabled,
     markdown_response,
     prefers_markdown,
     render_api_catalog,
@@ -60,6 +64,7 @@ from aiwatchdogs.hub.database import (
     Database,
     is_postgres_required,
     is_read_only_deployment,
+    is_transient_db_lock_error,
     redact_database_url,
     resolve_database_url,
     utc_now_iso,
@@ -121,7 +126,8 @@ _CANONICAL_HOSTS = frozenset({"aiwatchdogs.in", "www.aiwatchdogs.in"})
 # The official CLI names itself in its User-Agent. Builds older than this lack newer engines
 # (P9/P10) or capability-aware release semantics and must refresh before claiming/submitting.
 _OFFICIAL_CLI_UA_RE = re.compile(r"^AIWatchdogs-India-AgentCLI/(\d{1,4})\.(\d{1,4})")
-MIN_OFFICIAL_CLI_VERSION = (0, 8)
+# 0.10 releases ruleset-mismatched peer checks instead of voting dispute (#154).
+MIN_OFFICIAL_CLI_VERSION = (0, 10)
 _WEBSITE_BATCH_FILENAME_RE = re.compile(r"^batch-(?:000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|1000)\.csv\Z")
 _LOCAL_DEV_HOSTS = frozenset({"localhost", "127.0.0.1", "testserver"})
 _PUBLIC_CROSS_ORIGIN_ASSET_RE = re.compile(
@@ -215,6 +221,40 @@ class MaxBodySizeMiddleware:
                     content={"detail": f"Request body exceeds maximum allowed size ({self.max_bytes} bytes)."},
                 )
                 await response(scope, receive, send)
+
+
+class TransientDbLockMiddleware:
+    """Convert transient PostgreSQL/SQLite lock timeouts or serialization conflicts into HTTP 503."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def _tracking_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _tracking_send)
+        except Exception as exc:
+            if is_transient_db_lock_error(exc) and not response_started:
+                logger.warning("Transient DB lock/serialization conflict on %s: %s", scope.get("path"), exc)
+                response = JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "Database is busy with a concurrent update; please retry shortly."},
+                    headers={"Retry-After": "2"},
+                )
+                await response(scope, receive, send)
+                return
+            raise
 
 
 class SecurityHeadersMiddleware:
@@ -313,6 +353,7 @@ class GitHubDevicePollRequest(BaseModel):
 class DeskNextRequest(BaseModel):
     website_observations: bool = False
     document_reading: bool = False
+    swarm_tasks: bool = False
     handle: str | None = Field(default=None, max_length=64)
     mode: str | None = Field(default=None, max_length=32)
     preferred_mission: str | None = Field(default=None, max_length=120)
@@ -320,6 +361,8 @@ class DeskNextRequest(BaseModel):
     task_id: str | None = Field(default=None, max_length=128)
     request_id: str | None = Field(default=None, max_length=128)
     supported_methodologies: list[str] | None = Field(default=None, max_length=64)
+    # Ruleset version the worker runs per methodology; peer checks of findings made under other rules are skipped.
+    methodology_rulesets: dict[str, str] | None = Field(default=None, max_length=64)
 
 
 class DeskBeatRequest(BaseModel):
@@ -336,9 +379,18 @@ class DeskReleaseRequest(BaseModel):
 
 class DeskSubmitRequest(BaseModel):
     lease_id: str = Field(..., min_length=1, max_length=128)
-    outcome: Literal["finding", "cleared", "verification", "observations", "reading_extraction"]
+    outcome: Literal[
+        "finding",
+        "cleared",
+        "verification",
+        "observations",
+        "reading_extraction",
+        "source_discovery",
+    ]
     observations: list[dict[str, Any]] | None = Field(default=None, max_length=126)
     extraction: dict[str, Any] | None = None
+    discovered_sources: list[dict[str, Any]] | None = Field(default=None, max_length=25)
+    seed_outcomes: list[dict[str, Any]] | None = Field(default=None, max_length=30)
     whisper: str | None = Field(default=None, max_length=1500)
     finding: dict[str, Any] | None = None
     findings: list[dict[str, Any]] | None = Field(default=None, max_length=25)
@@ -356,6 +408,11 @@ class DeskUsageRequest(BaseModel):
 class RTIDraftRequest(BaseModel):
     public_authority: str | None = Field(default=None, max_length=240)
     preview: bool | None = None
+
+
+class FindingVoteRequest(BaseModel):
+    vote: Literal[-1, 0, 1]
+    voter_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class ReadingVerifyRequest(BaseModel):
@@ -482,6 +539,15 @@ def _require_current_cli(request: Request) -> None:
             ),
             headers={"Upgrade": "aiwatchdogs-cli/%d.%d" % MIN_OFFICIAL_CLI_VERSION},
         )
+
+
+def _rate_key_ip(request: Request) -> str:
+    """The client's address as stored in rate-limit keys: a salted hash, never the raw IP.
+
+    Rate-limit buckets live in the database, so a raw address there would be personal data kept
+    against the published promise that counters store only numbers.
+    """
+    return compute_client_ip_hash(_extract_client_ip(request)) or "local"
 
 
 def _extract_client_ip(request: Request) -> str:
@@ -757,7 +823,8 @@ def create_app(
     if read_only:
         application.add_middleware(ReadOnlyMiddleware)
 
-    # Middleware order (inner -> outer): MaxBodySize -> CORS -> SecurityHeaders
+    # Middleware order (inner -> outer): TransientDbLock -> MaxBodySize -> CORS -> SecurityHeaders
+    application.add_middleware(TransientDbLockMiddleware)
     application.add_middleware(MaxBodySizeMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
     application.add_middleware(
         CORSMiddleware,
@@ -854,10 +921,73 @@ def create_app(
             entries,
         )
 
+    # ------------------------------------------------------------------ release watcher
+    def _release_scan_authorized(authorization: str | None) -> None:
+        secrets_ok = [
+            v for v in (os.environ.get("CRON_SECRET", "").strip(), os.environ.get("AIWATCHDOGS_RELEASES_SECRET", "").strip())
+            if len(v) >= 16
+        ]
+        if not secrets_ok:
+            raise HTTPException(status_code=503, detail="Release scanning is not configured on this hub.")
+        presented = (authorization or "").strip()
+        if not any(hmac.compare_digest(presented, f"Bearer {v}") for v in secrets_ok):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    def _run_release_scan(response: Response, authorization: str | None) -> dict[str, Any]:
+        _release_scan_authorized(authorization)
+        if read_only:
+            raise HTTPException(status_code=503, detail="This deployment is read-only.")
+        response.headers["Cache-Control"] = "no-store"
+        summary = release_watch.store_results(db, release_watch.scan_feeds())
+        summary["new_count"] = len(summary["new_items"])
+        # Part B: new audit reports, datasets and bills become Stage 1 tasks in the "Just Released" project.
+        summary["tasks"] = release_watch.queue_release_tasks(db)
+        # Alert only on what the swarm will actually audit; routine press notes stay on /releases.
+        summary["alerts"] = release_watch.send_alerts(summary["tasks"]["queued"])
+        return summary
+
+    @application.post("/api/releases/scan", include_in_schema=False)
+    def api_releases_scan_post(response: Response, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        """Scan official release feeds now and queue audit tasks for new ones.
+
+        Called every 15 minutes by the Vercel schedule (Bearer CRON_SECRET).
+        """
+        return _run_release_scan(response, authorization)
+
+    @application.get("/api/releases/scan", include_in_schema=False)
+    def api_releases_scan_get(response: Response, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        return _run_release_scan(response, authorization)
+
+    @application.get("/api/releases")
+    def api_releases(
+        response: Response,
+        category: str | None = Query(default=None, max_length=32),
+        feed: str | None = Query(default=None, max_length=64),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=50_000),
+    ) -> dict[str, Any]:
+        """Official releases the watcher has noticed, newest first."""
+        response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
+        data = release_watch.list_releases(db, category=category, feed_id=feed, limit=limit, offset=offset)
+        data["feeds"] = release_watch.feed_statuses(db)
+        return data
+
+    @application.get("/releases.atom")
+    @application.head("/releases.atom", include_in_schema=False)
+    def releases_atom(request: Request) -> Response:
+        return _atom(
+            request, "/releases.atom", "AI Watchdogs India: new government releases", "/releases",
+            release_watch.atom_entries(db),
+        )
+
     @application.get("/join.txt", response_class=PlainTextResponse)
     @application.head("/join.txt", response_class=PlainTextResponse, include_in_schema=False)
     def join_txt(request: Request) -> PlainTextResponse:
-        content = render_join_txt(_public_base_url(request))
+        try:
+            live_missions = desk.list_missions()
+        except Exception:
+            live_missions = None
+        content = render_join_txt(_public_base_url(request), active_projects=live_missions)
         return PlainTextResponse(
             content=content,
             media_type="text/plain; charset=utf-8",
@@ -894,6 +1024,44 @@ def create_app(
     _EVENTS_READ_CACHE = "public, max-age=0, s-maxage=5, stale-while-revalidate=15"
     _OBSERVATIONS_CACHE = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
     _MATRIX_CACHE = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400"
+
+    @application.get("/api/visitors")
+    def api_visitors(response: Response) -> dict[str, int]:
+        """Total browsers that have visited the site."""
+        response.headers["Cache-Control"] = "public, max-age=30, s-maxage=30"
+        return {"visitors": desk.get_visitor_count()}
+
+    @application.post("/api/visitors")
+    def api_record_visit(request: Request, response: Response) -> dict[str, int]:
+        """Count a first-time visitor (the page calls this once per browser) and return the total."""
+        desk.check_rate_limit(bucket_key=f"visit:{_rate_key_ip(request)}", limit=5, window_seconds=60)
+        response.headers["Cache-Control"] = "no-store"
+        return {"visitors": desk.record_visit()}
+
+    @application.post("/api/findings/{finding_id}/view")
+    def api_record_finding_view(finding_id: str, request: Request, response: Response) -> dict[str, Any]:
+        """Count one read of a finding's dossier (the page sends it once per browser session)."""
+        desk.check_rate_limit(bucket_key=f"finding_view:{_rate_key_ip(request)}", limit=60, window_seconds=60)
+        response.headers["Cache-Control"] = "no-store"
+        return {"finding_id": finding_id, "view_count": desk.record_finding_view(finding_id)}
+
+    @application.post("/api/findings/{finding_id}/vote")
+    def api_record_finding_vote(
+        finding_id: str, body: FindingVoteRequest, request: Request, response: Response
+    ) -> dict[str, Any]:
+        """Up-vote (1), down-vote (-1) or clear (0) one reader's vote on a public finding.
+
+        One vote per browser per finding, keyed by a salted hash of the browser's random ``voter_id``.
+        Each network address may vote 30 times a minute and change one finding 10 times an hour;
+        the address is hashed into a short-lived rate-limit key and never stored with the vote.
+        """
+        ip_key = _rate_key_ip(request)
+        desk.check_rate_limit(bucket_key=f"finding_vote:{ip_key}", limit=30, window_seconds=60)
+        desk.check_rate_limit(
+            bucket_key=f"finding_vote:{ip_key}:{finding_id[:80]}", limit=10, window_seconds=3600
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return desk.record_finding_vote(finding_id, voter_id=body.voter_id, vote=body.vote)
 
     @application.get("/api/head")
     def api_head(response: Response) -> dict[str, Any]:
@@ -980,11 +1148,52 @@ def create_app(
         response.headers["Cache-Control"] = _OBSERVATIONS_CACHE
         return desk.website_observations(slug, task_id)
 
+    @application.get("/api/missions/{slug}/readings")
+    def mission_reading_extractions(
+        slug: str,
+        response: Response,
+        offset: int = Query(default=0, ge=0, le=10_000),
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        """List verified Stage 2 AI document-reading extractions for a mission (paginated)."""
+        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        return desk.list_mission_readings(slug, offset=offset, limit=limit)
+
     @application.get("/api/missions/{slug}/readings/{task_id}")
     def mission_reading_extraction(slug: str, task_id: str, response: Response) -> dict[str, Any]:
         """Return the deterministically verified AI document-reading extraction for a completed R1 task."""
         response.headers["Cache-Control"] = _OBSERVATIONS_CACHE
         return desk.mission_reading_extraction(slug, task_id)
+
+    @application.get("/api/missions/{slug}/reading-pages/{task_id}")
+    def mission_reading_pages(
+        slug: str,
+        task_id: str,
+        sha256: str | None = Query(default=None, max_length=64),
+        if_none_match: str | None = Header(default=None, alias="If-None-Match"),
+    ) -> Response:
+        """Return the SHA-256-pinned page-text JSON bundle for an R1 reading task."""
+        raw_bytes = desk.mission_reading_pages_bytes(slug, task_id)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        etag = f'"{digest}"'
+        cache_control = (
+            "public, max-age=86400, immutable"
+            if sha256 and sha256.strip().lower() == digest
+            else "public, max-age=0, must-revalidate"
+        )
+        if if_none_match and any(
+            tag.strip().removeprefix("W/").strip('"') == digest
+            for tag in if_none_match.split(",")
+        ):
+            return Response(
+                status_code=status.HTTP_304_NOT_MODIFIED,
+                headers={"Cache-Control": cache_control, "ETag": etag},
+            )
+        return Response(
+            content=raw_bytes,
+            media_type="application/json; charset=utf-8",
+            headers={"Cache-Control": cache_control, "ETag": etag},
+        )
 
     @application.get("/api/missions/{slug}/matrix")
     def api_mission_matrix(slug: str, response: Response) -> dict[str, Any]:
@@ -1185,11 +1394,16 @@ def create_app(
         limit: int = Query(default=24, ge=1, le=100),
         offset: int = Query(default=0, ge=0, le=50_000),
         mix: Literal["projects"] | None = Query(default=None),
+        sort: Literal["latest", "oldest", "most_read", "largest", "top"] | None = Query(default=None),
+        min_score: int | None = Query(default=None, ge=-1_000_000, le=1_000_000),
+        day: str | None = Query(default=None, alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$"),
     ) -> dict[str, Any]:
-        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        # Vote-ordered lists change with every vote, so shared caches keep them only briefly.
+        voted = sort == "top" or min_score is not None
+        response.headers["Cache-Control"] = _PUBLIC_READ_CACHE if voted else _DETAIL_READ_CACHE
         return read_cache.get_or_compute(
             "/api/findings",
-            (status_filter, pillar, methodology, mission, search, limit, offset, mix),
+            (status_filter, pillar, methodology, mission, search, limit, offset, mix, sort, min_score, day),
             lambda: desk.list_findings(
                 status_filter=status_filter,
                 pillar=pillar,
@@ -1199,7 +1413,22 @@ def create_app(
                 limit=limit,
                 offset=offset,
                 mix=mix,
+                sort=sort,
+                min_score=min_score,
+                day=day,
             ),
+        )
+
+    @application.get("/api/findings/calendar")
+    def api_findings_calendar(
+        response: Response,
+        month: str = Query(pattern=r"^\d{4}-\d{2}$"),
+        mission: str | None = Query(default=None, max_length=120),
+    ) -> dict[str, Any]:
+        """How many findings agents made on each day of a month (India Standard Time)."""
+        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        return read_cache.get_or_compute(
+            "/api/findings/calendar", (month, mission), lambda: desk.findings_calendar(month, mission=mission)
         )
 
     @application.get("/api/findings/{finding_id}")
@@ -1225,7 +1454,7 @@ def create_app(
         body: RTIDraftRequest | None = None,
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"rti_draft:{_extract_client_ip(request)}",
+            bucket_key=f"rti_draft:{_rate_key_ip(request)}",
             limit=30,
             window_seconds=60,
         )
@@ -1269,7 +1498,7 @@ def create_app(
     @application.post("/api/sponsors/pledge", status_code=status.HTTP_201_CREATED)
     def api_sponsors_pledge(body: SponsorPledgeRequest, request: Request) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"sponsor_pledge:{_extract_client_ip(request)}",
+            bucket_key=f"sponsor_pledge:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=60,
         )
@@ -1340,7 +1569,7 @@ def create_app(
         from aiwatchdogs.engines.reading_verifier import verify_budget_extraction
 
         desk.check_rate_limit(
-            bucket_key=f"reading_verify:{_extract_client_ip(request)}",
+            bucket_key=f"reading_verify:{_rate_key_ip(request)}",
             limit=60,
             window_seconds=60,
         )
@@ -1366,9 +1595,10 @@ def create_app(
     ) -> dict[str, Any]:
         _require_current_cli(request)
         client_ip = _extract_client_ip(request)
+        rate_ip = _rate_key_ip(request)
         if x_agent_token and desk.is_valid_reconnect_token(body.handle, x_agent_token):
             desk.check_rate_limit(
-                bucket_key=f"agent_reconnect:{client_ip}",
+                bucket_key=f"agent_reconnect:{rate_ip}",
                 limit=30,
                 window_seconds=60,
             )
@@ -1382,12 +1612,12 @@ def create_app(
             except ValueError:
                 hourly_limit = 12
             desk.check_rate_limit(
-                bucket_key=f"agent_register_burst:{client_ip}",
+                bucket_key=f"agent_register_burst:{rate_ip}",
                 limit=burst_limit,
                 window_seconds=600,
             )
             desk.check_rate_limit(
-                bucket_key=f"agent_register_hour:{client_ip}",
+                bucket_key=f"agent_register_hour:{rate_ip}",
                 limit=hourly_limit,
                 window_seconds=3600,
             )
@@ -1407,7 +1637,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"gh_verify_challenge:{_extract_client_ip(request)}",
+            bucket_key=f"gh_verify_challenge:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=600,
         )
@@ -1425,7 +1655,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"gh_verify_confirm:{_extract_client_ip(request)}",
+            bucket_key=f"gh_verify_confirm:{_rate_key_ip(request)}",
             limit=15,
             window_seconds=600,
         )
@@ -1443,7 +1673,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"gh_device_start:{_extract_client_ip(request)}",
+            bucket_key=f"gh_device_start:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=600,
         )
@@ -1458,7 +1688,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"gh_device_poll:{_extract_client_ip(request)}",
+            bucket_key=f"gh_device_poll:{_rate_key_ip(request)}",
             limit=30,
             window_seconds=600,
         )
@@ -1472,7 +1702,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"agent_rotate:{_extract_client_ip(request)}",
+            bucket_key=f"agent_rotate:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=60,
         )
@@ -1486,7 +1716,7 @@ def create_app(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
         desk.check_rate_limit(
-            bucket_key=f"agent_revoke:{_extract_client_ip(request)}",
+            bucket_key=f"agent_revoke:{_rate_key_ip(request)}",
             limit=10,
             window_seconds=60,
         )
@@ -1509,17 +1739,20 @@ def create_app(
             max_estimated_tokens=body.max_estimated_tokens,
             website_observations=body.website_observations,
             document_reading=body.document_reading,
+            swarm_tasks=body.swarm_tasks,
             task_id=body.task_id,
             request_id=idempotency_key or body.request_id,
             supported_methodologies=body.supported_methodologies,
+            methodology_rulesets=body.methodology_rulesets,
         )
         if claimed is None:
             # Nothing claimable: tell idle runners how long to wait before polling again. Header only,
             # so the bodiless 204 stays backward compatible with CLIs that ignore it.
-            return Response(
-                status_code=status.HTTP_204_NO_CONTENT,
-                headers={"Cache-Control": "no-store", "Retry-After": "30"},
-            )
+            empty_headers = {"Cache-Control": "no-store", "Retry-After": "30"}
+            if not body.document_reading and not body.swarm_tasks:
+                # A runner without an AI reader also learns how many AI swarm tasks wait for one.
+                empty_headers["X-AIW-Open-AI-Tasks"] = str(desk.count_open_ai_tasks(token=x_agent_token))
+            return Response(status_code=status.HTTP_204_NO_CONTENT, headers=empty_headers)
         return JSONResponse(content=claimed, headers={"Cache-Control": "no-store"})
 
     @application.post("/api/desk/beat")
@@ -1647,11 +1880,22 @@ def create_app(
             },
         )
 
-    @application.get("/.well-known/mcp.json")
-    @application.head("/.well-known/mcp.json", include_in_schema=False)
-    @application.get("/.well-known/mcp/server-card.json")
-    @application.head("/.well-known/mcp/server-card.json", include_in_schema=False)
-    def well_known_mcp(request: Request) -> JSONResponse:
+    _MCP_DISABLED_DETAIL = (
+        "Streamable HTTP MCP is disabled on serverless deployments; "
+        "use /llms.txt, .md pages, or cached /api/* endpoints."
+    )
+
+    @application.get("/.well-known/mcp.json", response_model=None)
+    @application.head("/.well-known/mcp.json", include_in_schema=False, response_model=None)
+    @application.get("/.well-known/mcp/server-card.json", response_model=None)
+    @application.head("/.well-known/mcp/server-card.json", include_in_schema=False, response_model=None)
+    def well_known_mcp(request: Request) -> Response:
+        if not is_mcp_http_enabled():
+            return JSONResponse(
+                status_code=status.HTTP_410_GONE,
+                content={"detail": _MCP_DISABLED_DETAIL},
+                headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
+            )
         return JSONResponse(
             content=render_mcp_discovery(_public_base_url(request)),
             headers={
@@ -1663,6 +1907,12 @@ def create_app(
     @application.get("/mcp", response_model=None)
     @application.head("/mcp", response_model=None, include_in_schema=False)
     def mcp_get(request: Request) -> Response:
+        if not is_mcp_http_enabled():
+            return JSONResponse(
+                status_code=status.HTTP_410_GONE,
+                content={"detail": _MCP_DISABLED_DETAIL},
+                headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
+            )
         base_url = _public_base_url(request)
         if prefers_markdown(request.headers.get("accept")):
             return markdown_response(render_mcp_markdown(base_url), md_path="/mcp")
@@ -1677,16 +1927,14 @@ def create_app(
 
     @application.post("/mcp", response_model=None)
     async def mcp_post(request: Request) -> Response:
-        if os.environ.get("VERCEL") and os.environ.get("AIWATCHDOGS_ENABLE_MCP", "").strip().lower() not in {"1", "true", "yes"}:
+        if not is_mcp_http_enabled():
             return JSONResponse(
                 status_code=status.HTTP_410_GONE,
-                content={
-                    "detail": "Streamable HTTP MCP is disabled on serverless deployments; use /llms.txt or cached /api/* endpoints."
-                },
+                content={"detail": _MCP_DISABLED_DETAIL},
                 headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
             )
         desk.check_rate_limit(
-            bucket_key=f"mcp:{_extract_client_ip(request)}",
+            bucket_key=f"mcp:{_rate_key_ip(request)}",
             limit=120,
             window_seconds=60,
         )

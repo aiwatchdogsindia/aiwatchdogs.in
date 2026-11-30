@@ -50,6 +50,25 @@ CANONICAL_PROJECT_CODES: dict[str, str] = {
     "sovereign-lies": "P8",
     "auditing-government-exams": "P9",
     "innocent-but-locked-up": "P10",
+    "flagged-and-forgotten": "P11",
+    "no-doctor-on-duty": "P12",
+    "empty-benches": "P13",
+    "right-to-wait": "P14",
+    "written-off-never-recovered": "P15",
+    "cess-without-benefit": "P16",
+    "off-the-tracks": "P17",
+    "fined-on-paper": "P18",
+    "deadly-highways": "P19",
+    "smart-on-paper": "P20",
+    "empty-lecture-halls": "P21",
+    "subsidies-ranked": "P22",
+    "sewer-deaths-vs-manual-scavenging-count": "P23",
+    "road-black-spots-rectification-audit": "P24",
+    "karnataka-public-health-procurement-cag": "P25",
+    "east-singhbhum-public-spending": "P26",
+    "chennai-metro-phase-2-porur-connectivity": "P27",
+    "just-released": "P28",
+    "ap-liquor-procurement": "P29",
 }
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PINNED_GITHUB_RAW_PATH_RE = re.compile(r"^/[^/]+/[^/]+/[0-9a-f]{40}/.+$")
@@ -103,6 +122,8 @@ VALID_QUANTITY_TYPES = {
     "scheme_promises_and_revisions",
     "public_examination_conduct",
     "custody_overrun_and_contempt",
+    "public_record_audit",
+    "not_applicable",
 }
 REQUIRED_TOP_LEVEL = ("slug", "title", "summary", "posted_by", "pillar", "jurisdiction", "authority")
 MAX_FORMER_SLUGS = 10
@@ -111,6 +132,8 @@ MAX_PART_WINDOW_LINES = 12
 UNION_BUDGET_PROJECT_SLUG = "union-budget-unspent-funds"
 UNION_BUDGET_METHODOLOGY = "UB1"
 READING_EXTRACTION_METHODOLOGY = "R1"
+SWARM_DISCOVERY_METHODOLOGY = "S1"
+SWARM_CROSS_CHECK_METHODOLOGY = "X1"
 ONE_ROAD_TWO_BILLS_PROJECT_SLUG = "one-road-two-bills"
 ONE_ROAD_TWO_BILLS_METHODOLOGY = "OR1"
 ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG = "one-teacher-five-grades"
@@ -164,7 +187,18 @@ def default_projects_dir() -> Path:
 def _known_methodologies() -> set[str]:
     from aiwatchdogs.engines.registry import _ENGINE_DISPATCH
 
-    return set(_ENGINE_DISPATCH) | {"W1", READING_EXTRACTION_METHODOLOGY}
+    return set(_ENGINE_DISPATCH) | {
+        "W1",
+        READING_EXTRACTION_METHODOLOGY,
+        SWARM_DISCOVERY_METHODOLOGY,
+        SWARM_CROSS_CHECK_METHODOLOGY,
+    }
+
+
+def _is_hub_spawned_task_id(task_id: str) -> bool:
+    """Return True for tasks spawned dynamically by the Hub (2nd-model -r2 checks, swarm Stage 2/3 tasks)."""
+    tid = str(task_id or "")
+    return tid.startswith("tsk-sw-") or tid.endswith("-r2")
 
 
 # Every accusatory-term pattern needs one of these letter runs to match. Plain printable ASCII is
@@ -370,6 +404,67 @@ def _validate_r1_context(ctx: Any, where: str, errors: list[str]) -> None:
     min_ga = reading.get("min_golden_accuracy")
     if min_ga is not None and (isinstance(min_ga, bool) or not isinstance(min_ga, (int, float)) or not 0.0 <= float(min_ga) <= 1.0):
         errors.append(f"{where}.payload.context.reading.min_golden_accuracy must be between 0.0 and 1.0.")
+    ext_goal = reading.get("extraction_goal")
+    if ext_goal is not None and (not isinstance(ext_goal, str) or not ext_goal.strip() or len(ext_goal) > 500):
+        errors.append(f"{where}.payload.context.reading.extraction_goal must be a non-empty string (<= 500 chars).")
+    for list_key in ("required_fields", "numeric_fields"):
+        val = reading.get(list_key)
+        if val is not None:
+            if not isinstance(val, list) or len(val) > 20 or any(not isinstance(x, str) or not x.strip() for x in val):
+                errors.append(f"{where}.payload.context.reading.{list_key} must be a list of up to 20 non-empty field names.")
+    spawn_cc = reading.get("spawn_cross_check")
+    if spawn_cc is not None and not isinstance(spawn_cc, bool):
+        errors.append(f"{where}.payload.context.reading.spawn_cross_check must be a boolean.")
+
+
+def _validate_s1_context(ctx: Any, where: str, errors: list[str]) -> None:
+    if not isinstance(ctx, dict) or not isinstance(ctx.get("discovery"), dict):
+        errors.append(f"{where}.payload.context.discovery is required for {SWARM_DISCOVERY_METHODOLOGY} tasks.")
+        return
+    disc = ctx["discovery"]
+    question = str(disc.get("audit_question") or "").strip()
+    if len(question) < 10 or len(question) > 600:
+        errors.append(f"{where}.payload.context.discovery.audit_question must be 10..600 characters.")
+    seed_urls = disc.get("seed_urls")
+    if not isinstance(seed_urls, list) or not (1 <= len(seed_urls) <= 10):
+        errors.append(f"{where}.payload.context.discovery.seed_urls must be a list of 1..10 public https:// URLs.")
+    else:
+        for idx, su in enumerate(seed_urls):
+            if not _is_https(su):
+                errors.append(f"{where}.payload.context.discovery.seed_urls[{idx}] must be a public https:// link.")
+            else:
+                clean_err = _validate_url_clean(su)
+                if clean_err:
+                    errors.append(f"{where}.payload.context.discovery.seed_urls[{idx}] {clean_err}")
+    allowed_doms = disc.get("allowed_domains")
+    if allowed_doms is not None:
+        if not isinstance(allowed_doms, list) or len(allowed_doms) > 20 or any(not isinstance(d, str) or not d.strip() for d in allowed_doms):
+            errors.append(f"{where}.payload.context.discovery.allowed_domains must be a list of up to 20 domain strings.")
+    max_src = disc.get("max_sources")
+    if max_src is not None and (isinstance(max_src, bool) or not isinstance(max_src, int) or not 1 <= max_src <= 25):
+        errors.append(f"{where}.payload.context.discovery.max_sources must be an integer between 1 and 25.")
+    ext_schema = disc.get("extraction_schema")
+    if ext_schema is not None:
+        if not isinstance(ext_schema, dict):
+            errors.append(f"{where}.payload.context.discovery.extraction_schema must be an object.")
+        else:
+            dt = ext_schema.get("document_type")
+            if dt is not None and (not isinstance(dt, str) or not dt.strip() or len(dt) > 64):
+                errors.append(f"{where}.payload.context.discovery.extraction_schema.document_type must be <= 64 chars.")
+            for lk in ("required_fields", "numeric_fields"):
+                lv = ext_schema.get(lk)
+                if lv is not None and (not isinstance(lv, list) or len(lv) > 20 or any(not isinstance(x, str) or not x.strip() for x in lv)):
+                    errors.append(f"{where}.payload.context.discovery.extraction_schema.{lk} must be a list of up to 20 strings.")
+
+
+def _validate_x1_context(ctx: Any, where: str, errors: list[str]) -> None:
+    if not isinstance(ctx, dict) or not isinstance(ctx.get("cross_check"), dict):
+        errors.append(f"{where}.payload.context.cross_check is required for {SWARM_CROSS_CHECK_METHODOLOGY} tasks.")
+        return
+    cc = ctx["cross_check"]
+    question = str(cc.get("audit_question") or "").strip()
+    if question and len(question) > 600:
+        errors.append(f"{where}.payload.context.cross_check.audit_question must be <= 600 characters.")
 
 
 def _validate_estimate(item: dict[str, Any], where: str, errors: list[str]) -> None:
@@ -611,15 +706,17 @@ def validate_project(data: Any, *, filename_stem: str | None = None) -> list[str
             errors.append(f"{where}.payload is required.")
             continue
         url = payload.get("retrieval_url")
-        if not _is_https(url):
-            errors.append(f"{where}.payload.retrieval_url must be a public https:// link to the exact file.")
-        else:
-            clean_err = _validate_url_clean(url)
-            if clean_err:
-                errors.append(f"{where}.payload.retrieval_url {clean_err}")
-            gh_err = _validate_github_immutability(url)
-            if gh_err:
-                errors.append(f"{where}.payload.retrieval_url {gh_err}")
+        requires_pinned_file = code not in {SWARM_DISCOVERY_METHODOLOGY, SWARM_CROSS_CHECK_METHODOLOGY}
+        if requires_pinned_file or url not in (None, ""):
+            if not _is_https(url):
+                errors.append(f"{where}.payload.retrieval_url must be a public https:// link to the exact file.")
+            else:
+                clean_err = _validate_url_clean(url)
+                if clean_err:
+                    errors.append(f"{where}.payload.retrieval_url {clean_err}")
+                gh_err = _validate_github_immutability(url)
+                if gh_err:
+                    errors.append(f"{where}.payload.retrieval_url {gh_err}")
         for extra_url_key in ("dataset_url", "source_url"):
             extra_val = payload.get(extra_url_key)
             if extra_val not in (None, ""):
@@ -649,8 +746,9 @@ def validate_project(data: Any, *, filename_stem: str | None = None) -> list[str
                     f"{where}.payload.secondary_expected_sha256 must be a 64-character lowercase SHA-256 when secondary_url is set."
                 )
         sha = payload.get("expected_sha256")
-        if not isinstance(sha, str) or not SHA256_RE.match(sha):
-            errors.append(f"{where}.payload.expected_sha256 must be the 64-character lowercase SHA-256 of the file.")
+        if requires_pinned_file or sha not in (None, ""):
+            if not isinstance(sha, str) or not SHA256_RE.match(sha):
+                errors.append(f"{where}.payload.expected_sha256 must be the 64-character lowercase SHA-256 of the file.")
         if not str(payload.get("official_publisher", "")).strip():
             errors.append(f"{where}.payload.official_publisher is required.")
         if not _is_https(payload.get("source_landing_page")):
@@ -684,6 +782,10 @@ def validate_project(data: Any, *, filename_stem: str | None = None) -> list[str
                 errors.append(f"{where} must pin the actuals statement as payload.secondary_url exactly when it names one.")
         if code == READING_EXTRACTION_METHODOLOGY:
             _validate_r1_context(ctx, where, errors)
+        if code == SWARM_DISCOVERY_METHODOLOGY:
+            _validate_s1_context(ctx, where, errors)
+        if code == SWARM_CROSS_CHECK_METHODOLOGY:
+            _validate_x1_context(ctx, where, errors)
         if code == ONE_ROAD_TWO_BILLS_METHODOLOGY:
             from aiwatchdogs.engines.one_road_two_bills import validate_context as validate_or1_context
 
@@ -1023,8 +1125,11 @@ def files_already_accepted(db: Any, directory: Path | None = None) -> bool:
 _HEADERS: dict[str, tuple[str, list[dict[str, Any]]]] = {}
 
 
+_HEADER_KEYS = ("slug", "formerly", "project_code", "title", "status", "methodology_code")
+
+
 def _read_header_fields(path: Path) -> dict[str, Any]:
-    """Read top-level ``slug``, ``formerly`` and ``project_code`` without parsing 19 MB ``tasks`` arrays."""
+    """Read top-level header metadata without parsing 19 MB ``tasks`` arrays."""
     try:
         size = path.stat().st_size
     except OSError:
@@ -1039,11 +1144,33 @@ def _read_header_fields(path: Path) -> dict[str, Any]:
                 prefix = head[: marker.start()].rstrip() + "\n}"
                 parsed = json.loads(prefix)
                 if isinstance(parsed, dict) and "slug" in parsed:
-                    return {k: parsed.get(k) for k in ("slug", "formerly", "project_code")}
+                    return {k: parsed.get(k) for k in _HEADER_KEYS}
         except (OSError, ValueError):
             pass
     data = json.loads(path.read_text(encoding="utf-8"))
-    return {k: data.get(k) for k in ("slug", "formerly", "project_code")} if isinstance(data, dict) else {}
+    return {k: data.get(k) for k in _HEADER_KEYS} if isinstance(data, dict) else {}
+
+
+def list_active_project_headers(directory: Path | None = None) -> list[dict[str, Any]]:
+    """Return lightweight header dicts for all active enlisted projects sorted by sequential code (P1, P2, ...)."""
+    root = directory or default_projects_dir()
+    headers = _accepted_headers(root)
+    active = [
+        h
+        for h in headers
+        if isinstance(h, dict)
+        and str(h.get("slug") or "").strip()
+        and str(h.get("status") or "active").strip().lower() not in {"archived", "needs_data"}
+    ]
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+        raw_code = str(item.get("project_code") or "").strip().upper()
+        m = PROJECT_CODE_RE.fullmatch(raw_code)
+        if m:
+            return (0, int(raw_code[1:]), str(item.get("slug") or ""))
+        return (1, 999_999, str(item.get("slug") or ""))
+
+    return sorted(active, key=_sort_key)
 
 
 def _accepted_headers(root: Path) -> list[dict[str, Any]]:
@@ -1285,6 +1412,8 @@ def _run_sync_in_tx(
                 existing_pv_by_key.setdefault(dkey, []).append(
                     (erow["estimated_tokens"], erow["estimate_basis"])
                 )
+            elif _is_hub_spawned_task_id(str(erow["id"])):
+                continue
             else:
                 existing_by_id[str(erow["id"])] = erow
                 if erow["status"] == "completed" and str(erow["methodology_code"] or "") == "UB1":
@@ -1306,14 +1435,26 @@ def _run_sync_in_tx(
             tid = project_task_id(task["id"])
             code = task.get("methodology_code", methodology)
             task_type = "anomaly_scan"
-            work_type = task.get("type", DEFAULT_WORK_TYPE)
+            default_wt = (
+                "find_sources"
+                if code == SWARM_DISCOVERY_METHODOLOGY
+                else "extract_data"
+                if code == READING_EXTRACTION_METHODOLOGY
+                else "cross_check"
+                if code == SWARM_CROSS_CHECK_METHODOLOGY
+                else DEFAULT_WORK_TYPE
+            )
+            work_type = task.get("type", default_wt)
             est_tokens = task["estimated_tokens"]
             est_basis = task["estimate_basis"]
             payload = dict(task["payload"])
             payload.setdefault("methodology_code", code)
             payload.setdefault("dataset_key", task["dataset_key"])
             payload.setdefault("financial_quantity_type", task["financial_quantity_type"])
-            payload.setdefault("dataset_url", payload["retrieval_url"])
+            payload.setdefault(
+                "dataset_url",
+                payload.get("retrieval_url") or payload.get("source_landing_page", ""),
+            )
             payload.setdefault("source_url", payload.get("source_landing_page", ""))
             payload.setdefault("is_demo_sample", False)
             payload["project_slug"] = d["slug"]
@@ -1496,7 +1637,11 @@ def _run_sync_in_tx(
                 (mid,),
             ).fetchall()
             keep_ids = set(current_task_ids)
-            obsolete_ids = [str(r["id"]) for r in existing_unfinished if str(r["id"]) not in keep_ids]
+            obsolete_ids = [
+                str(r["id"])
+                for r in existing_unfinished
+                if str(r["id"]) not in keep_ids and not _is_hub_spawned_task_id(str(r["id"]))
+            ]
             for idx in range(0, len(obsolete_ids), 200):
                 chunk = obsolete_ids[idx : idx + 200]
                 ph = ",".join("?" for _ in chunk)

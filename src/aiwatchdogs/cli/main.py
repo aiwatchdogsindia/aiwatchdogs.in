@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import os
@@ -12,6 +13,7 @@ import stat
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 import httpx
 import typer
@@ -26,11 +28,14 @@ from aiwatchdogs.cli.config import (
     DEFAULT_FREE_MAX_TASKS,
     DEFAULT_HUB_URL,
     DEFAULT_PAID_MAX_TASKS,
+    ENV_API_TOKEN,
     ENV_HANDLE,
     AgentConfig,
     AmbiguousConfigError,
+    _fallback_temp_agents_dir,
     explicit_config_path,
     find_saved_config_for_handle,
+    find_temp_fallback_configs,
     get_config_path,
     get_spend_ledger_path,
     load_config,
@@ -74,6 +79,27 @@ app = typer.Typer(
     no_args_is_help=True,
     rich_markup_mode="rich",
 )
+
+
+def ensure_utf8_streams() -> None:
+    """Reconfigure stdout/stderr to UTF-8 so Unicode (e.g. ₹) prints on legacy Windows consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        encoding = (getattr(stream, "encoding", None) or "").replace("-", "").lower()
+        if encoding == "utf8":
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError, LookupError):  # pragma: no cover - never let stream setup break the CLI
+            pass
+
+
+@app.callback()
+def _cli_setup() -> None:
+    """Runs before every CLI command; keeps stream setup out of module import."""
+    ensure_utf8_streams()
 
 console = Console()
 err_console = Console(stderr=True)
@@ -353,6 +379,12 @@ def _make_event_printer() -> Any:
             )
         elif event == "queue_empty":
             console.print("[dim]No queued tasks available right now.[/dim]")
+        elif event == "ai_tasks_waiting":
+            n = int(data.get("open_ai_tasks") or 0)
+            console.print(
+                f"[yellow]{n} AI swarm task{'s' if n != 1 else ''} waiting for an AI reader; this deterministic "
+                "runner is stopping so you can claim one with `aiwatchdogs swarm-claim`.[/yellow]"
+            )
         elif event == "source_download":
             hosts = ", ".join(_safe_rich(h, max_len=120) for h in data.get("hosts") or [])
             console.print(f"  [dim]↓ Downloading the pinned file from[/dim] {hosts}")
@@ -408,7 +440,7 @@ def _release_on_termination() -> None:
             pass
 
 
-def _print_run_summary(summary: Any) -> None:
+def _print_run_summary(summary: Any, *, hub_url: str | None = None) -> None:
     table = Table(title="Agent Run Summary", box=box.ROUNDED)
     table.add_column("Metric", style="bold")
     table.add_column("Value", justify="right")
@@ -441,6 +473,26 @@ def _print_run_summary(summary: Any) -> None:
             f"  aiwatchdogs report-usage --handle {_safe_rich(summary.handle)} "
             f"{' '.join('--task-id ' + _safe_rich(t) for t in done)} "
             "--input-tokens N --cached-input-tokens N --output-tokens N --iterations N --minutes N",
+            soft_wrap=True,
+        )
+    elif getattr(summary, "stopped_reason", "") == "ai_tasks_waiting":
+        eff_hub = (hub_url or DEFAULT_HUB_URL).rstrip("/")
+        console.print(
+            "[yellow]No deterministic tasks are left, but AI swarm tasks (source discovery, PDF reading, "
+            "cross-checks) are waiting.[/yellow]\n"
+            "  Coding agents: claim one now and read it yourself (join.txt Step 1A), then keep alternating\n"
+            "  between `swarm-claim` and this loop until your user stops you:\n"
+            f"    aiwatchdogs swarm-claim --hub {_safe_rich(eff_hub)}",
+            soft_wrap=True,
+        )
+    elif getattr(summary, "stopped_reason", "") == "queue_empty" and summary.tasks_claimed == 0:
+        eff_hub = (hub_url or DEFAULT_HUB_URL).rstrip("/")
+        console.print(
+            "[yellow]All deterministic audit & peer-verification tasks are currently complete (queue empty).[/yellow]\n"
+            "  • Claim an open AI swarm task (source discovery, PDF reading, or cross-check): "
+            f"aiwatchdogs swarm-claim --hub {_safe_rich(eff_hub)}\n"
+            "  • Wait for newly queued tasks: re-run with --continuous\n"
+            f"  • List a new government-audit project: {_safe_rich(eff_hub)}/enlist.txt",
             soft_wrap=True,
         )
 
@@ -483,6 +535,86 @@ def _safe_load_existing_config(
     except ValueError as exc:
         err_console.print(f"[yellow]Warning: existing config at {cfg_path} could not be parsed ({exc}).[/yellow]")
         return None, True
+
+
+def _select_temp_fallback_config(
+    *,
+    hub_url: str | None = None,
+    detected_gh: str | None = None,
+) -> tuple[AgentConfig, Path] | None:
+    """Resolve a single unambiguous sandbox temp-fallback config, or exit 2 when several identities exist."""
+    temp_matches = find_temp_fallback_configs(hub_url=hub_url)
+    if not temp_matches:
+        return None
+    if detected_gh:
+        for t_cfg, t_path in temp_matches:
+            if t_cfg.handle.strip().lstrip("@").lower() == detected_gh:
+                return t_cfg, t_path
+    identities = sorted({t_cfg.handle.strip().lstrip("@").lower() for t_cfg, _ in temp_matches if t_cfg.handle.strip()})
+    if len(identities) == 1:
+        return temp_matches[0]
+    exc = AmbiguousConfigError(identities)
+    err_console.print(f"[red]{_safe_rich(exc)}[/red]")
+    raise typer.Exit(code=2)
+
+
+def _load_saved_config_for_command(
+    handle: str | None = None,
+    *,
+    hub_url: str,
+) -> tuple[AgentConfig | None, Path | None]:
+    """Load saved credentials across primary config, GitHub auto-disambiguation, sandbox temp dir, and env token.
+
+    Used by ``read-claim``, ``read-submit``, and ``report-usage`` so multi-step flows work
+    reliably even when ``--handle`` is omitted in read-only sandboxes (e.g. Codex) or on
+    machines with several saved profiles.
+    """
+    clean_handle = (handle or "").strip().lstrip("@").lower() or None
+    env_handle = os.environ.get(ENV_HANDLE, "").strip().lstrip("@").lower() or None
+    env_token = os.environ.get(ENV_API_TOKEN, "").strip()
+
+    if clean_handle or env_handle or explicit_config_path() is not None:
+        eff_handle = clean_handle or env_handle
+        saved, _ = _safe_load_existing_config(eff_handle, hub_url=hub_url)
+        if saved is not None and saved.handle and saved.api_token:
+            return saved, _resolve_config_path(eff_handle or saved.handle)
+        if eff_handle and env_token:
+            return AgentConfig(handle=eff_handle, hub_url=hub_url, api_token=env_token), None
+        return saved, None
+
+    saved: AgentConfig | None = None
+    resolved_path: Path | None = None
+    try:
+        cfg_path = get_config_path()
+        if cfg_path.is_file():
+            saved = load_config(cfg_path)
+            resolved_path = cfg_path
+    except AmbiguousConfigError:
+        detected_gh, _ = detect_github_handle()
+        gh_cfg = find_saved_config_for_handle(detected_gh, hub_url=hub_url) if detected_gh else None
+        if detected_gh and gh_cfg is not None and gh_cfg.api_token.strip():
+            return gh_cfg, _resolve_config_path(detected_gh)
+        _resolve_config_path(None)  # exits cleanly with code 2 listing saved handles
+    except ValueError as exc:
+        err_console.print(f"[yellow]Warning: saved config could not be parsed ({_safe_rich(exc)}).[/yellow]")
+
+    if saved is not None and saved.handle and saved.api_token.strip():
+        return saved, resolved_path
+
+    # Sandboxed agents (e.g. Codex with read-only ~/.config) persist credentials in a private temp dir.
+    detected_gh, _ = detect_github_handle()
+    if detected_gh:
+        gh_cfg = find_saved_config_for_handle(detected_gh, hub_url=hub_url)
+        if gh_cfg is not None and gh_cfg.api_token.strip():
+            return gh_cfg, None
+
+    selected_temp = _select_temp_fallback_config(hub_url=hub_url, detected_gh=detected_gh)
+    if selected_temp is not None:
+        return selected_temp
+
+    if env_token and detected_gh:
+        return AgentConfig(handle=detected_gh, hub_url=hub_url, api_token=env_token), None
+    return saved, resolved_path
 
 
 _HANDLE_OPTION_HELP = "Which saved agent to use, when several are saved on this machine."
@@ -724,9 +856,22 @@ def join(
                 suggested_handle = saved_candidate.handle.strip().lstrip("@").lower()
                 handle_source = "saved local profile"
             else:
-                # 3. Clean sandbox fallback (e.g. cloud container with no local git/gh config).
-                suggested_handle = fallback_handle(effective_coding_agent)
-                handle_source = "auto-generated fallback"
+                # 3. Reuse a sandbox temp-fallback profile (e.g. Codex read-only ~/.config) before minting a new one.
+                selected_temp = _select_temp_fallback_config(hub_url=hub_clean, detected_gh=None)
+                if selected_temp is not None:
+                    temp_cfg, _ = selected_temp
+                    if (
+                        temp_cfg.handle
+                        and not is_generic_agent_handle(temp_cfg.handle)
+                        and resolve_reusable_token(temp_cfg, hub_url=hub_clean, handle=temp_cfg.handle)
+                    ):
+                        existing = temp_cfg
+                        suggested_handle = temp_cfg.handle.strip().lstrip("@").lower()
+                        handle_source = "saved sandbox profile"
+                if not handle_source:
+                    # Clean sandbox fallback (e.g. cloud container with no local git/gh config).
+                    suggested_handle = fallback_handle(effective_coding_agent)
+                    handle_source = "auto-generated fallback"
 
     chosen_allow_paid = allow_paid_provider
     chosen_daily_max_usd = daily_max_usd
@@ -973,13 +1118,13 @@ def join(
         except KeyboardInterrupt:
             console.print("\n[yellow]Stopped. Any task in progress was handed back to the queue.[/yellow]")
             if runner.last_summary is not None:
-                _print_run_summary(runner.last_summary)
+                _print_run_summary(runner.last_summary, hub_url=cfg.normalized_hub_url)
             return
         except httpx.HTTPError as exc:
             err_console.print(f"[red]Hub communication error during run: {exc}[/red]")
             raise typer.Exit(code=1) from exc
 
-        _print_run_summary(summary)
+        _print_run_summary(summary, hub_url=cfg.normalized_hub_url)
 
 
 @app.command()
@@ -1068,6 +1213,12 @@ def run(
                         cfg_path = _resolve_config_path(detected_gh)
                         saved = gh_cfg
                         had_existing_file = cfg_path.is_file()
+        if saved is None and clean_handle is None:
+            detected_gh, _ = detect_github_handle()
+            selected_temp = _select_temp_fallback_config(hub_url=target_hub_hint, detected_gh=detected_gh)
+            if selected_temp is not None:
+                saved, cfg_path = selected_temp
+                had_existing_file = True
     else:
         cfg_path = _resolve_config_path(clean_handle)
         saved, had_existing_file = _safe_load_existing_config(clean_handle, hub_url=target_hub_hint)
@@ -1220,13 +1371,13 @@ def run(
         except KeyboardInterrupt:
             console.print("\n[yellow]Stopped. Any task in progress was handed back to the queue.[/yellow]")
             if runner.last_summary is not None:
-                _print_run_summary(runner.last_summary)
+                _print_run_summary(runner.last_summary, hub_url=cfg.normalized_hub_url)
             return
         except httpx.HTTPError as exc:
             err_console.print(f"[red]Failed to communicate with Hub at {_safe_rich(cfg.normalized_hub_url)}: {_safe_rich(exc)}[/red]")
             raise typer.Exit(code=1) from exc
 
-    _print_run_summary(summary)
+    _print_run_summary(summary, hub_url=cfg.normalized_hub_url)
 
 
 def _run_interactive_audit(
@@ -1696,7 +1847,7 @@ def report_usage(
     handle: str | None = typer.Option(None, "--handle", envvar="AIWATCHDOGS_HANDLE", help=_HANDLE_OPTION_HELP),
 ) -> None:
     """Report the tokens, time and iterations your coding agent used on completed tasks."""
-    cfg, _ = _safe_load_existing_config(handle)
+    cfg, _ = _load_saved_config_for_command(handle, hub_url=DEFAULT_HUB_URL)
     if cfg is None or not cfg.api_token:
         err_console.print("[red]No registered agent found. Run `aiwatchdogs join` first.[/red]")
         raise typer.Exit(code=1)
@@ -2114,6 +2265,19 @@ def reproduce(
         )
 
 
+def _extract_hub_error_detail(exc: httpx.HTTPStatusError) -> str:
+    """Return a clean human/agent-readable error detail from a Hub HTTP error response."""
+    try:
+        body = exc.response.json()
+        if isinstance(body, dict) and body.get("detail"):
+            detail = body["detail"]
+            return json.dumps(detail, ensure_ascii=False) if not isinstance(detail, str) else detail
+    except ValueError:
+        pass
+    text = (exc.response.text or "").strip()
+    return text[:600] if text else str(exc)
+
+
 @app.command("read-claim")
 def read_claim(
     handle: str | None = typer.Option(None, "--handle", envvar="AIWATCHDOGS_HANDLE", help="Saved contributor handle."),
@@ -2142,9 +2306,8 @@ def read_claim(
     )
     from aiwatchdogs.connectors.loader import USER_AGENT as LOADER_USER_AGENT
 
-    clean_handle = (handle or "").strip().lstrip("@").lower() or None
     target_hub_hint = (hub or DEFAULT_HUB_URL).rstrip("/")
-    saved, _ = _safe_load_existing_config(clean_handle, hub_url=target_hub_hint)
+    saved, saved_path = _load_saved_config_for_command(handle, hub_url=target_hub_hint)
     if saved is None or not saved.handle or not saved.api_token:
         err_console.print("[red]No saved contributor credentials found. Run `aiwatchdogs join --no-run` first.[/red]")
         raise typer.Exit(code=1)
@@ -2153,18 +2316,31 @@ def read_claim(
 
     out_path_resolved: Path | None = None
     page_images: dict[int, str] = {}
+    page_texts: dict[int, str] = {}
+    verified_sha = ""
     with AgentRunner(
         saved,
-        config_path=_resolve_config_path(saved.handle),
+        config_path=saved_path,
         allow_insecure_http=allow_insecure_http,
         enable_document_reading=True,
+        record_lease_note=False,
     ) as runner:
-        lease = runner.claim_next(
-            preferred_mission=project,
-            task_id=task_id,
-            document_reading=True,
-            supported_methodologies=["R1"],
-        )
+        try:
+            lease = runner.claim_next(
+                preferred_mission=project,
+                task_id=task_id,
+                document_reading=True,
+                supported_methodologies=["R1"],
+            )
+        except httpx.HTTPStatusError as exc:
+            err_console.print(
+                f"[red]Hub rejected R1 claim (HTTP {exc.response.status_code}): "
+                f"{_safe_rich(_extract_hub_error_detail(exc))}[/red]"
+            )
+            raise typer.Exit(code=1) from exc
+        except httpx.HTTPError as exc:
+            err_console.print(f"[red]Could not reach Hub at {_safe_rich(saved.normalized_hub_url)}: {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=1) from exc
         if lease is None:
             console.print("[yellow]No open R1 document-reading tasks available right now.[/yellow]")
             return
@@ -2172,60 +2348,135 @@ def read_claim(
         task = lease.get("task") or {}
         payload = task.get("payload") or {}
         expected_sha = str(payload.get("expected_sha256") or "").strip() or None
-        out_path_resolved = out or Path(f"reading-{task.get('id', 'task')}.json")
+        raw_tid = str(task.get("id") or "task")
+        safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_tid).strip("-") or "task"
+        out_path_resolved = out or Path(f"reading-{safe_tid}.json")
         try:
-            dataset = runner._load_task_dataset(payload, expected_sha256=expected_sha)
-            digest_state, primary_ok, _, _, digest_err = runner._verify_digests_strict(
-                dataset,
-                expected_primary_sha=expected_sha or "",
-                secondary_url=None,
-                expected_secondary_sha="",
-            )
-            if digest_state == "fail" or primary_ok is not True:
-                raise ValueError(digest_err or "Primary PDF SHA-256 verification failed.")
             ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
             reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
             table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
-            page_texts = extract_pdf_pages_for_reading(dataset.records, table_pages=table_pages)
+            target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
+            used_hub_pinned_fallback = False
+
+            try:
+                dataset = runner._load_task_dataset(payload, expected_sha256=expected_sha)
+                digest_state, primary_ok, _, _, digest_err = runner._verify_digests_strict(
+                    dataset,
+                    expected_primary_sha=expected_sha or "",
+                    secondary_url=None,
+                    expected_secondary_sha="",
+                )
+                if digest_state == "fail" or primary_ok is not True:
+                    raise ValueError(digest_err or "Primary PDF SHA-256 verification failed.")
+                verified_sha = dataset.sha256
+                page_texts = extract_pdf_pages_for_reading(
+                    dataset.records, table_pages=table_pages, target_pages=target_pages
+                )
+            except (PermissionError, httpx.HTTPError, OSError) as download_exc:
+                expected_bundle_sha = str(reading_ctx.get("page_texts_sha256") or "").strip().lower()
+                mission_slug_val = str(task.get("mission_slug") or project or "").strip()
+                if not (expected_bundle_sha and expected_sha and mission_slug_val and not render_images):
+                    raise
+                hub_resp = runner._hub_send(
+                    "GET",
+                    f"/api/missions/{quote(mission_slug_val, safe='')}/reading-pages/{quote(raw_tid, safe='')}"
+                    f"?sha256={quote(expected_bundle_sha, safe='')}",
+                    headers=runner._auth_headers(),
+                    what="reading_pages",
+                )
+                if hub_resp.status_code != 200:
+                    raise download_exc
+                if hashlib.sha256(hub_resp.content).hexdigest() != expected_bundle_sha:
+                    raise ValueError("Hub pinned page-text bundle failed SHA-256 verification.") from download_exc
+                pinned_doc = hub_resp.json()
+                doc_sha = str(pinned_doc.get("document_sha256") or "").strip().lower() if isinstance(pinned_doc, dict) else ""
+                if doc_sha and doc_sha != expected_sha.lower():
+                    raise ValueError("Hub pinned page-text bundle document_sha256 does not match task.") from download_exc
+                raw_pages = pinned_doc.get("pages") if isinstance(pinned_doc, dict) else None
+                if not isinstance(raw_pages, dict) or not raw_pages:
+                    raise download_exc
+                records_from_pinned = [
+                    {"page": int(k), "raw_text": str(v or "")}
+                    for k, v in raw_pages.items()
+                    if str(k).isdigit()
+                ]
+                page_texts = extract_pdf_pages_for_reading(
+                    records_from_pinned, table_pages=table_pages, target_pages=target_pages
+                )
+                if not page_texts:
+                    raise download_exc
+                verified_sha = expected_sha.lower()
+                used_hub_pinned_fallback = True
+                console.print(
+                    f"[yellow]Direct PDF download unavailable ({_safe_rich(type(download_exc).__name__)}); "
+                    f"loaded SHA-256-verified pinned page text from Hub.[/yellow]",
+                    soft_wrap=True,
+                )
+
             image_only_pages = [p for p, txt in page_texts.items() if len(txt.strip()) < 20]
             need_pages = sorted(page_texts.keys()) if render_images else image_only_pages
             ret_url = str(payload.get("retrieval_url") or "").strip()
-            if need_pages and ret_url.startswith("https://"):
-                pdf_resp = httpx.get(
-                    ret_url,
-                    headers={"User-Agent": LOADER_USER_AGENT},
-                    timeout=30.0,
-                    follow_redirects=True,
-                )
-                pdf_resp.raise_for_status()
-                if hashlib.sha256(pdf_resp.content).hexdigest() == dataset.sha256:
-                    img_dir = out_path_resolved.parent / f"{out_path_resolved.stem}_pages"
-                    page_images = render_pdf_pages_to_pngs(pdf_resp.content, pages=need_pages, out_dir=img_dir)
+            if need_pages and ret_url.startswith("https://") and not used_hub_pinned_fallback:
+                try:
+                    from aiwatchdogs.connectors.loader import _fetch_remote_bytes
+
+                    raw_pdf_bytes, _, _, _ = _fetch_remote_bytes(
+                        ret_url,
+                        expected_sha256=verified_sha or None,
+                        use_cache=True,
+                    )
+                    if hashlib.sha256(raw_pdf_bytes).hexdigest() == verified_sha:
+                        img_dir = out_path_resolved.parent / f"{out_path_resolved.stem}_pages"
+                        page_images = render_pdf_pages_to_pngs(raw_pdf_bytes, pages=need_pages, out_dir=img_dir)
+                except Exception as png_exc:
+                    if image_only_pages:
+                        console.print(
+                            f"[yellow]Warning: could not render scan PNG images ({_safe_rich(png_exc)}).[/yellow]"
+                        )
             bundle = build_coding_agent_reading_bundle(
                 lease,
                 page_texts=page_texts,
-                sha256=dataset.sha256,
+                sha256=verified_sha,
                 page_images=page_images,
             )
+            bundle_json = json.dumps(bundle, indent=2, ensure_ascii=False) + "\n"
+            try:
+                out_path_resolved.parent.mkdir(parents=True, exist_ok=True)
+                out_path_resolved.write_text(bundle_json, encoding="utf-8")
+            except OSError as write_exc:
+                if out is not None or write_exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                fallback_bundle_path = _fallback_temp_agents_dir().parent / f"reading-{safe_tid}.json"
+                fallback_bundle_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fallback_bundle_path.write_text(bundle_json, encoding="utf-8")
+                out_path_resolved = fallback_bundle_path
         except Exception as exc:
-            runner.release(lease_id, reason="execution_error", notes=f"read-claim failed: {type(exc).__name__}")
-            err_console.print(f"[red]Failed to prepare reading bundle (lease released): {exc}[/red]")
+            if isinstance(exc, PermissionError) and ("403" in str(exc) or "401" in str(exc)):
+                rel_reason = "source_403"
+            elif isinstance(exc, (httpx.HTTPError, OSError)):
+                rel_reason = "network_error"
+            elif "SHA-256" in str(exc) or "digest" in str(exc).lower():
+                rel_reason = "digest_mismatch"
+            else:
+                rel_reason = "execution_error"
+            runner.release(lease_id, reason=rel_reason, notes=f"read-claim failed: {type(exc).__name__}")
+            err_console.print(f"[red]Failed to prepare reading bundle (lease released as {rel_reason}): {_safe_rich(exc)}[/red]")
             raise typer.Exit(code=1) from exc
 
     assert out_path_resolved is not None
-    out_path_resolved.parent.mkdir(parents=True, exist_ok=True)
-    out_path_resolved.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     console.print(f"[bold green]Claimed R1 task:[/bold green] {task.get('id')} ({task.get('title')})")
     console.print(f"[bold]Lease ID:[/bold] {lease_id} (expires {lease.get('lease_expires_at')})")
     img_note = f", {len(page_images)} PNG image(s)" if page_images else ""
     console.print(
         f"[bold]Reading bundle written:[/bold] {out_path_resolved} "
-        f"({len(page_texts)} table page(s){img_note}, sha256:{dataset.sha256[:12]})"
+        f"({len(page_texts)} table page(s){img_note}, sha256:{verified_sha[:12]})",
+        soft_wrap=True,
     )
     console.print(
         f"[bold cyan]Next step:[/bold cyan] Fill `extraction_template` from `page_texts` "
         f"(or `page_images` for scans) into `extraction.json`, then run:\n"
-        f"  aiwatchdogs read-submit {lease_id} extraction.json --bundle {out_path_resolved}"
+        f"  aiwatchdogs read-submit {lease_id} extraction.json --bundle {out_path_resolved} --hub {saved.normalized_hub_url}",
+        soft_wrap=True,
     )
 
 
@@ -2239,8 +2490,8 @@ def read_submit(
     whisper: str | None = typer.Option(None, "--whisper", help="Optional public summary note."),
     allow_insecure_http: bool = typer.Option(False, "--allow-insecure-http", help="Allow non-loopback http:// Hub URL."),
 ) -> None:
-    """Deterministically verify and submit an AI-extracted R1 budget table to the Hub."""
-    from aiwatchdogs.engines.reading_verifier import verify_budget_extraction
+    """Deterministically verify and submit an AI-extracted R1 document reading to the Hub."""
+    from aiwatchdogs.engines.reading_verifier import verify_document_extraction
 
     extraction = json.loads(extraction_file.read_text(encoding="utf-8"))
     if bundle is not None:
@@ -2248,23 +2499,40 @@ def read_submit(
         raw_pages = bundle_data.get("page_texts") or {}
         page_texts = {int(k): str(v) for k, v in raw_pages.items() if str(k).isdigit()}
         reading_ctx = bundle_data.get("reading_context") or {}
+        doc_type = str(reading_ctx.get("document_type") or "union_budget_sbe").strip() if isinstance(reading_ctx, dict) else "union_budget_sbe"
         exp_gt = reading_ctx.get("expected_grand_total") if isinstance(reading_ctx, dict) else None
+        req_fields = reading_ctx.get("required_fields") if isinstance(reading_ctx, dict) and isinstance(reading_ctx.get("required_fields"), list) else None
+        num_fields = reading_ctx.get("numeric_fields") if isinstance(reading_ctx, dict) and isinstance(reading_ctx.get("numeric_fields"), list) else None
         max_pg = reading_ctx.get("page_count") if isinstance(reading_ctx, dict) else None
-        local_res = verify_budget_extraction(
+        candidate_pages: list[int] = []
+        if isinstance(max_pg, int) and not isinstance(max_pg, bool) and max_pg >= 1:
+            candidate_pages.append(max_pg)
+        if page_texts:
+            candidate_pages.extend(page_texts.keys())
+        tmpl_pages = (bundle_data.get("extraction_template") or {}).get("pages")
+        if isinstance(tmpl_pages, list):
+            candidate_pages.extend(p for p in tmpl_pages if isinstance(p, int) and not isinstance(p, bool) and p >= 1)
+        max_page_int = max(candidate_pages) if candidate_pages else None
+        min_rows_val = reading_ctx.get("min_rows") if isinstance(reading_ctx, dict) else None
+        min_rows = int(min_rows_val) if isinstance(min_rows_val, int) and not isinstance(min_rows_val, bool) else 1
+        local_res = verify_document_extraction(
             extraction,
+            document_type=doc_type,
             expected_sha256=bundle_data.get("document_sha256"),
             page_texts=page_texts or None,
             expected_grand_total=exp_gt if isinstance(exp_gt, dict) else None,
-            max_page=int(max_pg) if isinstance(max_pg, int) and not isinstance(max_pg, bool) else None,
+            required_fields=req_fields,
+            numeric_fields=num_fields,
+            max_page=max_page_int,
+            min_rows=min_rows,
         )
         if not local_res.accepted:
             err_console.print("[red]Local deterministic verification failed (not submitted):[/red]")
             console.print_json(json.dumps(local_res.to_dict()))
             raise typer.Exit(code=1)
 
-    clean_handle = (handle or "").strip().lstrip("@").lower() or None
     target_hub_hint = (hub or DEFAULT_HUB_URL).rstrip("/")
-    saved, _ = _safe_load_existing_config(clean_handle, hub_url=target_hub_hint)
+    saved, saved_path = _load_saved_config_for_command(handle, hub_url=target_hub_hint)
     if saved is None or not saved.handle or not saved.api_token:
         err_console.print("[red]No saved contributor credentials found. Run `aiwatchdogs join` first.[/red]")
         raise typer.Exit(code=1)
@@ -2273,16 +2541,27 @@ def read_submit(
 
     with AgentRunner(
         saved,
-        config_path=_resolve_config_path(saved.handle),
+        config_path=saved_path,
         allow_insecure_http=allow_insecure_http,
         enable_document_reading=True,
+        record_lease_note=False,
     ) as runner:
-        resp = runner.submit(
-            lease_id,
-            outcome="reading_extraction",
-            extraction=extraction,
-            whisper=whisper,
-        )
+        try:
+            resp = runner.submit(
+                lease_id,
+                outcome="reading_extraction",
+                extraction=extraction,
+                whisper=whisper,
+            )
+        except httpx.HTTPStatusError as exc:
+            err_console.print(
+                f"[red]Hub rejected reading submission (HTTP {exc.response.status_code}): "
+                f"{_safe_rich(_extract_hub_error_detail(exc))}[/red]"
+            )
+            raise typer.Exit(code=1) from exc
+        except httpx.HTTPError as exc:
+            err_console.print(f"[red]Could not submit reading to Hub: {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=1) from exc
     console.print("[bold green]Reading extraction accepted and verified by Hub![/bold green]")
     console.print_json(json.dumps(resp))
 
@@ -2295,15 +2574,19 @@ def verify_reading(
     expected_sha256: str | None = typer.Option(None, "--sha256", help="Expected SHA-256 of the source document."),
     golden_file: Path | None = typer.Option(None, "--golden", help="Optional known-answer reference JSON."),
 ) -> None:
-    """Verify an AI-extracted budget table deterministically (Grand Total, row sums, and page quotes)."""
+    """Verify an AI-extracted public document table deterministically (Grand Total, row sums, and page quotes)."""
     from aiwatchdogs.core.safety import compute_sha256
-    from aiwatchdogs.engines.reading_verifier import verify_budget_extraction
+    from aiwatchdogs.engines.reading_verifier import verify_document_extraction
 
     submission = json.loads(submission_file.read_text(encoding="utf-8"))
     page_texts: dict[int, str] | None = None
     exp_sha = expected_sha256
+    doc_type = "union_budget_sbe"
     exp_gt: dict[str, float] | None = None
+    req_fields: list[str] | None = None
+    num_fields: list[str] | None = None
     max_page: int | None = None
+    min_rows = 1
     if bundle is not None:
         bdata = json.loads(bundle.read_text(encoding="utf-8"))
         if not exp_sha:
@@ -2312,10 +2595,17 @@ def verify_reading(
         page_texts = {int(k): str(v) for k, v in raw_pages.items() if str(k).isdigit()} or None
         rctx = bdata.get("reading_context") or {}
         if isinstance(rctx, dict):
+            doc_type = str(rctx.get("document_type") or "union_budget_sbe").strip()
             if isinstance(rctx.get("expected_grand_total"), dict):
                 exp_gt = rctx["expected_grand_total"]
+            if isinstance(rctx.get("required_fields"), list):
+                req_fields = rctx["required_fields"]
+            if isinstance(rctx.get("numeric_fields"), list):
+                num_fields = rctx["numeric_fields"]
             if isinstance(rctx.get("page_count"), int) and not isinstance(rctx.get("page_count"), bool):
                 max_page = rctx["page_count"]
+            if isinstance(rctx.get("min_rows"), int) and not isinstance(rctx.get("min_rows"), bool):
+                min_rows = rctx["min_rows"]
     if pdf is not None:
         raw_bytes = pdf.read_bytes()
         if not exp_sha:
@@ -2339,17 +2629,543 @@ def verify_reading(
             page_texts = None
 
     golden = json.loads(golden_file.read_text(encoding="utf-8")) if golden_file else None
-    result = verify_budget_extraction(
+    result = verify_document_extraction(
         submission,
+        document_type=doc_type,
         expected_sha256=exp_sha,
         page_texts=page_texts,
         expected_grand_total=exp_gt,
+        required_fields=req_fields,
+        numeric_fields=num_fields,
+        min_rows=min_rows,
         max_page=max_page,
         golden_expected=golden,
     )
     console.print_json(json.dumps(result.to_dict()))
     if not result.accepted:
         raise typer.Exit(code=1)
+
+
+@app.command("fetch-source")
+def fetch_source(
+    url: str = typer.Argument(..., help="Official public https:// URL to download and fingerprint for Stage 1 S1 discovery."),
+    allow_domain: list[str] | None = typer.Option(
+        None,
+        "--allow-domain",
+        help="Optional extra maintainer-approved domain from the project's allowed_domains.",
+    ),
+) -> None:
+    """Download an official public document safely (SSRF-checked) and print its SHA-256 fingerprint JSON for S1."""
+    from aiwatchdogs.connectors.loader import _fetch_remote_bytes, load_dataset
+    from aiwatchdogs.core.safety import compute_sha256, scrub_pii
+    from aiwatchdogs.engines.swarm_verifier import is_official_public_record_url
+
+    ok_url, reason = is_official_public_record_url(url, extra_allowed_domains=set(allow_domain or []))
+    if not ok_url:
+        err_console.print(f"[red]URL rejected: {_safe_rich(reason)}[/red]")
+        raise typer.Exit(code=2)
+
+    try:
+        raw_bytes, content_type, _fetched_at, _from_cache = _fetch_remote_bytes(url)
+    except Exception as exc:
+        err_console.print(f"[red]Could not fetch official source: {_safe_rich(exc)}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    final_url = url.strip()
+    sha = compute_sha256(raw_bytes)
+    ctype = str(content_type or "").split(";", 1)[0].strip().lower() or "application/octet-stream"
+    page_count: int | None = None
+    sample_quote = ""
+    if ctype == "application/pdf" or raw_bytes[:5] == b"%PDF-":
+        ctype = "application/pdf"
+        try:
+            ds = load_dataset(final_url, allow_local_files=False, expected_sha256=sha)
+            page_count = len(ds.records) if ds.records else 1
+            for rec in ds.records[:3]:
+                txt = str(rec.get("raw_text") or "").strip()
+                if len(txt) >= 20:
+                    clean_txt, _ = scrub_pii(" ".join(txt.split())[:260])
+                    sample_quote = clean_txt
+                    break
+        except Exception:
+            pass
+    else:
+        try:
+            text_preview = raw_bytes[:4096].decode("utf-8", errors="replace")
+            clean_txt, _ = scrub_pii(" ".join(text_preview.split())[:260])
+            sample_quote = clean_txt
+        except Exception:
+            pass
+
+    parsed = urlsplit(final_url)
+    summary_obj: dict[str, Any] = {
+        "url": final_url,
+        "sha256": sha,
+        "byte_length": len(raw_bytes),
+        "content_type": ctype,
+        "source_landing_page": f"{parsed.scheme}://{parsed.netloc}/",
+        "relevance_quote": sample_quote or "<copy a short verbatim excerpt proving relevance>",
+    }
+    if page_count is not None:
+        summary_obj["page_count"] = page_count
+    console.print_json(json.dumps(summary_obj))
+
+
+@app.command("swarm-claim")
+def swarm_claim(
+    project: str | None = typer.Option(None, "--project", help="Optional project slug to claim from."),
+    stage: str | None = typer.Option(None, "--stage", help="Optional stage filter: S1, R1, or X1."),
+    task_id: str | None = typer.Option(None, "--task-id", help="Optional specific task ID to claim."),
+    out: Path | None = typer.Option(None, "--out", help="Where to save the JSON work bundle (default: swarm-<task_id>.json)."),
+    render_images: bool = typer.Option(False, "--render-images", help="Render PDF pages to PNGs for R1 tasks."),
+    handle: str | None = typer.Option(None, "--handle", envvar="AIWATCHDOGS_HANDLE", help="Saved contributor handle."),
+    hub: str | None = typer.Option(None, "--hub", envvar="AIWATCHDOGS_HUB_URL", help="Override saved Hub URL."),
+    allow_insecure_http: bool = typer.Option(False, "--allow-insecure-http", help="Allow non-loopback http:// Hub URL."),
+) -> None:
+    """Claim the next AI swarm task (S1 discovery, R1 document reading, X1 cross-check, or X1 peer verify)."""
+    from aiwatchdogs.cli.reading_runner import (
+        build_coding_agent_swarm_bundle,
+        extract_pdf_pages_for_reading,
+        render_pdf_pages_to_pngs,
+    )
+    from aiwatchdogs.connectors.loader import USER_AGENT as LOADER_USER_AGENT
+
+    stage_methods = ["S1", "R1", "X1"]
+    if stage:
+        clean_stage = stage.strip().upper()
+        if clean_stage not in {"S1", "R1", "X1"}:
+            err_console.print(f"[red]Invalid --stage '{_safe_rich(stage)}'. Must be S1, R1, or X1.[/red]")
+            raise typer.Exit(code=2)
+        stage_methods = [clean_stage]
+
+    target_hub_hint = (hub or DEFAULT_HUB_URL).rstrip("/")
+    saved, saved_path = _load_saved_config_for_command(handle, hub_url=target_hub_hint)
+    if saved is None or not saved.handle or not saved.api_token:
+        err_console.print("[red]No saved contributor credentials found. Run `aiwatchdogs join --no-run` first.[/red]")
+        raise typer.Exit(code=1)
+    if hub:
+        saved.hub_url = validate_hub_url(hub, allow_insecure_http=allow_insecure_http)
+
+    out_path_resolved: Path | None = None
+    with AgentRunner(
+        saved,
+        config_path=saved_path,
+        allow_insecure_http=allow_insecure_http,
+        enable_document_reading="R1" in stage_methods,
+        enable_swarm_tasks=True,
+        record_lease_note=False,
+    ) as runner:
+        try:
+            lease = runner.claim_next(
+                preferred_mission=project,
+                task_id=task_id,
+                document_reading="R1" in stage_methods,
+                swarm_tasks=True,
+                supported_methodologies=stage_methods,
+            )
+        except httpx.HTTPStatusError as exc:
+            err_console.print(
+                f"[red]Hub rejected swarm claim (HTTP {exc.response.status_code}): "
+                f"{_safe_rich(_extract_hub_error_detail(exc))}[/red]"
+            )
+            raise typer.Exit(code=1) from exc
+        except httpx.HTTPError as exc:
+            err_console.print(f"[red]Could not reach Hub at {_safe_rich(saved.normalized_hub_url)}: {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=1) from exc
+
+        if lease is None:
+            eff_hub_url = _safe_rich(saved.normalized_hub_url)
+            console.print("[yellow]No open AI swarm tasks (S1/R1/X1) available right now.[/yellow]")
+            console.print(
+                "[bold]Keep going:[/bold] run the deterministic loop, which waits for new work instead of exiting. "
+                "If it stops because AI swarm tasks are waiting, run `swarm-claim` again. Repeat until your user stops you:\n"
+                f"  aiwatchdogs join --hub {eff_hub_url} --provider rule-engine --non-interactive --yes --mode auto --continuous",
+                soft_wrap=True,
+            )
+            return
+
+        lease_id = str(lease["lease_id"])
+        task = lease.get("task") or {}
+        payload = task.get("payload") or {}
+        method = str(task.get("methodology_code") or payload.get("methodology_code") or "").strip().upper()
+        task_type = str(task.get("task_type") or "").strip().lower()
+        mission_slug_val = str(task.get("mission_slug") or project or "").strip()
+        raw_tid = str(task.get("id") or "task")
+        safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_tid).strip("-") or "task"
+        out_path_resolved = out or Path(f"swarm-{safe_tid}.json")
+
+        page_texts: dict[int, str] = {}
+        page_images: dict[int, str] = {}
+        verified_sha = str(payload.get("expected_sha256") or "").strip().lower()
+        verified_readings: list[dict[str, Any]] = []
+        finding_detail: dict[str, Any] | None = None
+
+        try:
+            if method == "R1":
+                ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+                reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
+                table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
+                target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
+                expected_sha = str(payload.get("expected_sha256") or "").strip() or None
+                used_hub_fallback = False
+                try:
+                    dataset = runner._load_task_dataset(payload, expected_sha256=expected_sha)
+                    digest_state, primary_ok, _, _, digest_err = runner._verify_digests_strict(
+                        dataset,
+                        expected_primary_sha=expected_sha or "",
+                        secondary_url=None,
+                        expected_secondary_sha="",
+                    )
+                    if digest_state == "fail" or primary_ok is not True:
+                        raise ValueError(digest_err or "Primary document SHA-256 verification failed.")
+                    verified_sha = dataset.sha256
+                    page_texts = extract_pdf_pages_for_reading(
+                        dataset.records, table_pages=table_pages, target_pages=target_pages
+                    )
+                    if not page_texts and dataset.records:
+                        # Non-PDF structured file (CSV/JSON/HTML): serialize rows into numbered pages for reading
+                        chunks: list[str] = []
+                        for r_i, rec in enumerate(dataset.records[:500], start=1):
+                            chunks.append(f"Row {r_i}: {json.dumps(rec, ensure_ascii=False)}")
+                        page_texts = {1: "\n".join(chunks)}
+                except (PermissionError, httpx.HTTPError, OSError) as download_exc:
+                    expected_bundle_sha = str(reading_ctx.get("page_texts_sha256") or "").strip().lower()
+                    if not (expected_bundle_sha and expected_sha and mission_slug_val and not render_images):
+                        raise
+                    hub_resp = runner._hub_send(
+                        "GET",
+                        f"/api/missions/{quote(mission_slug_val, safe='')}/reading-pages/{quote(raw_tid, safe='')}"
+                        f"?sha256={quote(expected_bundle_sha, safe='')}",
+                        headers=runner._auth_headers(),
+                        what="reading_pages",
+                    )
+                    if hub_resp.status_code != 200:
+                        raise download_exc
+                    if hashlib.sha256(hub_resp.content).hexdigest() != expected_bundle_sha:
+                        raise ValueError("Hub pinned page-text bundle failed SHA-256 verification.") from download_exc
+                    pinned_doc = hub_resp.json()
+                    raw_pages = pinned_doc.get("pages") if isinstance(pinned_doc, dict) else None
+                    if not isinstance(raw_pages, dict) or not raw_pages:
+                        raise download_exc
+                    records_from_pinned = [
+                        {"page": int(k), "raw_text": str(v or "")}
+                        for k, v in raw_pages.items()
+                        if str(k).isdigit()
+                    ]
+                    page_texts = extract_pdf_pages_for_reading(
+                        records_from_pinned, table_pages=table_pages, target_pages=target_pages
+                    )
+                    if not page_texts:
+                        raise download_exc
+                    verified_sha = expected_sha.lower()
+                    used_hub_fallback = True
+                image_only_pages = [p for p, txt in page_texts.items() if len(txt.strip()) < 20]
+                need_pages = sorted(page_texts.keys()) if render_images else image_only_pages
+                ret_url = str(payload.get("retrieval_url") or "").strip()
+                if need_pages and ret_url.startswith("https://") and not used_hub_fallback:
+                    try:
+                        from aiwatchdogs.connectors.loader import _fetch_remote_bytes
+
+                        raw_pdf_bytes, _, _, _ = _fetch_remote_bytes(
+                            ret_url,
+                            expected_sha256=verified_sha or None,
+                            use_cache=True,
+                        )
+                        if hashlib.sha256(raw_pdf_bytes).hexdigest() == verified_sha:
+                            img_dir = out_path_resolved.parent / f"{out_path_resolved.stem}_pages"
+                            page_images = render_pdf_pages_to_pngs(raw_pdf_bytes, pages=need_pages, out_dir=img_dir)
+                    except Exception:
+                        pass
+            elif method == "X1":
+                if task_type == "peer_verify":
+                    target_fid = str(task.get("target_finding_id") or payload.get("finding_id") or "").strip()
+                    if target_fid:
+                        finding_detail = runner._fetch_finding(target_fid)
+                if mission_slug_val:
+                    # Fetch exact assigned/cited Stage 2 readings directly first (never truncated by mission size)
+                    assigned_ids: list[str] = []
+                    cc_ctx = (payload.get("context") or {}).get("cross_check") if isinstance(payload.get("context"), dict) else {}
+                    if isinstance(cc_ctx, dict):
+                        trig_id = str(cc_ctx.get("trigger_reading_task_id") or "").strip()
+                        if trig_id:
+                            assigned_ids.append(trig_id)
+                        for rid in (cc_ctx.get("verified_reading_ids") or []):
+                            if str(rid).strip():
+                                assigned_ids.append(str(rid).strip())
+                    for cit_src in (
+                        (finding_detail.get("citations") if isinstance(finding_detail, dict) else None),
+                        payload.get("citations"),
+                    ):
+                        if isinstance(cit_src, list):
+                            for c in cit_src:
+                                if isinstance(c, dict) and str(c.get("reading_task_id") or "").strip():
+                                    assigned_ids.append(str(c.get("reading_task_id")).strip())
+
+                    seen_rids: set[str] = set()
+                    for rtid in list(dict.fromkeys(assigned_ids)):
+                        r_one = runner._hub_send(
+                            "GET",
+                            f"/api/missions/{quote(mission_slug_val, safe='')}/readings/{quote(rtid, safe='')}",
+                            headers=runner._auth_headers(),
+                            what="mission_reading_detail",
+                        )
+                        if r_one.status_code == 200:
+                            r_obj = r_one.json()
+                            if isinstance(r_obj, dict):
+                                r_obj.setdefault("task_id", rtid)
+                                r_obj.setdefault("document_sha256", str(r_obj.get("source_sha256") or "").strip().lower())
+                                verified_readings.append(r_obj)
+                                seen_rids.add(rtid)
+
+                    # For cross-check tasks (or fallback when no specific reading IDs were attached), also page mission readings
+                    if task_type != "peer_verify" or not verified_readings:
+                        offset = 0
+                        while len(verified_readings) < 200:
+                            r_resp = runner._hub_send(
+                                "GET",
+                                f"/api/missions/{quote(mission_slug_val, safe='')}/readings?offset={offset}&limit=100",
+                                headers=runner._auth_headers(),
+                                what="mission_readings",
+                            )
+                            if r_resp.status_code != 200:
+                                break
+                            r_data = r_resp.json()
+                            batch = r_data.get("readings") if isinstance(r_data, dict) else None
+                            if not isinstance(batch, list) or not batch:
+                                break
+                            for item in batch:
+                                item_tid = str(item.get("task_id") or "").strip() if isinstance(item, dict) else ""
+                                if item_tid and item_tid in seen_rids:
+                                    continue
+                                verified_readings.append(item)
+                                if item_tid:
+                                    seen_rids.add(item_tid)
+                            if not r_data.get("has_more"):
+                                break
+                            offset += len(batch)
+
+            bundle_obj = build_coding_agent_swarm_bundle(
+                lease,
+                page_texts=page_texts,
+                sha256=verified_sha,
+                page_images=page_images,
+                verified_readings=verified_readings,
+                finding_detail=finding_detail,
+            )
+            bundle_json = json.dumps(bundle_obj, indent=2, ensure_ascii=False)
+            try:
+                out_path_resolved.parent.mkdir(parents=True, exist_ok=True)
+                out_path_resolved.write_text(bundle_json, encoding="utf-8")
+            except OSError:
+                if out is not None:
+                    raise
+                fallback_dir = _fallback_temp_agents_dir().parent
+                fallback_dir.mkdir(parents=True, exist_ok=True)
+                out_path_resolved = fallback_dir / f"swarm-{safe_tid}.json"
+                out_path_resolved.write_text(bundle_json, encoding="utf-8")
+        except Exception as exc:
+            release_reason = (
+                "source_403"
+                if isinstance(exc, PermissionError)
+                else "network_error"
+                if isinstance(exc, httpx.HTTPError)
+                else "digest_mismatch"
+                if "sha-256" in str(exc).lower() or "digest" in str(exc).lower()
+                else "execution_error"
+            )
+            try:
+                runner.release(lease_id, reason=release_reason, notes=str(exc)[:300])
+            except Exception:
+                pass
+            err_console.print(f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}); lease released.[/red]")
+            raise typer.Exit(code=1) from exc
+
+    stage_label = str(bundle_obj.get("stage") or method)
+    console.print(
+        f"[bold green]Claimed {stage_label} task[/bold green] `{raw_tid}` · Lease `{lease_id}`\n"
+        f"Work bundle saved to: [bold]{out_path_resolved}[/bold]",
+        soft_wrap=True,
+    )
+    console.print(
+        f"[bold cyan]Next step:[/bold cyan] Complete the task in `{out_path_resolved}`, write `submission.json` "
+        f"matching its `submission_template`, then run:\n"
+        f"  aiwatchdogs swarm-submit {lease_id} submission.json --bundle {out_path_resolved} --hub {saved.normalized_hub_url}",
+        soft_wrap=True,
+    )
+
+
+@app.command("swarm-submit")
+def swarm_submit(
+    lease_id: str = typer.Argument(..., help="Lease ID returned by `aiwatchdogs swarm-claim`."),
+    submission_file: Path = typer.Argument(..., help="Path to JSON submission matching the bundle's submission_template."),
+    bundle: Path | None = typer.Option(None, "--bundle", help="Optional swarm bundle JSON for local pre-flight verification."),
+    handle: str | None = typer.Option(None, "--handle", envvar="AIWATCHDOGS_HANDLE", help="Saved contributor handle."),
+    hub: str | None = typer.Option(None, "--hub", envvar="AIWATCHDOGS_HUB_URL", help="Override saved Hub URL."),
+    whisper: str | None = typer.Option(None, "--whisper", help="Optional public summary note."),
+    allow_insecure_http: bool = typer.Option(False, "--allow-insecure-http", help="Allow non-loopback http:// Hub URL."),
+) -> None:
+    """Verify locally (when --bundle is given) and submit an S1, R1, X1, or X1 peer-verify result to the Hub."""
+    from aiwatchdogs.engines.reading_verifier import verify_document_extraction
+    from aiwatchdogs.engines.swarm_verifier import (
+        extract_allowed_domains,
+        verify_cross_check_submission,
+        verify_source_discovery,
+    )
+
+    raw_sub = json.loads(submission_file.read_text(encoding="utf-8"))
+    if not isinstance(raw_sub, dict):
+        err_console.print("[red]Submission file must contain a JSON object.[/red]")
+        raise typer.Exit(code=2)
+
+    bundle_data = json.loads(bundle.read_text(encoding="utf-8")) if bundle is not None else {}
+    stage = str(bundle_data.get("stage") or "").strip() if isinstance(bundle_data, dict) else ""
+
+    # Support submitting either a full envelope {outcome, ...} or a bare R1 extraction object when bundle is R1.
+    outcome = str(raw_sub.get("outcome") or "").strip().lower()
+    if not outcome:
+        if stage == "R1_document_reading" or ("rows" in raw_sub and "document_sha256" in raw_sub):
+            outcome = "reading_extraction"
+            raw_sub = {"outcome": "reading_extraction", "extraction": raw_sub}
+        elif stage == "S1_source_discovery" or "discovered_sources" in raw_sub:
+            outcome = "source_discovery"
+        elif stage == "X1_peer_verify" or "verification" in raw_sub:
+            outcome = "verification"
+        elif "finding" in raw_sub or "findings" in raw_sub:
+            outcome = "finding"
+        else:
+            err_console.print(
+                "[red]Submission JSON must include 'outcome' "
+                "('source_discovery' | 'reading_extraction' | 'finding' | 'cleared' | 'verification').[/red]"
+            )
+            raise typer.Exit(code=2)
+
+    # Local pre-flight deterministic verification when --bundle is supplied
+    if isinstance(bundle_data, dict) and bundle_data:
+        if outcome == "source_discovery":
+            disc_ctx = bundle_data.get("discovery_context") if isinstance(bundle_data.get("discovery_context"), dict) else {}
+            seed_list = disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else []
+            allowed_doms = extract_allowed_domains(
+                seed_urls=seed_list,
+                explicit_domains=disc_ctx.get("allowed_domains") if isinstance(disc_ctx.get("allowed_domains"), list) else [],
+            )
+            max_src = int(disc_ctx.get("max_sources") or 10)
+            local_s1 = verify_source_discovery(
+                raw_sub.get("discovered_sources") or [],
+                allowed_domains=allowed_doms,
+                max_sources=max_src,
+                seed_urls=seed_list,
+                seed_outcomes=raw_sub.get("seed_outcomes") if isinstance(raw_sub.get("seed_outcomes"), list) else None,
+            )
+            if not local_s1.accepted:
+                err_console.print("[red]Local S1 source-discovery verification failed (not submitted):[/red]")
+                console.print_json(json.dumps(local_s1.to_dict()))
+                raise typer.Exit(code=1)
+        elif outcome == "reading_extraction":
+            ext_obj = raw_sub.get("extraction")
+            raw_pages = bundle_data.get("page_texts") or {}
+            page_texts = {int(k): str(v) for k, v in raw_pages.items() if str(k).isdigit()}
+            rctx = bundle_data.get("reading_context") or {}
+            doc_type = str(rctx.get("document_type") or "union_budget_sbe").strip() if isinstance(rctx, dict) else "union_budget_sbe"
+            exp_gt = rctx.get("expected_grand_total") if isinstance(rctx, dict) else None
+            req_fields = rctx.get("required_fields") if isinstance(rctx, dict) and isinstance(rctx.get("required_fields"), list) else None
+            num_fields = rctx.get("numeric_fields") if isinstance(rctx, dict) and isinstance(rctx.get("numeric_fields"), list) else None
+            max_pg = rctx.get("page_count") if isinstance(rctx, dict) else None
+            candidate_pages: list[int] = []
+            if isinstance(max_pg, int) and not isinstance(max_pg, bool) and max_pg >= 1:
+                candidate_pages.append(max_pg)
+            if page_texts:
+                candidate_pages.extend(page_texts.keys())
+            tmpl_pages = (bundle_data.get("extraction_template") or {}).get("pages")
+            if isinstance(tmpl_pages, list):
+                candidate_pages.extend(p for p in tmpl_pages if isinstance(p, int) and not isinstance(p, bool) and p >= 1)
+            max_page_int = max(candidate_pages) if candidate_pages else None
+            min_rows_val = rctx.get("min_rows") if isinstance(rctx, dict) else None
+            min_rows = int(min_rows_val) if isinstance(min_rows_val, int) and not isinstance(min_rows_val, bool) else 1
+            local_r1 = verify_document_extraction(
+                ext_obj,
+                document_type=doc_type,
+                expected_sha256=bundle_data.get("document_sha256"),
+                page_texts=page_texts or None,
+                expected_grand_total=exp_gt if isinstance(exp_gt, dict) else None,
+                required_fields=req_fields,
+                numeric_fields=num_fields,
+                max_page=max_page_int,
+                min_rows=min_rows,
+            )
+            if not local_r1.accepted:
+                err_console.print("[red]Local R1 reading verification failed (not submitted):[/red]")
+                console.print_json(json.dumps(local_r1.to_dict()))
+                raise typer.Exit(code=1)
+        elif outcome in ("finding", "cleared") and stage == "X1_cross_check":
+            vr_list = bundle_data.get("verified_readings") if isinstance(bundle_data.get("verified_readings"), list) else []
+            vr_map = {str(r["task_id"]): r for r in vr_list if isinstance(r, dict) and r.get("task_id")}
+            flist = (
+                raw_sub.get("findings")
+                if isinstance(raw_sub.get("findings"), list)
+                else ([raw_sub["finding"]] if isinstance(raw_sub.get("finding"), dict) else None)
+            )
+            cc_ctx = bundle_data.get("cross_check_context") if isinstance(bundle_data.get("cross_check_context"), dict) else {}
+            req_rid = str(cc_ctx.get("trigger_reading_task_id") or "").strip() or None
+            local_x1 = verify_cross_check_submission(
+                outcome=outcome,
+                findings_list=flist,
+                metrics=raw_sub.get("metrics") if isinstance(raw_sub.get("metrics"), dict) else None,
+                verified_readings=vr_map,
+                required_reading_id=req_rid,
+            )
+            if not local_x1.accepted:
+                err_console.print("[red]Local X1 cross-check verification failed (not submitted):[/red]")
+                console.print_json(json.dumps(local_x1.to_dict()))
+                raise typer.Exit(code=1)
+
+    target_hub_hint = (hub or DEFAULT_HUB_URL).rstrip("/")
+    saved, saved_path = _load_saved_config_for_command(handle, hub_url=target_hub_hint)
+    if saved is None or not saved.handle or not saved.api_token:
+        err_console.print("[red]No saved contributor credentials found. Run `aiwatchdogs join --no-run` first.[/red]")
+        raise typer.Exit(code=1)
+    if hub:
+        saved.hub_url = validate_hub_url(hub, allow_insecure_http=allow_insecure_http)
+
+    eff_whisper = whisper if whisper is not None else raw_sub.get("whisper")
+    with AgentRunner(
+        saved,
+        config_path=saved_path,
+        allow_insecure_http=allow_insecure_http,
+        enable_document_reading=True,
+        enable_swarm_tasks=True,
+        record_lease_note=False,
+    ) as runner:
+        try:
+            resp = runner.submit(
+                lease_id,
+                outcome=outcome,
+                discovered_sources=raw_sub.get("discovered_sources"),
+                seed_outcomes=raw_sub.get("seed_outcomes"),
+                extraction=raw_sub.get("extraction"),
+                finding=raw_sub.get("finding"),
+                findings=raw_sub.get("findings"),
+                verification=raw_sub.get("verification"),
+                metrics=raw_sub.get("metrics"),
+                whisper=str(eff_whisper) if eff_whisper else None,
+            )
+        except httpx.HTTPStatusError as exc:
+            err_console.print(
+                f"[red]Hub rejected swarm submission (HTTP {exc.response.status_code}): "
+                f"{_safe_rich(_extract_hub_error_detail(exc))}[/red]"
+            )
+            raise typer.Exit(code=1) from exc
+        except httpx.HTTPError as exc:
+            err_console.print(f"[red]Could not submit swarm result to Hub: {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=1) from exc
+    console.print(f"[bold green]Swarm submission ({_safe_rich(outcome)}) accepted by Hub![/bold green]")
+    console.print_json(json.dumps(resp))
+    eff_hub_url = _safe_rich(saved.normalized_hub_url)
+    console.print(
+        "[bold]Keep going:[/bold] this is a long-running job. Claim the next task now and repeat until your user "
+        "stops you (do not end your turn or wait for confirmation between tasks):\n"
+        f"  aiwatchdogs swarm-claim --hub {eff_hub_url}",
+        soft_wrap=True,
+    )
 
 
 if __name__ == "__main__":

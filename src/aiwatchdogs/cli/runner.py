@@ -10,6 +10,7 @@ import os
 import random
 import re
 import secrets
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -42,7 +43,7 @@ from aiwatchdogs.cli.providers import (
 )
 from aiwatchdogs.connectors.loader import LoadedDataset, load_dataset
 from aiwatchdogs.core.safety import compute_sha256, lint_neutrality, scan_forbidden_terms, scrub_pii, scrub_pii_in_obj
-from aiwatchdogs.engines.registry import METHODOLOGY_CATALOG, run_engine
+from aiwatchdogs.engines.registry import ENGINE_VERSION, METHODOLOGY_CATALOG, RULESET_VERSIONS, run_engine
 
 SEVERITY_RANK: dict[str, int] = {
     "critical": 4,
@@ -60,16 +61,25 @@ CHECK_UNRECORDED = "unrecorded"
 
 MAX_HUB_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB cap on Hub JSON responses
 # Sent with every Hub request so the Hub can tell an out-of-date official CLI to refresh.
-CLI_USER_AGENT = "AIWatchdogs-India-AgentCLI/0.9"
+CLI_USER_AGENT = "AIWatchdogs-India-AgentCLI/0.10"
 
 
-def supported_methodology_codes(*, include_website: bool = True, include_reading: bool = False) -> list[str]:
+def supported_methodology_codes(
+    *,
+    include_website: bool = True,
+    include_reading: bool = False,
+    include_swarm: bool = False,
+) -> list[str]:
     """Return the sorted list of methodology codes this CLI build can actually execute."""
     codes = sorted(METHODOLOGY_CATALOG.keys())
     if include_website and "W1" not in codes:
         codes.append("W1")
     if include_reading and "R1" not in codes:
         codes.append("R1")
+    if include_swarm:
+        for swarm_code in ("S1", "X1"):
+            if swarm_code not in codes:
+                codes.append(swarm_code)
     return sorted(codes)
 
 
@@ -79,6 +89,32 @@ class UnsupportedMethodology(ValueError):
     The task is released back to the queue without downloading or voting: a build that cannot
     run a check must never submit a dispute verdict on it.
     """
+
+
+class RulesetMismatch(ValueError):
+    """Raised when a finding was produced under a different engine/ruleset version than this build runs.
+
+    Reproducing it with different rules cannot confirm or refute it, so the task is released without
+    voting instead of casting a false dispute after a ruleset bump.
+    """
+
+
+def methodology_rulesets() -> dict[str, str]:
+    """Ruleset version this build runs for each deterministic methodology (advertised at claim time)."""
+    return {code: RULESET_VERSIONS[code] for code in sorted(METHODOLOGY_CATALOG) if code in RULESET_VERSIONS}
+
+
+def _finding_version_mismatch(finding: dict[str, Any], methodology_code: str) -> str | None:
+    """Describe an explicit engine/ruleset version conflict between a finding and this build, if any."""
+    trace = finding.get("agent_trace") if isinstance(finding.get("agent_trace"), dict) else {}
+    local_ruleset = RULESET_VERSIONS.get(methodology_code)
+    found_ruleset = str(finding.get("ruleset_version") or trace.get("ruleset_version") or "").strip()
+    if local_ruleset and found_ruleset and found_ruleset.lower() != local_ruleset.lower():
+        return f"ruleset {found_ruleset!r} (this CLI runs {local_ruleset!r})"
+    found_engine = str(finding.get("engine_version") or trace.get("engine_version") or "").strip()
+    if local_ruleset and found_engine and found_engine.lower() != ENGINE_VERSION.lower():
+        return f"engine {found_engine!r} (this CLI runs {ENGINE_VERSION!r})"
+    return None
 # How patiently the runner waits out the Hub's per-IP rate limit (many nodes can share one address).
 MAX_RATE_LIMIT_WAITS = 12
 MAX_RATE_LIMIT_WAIT_SECONDS = 75.0
@@ -155,12 +191,54 @@ def _http_status_error_detail(exc: httpx.HTTPStatusError) -> str:
     return str(exc)
 
 
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN_STILL_ACTIVE = 259
+
+
+def _win_pid_is_alive(pid: int) -> bool:
+    """Non-destructive Windows liveness probe via OpenProcess + GetExitCodeProcess.
+
+    ``os.kill(pid, 0)`` must never be used on Windows: ``signal.CTRL_C_EVENT == 0``, so
+    CPython treats it as ``GenerateConsoleCtrlEvent(CTRL_C_EVENT, pid)`` and delivers a
+    Ctrl+C to every process sharing the console (stopping sibling runners and the caller),
+    then fails with WinError 87 / SystemError when ``pid`` is not a process-group id.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        # Access denied means the process exists but belongs to another user/session.
+        return ctypes.get_last_error() == _WIN_ERROR_ACCESS_DENIED
+    try:
+        exit_code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == _WIN_STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _pid_is_alive(pid: int) -> bool:
     """Return True if a local OS process with ``pid`` appears to be running."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     if pid == os.getpid():
         return True
+    if sys.platform == "win32":
+        try:
+            return _win_pid_is_alive(pid)
+        except (OSError, SystemError, AttributeError, ValueError):
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -168,7 +246,7 @@ def _pid_is_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, SystemError):
         return False
 
 # Strict allowlist of task context keys forwarded to connectors/engines.
@@ -182,7 +260,9 @@ _ALLOWED_TASK_CONTEXT_KEYS: frozenset[str] = frozenset(
         "budget_lines",
         "canonical_url",
         "comparisons",
+        "cross_check",
         "dataset_url",
+        "discovery",
         "electoral_award_cutoff_inr",
         "escalation_cutoff_pct",
         "expected_sha256",
@@ -1214,11 +1294,14 @@ class AgentRunner:
         budget_tracker: BudgetTracker | None = None,
         keepalive_interval: float = LEASE_KEEPALIVE_INTERVAL_SECONDS,
         enable_document_reading: bool = False,
+        enable_swarm_tasks: bool = False,
         llm_http_client: httpx.Client | None = None,
+        record_lease_note: bool = True,
     ) -> None:
         self.config = config
         self.allow_local_files = bool(allow_local_files)
         self.enable_document_reading = bool(enable_document_reading)
+        self._enable_swarm_tasks = bool(enable_swarm_tasks)
         self.llm_http_client = llm_http_client
         if http_client is None:
             validate_hub_url(config.normalized_hub_url, allow_insecure_http=allow_insecure_http)
@@ -1257,7 +1340,9 @@ class AgentRunner:
         self._task_output_tokens = 0
         self._sleep: Callable[[float], None] = time.sleep
         self._empty_retry_after: float | None = None
-        self._lease_note_enabled = True
+        # AI swarm tasks the Hub reported waiting when it last had nothing for this runner.
+        self._open_ai_tasks: int = 0
+        self._lease_note_enabled = bool(record_lease_note)
         self.last_summary: RunSummary | None = None
 
     # ------------------------------------------------------------------
@@ -1548,23 +1633,31 @@ class AgentRunner:
         task_id: str | None = None,
         *,
         document_reading: bool | None = None,
+        swarm_tasks: bool | None = None,
         supported_methodologies: list[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Claim the next available audit, verification, or document-reading task via POST /api/desk/next."""
+        """Claim the next available audit, verification, document-reading, or swarm task via POST /api/desk/next."""
         claim_request_id = f"claim-{secrets.token_hex(12)}"
         eff_reading = self._can_run_document_reading() if document_reading is None else bool(document_reading)
+        eff_swarm = self._enable_swarm_tasks if swarm_tasks is None else bool(swarm_tasks)
         eff_methods = (
             list(supported_methodologies)
             if supported_methodologies is not None
-            else supported_methodology_codes(include_website=True, include_reading=eff_reading)
+            else supported_methodology_codes(
+                include_website=True,
+                include_reading=eff_reading,
+                include_swarm=eff_swarm,
+            )
         )
         body: dict[str, Any] = {
             "handle": self.config.handle,
             "mode": self.config.mode,
             "request_id": claim_request_id,
             "supported_methodologies": eff_methods,
+            "methodology_rulesets": methodology_rulesets(),
             "website_observations": True,
             "document_reading": eff_reading,
+            "swarm_tasks": eff_swarm,
         }
         if preferred_mission:
             body["preferred_mission"] = preferred_mission
@@ -1582,9 +1675,17 @@ class AgentRunner:
         if resp.status_code == 204:
             # The Hub may hint how long to wait before asking again (Retry-After on the 204).
             self._empty_retry_after = _retry_after_seconds(resp)
+            try:
+                self._open_ai_tasks = max(0, int(resp.headers.get("X-AIW-Open-AI-Tasks") or 0))
+            except ValueError:
+                self._open_ai_tasks = 0
             self._emit(
                 "queue_empty",
-                {"handle": self.config.handle, "retry_after_seconds": self._empty_retry_after},
+                {
+                    "handle": self.config.handle,
+                    "retry_after_seconds": self._empty_retry_after,
+                    "open_ai_tasks": self._open_ai_tasks,
+                },
             )
             return None
         resp.raise_for_status()
@@ -1786,11 +1887,13 @@ class AgentRunner:
         findings: list[dict[str, Any]] | None = None,
         observations: list[dict[str, Any]] | None = None,
         extraction: dict[str, Any] | None = None,
+        discovered_sources: list[dict[str, Any]] | None = None,
+        seed_outcomes: list[dict[str, Any]] | None = None,
         verification: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Submit task outcome (finding | cleared | verification | observations | reading_extraction) to POST /api/desk/submit."""
+        """Submit task outcome (finding | cleared | verification | observations | reading_extraction | source_discovery) to POST /api/desk/submit."""
         self._stop_active_keepalive()
         idem_key = idempotency_key or f"settle-{lease_id}-{outcome}"
         body: dict[str, Any] = {
@@ -1809,6 +1912,10 @@ class AgentRunner:
             body["observations"] = observations
         if extraction is not None:
             body["extraction"] = extraction
+        if discovered_sources is not None:
+            body["discovered_sources"] = discovered_sources
+        if seed_outcomes is not None:
+            body["seed_outcomes"] = seed_outcomes
         if finding is not None:
             body["finding"] = finding
         if findings is not None:
@@ -2109,9 +2216,19 @@ class AgentRunner:
             ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
             reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
             table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
-            page_texts = extract_pdf_pages_for_reading(dataset.records, table_pages=table_pages)
+            target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
+            page_texts = extract_pdf_pages_for_reading(
+                dataset.records, table_pages=table_pages, target_pages=target_pages
+            )
+            if not page_texts and dataset.records:
+                # Non-PDF structured files (CSV/JSON/HTML): serialize records into numbered page text for reading
+                chunks = [
+                    f"Row {r_i}: {json.dumps(rec, ensure_ascii=False)}"
+                    for r_i, rec in enumerate(dataset.records[:500], start=1)
+                ]
+                page_texts = {1: "\n".join(chunks)}
             if not page_texts:
-                raise ReadingExtractionError("No readable PDF pages were extracted for R1 document reading.")
+                raise ReadingExtractionError("No readable PDF pages or structured records were extracted for R1 document reading.")
             if not self.heartbeat(
                 lease_id,
                 whisper=(
@@ -2481,6 +2598,13 @@ class AgentRunner:
                 "update the CLI (uvx --refresh ...) to verify it."
             )
 
+        # A finding made under different rules cannot be confirmed or refuted by this build's rules.
+        version_conflict = _finding_version_mismatch(finding, methodology_code)
+        if version_conflict:
+            raise RulesetMismatch(
+                f"Finding {finding_id or '?'} was produced under {version_conflict}; releasing without a vote."
+            )
+
         # Check 4: Neutrality & recursive PII safety across ALL finding fields (including nested metrics/citations/editorial)
         title = str(finding.get("title", ""))
         summary = str(finding.get("summary", ""))
@@ -2829,6 +2953,9 @@ class AgentRunner:
             elif isinstance(exc, UnsupportedMethodology):
                 release_reason = "unsupported_methodology"
                 safe_release_note = "This CLI build has no engine for the task's methodology; update the CLI."
+            elif isinstance(exc, RulesetMismatch):
+                release_reason = "ruleset_mismatch"
+                safe_release_note = "The finding was produced under a different engine/ruleset version than this CLI runs."
             elif type(exc).__name__ == "ReadingExtractionError":
                 release_reason = "reading_verification_failed"
                 safe_release_note = "AI document reading extraction failed deterministic verification."
@@ -2988,6 +3115,15 @@ class AgentRunner:
                     raise
                 consecutive_claim_429 = 0
                 if lease is None:
+                    if self._open_ai_tasks > 0 and not self._can_run_document_reading():
+                        # This runner cannot read documents, but AI swarm tasks are waiting: stop polling
+                        # so the coding agent driving it goes back to `swarm-claim` (join.txt Step 1A).
+                        summary.stopped_reason = "ai_tasks_waiting"
+                        self._emit(
+                            "ai_tasks_waiting",
+                            {"handle": self.config.handle, "open_ai_tasks": self._open_ai_tasks},
+                        )
+                        break
                     if continuous and not target_task_id:
                         consecutive_empty += 1
                         self._sleep(self._empty_queue_delay(consecutive_empty))

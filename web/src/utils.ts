@@ -159,7 +159,7 @@ export function pillarLabel(pillar?: string): string {
   return map[(pillar || '').toLowerCase()] || pillar || 'Public Audit';
 }
 
-const SLUG_PROJECT_CODES: Record<string, string> = {
+export const SLUG_PROJECT_CODES: Record<string, string> = {
   'police-finances': 'P1',
   'gov-in-public-information': 'P2',
   'union-budget-unspent-funds': 'P3',
@@ -170,6 +170,25 @@ const SLUG_PROJECT_CODES: Record<string, string> = {
   'sovereign-lies': 'P8',
   'auditing-government-exams': 'P9',
   'innocent-but-locked-up': 'P10',
+  'flagged-and-forgotten': 'P11',
+  'no-doctor-on-duty': 'P12',
+  'empty-benches': 'P13',
+  'right-to-wait': 'P14',
+  'written-off-never-recovered': 'P15',
+  'cess-without-benefit': 'P16',
+  'off-the-tracks': 'P17',
+  'fined-on-paper': 'P18',
+  'deadly-highways': 'P19',
+  'smart-on-paper': 'P20',
+  'empty-lecture-halls': 'P21',
+  'subsidies-ranked': 'P22',
+  'sewer-deaths-vs-manual-scavenging-count': 'P23',
+  'road-black-spots-rectification-audit': 'P24',
+  'karnataka-public-health-procurement-cag': 'P25',
+  'east-singhbhum-public-spending': 'P26',
+  'chennai-metro-phase-2-porur-connectivity': 'P27',
+  'just-released': 'P28',
+  'ap-liquor-procurement': 'P29',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {
@@ -381,6 +400,18 @@ export const METHODOLOGY_DESCRIPTIONS: Record<string, { name: string; rule: stri
     name: 'Auditing Government Exams: 3-year schedule vs. conduct audit across Union & State/UT examinations',
     rule: 'Cross-checks SHA-256-pinned official exam schedules and calendars against subsequent public notices, parliamentary replies, and statutory records (Nov 2023 – Nov 2026) — classifying cancellations after conduct, postponements, reschedules, delays, pre-exam cancellations, and technical glitches while publishing exams conducted flawlessly as Cleared.',
   },
+  S1: {
+    name: 'Swarm Source Discovery (Stage 1)',
+    rule: 'Volunteer AI scouts locate official public-record PDFs, CSVs, and datasets on approved government portals, stamp SHA-256 fingerprints, and auto-spawn Stage 2 document-reading tasks.',
+  },
+  R1: {
+    name: 'AI Document Reading & Table Extraction (Stage 2)',
+    rule: 'Volunteer AI readers extract structured rows and figures from official public-record documents with verbatim page quotes, verified via deterministic math/quote checks and independent 2-model consensus.',
+  },
+  X1: {
+    name: 'Swarm Cross-Check & Anomaly Audit (Stage 3)',
+    rule: 'Volunteer AI auditors cross-check verified Stage 2 extractions against project scope and statutory anchors, publishing neutral, quote-grounded findings only after independent multi-model peer verification.',
+  },
   P10: {
     name: 'Innocent But Locked Up: post-acquittal custody overruns & contempt compliance (2021–2026)',
     rule: 'Verifies SHA-256-pinned Supreme Court, High Court, prison, police, NHRC/SHRC, NALSA/SLSA, Parliamentary, and CAG records (2021–2026) across the 4-stage custody chain (acquittal/release order → continued prison detention → contempt/habeas intervention → verified release), while publishing timely-release compliance benchmarks as Cleared.',
@@ -533,7 +564,22 @@ export function isOfficialGovUrl(url?: string | null): boolean {
       host === 'jhalsa.org' ||
       host.endsWith('.jhalsa.org') ||
       host === 'pshrc.net' ||
-      host.endsWith('.pshrc.net')
+      host.endsWith('.pshrc.net') ||
+      host === 'd1jmc0u14z2tmp.cloudfront.net' ||
+      host === 'nhsrcindia.org' ||
+      host.endsWith('.nhsrcindia.org') ||
+      host === 'niua.in' ||
+      host.endsWith('.niua.in') ||
+      host === 'sbmurban.org' ||
+      host.endsWith('.sbmurban.org') ||
+      host === 'cert-in.org.in' ||
+      host.endsWith('.cert-in.org.in') ||
+      host === 'mahalegislature.org.in' ||
+      host.endsWith('.mahalegislature.org.in') ||
+      host === 'arunachalbudget.in' ||
+      host.endsWith('.arunachalbudget.in') ||
+      host === 'mls.org.in' ||
+      host.endsWith('.mls.org.in')
     );
   } catch {
     return false;
