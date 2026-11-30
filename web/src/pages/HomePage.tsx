@@ -7,6 +7,7 @@ import {
   isNodeFreshlyLive,
   isTimestampFreshlyLive,
 } from '../components/LiveSwarmViewer';
+import { ChangelogCard } from '../components/ChangelogCard';
 import { ListProjectRow } from '../components/ListProjectRow';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import type { SseStatus } from '../hooks/useSwarmStream';
@@ -772,6 +773,10 @@ export function HomePage({
           </Link>
         </div>
       </section>
+
+      <div className="changelog-band">
+        <ChangelogCard />
+      </div>
     </div>
   );
 }

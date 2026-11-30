@@ -3,6 +3,16 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 122,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/122",
+      "mergedAt": "2026-11-30T00:33:40Z",
+      "title": "Changelog card on the homepage",
+      "items": [
+        "The homepage ends with a Changelog card: the six latest releases on a timeline, each with its kind (fix, new project, design, performance, tests), date and title.",
+        "Each title links to its entry on /changelog, and the arrow opens the full changelog."
+      ]
+    },
+    {
       "pr": 119,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/119",
       "mergedAt": "2026-11-29T22:31:48Z",
