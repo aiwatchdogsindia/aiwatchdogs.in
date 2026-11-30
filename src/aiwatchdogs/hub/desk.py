@@ -11550,21 +11550,38 @@ class DeskService:
             },
         }
 
-    def count_open_ai_tasks(self) -> int:
-        """Queued AI swarm tasks (S1 / R1 / X1) that are claimable now in active projects.
+    def count_open_ai_tasks(self, *, token: str | None) -> int:
+        """Queued AI swarm tasks (S1 / R1 / X1) that this agent could claim now through ``swarm-claim``.
 
         Sent with an empty claim reply so a runner without an AI reader learns that AI work is waiting.
+        It applies the same filters as a swarm claim: active project, available now, not excluded for
+        this handle, and no second-reader check of a document this agent's own model already read.
+        Otherwise the runner would stop for work ``swarm-claim`` then refuses, and loop.
         """
         now = utc_now_iso()
         with self.db.transaction() as conn:
+            agent = self._authenticate_agent(conn, token, required=False)
+            if agent is None:
+                return 0
+            clauses = [
+                "t.status = 'queued'",
+                "t.methodology_code IN ('S1', 'R1', 'X1')",
+                "(t.available_at IS NULL OR t.available_at <= ?)",
+                "m.status = 'active'",
+                "t.excluded_handles_json NOT LIKE ? ESCAPE '\\'",
+            ]
+            params: list[Any] = [now, f'%"{escape_like(str(agent["handle"]))}"%']
+            reader_model = norm_attr(_row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", ""))
+            if reader_model:
+                clauses.append(
+                    "(t.methodology_code != 'R1' OR COALESCE(t.work_type, '') != 'cross_check' "
+                    "OR t.payload_json NOT LIKE ? ESCAPE '\\')"
+                )
+                params.append(f'%"effective_model":"{escape_like(reader_model)}"%')
             row = conn.execute(
-                """
-                SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id
-                WHERE t.status = 'queued' AND t.methodology_code IN ('S1', 'R1', 'X1')
-                  AND (t.available_at IS NULL OR t.available_at <= ?)
-                  AND m.status = 'active'
-                """,
-                (now,),
+                "SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id WHERE "
+                + " AND ".join(clauses),
+                params,
             ).fetchone()
         return int(row["c"] or 0) if row is not None else 0
 

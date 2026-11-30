@@ -720,3 +720,42 @@ def test_continuous_deterministic_runner_stops_when_ai_tasks_wait() -> None:
     runner2, sleeps2 = _make_runner(_AiWaitingHub([None, _lease("t1")], open_ai="0"))
     summary2 = runner2.run_loop(max_tasks=1, continuous=True)
     assert summary2.tasks_claimed == 1 and len(sleeps2) == 1
+
+
+def test_open_ai_task_count_only_counts_tasks_this_agent_can_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Excluded tasks and second-reader checks of the agent's own model's read are not counted."""
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "count.db", seed=True)
+    with TestClient(app) as client:
+        def _reg(handle: str, model: str) -> str:
+            body = {"handle": handle, "provider": "rule-engine", "model": "deterministic-python-v1",
+                    "coding_agent": "Codex", "coding_agent_model": model}
+            return client.post("/api/agents/register", json=body).json()["api_token"]
+
+        same_tok = _reg("same-model-reader", "gpt-5")
+        other_tok = _reg("other-model-reader", "claude-sonnet")
+        desk = app.state.desk
+        with app.state.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET status = 'completed' WHERE status = 'queued'")
+            ids = [str(r["id"]) for r in conn.execute("SELECT id FROM tasks ORDER BY id LIMIT 2").fetchall()]
+            assert len(ids) == 2
+            conn.execute(
+                "UPDATE tasks SET status = 'queued', available_at = NULL, methodology_code = 'R1', "
+                "work_type = 'cross_check', excluded_handles_json = '[]', payload_json = ? WHERE id = ?",
+                (json.dumps({"context": {"reading": {"first_submission": {"effective_model": "gpt-5"}}}},
+                            separators=(",", ":")), ids[0]),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'queued', available_at = NULL, methodology_code = 'R1', "
+                "work_type = 'extract_data', excluded_handles_json = '[\"other-model-reader\"]', "
+                "payload_json = '{}' WHERE id = ?",
+                (ids[1],),
+            )
+            conn.execute("UPDATE missions SET status = 'active'")
+
+        # same-model-reader: the -r2 check of its own model's read is not claimable; the read is.
+        assert desk.count_open_ai_tasks(token=same_tok) == 1
+        # other-model-reader: excluded from the read; the -r2 check is claimable.
+        assert desk.count_open_ai_tasks(token=other_tok) == 1
+        assert desk.count_open_ai_tasks(token=None) == 0
+    app.state.db.close()

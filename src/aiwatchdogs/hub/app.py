@@ -1613,7 +1613,7 @@ def create_app(
             empty_headers = {"Cache-Control": "no-store", "Retry-After": "30"}
             if not body.document_reading and not body.swarm_tasks:
                 # A runner without an AI reader also learns how many AI swarm tasks wait for one.
-                empty_headers["X-AIW-Open-AI-Tasks"] = str(desk.count_open_ai_tasks())
+                empty_headers["X-AIW-Open-AI-Tasks"] = str(desk.count_open_ai_tasks(token=x_agent_token))
             return Response(status_code=status.HTTP_204_NO_CONTENT, headers=empty_headers)
         return JSONResponse(content=claimed, headers={"Cache-Control": "no-store"})
 
