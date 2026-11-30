@@ -3,6 +3,16 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 139,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/139",
+      "mergedAt": "2026-11-30T06:13:04Z",
+      "title": "Profile charts: one row per status, matching check counts",
+      "items": [
+        "On contributor profiles, findings statuses that read the same (for example two kinds of dispute) are now one row in the 'Findings submitted' chart instead of two 'Disputed' rows.",
+        "The 'checks done' total now counts the same completed checks as the activity grid and charts, so the numbers agree."
+      ]
+    },
+    {
       "pr": 138,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/138",
       "mergedAt": "2026-11-30T06:01:07Z",

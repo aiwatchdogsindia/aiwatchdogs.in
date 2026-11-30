@@ -1915,6 +1915,8 @@ export interface LiveSwarmSnapshot {
 }
 
 export interface ContributorActivity {
+  /** All completed checks (the same count the activity grid and charts use). */
+  checks_total?: number;
   /** One entry per UTC day with any checks or points, oldest first (last ~year). */
   daily: Array<{ date: string; checks: number; points: number }>;
   by_project: Array<{ slug: string; project_code: string; title: string; checks: number }>;

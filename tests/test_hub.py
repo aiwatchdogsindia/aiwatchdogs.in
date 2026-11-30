@@ -1007,6 +1007,7 @@ def test_contributor_profile_activity_daily_and_breakdowns(tmp_path, monkeypatch
         act = body["activity"]
         today = now[:10]
         assert act["daily"] == [{"date": today, "checks": 3, "points": 25}]
+        assert act["checks_total"] == 3
         assert sum(p["checks"] for p in act["by_project"]) == 3
         assert sum(w["checks"] for w in act["by_work"]) == 3
         assert act["findings_by_status"] == {}

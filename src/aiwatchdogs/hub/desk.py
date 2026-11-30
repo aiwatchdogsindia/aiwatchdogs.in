@@ -10519,6 +10519,13 @@ class DeskService:
                 (handle,),
             ).fetchall()
         ]
+        checks_total = int(
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM tasks t WHERE t.claimed_by_handle = ? AND t.status IN ('completed', 'settled')",
+                (handle,),
+            ).fetchone()["c"]
+            or 0
+        )
         findings_by_status = {
             str(r["status"] or ""): int(r["c"] or 0)
             for r in conn.execute(
@@ -10528,6 +10535,7 @@ class DeskService:
             ).fetchall()
         }
         return {
+            "checks_total": checks_total,
             "daily": daily,
             "by_project": by_project,
             "by_work": by_work,

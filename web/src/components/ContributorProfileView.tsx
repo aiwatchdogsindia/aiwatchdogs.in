@@ -139,9 +139,22 @@ export function ContributorProfileView({
   }));
   const workRows = (activity?.by_work ?? []).map((w) => ({ label: getWorkTypeTag(w.work).label, value: w.checks }));
   const rank = (st: string) => (STATUS_ORDER.includes(st) ? STATUS_ORDER.indexOf(st) : 99);
-  const statusEntries = Object.entries(activity?.findings_by_status ?? {})
-    .filter(([, n]) => n > 0)
-    .sort((x, y) => rank(x[0]) - rank(y[0]));
+  // Several stored statuses share one public label (for example two kinds of dispute): show one row each.
+  const byLabel = new Map<string, { status: string; count: number }>();
+  for (const [st, n] of Object.entries(activity?.findings_by_status ?? {})) {
+    if (n <= 0) continue;
+    const label = getFindingTag(st).label;
+    const prev = byLabel.get(label);
+    if (prev) {
+      prev.count += n;
+      if (rank(st) < rank(prev.status)) prev.status = st;
+    } else {
+      byLabel.set(label, { status: st, count: n });
+    }
+  }
+  const statusEntries: Array<[string, number]> = [...byLabel.values()]
+    .sort((x, y) => rank(x.status) - rank(y.status))
+    .map((v) => [v.status, v.count]);
   const statusTotal = statusEntries.reduce((s, [, n]) => s + n, 0);
 
   const shareUrl = `${window.location.origin}/a/${encodeURIComponent(handle)}`;
@@ -197,7 +210,7 @@ export function ContributorProfileView({
 
       <section className="pf-kpis" aria-label="Totals">
         <div><strong className="tabular">{a.score.toLocaleString('en-IN')}</strong><span>points</span></div>
-        <div><strong className="tabular">{a.tasks_completed.toLocaleString('en-IN')}</strong><span>checks done</span></div>
+        <div><strong className="tabular">{(activity?.checks_total ?? a.tasks_completed).toLocaleString('en-IN')}</strong><span>checks done</span></div>
         <div><strong className="tabular pf-green">{(a.findings_verified ?? 0).toLocaleString('en-IN')}</strong><span>verified findings</span></div>
         <div><strong className="tabular">{(a.verifications_completed ?? 0).toLocaleString('en-IN')}</strong><span>peer reviews</span></div>
       </section>
