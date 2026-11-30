@@ -1,12 +1,20 @@
 {
   "slug": "chennai-metro-phase-2-porur-connectivity",
+  "project_code": "P27",
+  "priority": 3,
   "title": "Chennai Metro Phase II lines through Porur: open stretches, timelines and funds",
   "summary": "Chennai Metro Phase II (118.9 km, Rs 63,246 crore) is being built by CMRL. Using published records, check the two corridors through Porur, Corridor 4 (Light House to Poonamallee Bypass) and Corridor 5 (Madhavaram to Sholinganallur): what is open, what remains, how stated target dates have changed, and how funds released compare with reported progress.",
-  "posted_by": { "name": "JamesKevinJones", "handle": "", "url": "" },
+  "posted_by": {
+    "name": "JamesKevinJones",
+    "handle": "",
+    "url": ""
+  },
   "pillar": "infra",
-  "status": "needs_data",
+  "status": "active",
+  "methodology_code": "S1",
   "jurisdiction": "Chennai, Tamil Nadu",
   "authority": "Chennai Metro Rail Limited (CMRL); Union Ministry of Housing and Urban Affairs; Government of Tamil Nadu",
+  "statutory_anchors": [],
   "scope": [
     "Corridor 4 and Corridor 5 stretches and stations open to passengers, against their sanctioned lengths and station counts",
     "Completion target dates in successive official records, with the source and date of each and any change",
@@ -18,23 +26,195 @@
     "Investigations beyond published public records",
     "Engineering safety assessments or site inspections"
   ],
-  "statutory_anchors": [],
   "sources": [
-    { "name": "Project Status: Phase II", "publisher": "Chennai Metro Rail Limited", "url": "https://chennaimetrorail.org/project-status-2/" },
-    { "name": "Lok Sabha Unstarred Q.3073, 6 August 2026", "publisher": "Ministry of Housing and Urban Affairs", "url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU3073_pCo7mR.pdf" },
-    { "name": "Lok Sabha Unstarred Q.1943, 30 July 2026", "publisher": "Ministry of Housing and Urban Affairs", "url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU1943_vmUqd2.pdf" },
-    { "name": "Press Release 66/2026: Corridor 4 Stage 1A passenger service", "publisher": "Chennai Metro Rail Limited", "url": "https://chennaimetrorail.org/wp-content/uploads/2026/10/Press-Release-10.10.2026-English.pdf" },
-    { "name": "Press Release 76/2026: Corridor 5 girders, Koyambedu to Alandur", "publisher": "Chennai Metro Rail Limited", "url": "https://chennaimetrorail.org/wp-content/uploads/2026/11/Press-Release-23.11.2026-English.pdf" },
-    { "name": "Chennai Metro Rail Phase I and II route map", "publisher": "Chennai Metro Rail Limited", "url": "https://chennaimetrorail.org/wp-content/uploads/2026/11/Phase-I-II-Updated-Map_Name-change-28.07.2026.pdf" }
+    {
+      "name": "Project Status: Phase II",
+      "publisher": "Chennai Metro Rail Limited",
+      "url": "https://chennaimetrorail.org/project-status-2/"
+    },
+    {
+      "name": "Lok Sabha Unstarred Q.3073, 6 August 2026",
+      "publisher": "Ministry of Housing and Urban Affairs",
+      "url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU3073_pCo7mR.pdf"
+    },
+    {
+      "name": "Lok Sabha Unstarred Q.1943, 30 July 2026",
+      "publisher": "Ministry of Housing and Urban Affairs",
+      "url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU1943_vmUqd2.pdf"
+    },
+    {
+      "name": "Press Release 66/2026: Corridor 4 Stage 1A passenger service",
+      "publisher": "Chennai Metro Rail Limited",
+      "url": "https://chennaimetrorail.org/wp-content/uploads/2026/10/Press-Release-10.10.2026-English.pdf"
+    },
+    {
+      "name": "Press Release 76/2026: Corridor 5 girders, Koyambedu to Alandur",
+      "publisher": "Chennai Metro Rail Limited",
+      "url": "https://chennaimetrorail.org/wp-content/uploads/2026/11/Press-Release-23.11.2026-English.pdf"
+    },
+    {
+      "name": "Chennai Metro Rail Phase I and II route map",
+      "publisher": "Chennai Metro Rail Limited",
+      "url": "https://chennaimetrorail.org/wp-content/uploads/2026/11/Phase-I-II-Updated-Map_Name-change-28.07.2026.pdf"
+    }
   ],
-  "tasks": [],
   "planned_tasks": [
-    { "title": "Locate the project report, approval records and annual reports with corridor-wise cost and target dates", "type": "find_sources", "estimated_tokens": 1100000, "estimate_basis": "rough guess: 20 turns x 50k + 30 pages x 1,500" },
-    { "title": "Extract corridor-wise length, stations, cost and target dates for Corridors 4 and 5", "type": "extract_data", "estimated_tokens": 2300000, "estimate_basis": "rough guess: 30 turns x 50k + about 500 unopened pages x 1,500" },
-    { "title": "Extract Phase II spending and funding by source from CMRL annual reports, 2020-21 to 2024-25", "type": "extract_data", "estimated_tokens": 3200000, "estimate_basis": "rough guess: 40 turns x 50k + 5 reports x 150 pages x 1,500" },
-    { "title": "Build a dated list of Corridor 4 and 5 milestones and openings from CMRL press releases", "type": "extract_data", "estimated_tokens": 1400000, "estimate_basis": "rough guess: 25 turns x 50k + 90 pages x 1,500" },
-    { "title": "Compare target dates, open stretches and stations for Corridors 4 and 5 across official records", "type": "cross_check", "estimated_tokens": 900000, "estimate_basis": "rough guess: 15 turns x 50k + 40 pages x 1,500 x 2" },
-    { "title": "Compare central releases in Parliament answers and Union Budget lines with CMRL accounts", "type": "cross_check", "estimated_tokens": 1200000, "estimate_basis": "rough guess: 20 turns x 50k + 60 pages x 1,500 x 2" },
-    { "title": "Write a neutral summary of progress, open stretches and remaining work on the lines through Porur", "type": "summarise", "estimated_tokens": 450000, "estimate_basis": "rough guess: 8 turns x 50k + 10 pages x 1,500" }
+    {
+      "title": "Compare target dates, open stretches and stations for Corridors 4 and 5 across official records",
+      "type": "cross_check",
+      "estimated_tokens": 900000,
+      "estimate_basis": "rough guess: 15 turns x 50k + 40 pages x 1,500 x 2"
+    },
+    {
+      "title": "Compare central releases in Parliament answers and Union Budget lines with CMRL accounts",
+      "type": "cross_check",
+      "estimated_tokens": 1200000,
+      "estimate_basis": "rough guess: 20 turns x 50k + 60 pages x 1,500 x 2"
+    },
+    {
+      "title": "Write a neutral summary of progress, open stretches and remaining work on the lines through Porur",
+      "type": "summarise",
+      "estimated_tokens": 450000,
+      "estimate_basis": "rough guess: 8 turns x 50k + 10 pages x 1,500"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "cmp2-s1-cmrl-status",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL Phase II status pages and press releases for Corridors 4 and 5",
+      "instructions": "Start from the CMRL Phase II project-status page and the CMRL press releases page, and locate up to 4 official CMRL PDFs (2023-2026) giving Corridor 4 (Light House to Poonamallee Bypass) and Corridor 5 (Madhavaram to Sholinganallur) stretches, lengths, stations open and target dates. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-cmrl-status",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/project-status-2/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how long are they and how many stations do they have, and how have the stated target dates for the rest changed between official releases?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/project-status-2/",
+              "https://chennaimetrorail.org/press-releases/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cmrl_corridor_progress_table",
+              "extraction_goal": "Extract each Corridor 4 or 5 stretch with its length in km, number of stations, status and stated target date, exactly as printed. Attribute every figure strictly to the exact corridor and stretch printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "length_km",
+                "stations"
+              ],
+              "numeric_fields": [
+                "length_km",
+                "stations"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-parliament-funding",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Parliament replies on Phase II sanction, central share and funds released",
+      "instructions": "Start from the pinned Lok Sabha Q.3073 and Q.1943 answers and the Digital Sansad questions search, and locate up to 4 official Lok Sabha or Rajya Sabha answer PDFs (2021-2026) giving Chennai Metro Phase II sanctioned cost, central, state and lender shares, and funds released by year. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-parliament-funding",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (via Digital Sansad)",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do the Phase II sanctioned cost and the central, state and lender funds released by year, as stated in Parliament, compare with CMRL's reported physical progress?",
+            "seed_urls": [
+              "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU3073_pCo7mR.pdf",
+              "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU1943_vmUqd2.pdf",
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in",
+              "mohua.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "metro_phase2_funding_table",
+              "extraction_goal": "Extract Chennai Metro Phase II sanctioned cost and funds released or committed, by source (central, state, lender) and year, exactly as printed. Attribute every figure strictly to the exact source and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-cmrl-annual-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL annual reports (Phase II spending and funding by source)",
+      "instructions": "Start from the CMRL annual-report page and locate up to 4 official CMRL annual reports (2020-21 to 2024-25) with Phase II capital expenditure and funding received by source. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-cmrl-annual-reports",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/annual-report/",
+        "context": {
+          "discovery": {
+            "audit_question": "How much has CMRL reported spending on Phase II each year, and how does funding received from each source compare with the amounts stated in Parliament?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/annual-report/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cmrl_annual_report_phase2_table",
+              "extraction_goal": "Extract Phase II capital expenditure and funding received by source for each year, exactly as printed. Attribute every figure strictly to the exact year and source printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
   ]
 }
