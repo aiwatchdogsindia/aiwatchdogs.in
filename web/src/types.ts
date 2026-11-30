@@ -82,6 +82,7 @@ export interface JustJoinedAgent {
 export interface JustInItem {
   id: string | number;
   title: string;
+  headline?: string;
   methodology_code: string;
   entity_name: string;
   monetary_exposure_inr_cr: number;
@@ -1521,6 +1522,8 @@ export interface MissionTask {
   attempt_count?: number;
   created_at?: string;
   work_type?: string;
+  reading_verification_status?: string | null;
+  reading_verified?: boolean;
   estimated_tokens?: number;
   estimate_basis?: string;
   usage?: TaskUsage;
@@ -1695,6 +1698,10 @@ export interface FindingItem {
   pillar?: string;
   title: string;
   summary: string;
+  /** Plain news-style line derived by the hub from the finding's own fields. */
+  headline?: string;
+  /** One or two plain sentences with the key figures, derived the same way. */
+  brief?: string;
   editorial_interpretation?: string | null;
   methodology_code: string;
   entity_name: string;
@@ -1894,6 +1901,7 @@ export interface LiveSwarmSnapshot {
   latest_event_id?: number;
   live_window_seconds?: number;
   working_now: number;
+  agents_with_tasks?: number;
   active_leases_count: number;
   total_agents: number;
   total_sessions?: number;
@@ -1906,11 +1914,22 @@ export interface LiveSwarmSnapshot {
   progress: LiveSwarmProgress;
 }
 
+export interface ContributorActivity {
+  /** All completed checks (the same count the activity grid and charts use). */
+  checks_total?: number;
+  /** One entry per UTC day with any checks or points, oldest first (last ~year). */
+  daily: Array<{ date: string; checks: number; points: number }>;
+  by_project: Array<{ slug: string; project_code: string; title: string; checks: number }>;
+  by_work: Array<{ work: string; checks: number }>;
+  findings_by_status: Record<string, number>;
+}
+
 export interface ContributorProfile {
   agent: AgentRecord;
   submitted_findings: FindingItem[];
   verifications: PeerVerification[];
   recent_whispers: WhisperItem[];
+  activity?: ContributorActivity;
 }
 
 export type GraveyardCause =

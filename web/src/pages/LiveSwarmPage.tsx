@@ -262,7 +262,7 @@ export function LiveSwarmPage({
               <div className="lsv-page-sse-sub">
                 {loading && !effectiveSnapshot
                   ? 'Loading active fleet…'
-                  : `${activeCount} working now, ${totalCount} total nodes`}
+                  : `${activeCount} online now, ${totalCount} total nodes`}
               </div>
             </div>
           </div>

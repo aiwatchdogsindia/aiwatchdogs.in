@@ -981,27 +981,6 @@ def _call_llm_provider_with_usage(
             client.close()
 
 
-def _call_llm_provider(
-    provider_cfg: ProviderInfo,
-    system_prompt: str,
-    user_prompt: str,
-    *,
-    env: Mapping[str, str],
-    http_client: httpx.Client | None = None,
-    timeout_s: float = 15.0,
-) -> str | None:
-    """Backwards-compatible wrapper returning only the text content."""
-    text, _ = _call_llm_provider_with_usage(
-        provider_cfg,
-        system_prompt,
-        user_prompt,
-        env=env,
-        http_client=http_client,
-        timeout_s=timeout_s,
-    )
-    return text
-
-
 def enrich_finding_summary(
     lead: BaseModel | dict[str, Any],
     provider_cfg: ProviderInfo | dict[str, Any] | None = None,
