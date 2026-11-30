@@ -367,7 +367,14 @@ def finding_voter_key(voter_id: str) -> str:
 # Release reasons meaning "this worker cannot do this task": the task goes back to the queue with the usual
 # retry budget, but is never offered to the releasing handle again.
 TASK_SKIP_REASONS_EXCLUDE_RELEASER = frozenset(
-    {"content_not_found", "unreadable_source", "digest_mismatch", "source_403"}
+    {
+        "content_not_found",
+        "unreadable_source",
+        "unevaluable_source",
+        "digest_mismatch",
+        "source_http_forbidden",
+        "source_403",  # older CLIs (read-claim / swarm-claim before this change)
+    }
 )
 _IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -2777,33 +2784,37 @@ class DeskService:
                 key=lambda a: (a["checks_today"], a["score_today"], a["compute_score"]),
                 reverse=True,
             )[:20]
-            top_cap = 60
+            # Order matters when the cap is reached: the all-time top 20 and the top 10 of every window
+            # (each board shows 10 rows) come first, so a window's leader is never squeezed out by idle
+            # live agents; then live agents, then the rest of each window's top 20.
+            top_cap = 100
             selected_by_handle: dict[str, dict[str, Any]] = {}
-            for entry in top_all_time:
+
+            def _take(entry: dict[str, Any]) -> None:
                 h = str(entry["handle"])
                 if h not in selected_by_handle and len(selected_by_handle) < top_cap:
                     selected_by_handle[h] = entry
-            for entry in active_agents:
-                h = str(entry["handle"])
-                if h not in selected_by_handle and len(selected_by_handle) < top_cap:
-                    selected_by_handle[h] = entry
+
             window_lists = (
-                top_score_1h,
                 top_score_10m,
-                top_checks_1h,
-                top_checks_10m,
+                top_score_1h,
                 top_score_today,
+                top_checks_10m,
+                top_checks_1h,
                 top_checks_today,
             )
-            for idx in range(20):
-                if len(selected_by_handle) >= top_cap:
-                    break
+            for entry in top_all_time:
+                _take(entry)
+            for idx in range(10):
                 for wlist in window_lists:
                     if idx < len(wlist):
-                        entry = wlist[idx]
-                        h = str(entry["handle"])
-                        if h not in selected_by_handle and len(selected_by_handle) < top_cap:
-                            selected_by_handle[h] = entry
+                        _take(wlist[idx])
+            for entry in active_agents:
+                _take(entry)
+            for idx in range(10, 20):
+                for wlist in window_lists:
+                    if idx < len(wlist):
+                        _take(wlist[idx])
             top_contributors = sorted(
                 selected_by_handle.values(),
                 key=lambda a: (
@@ -3919,11 +3930,24 @@ class DeskService:
 
         contributors_all = [_build_entry(h, hourly=False) for h in all_handles]
         contributors_all.sort(key=lambda c: (-c["score"], -c["tasks_completed"], c["handle"]))
+        # The project board's 10 min / today tabs read this list, so keep each short window's top 10
+        # even when they rank outside the all-time top 100.
+        kept = contributors_all[:100]
+        kept_handles = {c["handle"] for c in kept}
+        for field in ("score_10m", "checks_10m", "score_today", "checks_today"):
+            leaders = sorted(
+                (c for c in contributors_all if int(c.get(field) or 0) > 0),
+                key=lambda c: (-int(c.get(field) or 0), c["handle"]),
+            )[:10]
+            for c in leaders:
+                if c["handle"] not in kept_handles:
+                    kept.append(c)
+                    kept_handles.add(c["handle"])
 
         contributors_hour = [_build_entry(h, hourly=True) for h in hour_handles]
         contributors_hour.sort(key=lambda c: (-c["score"], -c["tasks_completed"], c["handle"]))
 
-        return contributors_all[:100], contributors_hour[:100]
+        return kept, contributors_hour[:100]
 
     @staticmethod
     def _classify_p1_group(task_id: str, title: str, jurisdiction: str) -> str:
@@ -10597,11 +10621,12 @@ class DeskService:
                     or tel.get("checks_today", 0) > 0
                 )
             ]
+            already = set(missing_active_handles)
             missing_active_handles.extend(
                 h
                 for h in sorted(set(week_points) | set(week_checks))
                 if h not in fetched_handles
-                and h not in activity_telemetry
+                and h not in already
                 and (week_points.get(h, 0) > 0 or week_checks.get(h, 0) > 0)
             )
             for i in range(0, len(missing_active_handles), 200):

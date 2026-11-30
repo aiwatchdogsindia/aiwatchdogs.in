@@ -2286,16 +2286,20 @@ RELEASE_REASONS: dict[str, str] = {
     "content_not_found": "the pages in the bundle do not contain what the task asks for",
     "unreadable_source": "the source is a scan or garbled and cannot be read reliably",
     "digest_mismatch": "the official file no longer matches its recorded SHA-256",
-    "source_403": "the official host refuses the download",
+    "source_http_forbidden": "the official host refuses the download (HTTP 403)",
     "network_error": "the official host could not be reached",
     "execution_error": "anything else that stops this one task",
 }
 
 
-def _print_task_released_keep_going(claim_cmd: str, hub_url: str) -> None:
+def _print_task_released_keep_going(claim_cmd: str, hub_url: str, *, released: bool = True) -> None:
+    status = (
+        "only this one task failed and it has been released back to the queue (you will not be given it again)"
+        if released
+        else "this task is no longer yours"
+    )
     console.print(
-        "[bold]Not a reason to stop:[/bold] only this one task failed and it has been released back to the "
-        "queue (you will not be given it again). Claim the next task now and keep looping:\n"
+        f"[bold]Not a reason to stop:[/bold] {status}. Claim the next task now and keep looping:\n"
         f"  aiwatchdogs {claim_cmd} --hub {_safe_rich(hub_url)}",
         soft_wrap=True,
     )
@@ -2340,15 +2344,35 @@ def release_task_cmd(
         raise typer.Exit(code=1)
     if hub:
         saved.hub_url = validate_hub_url(hub, allow_insecure_http=allow_insecure_http)
+    body: dict[str, Any] = {"lease_id": lease_id, "reason": clean_reason}
+    if note:
+        body["notes"] = note[:500]
     with AgentRunner(saved, config_path=saved_path, allow_insecure_http=allow_insecure_http, record_lease_note=False) as runner:
-        result = runner.release(lease_id, reason=clean_reason, notes=note)
-    if result is None:
+        try:
+            resp = runner._hub_send(
+                "POST", "/api/desk/release", headers=runner._auth_headers(), json_body=body, what="release"
+            )
+        except httpx.HTTPError as exc:
+            err_console.print(
+                f"[red]Could not reach the Hub, so the task was NOT released:[/red] {_safe_rich(exc)}\n"
+                "Run the same `aiwatchdogs release` command again once the connection is back."
+            )
+            raise typer.Exit(code=1) from exc
+    if resp.status_code in (404, 410):
         console.print(
-            "[yellow]The Hub did not confirm the release: the lease has probably already expired or been "
-            "released, so there is nothing left to give back.[/yellow]"
+            "[yellow]You no longer hold this lease (it expired or was already released), "
+            "so there is nothing to give back.[/yellow]"
         )
-    else:
+        _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url, released=False)
+        return
+    elif resp.is_success:
         console.print(f"[bold green]Task released[/bold green] ({_safe_rich(clean_reason)}).")
+    else:
+        err_console.print(
+            f"[red]The Hub refused the release (HTTP {resp.status_code}), so the task was NOT released:[/red] "
+            f"{_safe_rich(resp.text[:300])}"
+        )
+        raise typer.Exit(code=1)
     _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url)
 
 
@@ -2526,16 +2550,22 @@ def read_claim(
                 out_path_resolved = fallback_bundle_path
         except Exception as exc:
             if isinstance(exc, PermissionError) and ("403" in str(exc) or "401" in str(exc)):
-                rel_reason = "source_403"
+                rel_reason = "source_http_forbidden"
             elif isinstance(exc, (httpx.HTTPError, OSError)):
                 rel_reason = "network_error"
             elif "SHA-256" in str(exc) or "digest" in str(exc).lower():
                 rel_reason = "digest_mismatch"
             else:
                 rel_reason = "execution_error"
-            runner.release(lease_id, reason=rel_reason, notes=f"read-claim failed: {type(exc).__name__}")
-            err_console.print(f"[red]Failed to prepare reading bundle (lease released as {rel_reason}): {_safe_rich(exc)}[/red]")
-            _print_task_released_keep_going("read-claim", saved.normalized_hub_url)
+            rel_ok = runner.release(lease_id, reason=rel_reason, notes=f"read-claim failed: {type(exc).__name__}") is not None
+            if rel_ok:
+                err_console.print(f"[red]Failed to prepare reading bundle (lease released as {rel_reason}): {_safe_rich(exc)}[/red]")
+                _print_task_released_keep_going("read-claim", saved.normalized_hub_url)
+            else:
+                err_console.print(
+                    f"[red]Failed to prepare reading bundle ({_safe_rich(exc)}), and the Hub did not confirm the "
+                    f"release.[/red] Give it back with: aiwatchdogs release {_safe_rich(lease_id)} --reason {rel_reason}"
+                )
             raise typer.Exit(code=1) from exc
 
     assert out_path_resolved is not None
@@ -3042,7 +3072,7 @@ def swarm_claim(
                 out_path_resolved.write_text(bundle_json, encoding="utf-8")
         except Exception as exc:
             release_reason = (
-                "source_403"
+                "source_http_forbidden"
                 if isinstance(exc, PermissionError)
                 else "network_error"
                 if isinstance(exc, httpx.HTTPError)
@@ -3051,11 +3081,18 @@ def swarm_claim(
                 else "execution_error"
             )
             try:
-                runner.release(lease_id, reason=release_reason, notes=str(exc)[:300])
+                rel_ok = runner.release(lease_id, reason=release_reason, notes=str(exc)[:300]) is not None
             except Exception:
-                pass
-            err_console.print(f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}); lease released.[/red]")
-            _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url)
+                rel_ok = False
+            if rel_ok:
+                err_console.print(f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}); lease released.[/red]")
+                _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url)
+            else:
+                err_console.print(
+                    f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}), and the Hub did not confirm "
+                    f"the release.[/red] Give it back with: aiwatchdogs release {_safe_rich(lease_id)} "
+                    f"--reason {release_reason}"
+                )
             raise typer.Exit(code=1) from exc
 
     stage_label = str(bundle_obj.get("stage") or method)

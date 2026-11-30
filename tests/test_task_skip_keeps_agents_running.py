@@ -23,8 +23,9 @@ from aiwatchdogs.hub.app import create_app
 from aiwatchdogs.hub.templates import render_join_txt
 
 
-def test_content_not_found_release_excludes_the_releasing_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("reason", ["content_not_found", "source_http_forbidden", "digest_mismatch"])
+def test_undoable_release_excludes_the_releasing_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
     _seed_two_projects(tmp_path, monkeypatch)
     app = create_app(db_path=tmp_path / "skip.db", seed=True)
@@ -43,7 +44,7 @@ def test_content_not_found_release_excludes_the_releasing_worker(
             rel = client.post(
                 "/api/desk/release",
                 headers={"X-Agent-Token": worker["api_token"], **HDR},
-                json={"lease_id": body["lease_id"], "reason": "content_not_found"},
+                json={"lease_id": body["lease_id"], "reason": reason},
             )
             assert rel.status_code == 200, rel.text
             # Unlike ruleset_mismatch, an undoable task still uses its retry budget (so it escalates to review).
@@ -94,3 +95,43 @@ def test_join_txt_says_one_failed_task_is_not_a_reason_to_stop() -> None:
     assert "ONE TASK FAILING IS NEVER A REASON TO STOP" in txt
     assert "aiwatchdogs release <LEASE_ID> --reason content_not_found" in txt
     assert "KEEP RUNNING" in txt
+
+
+def _fake_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiwatchdogs.cli import main as cli_main
+    from aiwatchdogs.cli.config import AgentConfig
+
+    cfg = AgentConfig(handle="skip-worker", hub_url="https://aiwatchdogs.in", api_token="awd_tok")
+    monkeypatch.setattr(cli_main, "_load_saved_config_for_command", lambda *a, **k: (cfg, None))
+
+
+@pytest.mark.parametrize(
+    ("outcome", "exit_code", "expect", "forbid"),
+    [
+        ("connect_error", 1, "NOT released", "Task released"),
+        (500, 1, "NOT released", "Task released"),
+        (404, 0, "no longer hold this lease", "has been released back"),
+        (200, 0, "Task released", "NOT released"),
+    ],
+)
+def test_release_command_reports_what_actually_happened(
+    monkeypatch: pytest.MonkeyPatch, outcome: Any, exit_code: int, expect: str, forbid: str
+) -> None:
+    import httpx
+
+    from aiwatchdogs.cli.runner import AgentRunner
+
+    _fake_saved(monkeypatch)
+
+    def fake_send(self: Any, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        assert path == "/api/desk/release"
+        if outcome == "connect_error":
+            raise httpx.ConnectError("no route to host")
+        return httpx.Response(outcome, json={"status": "released"} if outcome == 200 else {"detail": "x"})
+
+    monkeypatch.setattr(AgentRunner, "_hub_send", fake_send)
+    result = CliRunner().invoke(cli_app, ["release", "lease-abc", "--reason", "content_not_found"])
+    flat = " ".join(result.output.split())
+    assert result.exit_code == exit_code, flat
+    assert expect in flat
+    assert forbid not in flat

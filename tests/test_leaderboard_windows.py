@@ -80,3 +80,68 @@ def test_today_and_week_windows(tmp_path: Path, monkeypatch: Any) -> None:
         assert by_handle["midweek-agent"]["score_today"] == 0
 
         assert client.get("/api/contributors?window=month").status_code == 422
+
+
+def _bulk_agents(app: Any, prefix: str, n: int, *, score: int, heartbeat: str | None = None) -> None:
+    """Insert many agents straight into the table (registering 200 through the API is slow)."""
+    with app.state.db.transaction() as conn:
+        template = conn.execute("SELECT * FROM agents LIMIT 1").fetchone()
+        cols = [c for c in template.keys() if c != "id"]
+        for i in range(n):
+            row = dict(template)
+            row.update(
+                handle=f"{prefix}-{i:03d}",
+                display_name=f"{prefix}-{i:03d}",
+                compute_score=score,
+                tasks_completed=1,
+                last_heartbeat_at=heartbeat or row.get("last_heartbeat_at"),
+            )
+            for key in ("api_token_hash", "token_hash", "github_user_id"):
+                if key in row:
+                    row[key] = f"{prefix}-{key}-{i}"
+            ph = ", ".join("?" for _ in range(len(cols) + 1))
+            conn.execute(
+                f"INSERT INTO agents (id, {', '.join(cols)}) VALUES ({ph})",
+                (f"agt-{prefix}-{i}", *[row[c] for c in cols]),
+            )
+
+
+def test_week_window_includes_a_scorer_outside_the_first_200(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setattr(desk_module, "_seconds_since_ist_midnight", lambda _now: 600.0)
+    app = create_app(db_path=tmp_path / "week.db", seed=False)
+    with TestClient(app) as client:
+        anchor = _register(client, "anchor-agent")
+        _bulk_agents(app, "veteran", 205, score=500)
+        scorer = _register(client, "weekly-scorer")
+        with app.state.db.transaction() as conn:
+            # Two days ago: inside the 36 h telemetry window but not today or this hour.
+            conn.execute(
+                "INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at) "
+                "VALUES ('se-w', ?, ?, 'cleared_scan', 9, 'se-w', ?)",
+                (scorer["agent_id"], scorer["handle"], _iso_offset(hours=-30)),
+            )
+        body = client.get("/api/contributors?window=week").json()
+        top = body["contributors"][0]
+        assert top["handle"] == "weekly-scorer" and top["window_score"] == 9
+        assert anchor["handle"]
+
+
+def test_head_keeps_the_days_leader_when_many_agents_are_live(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setattr(desk_module, "_seconds_since_ist_midnight", lambda _now: 5 * 3600.0)
+    app = create_app(db_path=tmp_path / "head.db", seed=False)
+    with TestClient(app) as client:
+        _register(client, "anchor-agent")
+        _bulk_agents(app, "veteran", 25, score=900)
+        _bulk_agents(app, "live", 80, score=0, heartbeat=_iso_offset(seconds=-10))
+        leader = _register(client, "todays-leader")
+        with app.state.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at) "
+                "VALUES ('se-t', ?, ?, 'cleared_scan', 4, 'se-t', ?)",
+                (leader["agent_id"], leader["handle"], _iso_offset(hours=-3)),
+            )
+            conn.execute(
+                "UPDATE agents SET last_heartbeat_at = ? WHERE handle = ?", (_iso_offset(hours=-3), leader["handle"])
+            )
+        top = {c["handle"]: c for c in client.get("/api/head").json()["top_contributors"]}
+        assert top["todays-leader"]["score_today"] == 4

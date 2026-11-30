@@ -164,21 +164,39 @@ def test_only_english_titles_are_kept() -> None:
     assert len(result.items) == 3 and all(rw.is_english_title(i.title) for i in result.items)
 
 
-def test_hindi_rows_stored_before_the_filter_are_hidden(tmp_path: Path) -> None:
-    db = Database(db_path=tmp_path / "rw.db")
-    db.init_schema()
-    legacy = rw.ReleaseItem(
-        "pib", "dataset",
-        "अक्टूबर 2026 के लिए आठ प्रमुख उद्योगों का सूचकांक",
-        "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=2001", "Press Information Bureau",
-    )
-    items = [*rw.parse_rss(PIB_RSS, _feed("pib")), legacy]
+def test_stored_non_english_rows_are_hidden_and_their_unclaimed_tasks_withdrawn(tmp_path: Path, monkeypatch) -> None:
+    db = _hub(tmp_path, monkeypatch).state.db
+    pib = "Press Information Bureau"
+    mixed = "Launch of the PM-KISAN (\u092a\u0940\u090f\u092e-\u0915\u093f\u0938\u093e\u0928) portal for farmers across India"
+    hindi = "\u0905\u0915\u094d\u091f\u0942\u092c\u0930 2026 \u0915\u0947 \u0932\u093f\u090f \u0906\u0920 \u092a\u094d\u0930\u092e\u0941\u0916 \u0909\u0926\u094d\u092f\u094b\u0917\u094b\u0902 \u0915\u093e \u0938\u0942\u091a\u0915\u093e\u0902\u0915"
+    hindi_no_marks = "\u091c\u0928 \u0927\u0928 \u0915\u0930 \u0926\u0930 2026"  # Hindi with no vowel signs
+    tamil = "\u0ba4\u0bae\u0bbf\u0bb4\u0bcd\u0ba8\u0bbe\u0b9f\u0bc1 \u0b85\u0bb0\u0b9a\u0bc1 \u0b85\u0bb1\u0bbf\u0bb5\u0bbf\u0baa\u0bcd\u0baa\u0bc1 2026"
+    items = [
+        rw.ReleaseItem("pib", "press", mixed, "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=3001", pib),
+        rw.ReleaseItem("pib", "dataset", hindi, "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=3002", pib),
+        rw.ReleaseItem("pib", "press", hindi_no_marks, "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=3003", pib),
+        rw.ReleaseItem("pib", "press", tamil, "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=3004", pib),
+    ]
+    # Rows stored before the English-only rule (store_results itself does not filter).
     rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T00:00:00Z")
+    hindi_id = items[1].id
+    with db.transaction() as conn:
+        mission = conn.execute("SELECT id FROM missions WHERE slug = 'just-released'").fetchone()
+        conn.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, "
+            "payload_json, excluded_handles_json, status, created_at, updated_at) VALUES "
+            "('tsk-hindi', ?, 'just-released', 'S1', 'anomaly_scan', 't', 'i', '{}', '[]', 'queued', ?, ?)",
+            (mission["id"], "2026-11-30T00:00:00Z", "2026-11-30T00:00:00Z"),
+        )
+        conn.execute("UPDATE release_items SET task_id = 'tsk-hindi', status = 'queued' WHERE id = ?", (hindi_id,))
+
+        assert rw.hide_non_english_releases(conn) == {"hidden": 3, "tasks_withdrawn": 1}
+        assert conn.execute("SELECT 1 FROM tasks WHERE id = 'tsk-hindi'").fetchone() is None
+
     listing = rw.list_releases(db)
-    assert listing["total"] == 3
-    assert legacy.title not in [i["title"] for i in listing["items"]]
-    assert {c["id"]: c["count"] for c in listing["categories"]}["dataset"] == 1
-    db.close()
+    assert [i["title"] for i in listing["items"]] == [mixed]
+    assert listing["total"] == 1
+    assert {c["id"]: c["count"] for c in listing["categories"]}["dataset"] == 0
 
 
 def test_first_scan_is_a_silent_baseline_then_only_unseen_items_are_new(tmp_path: Path) -> None:

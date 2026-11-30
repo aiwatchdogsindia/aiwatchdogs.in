@@ -31,6 +31,8 @@ import {
 
 /** Items per homepage timeline card; the list scrolls inside the card. */
 const TIMELINE_CARD_ITEMS = 20;
+/** /api/head sends the 12 most recent findings, so the Findings card shows at most that many. */
+const FINDINGS_CARD_ITEMS = 12;
 
 interface HomePageProps {
   head: HeadData | null;
@@ -271,7 +273,7 @@ export function HomePage({
             (Date.parse(b.verified_at || b.created_at || '') || 0) -
             (Date.parse(a.verified_at || a.created_at || '') || 0),
         )
-        .slice(0, TIMELINE_CARD_ITEMS)
+        .slice(0, FINDINGS_CARD_ITEMS)
         .map((f) => {
           const tag = getFindingTag(f.status);
           const tone: TimelineTone =

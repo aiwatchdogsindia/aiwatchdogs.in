@@ -141,9 +141,12 @@ export function LiveSwarmPage({
     const unnamed = groups.get('');
     return unnamed && (unnamed.tasks > 0 || unnamed.agents > 0) ? [...named, unnamed] : named;
   }, [live?.model_breakdown]);
-  const totalTasksAcrossModels = Math.max(
+  // Share is by completed tasks: a model whose nodes did no work gets 0%, however many nodes it has.
+  // Only when no task has been completed at all does the bar fall back to node counts.
+  const totalTasksAcrossModels = breakdown.reduce((acc, m) => acc + (m.tasks || 0), 0);
+  const totalNodesAcrossModels = Math.max(
     1,
-    breakdown.reduce((acc, m) => acc + (m.tasks || m.agents || 1), 0),
+    breakdown.reduce((acc, m) => acc + (m.agents || 0), 0),
   );
 
   const fallbackNowBucket = Math.floor(nowMs / 5000);
@@ -358,8 +361,10 @@ export function LiveSwarmPage({
 
           <div className="lsv-compute-list">
             {breakdown.map((item) => {
-              const weight = item.tasks || item.agents || 1;
-              const pct = Math.round((weight / totalTasksAcrossModels) * 100);
+              const pct =
+                totalTasksAcrossModels > 0
+                  ? Math.round(((item.tasks || 0) / totalTasksAcrossModels) * 100)
+                  : Math.round(((item.agents || 0) / totalNodesAcrossModels) * 100);
               return (
                 <div key={item.key || 'not-reported'} style={{ minWidth: 0 }}>
                   <div className="lsv-compute-row">
@@ -382,7 +387,7 @@ export function LiveSwarmPage({
                   <div className="front-progress-track">
                     <div
                       className="front-progress-fill has-verified"
-                      style={{ width: `${Math.max(4, pct)}%` }}
+                      style={{ width: `${pct > 0 ? Math.max(4, pct) : 0}%` }}
                     />
                   </div>
                 </div>

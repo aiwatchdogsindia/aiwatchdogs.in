@@ -75,7 +75,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 24
+LATEST_SCHEMA_VERSION = 25
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -2723,6 +2723,15 @@ def _migrate_v24_purge_raw_ip_rate_buckets(conn: Any, *, is_postgres: bool) -> N
     conn.execute("DELETE FROM rate_limit_buckets")
 
 
+def _migrate_v25_hide_non_english_releases(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v25: /releases is English only. Hide stored non-English releases and withdraw their
+    unclaimed audit tasks (from v25 such releases are dropped when a feed is read)."""
+    _ = is_postgres
+    from aiwatchdogs.hub.releases import hide_non_english_releases
+
+    hide_non_english_releases(conn)
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2748,6 +2757,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (22, "022_release_watch", _migrate_v22_release_watch),
     (23, "023_release_tasks", _migrate_v23_release_tasks),
     (24, "024_purge_raw_ip_rate_buckets", _migrate_v24_purge_raw_ip_rate_buckets),
+    (25, "025_hide_non_english_releases", _migrate_v25_hide_non_english_releases),
 )
 
 

@@ -543,7 +543,7 @@ def test_head_top_contributors_unions_all_windows_and_live_without_top10_truncat
         top = head["top_contributors"]
         handles = [c["handle"] for c in top]
         assert len(handles) == len(set(handles))  # strictly deduplicated
-        assert len(handles) <= 60
+        assert len(handles) <= 100
         # Top 20 veterans (vet-21 down to vet-02) included, vet-00/vet-01 outside top 20
         assert "vet-21" in handles
         assert "vet-02" in handles
