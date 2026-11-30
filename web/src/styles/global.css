@@ -4812,7 +4812,7 @@ code.font-mono {
   }
 }
 
-/* Logo badges for coding agents, model families, providers & deterministic Python */
+/* Harness / model badges: the harness's logo, then the model's name */
 .agent-badge {
   display: inline-flex;
   align-items: center;
@@ -4867,6 +4867,15 @@ code.font-mono {
 }
 .brand-logo-pill .brand-logo-variant {
   color: var(--x-2a2620);
+}
+/* A harness we know but have no logo for is written out; anything not clearly reported reads "Unknown". */
+.brand-logo-harness {
+  font-weight: 600;
+}
+.brand-logo-variant.brand-logo-unknown,
+.brand-logo-pill .brand-logo-variant.brand-logo-unknown {
+  color: var(--ink-muted);
+  font-style: italic;
 }
 
 /* Project dashboard: same rows as the leaderboard, without the avatar column */
