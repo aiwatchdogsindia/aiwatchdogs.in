@@ -634,6 +634,8 @@ def test_hub_empty_claim_sends_retry_after_hint(tmp_path: Path, monkeypatch: pyt
     assert resp.content == b""  # still a bodiless 204: older CLIs are unaffected
     assert resp.headers["Cache-Control"] == "no-store"
     assert int(resp.headers["Retry-After"]) >= 10
+    # A runner that asked without an AI reader also learns how many AI swarm tasks are waiting.
+    assert resp.headers["X-AIW-Open-AI-Tasks"] == "0"
 
 
 def test_continuous_runner_honours_retry_after_and_backs_off_while_queue_stays_empty(
@@ -689,3 +691,32 @@ def test_continuous_runner_backs_off_without_hint_and_jitters_within_bounds(
     runner2, sleeps2 = _make_runner(hub2)
     assert runner2.run_loop(max_tasks=0).stopped_reason == "queue_empty"
     assert sleeps2 == []
+
+
+class _AiWaitingHub(_IdleHintHub):
+    """Empty 204 replies that also report AI swarm tasks waiting."""
+
+    def __init__(self, script: list[dict[str, Any] | None], *, open_ai: str) -> None:
+        super().__init__(script)
+        self.open_ai = open_ai
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        resp = super().__call__(request)
+        if request.url.path == "/api/desk/next" and resp.status_code == 204:
+            return httpx.Response(204, headers={"Retry-After": "30", "X-AIW-Open-AI-Tasks": self.open_ai})
+        return resp
+
+
+def test_continuous_deterministic_runner_stops_when_ai_tasks_wait() -> None:
+    """A rule-engine runner stops polling (so its coding agent can swarm-claim) when AI tasks wait."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    runner, sleeps = _make_runner(_AiWaitingHub([None], open_ai="121"), events=events)
+    summary = runner.run_loop(max_tasks=0, continuous=True)
+    assert summary.stopped_reason == "ai_tasks_waiting"
+    assert sleeps == []
+    assert ("ai_tasks_waiting", {"handle": "drain-node", "open_ai_tasks": 121}) in events
+
+    # With no AI tasks waiting, continuous mode keeps waiting as before.
+    runner2, sleeps2 = _make_runner(_AiWaitingHub([None, _lease("t1")], open_ai="0"))
+    summary2 = runner2.run_loop(max_tasks=1, continuous=True)
+    assert summary2.tasks_claimed == 1 and len(sleeps2) == 1

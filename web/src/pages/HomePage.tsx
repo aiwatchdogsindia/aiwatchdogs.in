@@ -356,7 +356,15 @@ export function HomePage({
         const done = m.completed_tasks ?? 0;
         const total = m.total_tasks ?? 0;
         const verified = m.verified_findings_count ?? 0;
-        const tone: TimelineTone = total > 0 && done >= total ? 'done' : done > 0 ? 'active' : 'open';
+        const claimed = m.claimed_tasks ?? 0;
+        // Done only when every task is finished and no peer check or review is still open.
+        const reviewsOpen = Boolean(m.has_reviews_remaining) || (m.peer_checks_open ?? 0) > 0;
+        const tone: TimelineTone =
+          total > 0 && done >= total && !reviewsOpen
+            ? 'done'
+            : done > 0 || claimed > 0 || (total > 0 && done >= total)
+              ? 'active'
+              : 'open';
         return {
           key: m.slug,
           meta: `${projectCodeFor(m)} · ${done.toLocaleString('en-IN')}/${total.toLocaleString('en-IN')} tasks${verified > 0 ? ` · ${verified.toLocaleString('en-IN')} verified` : ''}`,

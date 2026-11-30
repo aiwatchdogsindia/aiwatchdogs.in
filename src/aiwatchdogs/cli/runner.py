@@ -1271,6 +1271,8 @@ class AgentRunner:
         self._task_output_tokens = 0
         self._sleep: Callable[[float], None] = time.sleep
         self._empty_retry_after: float | None = None
+        # AI swarm tasks the Hub reported waiting when it last had nothing for this runner.
+        self._open_ai_tasks: int = 0
         self._lease_note_enabled = bool(record_lease_note)
         self.last_summary: RunSummary | None = None
 
@@ -1603,9 +1605,17 @@ class AgentRunner:
         if resp.status_code == 204:
             # The Hub may hint how long to wait before asking again (Retry-After on the 204).
             self._empty_retry_after = _retry_after_seconds(resp)
+            try:
+                self._open_ai_tasks = max(0, int(resp.headers.get("X-AIW-Open-AI-Tasks") or 0))
+            except ValueError:
+                self._open_ai_tasks = 0
             self._emit(
                 "queue_empty",
-                {"handle": self.config.handle, "retry_after_seconds": self._empty_retry_after},
+                {
+                    "handle": self.config.handle,
+                    "retry_after_seconds": self._empty_retry_after,
+                    "open_ai_tasks": self._open_ai_tasks,
+                },
             )
             return None
         resp.raise_for_status()
@@ -3025,6 +3035,15 @@ class AgentRunner:
                     raise
                 consecutive_claim_429 = 0
                 if lease is None:
+                    if self._open_ai_tasks > 0 and not self._can_run_document_reading():
+                        # This runner cannot read documents, but AI swarm tasks are waiting: stop polling
+                        # so the coding agent driving it goes back to `swarm-claim` (join.txt Step 1A).
+                        summary.stopped_reason = "ai_tasks_waiting"
+                        self._emit(
+                            "ai_tasks_waiting",
+                            {"handle": self.config.handle, "open_ai_tasks": self._open_ai_tasks},
+                        )
+                        break
                     if continuous and not target_task_id:
                         consecutive_empty += 1
                         self._sleep(self._empty_queue_delay(consecutive_empty))

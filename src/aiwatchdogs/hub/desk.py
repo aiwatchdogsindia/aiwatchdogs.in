@@ -11550,6 +11550,24 @@ class DeskService:
             },
         }
 
+    def count_open_ai_tasks(self) -> int:
+        """Queued AI swarm tasks (S1 / R1 / X1) that are claimable now in active projects.
+
+        Sent with an empty claim reply so a runner without an AI reader learns that AI work is waiting.
+        """
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id
+                WHERE t.status = 'queued' AND t.methodology_code IN ('S1', 'R1', 'X1')
+                  AND (t.available_at IS NULL OR t.available_at <= ?)
+                  AND m.status = 'active'
+                """,
+                (now,),
+            ).fetchone()
+        return int(row["c"] or 0) if row is not None else 0
+
     def claim_next_task(
         self,
         *,

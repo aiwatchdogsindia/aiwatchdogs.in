@@ -1610,10 +1610,11 @@ def create_app(
         if claimed is None:
             # Nothing claimable: tell idle runners how long to wait before polling again. Header only,
             # so the bodiless 204 stays backward compatible with CLIs that ignore it.
-            return Response(
-                status_code=status.HTTP_204_NO_CONTENT,
-                headers={"Cache-Control": "no-store", "Retry-After": "30"},
-            )
+            empty_headers = {"Cache-Control": "no-store", "Retry-After": "30"}
+            if not body.document_reading and not body.swarm_tasks:
+                # A runner without an AI reader also learns how many AI swarm tasks wait for one.
+                empty_headers["X-AIW-Open-AI-Tasks"] = str(desk.count_open_ai_tasks())
+            return Response(status_code=status.HTTP_204_NO_CONTENT, headers=empty_headers)
         return JSONResponse(content=claimed, headers={"Cache-Control": "no-store"})
 
     @application.post("/api/desk/beat")

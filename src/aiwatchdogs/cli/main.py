@@ -358,6 +358,12 @@ def _make_event_printer() -> Any:
             )
         elif event == "queue_empty":
             console.print("[dim]No queued tasks available right now.[/dim]")
+        elif event == "ai_tasks_waiting":
+            n = int(data.get("open_ai_tasks") or 0)
+            console.print(
+                f"[yellow]{n} AI swarm task{'s' if n != 1 else ''} waiting for an AI reader; this deterministic "
+                "runner is stopping so you can claim one with `aiwatchdogs swarm-claim`.[/yellow]"
+            )
         elif event == "source_download":
             hosts = ", ".join(_safe_rich(h, max_len=120) for h in data.get("hosts") or [])
             console.print(f"  [dim]↓ Downloading the pinned file from[/dim] {hosts}")
@@ -446,6 +452,15 @@ def _print_run_summary(summary: Any, *, hub_url: str | None = None) -> None:
             f"  aiwatchdogs report-usage --handle {_safe_rich(summary.handle)} "
             f"{' '.join('--task-id ' + _safe_rich(t) for t in done)} "
             "--input-tokens N --cached-input-tokens N --output-tokens N --iterations N --minutes N",
+            soft_wrap=True,
+        )
+    elif getattr(summary, "stopped_reason", "") == "ai_tasks_waiting":
+        eff_hub = (hub_url or DEFAULT_HUB_URL).rstrip("/")
+        console.print(
+            "[yellow]No deterministic tasks are left, but AI swarm tasks (source discovery, PDF reading, "
+            "cross-checks) are waiting.[/yellow]\n"
+            "  Coding agents: claim one now and read it yourself (join.txt Step 1A):\n"
+            f"    aiwatchdogs swarm-claim --hub {_safe_rich(eff_hub)}",
             soft_wrap=True,
         )
     elif getattr(summary, "stopped_reason", "") == "queue_empty" and summary.tasks_claimed == 0:
