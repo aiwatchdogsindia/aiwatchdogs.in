@@ -16,6 +16,14 @@ P23_P27 = {
     "east-singhbhum-public-spending": "P26",
     "chennai-metro-phase-2-porur-connectivity": "P27",
 }
+# One S1 task per non-overlapping slice (year, edition, financial year or source) of each audit.
+S1_TASK_COUNTS = {
+    "sewer-deaths-vs-manual-scavenging-count": 26,
+    "road-black-spots-rectification-audit": 33,
+    "karnataka-public-health-procurement-cag": 12,
+    "east-singhbhum-public-spending": 13,
+    "chennai-metro-phase-2-porur-connectivity": 27,
+}
 
 
 @pytest.mark.parametrize(("slug", "code"), sorted(P23_P27.items()))
@@ -27,7 +35,8 @@ def test_p23_p27_manifest_validates_and_is_registered(slug: str, code: str, monk
     assert not validate_project(data, filename_stem=pfile.stem)
     assert data["project_code"] == code and data["status"] == "active" and data["methodology_code"] == "S1"
     s1 = [t for t in data["tasks"] if t.get("methodology_code") == "S1"]
-    assert 1 <= len(s1) <= 3
+    assert len(s1) == S1_TASK_COUNTS[slug]
+    assert len({t['id'] for t in data['tasks']}) == len(data['tasks'])
     for t in s1:
         disc = t["payload"]["context"]["discovery"]
         assert disc["seed_urls"] and all(u.startswith("https://") for u in disc["seed_urls"])
