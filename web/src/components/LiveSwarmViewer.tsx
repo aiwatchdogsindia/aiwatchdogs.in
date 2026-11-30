@@ -1092,10 +1092,6 @@ export function LiveSwarmViewer({
     () => computeEffectiveWorkingNow(snapshot, nowMs),
     [snapshot, nowMs],
   );
-  const agentsWithTasks = useMemo(
-    () => computeAgentsWithTasks(snapshot, nowMs),
-    [snapshot, nowMs],
-  );
   const totalKnownNodes = Math.max(sortedNodes.length, snapshot?.total_agents ?? 0);
   const effectiveLiveTotal = Math.max(liveNodes.length, workingNow);
   const extraLiveOverflow = Math.max(0, effectiveLiveTotal - canvasLiveNodes.length);
@@ -1118,8 +1114,6 @@ export function LiveSwarmViewer({
     () => canvasLiveNodes.some((n) => (n.status || '').toLowerCase() === 'recent'),
     [canvasLiveNodes],
   );
-  const activeLeases = workingNow > 0 ? (snapshot?.active_leases_count ?? workingNow) : 0;
-  const totalTasksDone = snapshot?.tasks_completed_total ?? snapshot?.progress?.tasks_completed ?? 0;
 
   const updatedLabel = snapshot?.generated_at
     ? formatTickingAge(snapshot.generated_at, nowMs)
@@ -1169,20 +1163,6 @@ export function LiveSwarmViewer({
     onSelectAgent?.(node);
   };
 
-  const rightSummaryText = useMemo(() => {
-    if (loading && !snapshot) return 'Syncing live swarm telemetry…';
-    if (workingNow > 0) {
-      const online = `${workingNow.toLocaleString('en-IN')} online`;
-      if (agentsWithTasks === 0) return `${online} · none on a task right now`;
-      const tasks = Math.max(activeLeases, agentsWithTasks);
-      return `${agentsWithTasks.toLocaleString('en-IN')} agent${agentsWithTasks === 1 ? '' : 's'} on ${tasks.toLocaleString('en-IN')} task${tasks === 1 ? '' : 's'} · ${online}`;
-    }
-    if (totalKnownNodes > 0) {
-      return `${totalKnownNodes.toLocaleString('en-IN')} contributor${totalKnownNodes === 1 ? '' : 's'} · ${totalTasksDone.toLocaleString('en-IN')} tasks checked`;
-    }
-    return 'Swarm open · awaiting live agents';
-  }, [loading, snapshot, workingNow, agentsWithTasks, activeLeases, totalKnownNodes, totalTasksDone]);
-
   const cardAvatarSize = layout.density === 'dense' ? 16 : layout.density === 'compact' ? 18 : 20;
 
   return (
@@ -1208,9 +1188,6 @@ export function LiveSwarmViewer({
             </span>
           </div>
 
-          <div className="lsv-header-right">
-            <span className="lsv-summary-stat tabular">{rightSummaryText}</span>
-          </div>
         </div>
       )}
 
