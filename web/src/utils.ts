@@ -188,6 +188,7 @@ export const SLUG_PROJECT_CODES: Record<string, string> = {
   'east-singhbhum-public-spending': 'P26',
   'chennai-metro-phase-2-porur-connectivity': 'P27',
   'just-released': 'P28',
+  'ap-liquor-procurement': 'P29',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {
