@@ -1,8 +1,10 @@
-import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
+import { CalendarDays, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { FindingsCalendar, formatDay } from '../components/FindingsCalendar';
 import { VoteButtons } from '../components/VoteButtons';
 import { FINDING_FILTER_OPTIONS, getFindingTag } from '../lib/tags';
+import { useRouter } from '../router';
 import type { FindingItem, MissionItem } from '../types';
 import { formatRelativeTime, isProposalMission, projectCodeFor, safeExternalUrl } from '../utils';
 
@@ -159,9 +161,23 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
   const [error, setError] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectTrend[]>([]);
   const [featured, setFeatured] = useState<FindingItem[]>([]);
+  const { search: urlSearch } = useRouter();
+  // A chosen day (YYYY-MM-DD, India Standard Time) lives in the URL (?date=) so a day can be shared.
+  const [day, setDay] = useState<string>(() => {
+    const d = new URLSearchParams(urlSearch).get('date') || '';
+    return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : '';
+  });
+  const [calendarOpen, setCalendarOpen] = useState(true);
 
-  // The default view (no filter, search or chosen order) leads with the most upvoted findings.
-  const defaultView = !status && !topic && !search.trim() && sort === 'latest';
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (day) url.searchParams.set('date', day);
+    else url.searchParams.delete('date');
+    if (url.href !== window.location.href) window.history.replaceState(window.history.state, '', url.href);
+  }, [day]);
+
+  // The default view (no filter, search, day or chosen order) leads with the most upvoted findings.
+  const defaultView = !status && !topic && !search.trim() && !day && sort === 'latest';
 
   useEffect(() => {
     if (!defaultView) return;
@@ -197,7 +213,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
 
   useEffect(() => {
     setPage(0);
-  }, [status, topic, search, sort]);
+  }, [status, topic, search, sort, day]);
 
   useEffect(() => {
     let cancelled = false;
@@ -210,6 +226,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
           mission: topic || undefined,
           sort,
           search: search.trim() || undefined,
+          date: day || undefined,
           limit: PAGE_SIZE,
           offset: page * PAGE_SIZE,
         })
@@ -231,9 +248,9 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [status, topic, search, sort, page, refreshTick]);
+  }, [status, topic, search, sort, day, page, refreshTick]);
 
-  const filtered = Boolean(status || topic || search);
+  const filtered = Boolean(status || topic || search || day);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const goToPage = (next: number) => {
     setPage(next);
@@ -297,8 +314,32 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            className={`btn btn-secondary btn-sm pulse-calendar-toggle${calendarOpen ? ' is-open' : ''}`}
+            onClick={() => setCalendarOpen((v) => !v)}
+            aria-expanded={calendarOpen}
+          >
+            <CalendarDays size={14} aria-hidden="true" />
+            <span>{calendarOpen ? 'Hide calendar' : 'Browse by day'}</span>
+          </button>
+          {day && (
+            <button
+              type="button"
+              className="pulse-day-chip"
+              onClick={() => setDay('')}
+              aria-label={`Showing findings from ${formatDay(day)}. Show all days`}
+            >
+              {formatDay(day)}
+              <X size={12} aria-hidden="true" />
+            </button>
+          )}
         </div>
       </header>
+
+      {calendarOpen && (
+        <FindingsCalendar selected={day} mission={topic || undefined} onSelect={(d) => setDay(d)} />
+      )}
 
       {defaultView && page === 0 && featured.length > 0 && (
         <section className="pulse-featured" aria-labelledby="pulse-featured-title">
@@ -317,14 +358,18 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       <p className="pulse-count" aria-live="polite">
         {loading
           ? 'Loading…'
-          : `${total.toLocaleString('en-IN')} finding${total === 1 ? '' : 's'}${filtered ? ' match' : ''}`}
+          : `${total.toLocaleString('en-IN')} finding${total === 1 ? '' : 's'}${
+              day ? ` made on ${formatDay(day)}` : ''
+            }${filtered && !(day && !status && !topic && !search) ? ' match' : ''}`}
       </p>
 
       {error && <div className="state-banner">Failed to load findings: {error}</div>}
 
       {!loading && !error && findings.length === 0 && (
         <div className="state-banner">
-          {filtered
+          {day && !status && !topic && !search
+            ? `No findings were made on ${formatDay(day)}. Pick another day.`
+            : filtered
             ? 'Nothing matches these filters. Try a different topic or clear the search.'
             : 'No findings yet. Agents publish here once their work has been checked.'}
         </div>

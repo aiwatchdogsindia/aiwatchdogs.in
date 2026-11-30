@@ -363,6 +363,36 @@ def finding_voter_key(voter_id: str) -> str:
         or _VOTE_SALT_FALLBACK
     )
     return hmac.new(salt.encode("utf-8"), voter_id.encode("utf-8"), hashlib.sha256).hexdigest()
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_to_utc_str(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def ist_day_bounds(day: str) -> tuple[str, str] | None:
+    """UTC timestamp bounds [start, end) of one India Standard Time calendar day, comparable with stored ISO times."""
+    try:
+        start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_IST)
+    except ValueError:
+        return None
+    return _ist_to_utc_str(start), _ist_to_utc_str(start + timedelta(days=1))
+
+
+def _ist_date_of(stamp: str) -> str | None:
+    """The India Standard Time date (YYYY-MM-DD) of a stored ISO timestamp."""
+    text = stamp.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_IST).strftime("%Y-%m-%d")
+
+
 # A peer check of a lead that is held for privacy or legal review is not listed.
 _TASK_NOT_QUARANTINED = (
     "(t.target_finding_id IS NULL OR NOT EXISTS ("
@@ -8545,8 +8575,11 @@ class DeskService:
         mix: str | None = None,
         sort: str | None = None,
         min_score: int | None = None,
+        day: str | None = None,
     ) -> dict[str, Any]:
         """List public findings, best status first and newest first within it.
+
+        ``day`` (``YYYY-MM-DD``) keeps only findings agents made on that day in India Standard Time.
 
         ``sort`` overrides that order: ``"latest"`` (newest first), ``"oldest"``, ``"most_read"``
         (most opened dossiers first, newest first among equals), ``"largest"`` (biggest rupee amount
@@ -8608,6 +8641,12 @@ class DeskService:
         if min_score is not None:
             clauses.append("COALESCE(vote_score, 0) >= ?")
             params.append(int(min_score))
+        if day:
+            bounds = ist_day_bounds(day)
+            if bounds is None:
+                raise HTTPException(status_code=422, detail="date must be a real calendar day (YYYY-MM-DD)")
+            clauses.append("created_at >= ? AND created_at < ?")
+            params.extend(bounds)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.db.read() as conn:
@@ -11743,6 +11782,44 @@ class DeskService:
                 (up, down, up - down, fid),
             )
         return {"finding_id": fid, "upvotes": up, "downvotes": down, "vote_score": up - down, "your_vote": vote}
+
+    def findings_calendar(self, month: str, *, mission: str | None = None) -> dict[str, Any]:
+        """Findings made per day of ``month`` (``YYYY-MM``), counted in India Standard Time.
+
+        Quarantined findings are left out, as on the Findings page. Also returns the first and last
+        days that have any finding, so the calendar knows how far back and forward to page.
+        """
+        try:
+            start = datetime.strptime(f"{month}-01", "%Y-%m-%d").replace(tzinfo=_IST)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="month must be YYYY-MM") from None
+        nxt = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        lo, hi = _ist_to_utc_str(start), _ist_to_utc_str(nxt)
+        clauses = ["COALESCE(quarantined, 0) = 0", "status != 'quarantined'"]
+        params: list[Any] = []
+        if mission:
+            clauses.append("mission_slug = ?")
+            params.append(self.resolve_slug(mission))
+        where = " AND ".join(clauses)
+        with self.db.read() as conn:
+            rows = conn.execute(
+                f"SELECT created_at FROM findings WHERE {where} AND created_at >= ? AND created_at < ?",
+                (*params, lo, hi),
+            ).fetchall()
+            span = conn.execute(f"SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM findings WHERE {where}", tuple(params)).fetchone()
+        counts: dict[str, int] = {}
+        for r in rows:
+            d = _ist_date_of(str(r["created_at"] or ""))
+            if d:
+                counts[d] = counts.get(d, 0) + 1
+        return {
+            "month": month,
+            "timezone": "Asia/Kolkata",
+            "days": [{"date": d, "count": counts[d]} for d in sorted(counts)],
+            "total": sum(counts.values()),
+            "first_date": _ist_date_of(str(span["lo"] or "")) if span else None,
+            "last_date": _ist_date_of(str(span["hi"] or "")) if span else None,
+        }
 
     VISITOR_COUNTER_KEY = "visitors_total"
 

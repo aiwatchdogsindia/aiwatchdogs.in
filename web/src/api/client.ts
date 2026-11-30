@@ -1022,6 +1022,20 @@ export const api = {
     };
   },
 
+  /** Findings made per day of a month (YYYY-MM), counted in India Standard Time. */
+  async getFindingsCalendar(month: string, mission?: string): Promise<FindingsCalendar> {
+    const sp = new URLSearchParams({ month });
+    if (mission) sp.set('mission', mission);
+    const raw = asRecord(await fetchJson<unknown>(`/api/findings/calendar?${sp.toString()}`));
+    return {
+      month: String(raw.month ?? month),
+      days: asArray<{ date: string; count: number }>(raw.days),
+      total: Number(raw.total ?? 0),
+      first_date: (raw.first_date as string | null) ?? null,
+      last_date: (raw.last_date as string | null) ?? null,
+    };
+  },
+
   async getFindings(
     params: {
       status?: string;
@@ -1037,6 +1051,8 @@ export const api = {
       sort?: 'latest' | 'oldest' | 'most_read' | 'largest' | 'top';
       /** Only findings whose reader vote score (up minus down) is at least this. */
       min_score?: number;
+      /** Only findings agents made on this day (YYYY-MM-DD, India Standard Time). */
+      date?: string;
     } = {},
   ): Promise<PaginatedFindings> {
     const sp = new URLSearchParams();
@@ -1050,6 +1066,7 @@ export const api = {
     if (params.mix) sp.set('mix', params.mix);
     if (params.sort) sp.set('sort', params.sort);
     if (params.min_score != null) sp.set('min_score', String(params.min_score));
+    if (params.date) sp.set('date', params.date);
     const qs = sp.toString();
     const raw = await fetchJson<unknown>(`/api/findings${qs ? `?${qs}` : ''}`);
     if (Array.isArray(raw)) {
@@ -1562,4 +1579,13 @@ export interface ReleasesResponse {
   offset: number;
   categories: Array<{ id: string; label: string; count: number }>;
   feeds: ReleaseFeedStatus[];
+}
+
+/** Per-day finding counts for one month (/api/findings/calendar). */
+export interface FindingsCalendar {
+  month: string;
+  days: Array<{ date: string; count: number }>;
+  total: number;
+  first_date: string | null;
+  last_date: string | null;
 }

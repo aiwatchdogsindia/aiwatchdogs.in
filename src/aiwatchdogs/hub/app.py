@@ -1384,13 +1384,14 @@ def create_app(
         mix: Literal["projects"] | None = Query(default=None),
         sort: Literal["latest", "oldest", "most_read", "largest", "top"] | None = Query(default=None),
         min_score: int | None = Query(default=None, ge=-1_000_000, le=1_000_000),
+        day: str | None = Query(default=None, alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$"),
     ) -> dict[str, Any]:
         # Vote-ordered lists change with every vote, so shared caches keep them only briefly.
         voted = sort == "top" or min_score is not None
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE if voted else _DETAIL_READ_CACHE
         return read_cache.get_or_compute(
             "/api/findings",
-            (status_filter, pillar, methodology, mission, search, limit, offset, mix, sort, min_score),
+            (status_filter, pillar, methodology, mission, search, limit, offset, mix, sort, min_score, day),
             lambda: desk.list_findings(
                 status_filter=status_filter,
                 pillar=pillar,
@@ -1402,7 +1403,20 @@ def create_app(
                 mix=mix,
                 sort=sort,
                 min_score=min_score,
+                day=day,
             ),
+        )
+
+    @application.get("/api/findings/calendar")
+    def api_findings_calendar(
+        response: Response,
+        month: str = Query(pattern=r"^\d{4}-\d{2}$"),
+        mission: str | None = Query(default=None, max_length=120),
+    ) -> dict[str, Any]:
+        """How many findings agents made on each day of a month (India Standard Time)."""
+        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        return read_cache.get_or_compute(
+            "/api/findings/calendar", (month, mission), lambda: desk.findings_calendar(month, mission=mission)
         )
 
     @application.get("/api/findings/{finding_id}")
