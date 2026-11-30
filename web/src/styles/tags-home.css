@@ -356,6 +356,12 @@
   color: var(--ink-4);
 }
 
+/* Pages with a longer intro (New releases): let the tagline use the row beside the title
+   instead of wrapping into a narrow column with empty space to its right. */
+.pulse-header--wide .pulse-tagline {
+  max-width: 78ch;
+}
+
 .pulse-tools {
   grid-column: 1 / -1;
   display: flex;

@@ -172,6 +172,25 @@ def _clean_text(raw: str | None) -> str:
     return scrubbed[:MAX_TITLE_CHARS].strip()
 
 
+# /releases lists English titles only. PIB in particular serves many notes in Hindi as well; those are
+# dropped when a feed is read, so they are never stored, listed, alerted on or turned into tasks.
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+# Rows stored before the filter existed are hidden on read. A Hindi headline always carries at least one
+# of these vowel signs or the virama, so a plain LIKE test finds them on both SQLite and Postgres.
+_DEVANAGARI_MARKS = ("\u093e", "\u093f", "\u0940", "\u0941", "\u0947", "\u0948", "\u094b", "\u094d")
+_ENGLISH_ONLY_SQL = " AND ".join("title NOT LIKE ?" for _ in _DEVANAGARI_MARKS)
+_ENGLISH_ONLY_PARAMS: tuple[str, ...] = tuple(f"%{m}%" for m in _DEVANAGARI_MARKS)
+
+
+def is_english_title(title: str) -> bool:
+    """True when a title is written mainly in Latin script (an English listing), not Devanagari."""
+    devanagari = len(_DEVANAGARI_RE.findall(title or ""))
+    if devanagari == 0:
+        return True
+    return devanagari * 4 < len(_LATIN_RE.findall(title))
+
+
 def _host_ok(url: str, hosts: frozenset[str]) -> bool:
     return (urlsplit(url).hostname or "").lower().rstrip(".") in hosts
 
@@ -339,7 +358,8 @@ def scan_feed(feed: ReleaseFeed, client: Any) -> FeedResult:
         return FeedResult(feed.id, skipped=True, error=f"not configured (set {feed.requires_env})")
     try:
         body = fetch_feed(feed, client)
-        return FeedResult(feed.id, items=PARSERS[feed.kind](body, feed))
+        items = [i for i in PARSERS[feed.kind](body, feed) if is_english_title(i.title)]
+        return FeedResult(feed.id, items=items)
     except Exception as exc:  # one broken feed must never stop the others
         return FeedResult(feed.id, error=_redact(f"{type(exc).__name__}: {exc}"))
 
@@ -661,8 +681,8 @@ def queue_release_tasks(db: Any, *, now: str | None = None) -> dict[str, Any]:
         rows = conn.execute(
             "SELECT id, feed_id, category, title, url, publisher, first_seen_at FROM release_items "
             f"WHERE status = 'new' AND task_id IS NULL AND category IN ({ph}) AND first_seen_at >= ? "
-            "ORDER BY first_seen_at DESC, id ASC LIMIT ?",
-            (*cats, window_start, budget),
+            f"AND {_ENGLISH_ONLY_SQL} ORDER BY first_seen_at DESC, id ASC LIMIT ?",
+            (*cats, window_start, *_ENGLISH_ONLY_PARAMS, budget),
         ).fetchall()
         created = 0
         for row in rows:
@@ -712,15 +732,15 @@ def list_releases(
 ) -> dict[str, Any]:
     eff_limit = max(1, min(int(limit), 200))
     eff_offset = max(0, min(int(offset), 50_000))
-    clauses: list[str] = []
-    params: list[Any] = []
+    clauses: list[str] = [_ENGLISH_ONLY_SQL]
+    params: list[Any] = list(_ENGLISH_ONLY_PARAMS)
     if category and category in RELEASE_CATEGORIES:
         clauses.append("category = ?")
         params.append(category)
     if feed_id and feed_id in FEEDS_BY_ID:
         clauses.append("feed_id = ?")
         params.append(feed_id)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where = f"WHERE {' AND '.join(clauses)}"
     with db.read() as conn:
         total = int(conn.execute(f"SELECT COUNT(*) AS n FROM release_items {where}", tuple(params)).fetchone()["n"])
         rows = conn.execute(
@@ -729,7 +749,10 @@ def list_releases(
             "LIMIT ? OFFSET ?",
             (*params, eff_limit, eff_offset),
         ).fetchall()
-        counts = conn.execute("SELECT category, COUNT(*) AS n FROM release_items GROUP BY category").fetchall()
+        counts = conn.execute(
+            f"SELECT category, COUNT(*) AS n FROM release_items WHERE {_ENGLISH_ONLY_SQL} GROUP BY category",
+            _ENGLISH_ONLY_PARAMS,
+        ).fetchall()
     return {
         "items": [dict(r) for r in rows],
         "total": total,

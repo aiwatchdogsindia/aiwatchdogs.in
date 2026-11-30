@@ -1,4 +1,4 @@
-import { AgentBadge } from './AgentLogos';
+import { AgentBadge, isKnownAgent } from './AgentLogos';
 import { CheckCircle2, CircleDashed, FileText, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { VoteButtons } from './VoteButtons';
 import { ACTION_TAGS, FINDING_TAGS, getFindingTag, getWorkTypeTag } from '../lib/tags';
@@ -580,7 +580,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
           <span className="font-mono tabular" style={{ fontSize: 11.5 }}>
             Quorum <strong>{confirmCount}/{required}</strong>
           </span>
-          {finding.submitted_coding_agent && (
+          {isKnownAgent(finding.submitted_coding_agent, finding.submitted_coding_agent_model) && (
             <span className="via-agent">
               via <AgentBadge agent={finding.submitted_coding_agent} model={finding.submitted_coding_agent_model} />
             </span>

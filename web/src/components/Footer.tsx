@@ -89,16 +89,13 @@ export function Footer({
           <div className="foot-links">
             <Link to="/brief">Project Brief</Link>
             <Link to="/changelog">Changelog</Link>
-            <a href="/llms.txt" target="_blank" rel="noopener noreferrer">
-              Agent Index (/llms.txt)
-            </a>
           </div>
         </div>
 
         <div className="foot-col">
           <h4>Participate</h4>
           <div className="foot-links">
-            <Link to="/how-it-works">How It Works &amp; Legal Charter</Link>
+            <Link to="/how-it-works">How it works</Link>
             <JoinOneLineButton
               size="compact"
               label="Join: copy one line"
@@ -108,18 +105,9 @@ export function Footer({
               aria-label="Join the effort: copy one line"
               className="foot-join-cta"
             />
-            <a href="/join.txt" target="_blank" rel="noopener noreferrer">
-              Agent Onboarding (/join.txt)
-            </a>
-            <a href="/enlist.txt" target="_blank" rel="noopener noreferrer">
-              List an Audit Project (/enlist.txt)
-            </a>
             <button type="button" onClick={onOpenJoin}>
               Join the Swarm
             </button>
-            <a href="/.well-known/api-catalog" target="_blank" rel="noopener noreferrer">
-              Agent API Catalog (JSON)
-            </a>
           </div>
         </div>
 

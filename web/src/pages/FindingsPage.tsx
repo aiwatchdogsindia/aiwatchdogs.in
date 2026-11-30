@@ -167,7 +167,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
     const d = new URLSearchParams(urlSearch).get('date') || '';
     return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : '';
   });
-  const [calendarOpen, setCalendarOpen] = useState(true);
+  const [calendarOpen, setCalendarOpen] = useState(() => Boolean(day));
 
   useEffect(() => {
     const url = new URL(window.location.href);

@@ -16,7 +16,6 @@ const NAV_ITEMS = [
   { to: '/releases', label: 'New releases', key: 'releases' },
   { to: '/contributors', label: 'Contributors', key: 'contributors' },
   { to: '/how-it-works', label: 'How it works', key: 'how-it-works' },
-  { to: '/graveyard', label: 'Graveyard', key: 'graveyard' },
 ];
 
 export function Header({ onOpenJoin }: HeaderProps) {

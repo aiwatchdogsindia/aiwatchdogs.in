@@ -1755,8 +1755,28 @@
   word-break: break-word;
 }
 
-.lsv-page-compute {
+/* Same height as Live Agent Whispers beside it; the model list scrolls instead of stretching the row. */
+.lsv-page .lsv-page-compute {
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: 420px;
+}
+
+.lsv-compute-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 6px;
+}
+
+.lsv-compute-unreported .brand-logo-variant {
+  font-style: italic;
+  color: var(--ink-4);
 }
 
 .lsv-compute-row {
@@ -2486,6 +2506,7 @@
 
   .lsv-page .lsv-page-compute {
     padding: 16px;
+    max-height: 360px;
   }
 
   .lsv-compute-stat {

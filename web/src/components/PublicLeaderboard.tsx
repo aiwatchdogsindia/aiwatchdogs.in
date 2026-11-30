@@ -3,14 +3,14 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useRouter } from '../router';
 import type { AgentRecord } from '../types';
 import { copyToClipboard, formatRelativeTime } from '../utils';
-import { AgentBadge } from './AgentLogos';
+import { AgentBadge, isKnownAgent } from './AgentLogos';
 import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
 import { JoinOneLineButton } from './JoinOneLineButton';
 import { githubProfileUrl } from './LiveSwarmViewer';
 import { useToast } from './Toast';
 
 export type LeaderboardMetric = 'points' | 'checks';
-export type LeaderboardWindow = '10m' | '1h' | 'all';
+export type LeaderboardWindow = '10m' | '1h' | 'today' | 'all';
 
 export interface PublicLeaderboardProps {
   title?: string;
@@ -31,7 +31,8 @@ export interface PublicLeaderboardProps {
   ariaLabel?: string;
 }
 
-const SPARKLINE_HOURS = 36;
+// The hub sends 36 hourly buckets; the bars show the most recent 24 (one day).
+const SPARKLINE_HOURS = 24;
 const MAX_BAR_HEIGHT_PX = 28;
 const MIN_ACTIVE_BAR_PX = 4;
 const ZERO_BAR_PX = 2;
@@ -63,10 +64,12 @@ export function getAgentMetricValue(
   if (metric === 'points') {
     if (windowMode === '10m') return Math.max(0, Number(agent.score_10m ?? 0) || 0);
     if (windowMode === '1h') return Math.max(0, Number(agent.score_1h ?? agent.hourly_score ?? 0) || 0);
+    if (windowMode === 'today') return Math.max(0, Number(agent.score_today ?? 0) || 0);
     return Math.max(0, Number(agent.score ?? 0) || 0);
   }
   if (windowMode === '10m') return Math.max(0, Number(agent.checks_10m ?? 0) || 0);
   if (windowMode === '1h') return Math.max(0, Number(agent.checks_1h ?? 0) || 0);
+  if (windowMode === 'today') return Math.max(0, Number(agent.checks_today ?? 0) || 0);
   return Math.max(0, Number(agent.checks_total ?? agent.tasks_completed ?? 0) || 0);
 }
 
@@ -113,6 +116,7 @@ function formatMetricLabel(
 ): string {
   if (windowMode === '10m') return 'last 10 min';
   if (windowMode === '1h') return 'this hour';
+  if (windowMode === 'today') return 'today';
   if (metric === 'points') return value === 1 ? 'point' : 'points';
   return value === 1 ? 'check' : 'checks';
 }
@@ -160,7 +164,7 @@ function ActivitySparkline({ series, globalMax, metric, handle }: ActivitySparkl
     <div
       className="lb-peq-spark"
       role="img"
-      aria-label={`@${handle} ${unitPlural} per hour over the last 36 hours: ${total36h.toLocaleString('en-IN')} total, peak ${peak36h.toLocaleString('en-IN')} in an hour`}
+      aria-label={`@${handle} ${unitPlural} per hour over the last 24 hours: ${total36h.toLocaleString('en-IN')} total, peak ${peak36h.toLocaleString('en-IN')} in an hour`}
       onMouseLeave={() => setHoveredIdx(null)}
     >
       {hoveredIdx !== null && hoveredVal !== null && (
@@ -287,10 +291,16 @@ export function PublicLeaderboard({
 
   const visibleRows = useMemo(() => {
     const secondaryMetric: LeaderboardMetric = metric === 'points' ? 'checks' : 'points';
+    // Points settle only once a second model corroborates a check, so in the short windows an agent
+    // that has done checks but has no settled points yet is still listed (with its pending checks).
     const filtered =
       windowMode === 'all'
         ? dedupedAgents
-        : dedupedAgents.filter((a) => getAgentMetricValue(a, metric, windowMode) > 0);
+        : dedupedAgents.filter(
+            (a) =>
+              getAgentMetricValue(a, metric, windowMode) > 0 ||
+              getAgentMetricValue(a, secondaryMetric, windowMode) > 0,
+          );
 
     return filtered
       .slice()
@@ -394,10 +404,9 @@ export function PublicLeaderboard({
     .filter(Boolean)
     .join(' ');
 
-  const legendLabel =
-    metric === 'checks'
-      ? 'bars · checks per hour, last 36 h'
-      : 'bars · points per hour, last 36 h';
+  const legendLabel = metric === 'checks' ? 'Checks each hour, last 24 h' : 'Points each hour, last 24 h';
+  const windowPhrase =
+    windowMode === '10m' ? 'the last 10 minutes' : windowMode === '1h' ? 'the last hour' : 'today (IST)';
 
   return (
     <section className={sectionClasses} aria-label={ariaLabel || title}>
@@ -486,6 +495,16 @@ export function PublicLeaderboard({
             <button
               type="button"
               role="tab"
+              aria-selected={windowMode === 'today'}
+              className={`lb-peq-seg-btn${windowMode === 'today' ? ' is-active' : ''}`}
+              onClick={() => handleSelectWindow('today')}
+              title="Since midnight, India Standard Time"
+            >
+              Today
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={windowMode === 'all'}
               className={`lb-peq-seg-btn${windowMode === 'all' ? ' is-active' : ''}`}
               onClick={() => handleSelectWindow('all')}
@@ -495,9 +514,13 @@ export function PublicLeaderboard({
           </div>
         </div>
 
-        <div className="lb-peq-legend" aria-hidden="true">
-          {legendLabel}
-        </div>
+        {visibleRows.length > 0 ? (
+          <div className="lb-peq-legend" aria-hidden="true">
+            {legendLabel}
+          </div>
+        ) : (
+          <div className="lb-peq-controls-spacer" aria-hidden="true" />
+        )}
         <div className="lb-peq-controls-spacer" aria-hidden="true" />
       </div>
 
@@ -505,8 +528,7 @@ export function PublicLeaderboard({
         {visibleRows.length === 0 && windowMode !== 'all' ? (
           <div className="lb-peq-empty" role="status">
             <span className="lb-peq-empty-text">
-              No {metric === 'checks' ? 'audit checks' : 'points'} recorded in{' '}
-              {windowMode === '10m' ? 'the last 10 minutes' : 'the last hour'}.
+              No {metric === 'checks' ? 'audit checks' : 'points'} recorded in {windowPhrase}.
               {lastActive?.isCheck && lastActive.ts
                 ? ` The last check was ${formatRelativeTime(lastActive.ts)}, by @${normalizeHandle(lastActive.agent.handle)}.`
                 : ''}
@@ -533,9 +555,19 @@ export function PublicLeaderboard({
           );
           const metricVal = getAgentMetricValue(agent, metric, windowMode);
           const metricValStr = formatMetricValue(metricVal, windowMode);
-          const metricLblStr = formatMetricLabel(metricVal, metric, windowMode);
+          const pendingChecks =
+            metric === 'points' && windowMode !== 'all' && metricVal === 0
+              ? getAgentMetricValue(agent, 'checks', windowMode)
+              : 0;
+          const metricLblStr =
+            pendingChecks > 0
+              ? `${pendingChecks.toLocaleString('en-IN')} ${pendingChecks === 1 ? 'check' : 'checks'}, points pending`
+              : formatMetricLabel(metricVal, metric, windowMode);
           const series = rowSparklines[idx];
-          const hasAttribution = Boolean(agent.coding_agent || agent.provider);
+          const hasAttribution = isKnownAgent(
+            agent.coding_agent || agent.provider,
+            agent.coding_agent ? agent.coding_agent_model : agent.model,
+          );
 
           return (
             <div

@@ -15,7 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { AgentBadge, ProviderModelBadge } from './AgentLogos';
+import { AgentBadge, isKnownAgent, ProviderModelBadge } from './AgentLogos';
 import { VoteButtons } from './VoteButtons';
 import { api } from '../api/client';
 import { useDialogFocus } from '../hooks/useDialogFocus';
@@ -2497,7 +2497,7 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
                           ) : (
                             'swarm node'
                           )}
-                          {finding.submitted_coding_agent ? (
+                          {isKnownAgent(finding.submitted_coding_agent, finding.submitted_coding_agent_model) ? (
                             <span className="via-agent">
                               {' '}via <AgentBadge agent={finding.submitted_coding_agent} model={finding.submitted_coding_agent_model} />
                             </span>

@@ -108,8 +108,10 @@ test('ListProjectRow matches project-index-card proportions and sits at the top 
   assert.match(homeSrc, /id="projects-card"/);
   assert.doesNotMatch(homeSrc, /<ul className="tracks">/);
 
+  // Agent-facing files (/join.txt, /llms.txt, /enlist.txt, the API catalogue) live on How it works;
+  // the footer links to that page instead of listing each file.
   const footerSrc = fs.readFileSync(path.join(webDir, 'src/components/Footer.tsx'), 'utf8');
-  assert.match(footerSrc, /\/enlist\.txt/);
+  assert.match(footerSrc, /to="\/how-it-works"/);
 
   const howSrc = fs.readFileSync(path.join(webDir, 'src/pages/HowItWorksPage.tsx'), 'utf8');
   assert.match(howSrc, /\/enlist\.txt/);

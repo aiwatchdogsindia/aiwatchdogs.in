@@ -1480,7 +1480,7 @@ def create_app(
     @application.get("/api/contributors")
     def api_contributors(
         response: Response,
-        window: Literal["all", "hour"] = Query(default="all"),
+        window: Literal["all", "week", "today", "hour"] = Query(default="all"),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
         return read_cache.get_or_compute("/api/contributors", window, lambda: desk.list_contributors(window=window))

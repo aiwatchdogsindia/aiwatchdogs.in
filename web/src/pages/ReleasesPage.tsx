@@ -108,7 +108,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
 
   return (
     <div className="container pulse-page">
-      <header className="pulse-header">
+      <header className="pulse-header pulse-header--wide">
         <h1 className="pulse-title">New releases</h1>
         <p className="pulse-tagline">
           New reports, datasets, bills and circulars from official government sources, picked up

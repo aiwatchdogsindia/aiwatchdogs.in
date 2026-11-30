@@ -140,6 +140,13 @@ export interface AgentRecord {
   score_1h?: number;
   checks_10m?: number;
   checks_1h?: number;
+  /** Since midnight India Standard Time. */
+  score_today?: number;
+  checks_today?: number;
+  /** Last 7 days (only sent by /api/contributors?window=week). */
+  score_week?: number;
+  checks_week?: number;
+  window_score?: number;
   checks_total?: number;
   /** Length 36, index 0 = 35h ago, index 35 = current hour */
   hourly_points_36h?: number[];

@@ -148,6 +148,39 @@ def test_one_broken_feed_does_not_stop_the_others() -> None:
     assert len(results["pib"].items) == 3
 
 
+def test_only_english_titles_are_kept() -> None:
+    assert rw.is_english_title("Monthly Data on India's International Trade in Services for October 2026")
+    assert rw.is_english_title("Launch of the PM-KISAN (पीएम-किसान) portal for farmers across India")
+    assert not rw.is_english_title("2026-27 की दूसरी तिमाही (जुलाई-सितंबर) के लिए सकल घरेलू उत्पाद")
+    assert not rw.is_english_title("साइबरएक्स-2026: संयुक्त साइबर अभ्यास का शुभारंभ")
+
+    hindi = PIB_RSS.replace(
+        b"</channel>",
+        "<item><title>अक्टूबर 2026 के लिए आठ प्रमुख उद्योगों का सूचकांक</title>"
+        "<link>https://pib.gov.in/PressReleaseIframePage.aspx?PRID=2001</link></item></channel>".encode(),
+    )
+    with _client(lambda request: httpx.Response(200, content=hindi)) as c:
+        result = rw.scan_feed(_feed("pib"), c)
+    assert len(result.items) == 3 and all(rw.is_english_title(i.title) for i in result.items)
+
+
+def test_hindi_rows_stored_before_the_filter_are_hidden(tmp_path: Path) -> None:
+    db = Database(db_path=tmp_path / "rw.db")
+    db.init_schema()
+    legacy = rw.ReleaseItem(
+        "pib", "dataset",
+        "अक्टूबर 2026 के लिए आठ प्रमुख उद्योगों का सूचकांक",
+        "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=2001", "Press Information Bureau",
+    )
+    items = [*rw.parse_rss(PIB_RSS, _feed("pib")), legacy]
+    rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T00:00:00Z")
+    listing = rw.list_releases(db)
+    assert listing["total"] == 3
+    assert legacy.title not in [i["title"] for i in listing["items"]]
+    assert {c["id"]: c["count"] for c in listing["categories"]}["dataset"] == 1
+    db.close()
+
+
 def test_first_scan_is_a_silent_baseline_then_only_unseen_items_are_new(tmp_path: Path) -> None:
     db = Database(db_path=tmp_path / "rw.db")
     db.init_schema()

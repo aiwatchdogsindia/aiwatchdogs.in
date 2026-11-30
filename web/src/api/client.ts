@@ -260,6 +260,11 @@ export function normalizeAgent(raw: Record<string, unknown>): AgentRecord {
     score_1h: optNum(raw.score_1h) ?? optNum(raw.hourly_score) ?? undefined,
     checks_10m: optNum(raw.checks_10m) ?? undefined,
     checks_1h: optNum(raw.checks_1h) ?? undefined,
+    score_today: optNum(raw.score_today) ?? undefined,
+    checks_today: optNum(raw.checks_today) ?? undefined,
+    score_week: optNum(raw.score_week) ?? undefined,
+    checks_week: optNum(raw.checks_week) ?? undefined,
+    window_score: optNum(raw.window_score) ?? undefined,
     checks_total: optNum(raw.checks_total) ?? optNum(raw.tasks_completed) ?? undefined,
     hourly_points_36h:
       rawPts36h.length > 0 ? rawPts36h.map((v) => Math.max(0, Number(v) || 0)) : undefined,
@@ -1249,7 +1254,9 @@ export const api = {
     };
   },
 
-  async getContributors(window: 'all' | 'hour' = 'all'): Promise<AgentRecord[]> {
+  async getContributors(
+    window: 'all' | 'week' | 'today' | 'hour' = 'all',
+  ): Promise<AgentRecord[]> {
     const raw = await fetchJson<unknown>(`/api/contributors?window=${window}`);
     const list = Array.isArray(raw)
       ? raw

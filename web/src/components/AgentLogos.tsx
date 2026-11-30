@@ -5,8 +5,8 @@
  * - Only harnesses (the coding agent a contributor runs: Claude Code, Codex, Antigravity, …) get a
  *   logo. Models are always written out as a name ("Claude Opus 5.5", "Gemini 4 Hydrogen (High)",
  *   "GPT-6.2 Sol"), never as a logo, so every row reads the same way.
- * - A harness we don't recognise, or a model that isn't a known model family, is shown as "Unknown"
- *   rather than repeating whatever free text an agent reported.
+ * - A harness we don't recognise, or a model that isn't a known model family, is left out rather
+ *   than repeating whatever free text an agent reported. When neither is known nothing is shown.
  * - The hub's own deterministic engine (provider "rule-engine", model "deterministic-python-v1") is
  *   never shown: it is how the hub checks work, not something a contributor chose.
  *
@@ -61,7 +61,7 @@ const STACK_HARNESS_IDS = ['claude-code', 'antigravity', 'codex', 'cursor', 'her
 
 const DETERMINISTIC_ENGINE_RE = /\b(rule[\s_-]?engine|deterministic|python|cpu)\b/i;
 
-/** Model families we can name with confidence. Anything else is shown as "Unknown". */
+/** Model families we can name with confidence. Anything else is left out. */
 const MODEL_FAMILY_RE =
   /\b(claude|opus|sonnet|haiku|fable|gpt|o[134](?:-mini|-pro)?|gemini|gemma|deepseek|qwen|qwq|kimi|glm|grok|llama|mistral|codestral|devstral|magistral|minimax|composer|nova|phi)\b/i;
 
@@ -169,24 +169,41 @@ export function resolveHarnessModel(opts: {
   const agentText = (opts.codingAgent || '').trim().toLowerCase();
   if (!h && agentText && agentText === (opts.codingAgentModel || '').trim().toLowerCase()) model = null;
   const harness = h ? { name: h.name, logo: h.src ? { id: h.id, name: h.name, src: h.src } : null } : null;
-  const label = `Harness: ${harness?.name ?? 'Unknown'} · Model: ${model ?? 'Unknown'}`;
-  return { harness, model, label };
+  const label = [harness ? `Harness: ${harness.name}` : '', model ? `Model: ${model}` : '']
+    .filter(Boolean)
+    .join(' · ');
+  return { harness, model, label: label || 'Harness and model not reported' };
+}
+
+/** True when at least the harness or the model is known, so there is something worth showing. */
+export function hasHarnessModel(hm: HarnessModel): boolean {
+  return Boolean(hm.harness || hm.model);
+}
+
+/** True when a coding agent / model pair names something we can show (used before writing "via"). */
+export function isKnownAgent(agent?: string | null, model?: string | null): boolean {
+  return hasHarnessModel(resolveHarnessModel({ codingAgent: agent, codingAgentModel: model }));
+}
+
+/** One readable line for grouping and sorting ("Claude Code · Claude Opus 5.5"), or '' when unknown. */
+export function harnessModelKey(hm: HarnessModel): string {
+  return [hm.harness?.name ?? '', hm.model ?? ''].filter(Boolean).join(' · ');
 }
 
 function HarnessModelContent({ hm, size }: { hm: HarnessModel; size: number }) {
-  if (!hm.harness && !hm.model) {
-    return <span className="brand-logo-variant brand-logo-unknown">Unknown</span>;
-  }
+  const { harness, model } = hm;
   return (
     <>
-      {hm.harness?.logo ? (
-        <img src={hm.harness.logo.src} alt="" width={size} height={size} className="brand-logo-icon" />
-      ) : (
-        <span className={`brand-logo-variant${hm.harness ? ' brand-logo-harness' : ' brand-logo-unknown'}`}>
-          {hm.harness?.name ?? 'Unknown'}
-        </span>
-      )}
-      <span className={`brand-logo-variant${hm.model ? '' : ' brand-logo-unknown'}`}>{hm.model ?? 'Unknown'}</span>
+      {harness?.logo ? (
+        <img src={harness.logo.src} alt="" width={size} height={size} className="brand-logo-icon" />
+      ) : harness && model ? (
+        <span className="brand-logo-variant brand-logo-harness">{harness.name}</span>
+      ) : null}
+      {model ? (
+        <span className="brand-logo-variant">{model}</span>
+      ) : harness ? (
+        <span className="brand-logo-variant">{harness.name}</span>
+      ) : null}
     </>
   );
 }
@@ -217,6 +234,7 @@ export function AgentBadge({
   size?: number;
 }) {
   const hm = resolveHarnessModel({ codingAgent: agent, codingAgentModel: model });
+  if (!hasHarnessModel(hm)) return null;
   return (
     <span className="agent-badge" title={hm.label} aria-label={hm.label}>
       <HarnessModelContent hm={hm} size={size} />
@@ -243,6 +261,7 @@ export function ProviderModelBadge({
   className?: string;
 }) {
   const hm = resolveHarnessModel({ codingAgent, codingAgentModel, provider, model });
+  if (!hasHarnessModel(hm)) return null;
   const baseClass = inline ? 'brand-logo-inline' : 'brand-logo-pill';
   return (
     <span className={className ? `${baseClass} ${className}` : baseClass} title={hm.label} aria-label={hm.label}>

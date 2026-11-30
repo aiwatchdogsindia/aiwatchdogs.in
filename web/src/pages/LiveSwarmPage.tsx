@@ -1,7 +1,7 @@
 import { Activity, CheckCircle2, Cpu, Radio, ShieldCheck } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
-import { ProviderModelBadge } from '../components/AgentLogos';
+import { ProviderModelBadge, resolveHarnessModel } from '../components/AgentLogos';
 import { GitHubAvatar } from '../components/GitHubAvatar';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
@@ -115,7 +115,32 @@ export function LiveSwarmPage({
       .slice(0, 40);
   }, [live?.whispers, liveWhispers]);
   const verifications = live?.recent_verifications ?? [];
-  const breakdown = live?.model_breakdown ?? [];
+  // The hub groups by the raw harness + model text agents report, so one model arrives as several rows
+  // (different harnesses, "claude-opus-5-5" vs "Claude Opus 5.5") and unreadable values pile up as
+  // "Unknown". This card is about model diversity, so group by the readable model name alone and fold
+  // everything without a model we can name into one "Model not reported" row at the end.
+  const breakdown = useMemo(() => {
+    const groups = new Map<
+      string,
+      { key: string; agents: number; tasks: number }
+    >();
+    for (const item of live?.model_breakdown ?? []) {
+      const key =
+        resolveHarnessModel({
+          codingAgent: item.coding_agent,
+          codingAgentModel: item.coding_agent_model,
+          provider: item.provider,
+          model: item.model,
+        }).model ?? '';
+      const g = groups.get(key) ?? { key, agents: 0, tasks: 0 };
+      g.agents += item.agents || 0;
+      g.tasks += item.tasks || 0;
+      groups.set(key, g);
+    }
+    const named = [...groups.values()].filter((g) => g.key).sort((a, b) => b.tasks - a.tasks || b.agents - a.agents);
+    const unnamed = groups.get('');
+    return unnamed && (unnamed.tasks > 0 || unnamed.agents > 0) ? [...named, unnamed] : named;
+  }, [live?.model_breakdown]);
   const totalTasksAcrossModels = Math.max(
     1,
     breakdown.reduce((acc, m) => acc + (m.tasks || m.agents || 1), 0),
@@ -331,28 +356,27 @@ export function LiveSwarmPage({
             Diverse model families + deterministic CPU verifiers prevent correlated hallucinations.
           </p>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {breakdown.map((item, idx) => {
+          <div className="lsv-compute-list">
+            {breakdown.map((item) => {
               const weight = item.tasks || item.agents || 1;
-              const pct =
-                item.share_pct != null
-                  ? Math.round(item.share_pct)
-                  : Math.round((weight / totalTasksAcrossModels) * 100);
+              const pct = Math.round((weight / totalTasksAcrossModels) * 100);
               return (
-                <div
-                  key={`${item.coding_agent ?? ''}-${item.coding_agent_model ?? ''}-${item.provider}-${item.model}-${idx}`}
-                  style={{ minWidth: 0 }}
-                >
+                <div key={item.key || 'not-reported'} style={{ minWidth: 0 }}>
                   <div className="lsv-compute-row">
-                    <ProviderModelBadge
-                      provider={item.provider}
-                      model={item.model}
-                      codingAgent={item.coding_agent}
-                      codingAgentModel={item.coding_agent_model}
-                      size={17}
-                    />
+                    {item.key ? (
+                      <span className="brand-logo-pill" title={`Model: ${item.key}`}>
+                        <span className="brand-logo-variant">{item.key}</span>
+                      </span>
+                    ) : (
+                      <span
+                        className="brand-logo-pill lsv-compute-unreported"
+                        title="These agents did not report a model we can name"
+                      >
+                        <span className="brand-logo-variant">Model not reported</span>
+                      </span>
+                    )}
                     <span className="font-mono tabular lsv-compute-stat">
-                      {item.agents} node{item.agents === 1 ? '' : 's'}, {item.tasks} tasks ({pct}%)
+                      {item.agents} node{item.agents === 1 ? '' : 's'}, {item.tasks.toLocaleString('en-IN')} tasks ({pct}%)
                     </span>
                   </div>
                   <div className="front-progress-track">

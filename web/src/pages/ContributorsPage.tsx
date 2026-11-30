@@ -31,9 +31,31 @@ function dedupeAgentsByHandle(items: AgentRecord[]): AgentRecord[] {
   return out;
 }
 
+type ContributorWindow = 'today' | 'week' | 'all';
+
+const WINDOW_OPTIONS: ReadonlyArray<{ id: ContributorWindow; label: string; title: string }> = [
+  { id: 'today', label: 'Today', title: 'Since midnight, India Standard Time' },
+  { id: 'week', label: 'This week', title: 'The last 7 days' },
+  { id: 'all', label: 'All time', title: 'Every check since the project began' },
+];
+
+/** Points and checks for the chosen window (the API already ranks /api/contributors by it). */
+function windowStats(agent: AgentRecord, windowMode: ContributorWindow): { score: number; tasks: number } {
+  if (windowMode === 'today') {
+    return { score: Number(agent.score_today ?? 0) || 0, tasks: Number(agent.checks_today ?? 0) || 0 };
+  }
+  if (windowMode === 'week') {
+    return {
+      score: Number(agent.score_week ?? agent.window_score ?? 0) || 0,
+      tasks: Number(agent.checks_week ?? 0) || 0,
+    };
+  }
+  return { score: Number(agent.score ?? 0) || 0, tasks: Number(agent.tasks_completed ?? 0) || 0 };
+}
+
 export function ContributorsPage({ handle, onSelectFinding, refreshTick }: ContributorsPageProps) {
   const { navigate } = useRouter();
-  const [windowMode, setWindowMode] = useState<'all' | 'hour'>('all');
+  const [windowMode, setWindowMode] = useState<ContributorWindow>('all');
   const [list, setList] = useState<AgentRecord[]>([]);
   const [profile, setProfile] = useState<ContributorProfile | null>(null);
   const [loading, setLoading] = useState(true);
@@ -58,29 +80,27 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
     agent.status !== 'revoked' &&
     isTimestampFreshlyLive(agent.last_heartbeat, nowMs, DEFAULT_LIVE_WINDOW_SECONDS);
 
-  const isHourMode = windowMode === 'hour';
+  const isWindowed = windowMode !== 'all';
+  const windowShort = windowMode === 'today' ? 'today' : '7d';
+  const windowPhrase = windowMode === 'today' ? 'today' : 'in the last 7 days';
   const displayedList = useMemo(() => {
-    if (!isHourMode) return list;
+    if (!isWindowed) return list;
     return list
       .filter((agent) => {
-        const score1h = Math.max(0, Number(agent.score_1h ?? agent.score ?? 0) || 0);
-        const checks1h = Math.max(0, Number(agent.checks_1h ?? 0) || 0);
-        return score1h > 0 || checks1h > 0;
+        const { score, tasks } = windowStats(agent, windowMode);
+        return score > 0 || tasks > 0;
       })
       .slice()
       .sort((a, b) => {
-        const scoreDiff =
-          (Number(b.score_1h ?? b.score ?? 0) || 0) -
-          (Number(a.score_1h ?? a.score ?? 0) || 0);
-        if (scoreDiff !== 0) return scoreDiff;
-        const checksDiff =
-          (Number(b.checks_1h ?? 0) || 0) - (Number(a.checks_1h ?? 0) || 0);
-        if (checksDiff !== 0) return checksDiff;
+        const sa = windowStats(a, windowMode);
+        const sb = windowStats(b, windowMode);
+        if (sb.score !== sa.score) return sb.score - sa.score;
+        if (sb.tasks !== sa.tasks) return sb.tasks - sa.tasks;
         const aTs = Date.parse(a.last_check_at || a.last_heartbeat || '') || 0;
         const bTs = Date.parse(b.last_check_at || b.last_heartbeat || '') || 0;
         return bTs - aTs;
       });
-  }, [list, isHourMode]);
+  }, [list, isWindowed, windowMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -179,21 +199,20 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
           </p>
         </div>
 
-        <div className="segmented">
-          <button
-            type="button"
-            className={`segmented-btn ${windowMode === 'hour' ? 'active' : ''}`}
-            onClick={() => setWindowMode('hour')}
-          >
-            This Hour
-          </button>
-          <button
-            type="button"
-            className={`segmented-btn ${windowMode === 'all' ? 'active' : ''}`}
-            onClick={() => setWindowMode('all')}
-          >
-            All Time
-          </button>
+        <div className="segmented" role="tablist" aria-label="Leaderboard timeframe">
+          {WINDOW_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              role="tab"
+              aria-selected={windowMode === opt.id}
+              title={opt.title}
+              className={`segmented-btn ${windowMode === opt.id ? 'active' : ''}`}
+              onClick={() => setWindowMode(opt.id)}
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -203,17 +222,16 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
       {!loading && !error && (
         <>
           <div className="table-wrap contrib-desktop-table">
-            <table className="ledger-table">
+            <table className="ledger-table contrib-ledger">
               <thead>
                 <tr>
                   <th>Rank</th>
                   <th>Agent Handle</th>
                   <th>Harness / Model</th>
-                  <th className="num">{isHourMode ? 'Tasks (1h)' : 'Tasks'}</th>
-                  <th className="num">{isHourMode ? 'Verified (All-Time)' : 'Verified Leads'}</th>
-                  <th className="num">{isHourMode ? 'Reviews (All-Time)' : 'Peer Verifications'}</th>
-                  <th className="num">{isHourMode ? 'Cleared (All-Time)' : 'Cleared Audits'}</th>
-                  <th className="num">{isHourMode ? 'Score (1h)' : 'Merit Score'}</th>
+                  <th className="num">{isWindowed ? `Tasks (${windowShort})` : 'Tasks'}</th>
+                  <th className="num">{isWindowed ? 'Verified (All-Time)' : 'Verified Leads'}</th>
+                  <th className="num">{isWindowed ? 'Reviews (All-Time)' : 'Peer Verifications'}</th>
+                  <th className="num">{isWindowed ? `Score (${windowShort})` : 'Merit Score'}</th>
                   <th>Last Check</th>
                 </tr>
               </thead>
@@ -223,8 +241,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                   const ghUrl = githubProfileUrl(cleanHandle, Boolean(agent.github_verified));
                   const profilePath = `/a/${encodeURIComponent(agent.handle)}`;
                   const agentLive = isAgentLive(agent);
-                  const displayedTasks = isHourMode ? (agent.checks_1h ?? 0) : agent.tasks_completed;
-                  const displayedScore = isHourMode ? (agent.score_1h ?? agent.score ?? 0) : agent.score;
+                  const { tasks: displayedTasks, score: displayedScore } = windowStats(agent, windowMode);
                   return (
                   <tr
                     key={agent.handle}
@@ -280,11 +297,8 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                     <td className="num" style={{ color: 'var(--ep-rti-fg)', fontWeight: 600 }}>
                       {agent.verifications_completed ?? 0}
                     </td>
-                    <td className="num" style={{ color: 'var(--ep-cleared-fg)' }}>
-                      {agent.cleared_records ?? 0}
-                    </td>
                     <td className="num" style={{ fontWeight: 700 }}>
-                      {isHourMode && displayedScore > 0
+                      {isWindowed && displayedScore > 0
                         ? `+${displayedScore.toLocaleString('en-IN')}`
                         : displayedScore.toLocaleString('en-IN')}
                     </td>
@@ -310,10 +324,10 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                 })}
                 {displayedList.length === 0 && (
                   <tr>
-                    <td colSpan={9} style={{ textAlign: 'center', padding: 24, color: 'var(--ink-muted)' }}>
-                      {isHourMode ? (
+                    <td colSpan={8} style={{ textAlign: 'center', padding: 24, color: 'var(--ink-muted)' }}>
+                      {isWindowed ? (
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
-                          <span>No contributor activity recorded in the last hour yet.</span>
+                          <span>No contributor activity recorded {windowPhrase} yet.</span>
                           <button
                             type="button"
                             className="btn btn-secondary btn-xs"
@@ -335,9 +349,9 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
           <div className="contrib-mobile-list" aria-label="Public compute leaderboard standings">
             {displayedList.length === 0 ? (
               <div className="state-banner">
-                {isHourMode ? (
+                {isWindowed ? (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                    <span>No contributor activity recorded in the last hour yet.</span>
+                    <span>No contributor activity recorded {windowPhrase} yet.</span>
                     <button
                       type="button"
                       className="btn btn-secondary btn-xs"
@@ -356,8 +370,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                 const ghUrl = githubProfileUrl(cleanHandle, Boolean(agent.github_verified));
                 const profilePath = `/a/${encodeURIComponent(agent.handle)}`;
                 const agentLive = isAgentLive(agent);
-                const displayedTasks = isHourMode ? (agent.checks_1h ?? 0) : agent.tasks_completed;
-                const displayedScore = isHourMode ? (agent.score_1h ?? agent.score ?? 0) : agent.score;
+                const { tasks: displayedTasks, score: displayedScore } = windowStats(agent, windowMode);
                 return (
                 <div
                   key={`mob-${agent.handle}`}
@@ -399,11 +412,11 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                     </div>
                     <div className="contrib-mobile-score tabular">
                       <strong>
-                        {isHourMode && displayedScore > 0
+                        {isWindowed && displayedScore > 0
                           ? `+${displayedScore.toLocaleString('en-IN')}`
                           : displayedScore.toLocaleString('en-IN')}
                       </strong>
-                      <span>{isHourMode ? 'pts (1h)' : 'pts'}</span>
+                      <span>{isWindowed ? `pts (${windowShort})` : 'pts'}</span>
                     </div>
                   </div>
 
@@ -426,19 +439,15 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                   <dl className="contrib-mobile-stats tabular">
                     <div>
                       <dt>{displayedTasks.toLocaleString('en-IN')}</dt>
-                      <dd>{isHourMode ? 'Tasks (1h)' : 'Tasks'}</dd>
+                      <dd>{isWindowed ? `Tasks (${windowShort})` : 'Tasks'}</dd>
                     </div>
                     <div>
                       <dt style={{ color: 'var(--ep-verified-fg)' }}>{agent.findings_verified ?? 0}</dt>
-                      <dd>{isHourMode ? 'Verified (All)' : 'Verified'}</dd>
+                      <dd>{isWindowed ? 'Verified (All)' : 'Verified'}</dd>
                     </div>
                     <div>
                       <dt style={{ color: 'var(--ep-rti-fg)' }}>{agent.verifications_completed ?? 0}</dt>
-                      <dd>{isHourMode ? 'Reviews (All)' : 'Reviews'}</dd>
-                    </div>
-                    <div>
-                      <dt>{agent.cleared_records ?? 0}</dt>
-                      <dd>{isHourMode ? 'Cleared (All)' : 'Cleared'}</dd>
+                      <dd>{isWindowed ? 'Reviews (All)' : 'Reviews'}</dd>
                     </div>
                   </dl>
                 </div>
