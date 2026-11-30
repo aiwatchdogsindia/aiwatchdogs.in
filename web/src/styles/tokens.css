@@ -1,4 +1,16 @@
-/* AI Watchdogs · India — White Broadsheet Tokens with Tiranga accents (Vercel Geist Serif) */
+/* AI Watchdogs · India — White Broadsheet Tokens with Tiranga accents (Vercel Geist Serif + Geist Sans) */
+
+/* Geist Serif ships in one weight (400); its only variable axis is ELSH, the dot shape. It is the
+   display face: headings, titles and large numbers, always at 400. Asking it for 500-700 makes the
+   browser fake a bold by smearing the outlines, which glows on the dark theme, so weight synthesis
+   is switched off below. Running text, labels and controls use Geist Sans, which has real weights. */
+@font-face {
+  font-family: 'Geist Sans';
+  src: url('/fonts/GeistSans-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
 
 @font-face {
   font-family: 'Geist Serif';
@@ -123,8 +135,8 @@
 
   /* Typography — Vercel Geist Serif across the entire website; Geist Mono strictly for raw code/terminal blocks */
   --font-serif: 'Geist Serif', 'Times New Roman', Times, Georgia, serif;
-  --font-sans: 'Geist Serif', 'Times New Roman', Times, Georgia, serif;
-  --font-mono: 'Geist Serif', 'Times New Roman', Times, Georgia, serif;
+  --font-sans: 'Geist Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif;
+  --font-mono: var(--font-sans); /* small uppercase labels and tabular figures */
   --font-code: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* Edge-to-Edge Banding Geometry & Spacing Scale */

@@ -145,6 +145,16 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
       .then((data) => {
         if (cancelled) return;
         setFinding(data);
+        // Count a read for "Most read", once per finding per browser session.
+        try {
+          const seenKey = `aw.read.${String(findingId)}`;
+          if (!window.sessionStorage.getItem(seenKey)) {
+            window.sessionStorage.setItem(seenKey, '1');
+            void api.recordFindingView(findingId).catch(() => {});
+          }
+        } catch {
+          // storage blocked: skip counting rather than count every open
+        }
         setRtiDraft(data.rti_draft ?? null);
         setRtiAuthority((data.rti_draft?.public_authority || data.entity_name || '').slice(0, 160));
       })
@@ -515,8 +525,11 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
               id="finding-drawer-title"
               className="font-serif drawer-title"
             >
-              {loading ? 'Loading evidence dossier…' : finding?.title || 'Finding Dossier'}
+              {loading ? 'Loading evidence dossier…' : finding?.headline || finding?.title || 'Finding Dossier'}
             </h2>
+            {!loading && finding?.headline && finding.headline !== finding.title && (
+              <p className="drawer-record-title">Record title: {finding.title}</p>
+            )}
           </div>
 
           <button

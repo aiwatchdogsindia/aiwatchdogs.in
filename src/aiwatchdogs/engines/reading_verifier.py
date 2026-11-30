@@ -595,3 +595,507 @@ def verify_budget_extraction(
         warnings=warnings,
         golden_accuracy=golden_accuracy,
     )
+
+
+_META_NON_METRIC_KEYS = frozenset(
+    {"page", "line_number", "label", "verbatim_quote", "year", "fy", "financial_year", "id", "serial_no", "s_no"}
+)
+
+
+_UNIT_SCALE_MULTIPLIERS: tuple[tuple[str, float], ...] = (
+    ("crore", 10_000_000.0),
+    ("cr", 10_000_000.0),
+    ("lakh", 100_000.0),
+    ("lac", 100_000.0),
+    ("thousand", 1_000.0),
+)
+_UNIT_BASE_CURRENCY_MARKERS: tuple[str, ...] = ("rupee", "rs", "inr")
+
+
+def unit_to_inr_multiplier(unit_val: Any) -> float | None:
+    """Map an Indian currency unit string ('crore', 'Rs in lakh', 'rupees', 'Rs', '₹', 'INR') to its INR multiplier.
+
+    Resolves scale words (crore/lakh/thousand) across ALL tokens before currency markers (Rs/rupees/₹/INR)
+    so compound printed headers like 'Rs in lakh' or '₹ in crore' resolve to 100,000 / 10,000,000 rather than 1.
+    """
+    raw = str(unit_val or "").strip()
+    if not raw:
+        return None
+    norm = _norm_text(raw)
+    tokens = [t.strip(".,;:()[]{}") for t in norm.split() if t.strip(".,;:()[]{}")]
+    for tok in tokens:
+        for prefix, mult in _UNIT_SCALE_MULTIPLIERS:
+            if tok == prefix or (len(prefix) >= 4 and tok.startswith(prefix)):
+                return mult
+    for tok in tokens:
+        for prefix in _UNIT_BASE_CURRENCY_MARKERS:
+            if tok == prefix or (len(prefix) >= 4 and tok.startswith(prefix)):
+                return 1.0
+    if "₹" in raw:
+        return 1.0
+    return None
+
+
+def verify_document_extraction(
+    submission: dict[str, Any],
+    *,
+    document_type: str = "union_budget_sbe",
+    expected_sha256: str | None = None,
+    page_texts: dict[int, str] | None = None,
+    expected_grand_total: dict[str, float] | None = None,
+    required_fields: list[str] | None = None,
+    numeric_fields: list[str] | None = None,
+    min_rows: int = 1,
+    max_page: int | None = None,
+    abs_tolerance: float = DEFAULT_ABS_TOLERANCE,
+    rel_tolerance: float = DEFAULT_REL_TOLERANCE,
+    golden_expected: dict[str, Any] | None = None,
+    min_golden_accuracy: float | None = None,
+    require_text_verification: bool = False,
+) -> ReadingVerificationResult:
+    """Universal deterministic verifier for R1 AI document extractions.
+
+    - ``document_type == "union_budget_sbe"`` (or any task supplying ``expected_grand_total``
+      with ``printed_grand_total``) delegates directly to ``verify_budget_extraction`` so all
+      Union Budget SBE invariants remain 100% unchanged.
+    - Generalized document types (``generic_table``, ``audit_report``, ``procurement_record``,
+      ``budget_document``, ``parliamentary_reply``, ``court_order``, ``public_record``, etc.)
+      allow optional ``printed_grand_total`` while strictly enforcing SHA-256 digest matching,
+      BNS Sec 356 neutrality, DPDP PII scrubbing, required fields, verbatim quote & numeric
+      grounding against page text (when text layer is present), and automatic routing to
+      independent 2-model corroboration whenever server-pinned text is absent or pages are scans.
+    """
+    clean_doc_type = str(document_type or "union_budget_sbe").strip().lower()
+    if clean_doc_type == "union_budget_sbe":
+        res = verify_budget_extraction(
+            submission,
+            expected_sha256=expected_sha256,
+            page_texts=page_texts,
+            expected_grand_total=expected_grand_total,
+            min_rows=min_rows,
+            max_page=max_page,
+            abs_tolerance=abs_tolerance,
+            rel_tolerance=rel_tolerance,
+            golden_expected=golden_expected,
+            min_golden_accuracy=min_golden_accuracy,
+            require_text_verification=require_text_verification,
+        )
+        if not res.accepted or not required_fields:
+            return res
+        # Also check declared required_fields on rows when specified
+        extra_errors: list[str] = []
+        rows = submission.get("rows") if isinstance(submission, dict) else []
+        for idx, row in enumerate(rows if isinstance(rows, list) else []):
+            if not isinstance(row, dict):
+                continue
+            for req in required_fields:
+                val = row.get(req)
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    extra_errors.append(f"rows[{idx}] missing required field '{req}'.")
+        if extra_errors:
+            checks = dict(res.checks)
+            checks["schema_fields"] = "fail"
+            return ReadingVerificationResult(
+                accepted=False,
+                verification_mode="rejected",
+                checks=checks,
+                column_sums=res.column_sums,
+                printed_grand_total=res.printed_grand_total,
+                errors=extra_errors,
+                warnings=res.warnings,
+                golden_accuracy=res.golden_accuracy,
+            )
+        return res
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    checks: dict[str, str] = {
+        "document_digest": "unrecorded",
+        "schema_fields": "unrecorded",
+        "verbatim_quotes": "unrecorded",
+        "row_figures_grounded": "unrecorded",
+        "neutrality_privacy": "unrecorded",
+    }
+
+    if not isinstance(submission, dict):
+        return ReadingVerificationResult(
+            accepted=False,
+            verification_mode="rejected",
+            checks=checks,
+            errors=["Extraction submission must be a JSON object."],
+        )
+
+    # 1. Privacy & neutrality screening across every submitted string
+    _, pii_cats = scrub_pii_in_obj(submission)
+    if pii_cats:
+        checks["neutrality_privacy"] = "fail"
+        errors.append(f"Submission contains personal data (DPDP Act 2023): {', '.join(sorted(set(pii_cats)))}.")
+    else:
+        bad_terms: list[str] = []
+        for top_field in ("summary", "title", "notes"):
+            if isinstance(submission.get(top_field), str):
+                bad_terms.extend(scan_forbidden_terms(submission[top_field]))
+        for row in submission.get("rows") or []:
+            if isinstance(row, dict):
+                for k, v in row.items():
+                    if k != "verbatim_quote" and isinstance(v, str):
+                        bad_terms.extend(scan_forbidden_terms(v))
+        if bad_terms:
+            checks["neutrality_privacy"] = "fail"
+            errors.append(
+                f"Submission violates neutral wording (BNS Sec 356): {', '.join(sorted(set(bad_terms))[:5])}."
+            )
+        else:
+            checks["neutrality_privacy"] = "pass"
+
+    # 2. Document digest and page bounds
+    raw_page = submission.get("page")
+    if raw_page is None and isinstance(submission.get("pages"), list) and submission["pages"]:
+        raw_page = submission["pages"][0]
+    page_num = int(raw_page) if isinstance(raw_page, int) and not isinstance(raw_page, bool) else 0
+    if page_num < 1:
+        errors.append("Submission must include a positive integer 'page' (or non-empty 'pages' list).")
+    elif max_page is not None and page_num > max_page:
+        errors.append(f"Submission page {page_num} exceeds document page count ({max_page}).")
+
+    sub_sha = str(submission.get("document_sha256") or "").strip().lower()
+    if expected_sha256:
+        exp = expected_sha256.strip().lower()
+        if sub_sha != exp:
+            checks["document_digest"] = "fail"
+            errors.append(f"document_sha256 mismatch: expected {exp}, got {sub_sha or '<missing>'}.")
+        else:
+            checks["document_digest"] = "pass"
+    elif sub_sha and _SHA256_RE.match(sub_sha):
+        checks["document_digest"] = "pass"
+    else:
+        checks["document_digest"] = "fail"
+        errors.append("document_sha256 must be a valid 64-character lowercase hex SHA-256.")
+
+    # 3. Text layer inspection (per page)
+    norm_page_texts: dict[int, str] = {}
+    page_num_tokens: dict[int, set[float]] = {}
+    text_backed_pages: set[int] = set()
+    sparse_pages: set[int] = set()
+    if page_texts:
+        for p, raw in page_texts.items():
+            try:
+                p_int = int(p)
+            except (TypeError, ValueError):
+                continue
+            nt = _norm_text(raw or "")
+            norm_page_texts[p_int] = nt
+            page_num_tokens[p_int] = _extract_numeric_tokens(raw or "")
+            if len(nt) >= 20:
+                text_backed_pages.add(p_int)
+            else:
+                sparse_pages.add(p_int)
+    has_text_layer = bool(text_backed_pages)
+    if require_text_verification and not has_text_layer:
+        errors.append("No extractable text layer available to verify verbatim quotes.")
+
+    # Optional column headers check
+    raw_headers = submission.get("column_headers")
+    if isinstance(raw_headers, list) and raw_headers:
+        clean_headers = [str(h).strip() for h in raw_headers if str(h).strip()]
+        if clean_headers and has_text_layer:
+            combined_norm = " ".join(norm_page_texts[p] for p in sorted(text_backed_pages))
+            missing_hdrs = [h for h in clean_headers if _norm_text(h) and _norm_text(h) not in combined_norm]
+            if missing_hdrs:
+                checks["column_headers_anchored"] = "fail"
+                errors.append(f"Quoted column_headers not found verbatim in document text: {', '.join(missing_hdrs[:3])}.")
+            else:
+                checks["column_headers_anchored"] = "pass"
+
+    # Optional printed_grand_total check
+    printed_gt: dict[str, float] = {}
+    raw_gt = submission.get("printed_grand_total")
+    if isinstance(raw_gt, dict) and raw_gt:
+        for k, v in raw_gt.items():
+            col = str(k).strip()
+            num = _to_float(v)
+            if col and num is not None:
+                printed_gt[col] = num
+            elif col:
+                errors.append(f"printed_grand_total['{col}'] is not a valid finite number ({v!r}).")
+
+    if expected_grand_total:
+        for col, exp_val in expected_grand_total.items():
+            if col not in printed_gt:
+                checks["grand_total_anchor"] = "fail"
+                errors.append(f"printed_grand_total is missing expected official column '{col}'.")
+            elif not _within_tol(printed_gt[col], float(exp_val), abs_tol=abs_tolerance, rel_tol=rel_tolerance):
+                checks["grand_total_anchor"] = "fail"
+                errors.append(
+                    f"printed_grand_total['{col}']={printed_gt[col]:.2f} does not match official total {float(exp_val):.2f}."
+                )
+        if checks.get("grand_total_anchor") != "fail":
+            checks["grand_total_anchor"] = "pass"
+
+    # 4. Validate extracted rows
+    rows = submission.get("rows")
+    if not isinstance(rows, list) or len(rows) < max(1, int(min_rows)):
+        checks["schema_fields"] = "fail"
+        errors.append(f"Submission must include at least {max(1, int(min_rows))} extracted row(s).")
+        rows = []
+    elif len(rows) > 5000:
+        checks["schema_fields"] = "fail"
+        errors.append("Submission exceeds maximum 5,000 rows per document.")
+        rows = []
+
+    req_fields = [str(f).strip() for f in (required_fields or []) if str(f).strip()]
+    num_fields_set = {str(f).strip() for f in (numeric_fields or []) if str(f).strip()}
+    column_sums: dict[str, float] = {c: 0.0 for c in printed_gt}
+    seen_quotes: set[tuple[int, str]] = set()
+    quote_checked = 0
+    quote_failed = 0
+    grounded_checked = 0
+    grounded_failed = 0
+    unverified_scan_rows = 0
+    horizontal_checked = 0
+    horizontal_failed = False
+    seen_row_unit_mults: set[float] = set()
+
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            errors.append(f"rows[{idx}] must be an object.")
+            continue
+        r_page_raw = row.get("page", page_num)
+        r_page = int(r_page_raw) if isinstance(r_page_raw, int) and not isinstance(r_page_raw, bool) else page_num
+        if r_page < 1 or (max_page is not None and r_page > max_page):
+            errors.append(f"rows[{idx}].page={r_page_raw!r} is outside valid page bounds.")
+
+        label = str(row.get("label") or "").strip()
+        if not label:
+            # Accept primary identifier from first declared required_field if label was omitted
+            for rf in req_fields:
+                cand_val = str(row.get(rf) or "").strip()
+                if cand_val:
+                    label = cand_val
+                    break
+        if not label:
+            errors.append(f"rows[{idx}] must include a non-empty 'label'.")
+
+        for rf in req_fields:
+            val = row.get(rf)
+            if val is None or (isinstance(val, str) and not val.strip()):
+                errors.append(f"rows[{idx}] missing required field '{rf}'.")
+
+        quote = str(row.get("verbatim_quote") or "").strip()
+        norm_q = _norm_text(quote)
+        if not quote or len(norm_q) < 6:
+            quote_failed += 1
+            errors.append(f"rows[{idx}] must include a non-empty 'verbatim_quote' (>= 6 chars) from the source document.")
+        else:
+            q_key = (r_page, norm_q)
+            if q_key in seen_quotes:
+                quote_failed += 1
+                errors.append(f"rows[{idx}] duplicates verbatim_quote already used on page {r_page}.")
+            else:
+                seen_quotes.add(q_key)
+
+        # Parse numeric fields & accumulate column sums
+        row_nums: dict[str, float] = {}
+        for k, v in row.items():
+            if k in _META_NON_METRIC_KEYS:
+                continue
+            if k in printed_gt or k in num_fields_set:
+                num = _to_float(v)
+                if num is None:
+                    errors.append(f"rows[{idx}]['{k}'] must be a valid finite number (got {v!r}).")
+                else:
+                    row_nums[k] = num
+                    column_sums[k] = column_sums.get(k, 0.0) + num
+            elif isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                fval = float(v)
+                row_nums[k] = fval
+                column_sums[k] = column_sums.get(k, 0.0) + fval
+
+        # Unit-exact INR normalization: verify amount_inr == amount_printed * unit multiplier when unit is present
+        row_computed_inr_verified = False
+        raw_unit = row.get("unit")
+        if raw_unit is not None and str(raw_unit).strip() and "amount_printed" in row_nums:
+            u_mult = unit_to_inr_multiplier(raw_unit)
+            if u_mult is None:
+                errors.append(
+                    f"rows[{idx}].unit ({raw_unit!r}) is not a recognized Indian currency unit "
+                    "(use printed unit such as crore, lakh, thousand, rupees, Rs, or ₹)."
+                )
+            else:
+                seen_row_unit_mults.add(u_mult)
+                expected_inr = round(row_nums["amount_printed"] * u_mult, 2)
+                if "amount_inr" in row_nums:
+                    if not _within_tol(
+                        row_nums["amount_inr"],
+                        expected_inr,
+                        abs_tol=max(1.0, abs_tolerance),
+                        rel_tol=0.005,
+                    ):
+                        errors.append(
+                            f"rows[{idx}].amount_inr={row_nums['amount_inr']:g} does not match "
+                            f"amount_printed={row_nums['amount_printed']:g} * unit({raw_unit!r}) = {expected_inr:g}."
+                        )
+                    else:
+                        row_computed_inr_verified = True
+                else:
+                    column_sums["amount_inr"] = column_sums.get("amount_inr", 0.0) + expected_inr
+
+        # Horizontal check if standard Revenue+Capital / Plan+Non-Plan / Charged+Voted triples exist
+        if row_nums:
+            h_chk, h_fail, h_errs = _check_horizontal_triples(
+                row_nums,
+                label_prefix=f"rows[{idx}]",
+                abs_tol=abs_tolerance,
+                rel_tol=rel_tolerance,
+            )
+            horizontal_checked += h_chk
+            if h_fail or h_errs:
+                horizontal_failed = True
+                errors.extend(h_errs)
+
+        # Ground verbatim quote & numeric figures against text layer when available
+        if quote and len(norm_q) >= 6:
+            if not has_text_layer or r_page in sparse_pages or r_page not in text_backed_pages:
+                unverified_scan_rows += 1
+            else:
+                quote_checked += 1
+                if norm_q not in norm_page_texts[r_page]:
+                    quote_failed += 1
+                    errors.append(f"rows[{idx}] verbatim_quote was not found on page {r_page}.")
+                else:
+                    page_nums = page_num_tokens.get(r_page, set())
+                    quote_nums = _extract_numeric_tokens(quote)
+                    nonzero_vals = [
+                        (c, v)
+                        for c, v in row_nums.items()
+                        if abs(v) > 1e-6 and not (c == "amount_inr" and row_computed_inr_verified)
+                    ]
+                    if nonzero_vals:
+                        grounded_checked += 1
+                        missing_on_page = [
+                            f"{c}={v:g}" for c, v in nonzero_vals if not _num_present_in_set(v, page_nums)
+                        ]
+                        missing_in_quote = [
+                            f"{c}={v:g}" for c, v in nonzero_vals if not _num_present_in_set(v, quote_nums)
+                        ]
+                        if missing_on_page:
+                            grounded_failed += 1
+                            errors.append(
+                                f"rows[{idx}] figure(s) not printed on page {r_page}: {', '.join(missing_on_page[:3])}."
+                            )
+                        elif missing_in_quote:
+                            grounded_failed += 1
+                            errors.append(
+                                f"rows[{idx}] figure(s) not present in verbatim_quote: {', '.join(missing_in_quote[:3])}."
+                            )
+                    # Ground label and string required_fields against the cited quote / page so a reader
+                    # cannot pair a real quote with a fabricated entity or unrelated field value.
+                    str_fields_to_check: list[tuple[str, str]] = [("label", label)]
+                    for rf in req_fields:
+                        if rf == "label" or rf in row_nums or rf in num_fields_set:
+                            continue
+                        rv = row.get(rf)
+                        if isinstance(rv, str) and rv.strip():
+                            str_fields_to_check.append((rf, rv.strip()))
+                    row_str_unquoted = False
+                    for fname, fval in str_fields_to_check:
+                        nf = _norm_text(fval)
+                        if len(nf) < 3:
+                            continue
+                        if nf in norm_q:
+                            continue
+                        # Check meaningful words (>= 3 chars) against verbatim_quote and page text
+                        words = [w for w in nf.split() if len(w) >= 3]
+                        if not words:
+                            continue
+                        in_quote_ratio = sum(1 for w in words if w in norm_q) / len(words)
+                        in_page_ratio = sum(1 for w in words if w in norm_page_texts[r_page]) / len(words)
+                        if in_page_ratio < 0.5:
+                            grounded_failed += 1
+                            errors.append(
+                                f"rows[{idx}].{fname} ('{fval[:60]}') is not grounded in page {r_page} text."
+                            )
+                        elif in_quote_ratio < 0.6 and fname != "unit":
+                            row_str_unquoted = True
+                    if row_str_unquoted:
+                        unverified_scan_rows += 1
+
+    if checks["schema_fields"] != "fail":
+        checks["schema_fields"] = "pass" if not any("missing required field" in e or "must include a non-empty 'label'" in e for e in errors) else "fail"
+
+    # Never sum mixed-unit raw amount_printed (e.g. 5 crore + 5 lakh = 10); rely on normalized amount_inr!
+    if len(seen_row_unit_mults) > 1:
+        column_sums.pop("amount_printed", None)
+
+    # Optional vertical grand total closure when printed_grand_total is supplied
+    for k in list(column_sums):
+        column_sums[k] = round(column_sums[k], 4)
+    if printed_gt or (isinstance(expected_grand_total, dict) and expected_grand_total):
+        target_gt = dict(printed_gt)
+        if isinstance(expected_grand_total, dict):
+            for col, raw_v in expected_grand_total.items():
+                fv = _to_float(raw_v)
+                if fv is not None:
+                    target_gt[str(col)] = fv
+        gt_mismatches: list[str] = []
+        for col, expected_tot in target_gt.items():
+            obs_tot = column_sums.get(col, 0.0)
+            if not _within_tol(obs_tot, expected_tot, abs_tol=abs_tolerance, rel_tol=rel_tolerance):
+                gt_mismatches.append(f"{col}: sum={obs_tot:.2f} != printed_grand_total={expected_tot:.2f}")
+        if gt_mismatches:
+            checks["vertical_grand_total"] = "fail"
+            errors.append("Grand Total check failed: " + "; ".join(gt_mismatches))
+        else:
+            checks["vertical_grand_total"] = "pass"
+
+    if horizontal_checked > 0:
+        checks["horizontal_row_totals"] = "fail" if horizontal_failed else "pass"
+
+    if quote_failed > 0:
+        checks["verbatim_quotes"] = "fail"
+    elif unverified_scan_rows > 0:
+        checks["verbatim_quotes"] = "unrecorded"
+        warnings.append(
+            f"{unverified_scan_rows} row(s) lack server-pinned text verification; routing to independent 2nd AI model."
+        )
+    elif quote_checked > 0:
+        checks["verbatim_quotes"] = "pass"
+
+    if grounded_failed > 0:
+        checks["row_figures_grounded"] = "fail"
+    elif unverified_scan_rows > 0:
+        checks["row_figures_grounded"] = "unrecorded"
+    elif grounded_checked > 0 or has_text_layer:
+        checks["row_figures_grounded"] = "pass"
+
+    if errors:
+        return ReadingVerificationResult(
+            accepted=False,
+            verification_mode="rejected",
+            checks=checks,
+            column_sums=column_sums,
+            printed_grand_total=printed_gt,
+            errors=errors,
+            warnings=warnings,
+        )
+
+    if has_text_layer and unverified_scan_rows == 0:
+        return ReadingVerificationResult(
+            accepted=True,
+            verification_mode="deterministic_verified",
+            checks=checks,
+            column_sums=column_sums,
+            printed_grand_total=printed_gt,
+            errors=[],
+            warnings=warnings,
+        )
+
+    return ReadingVerificationResult(
+        accepted=True,
+        verification_mode="requires_second_model",
+        checks=checks,
+        column_sums=column_sums,
+        printed_grand_total=printed_gt,
+        errors=[],
+        warnings=warnings,
+    )
