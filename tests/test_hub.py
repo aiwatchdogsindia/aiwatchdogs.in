@@ -955,3 +955,24 @@ def test_visitor_counter_counts_first_visits_and_reads_total(tmp_path, monkeypat
         assert client.get("/api/visitors").json() == {"visitors": 2}
         assert client.post("/api/visitors").headers["Cache-Control"] == "no-store"
     app.state.db.close()
+
+
+def test_finding_view_endpoint_and_sort_param(tmp_path, monkeypatch) -> None:
+    """POST /api/findings/{id}/view counts a read; /api/findings accepts sort and rejects junk."""
+    from fastapi.testclient import TestClient
+
+    from aiwatchdogs.hub.app import create_app
+
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "views.db", seed=True)
+    with TestClient(app) as client:
+        listed = client.get("/api/findings?limit=5&sort=latest")
+        assert listed.status_code == 200
+        assert client.get("/api/findings?sort=random").status_code == 422
+        items = listed.json()["findings"]
+        if items:
+            fid = items[0]["id"]
+            first = client.post(f"/api/findings/{fid}/view").json()
+            assert first == {"finding_id": fid, "view_count": 1}
+            assert client.get("/api/findings?limit=1&sort=most_read").json()["findings"][0]["id"] == fid
+    app.state.db.close()

@@ -325,9 +325,9 @@
 
 .pulse-header {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 12px 32px;
+  gap: 16px 32px;
 }
 
 .pulse-title {
@@ -347,7 +347,9 @@
 }
 
 .pulse-tools {
+  grid-column: 1 / -1;
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 

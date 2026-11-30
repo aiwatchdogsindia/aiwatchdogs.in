@@ -72,7 +72,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 19
+LATEST_SCHEMA_VERSION = 20
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -317,7 +317,8 @@ CREATE TABLE IF NOT EXISTS findings (
     dispute_count INTEGER NOT NULL DEFAULT 0,
     required_quorum INTEGER NOT NULL DEFAULT 3,
     created_at TEXT NOT NULL,
-    verified_at TEXT
+    verified_at TEXT,
+    view_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS finding_corrections (
@@ -2627,6 +2628,12 @@ def _migrate_v19_site_counters(conn: Any, *, is_postgres: bool) -> None:
     _execute_statements(conn, SITE_COUNTERS_SQL)
 
 
+def _migrate_v20_finding_view_count(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v20: findings.view_count (dossier opens) for the "Most read" sort on /findings."""
+    _ensure_column(conn, "findings", "view_count", "INTEGER NOT NULL DEFAULT 0", is_postgres=is_postgres, column_cache={})
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_view_count ON findings(view_count)")
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2647,6 +2654,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (17, "017_editorial_correction_cag_p168", _migrate_v17_editorial_correction_cag_p168),
     (18, "018_strip_nul_bytes_from_json", _migrate_v18_strip_nul_bytes_from_json),
     (19, "019_site_counters", _migrate_v19_site_counters),
+    (20, "020_finding_view_count", _migrate_v20_finding_view_count),
 )
 
 

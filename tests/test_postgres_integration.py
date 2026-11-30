@@ -25,7 +25,7 @@ from aiwatchdogs.hub.desk import DeskService
 from aiwatchdogs.hub.seed import seed_database
 from aiwatchdogs.hub.sse import SSEBroker
 from aiwatchdogs.projects import UNION_BUDGET_PROJECT_SLUG, sync_projects
-from test_findings_mix import exercise_findings_mix
+from test_findings_mix import exercise_findings_mix, exercise_findings_sort
 from test_graph_sampling import _finding_ids_by_project, _seed as seed_graph_projects
 
 TEST_POSTGRES_URL = os.environ.get("TEST_POSTGRES_URL", "").strip()
@@ -130,6 +130,15 @@ def test_postgres_findings_mix_projects_window_order(pg_schema_url: str) -> None
     db = Database(database_url=pg_schema_url)
     try:
         exercise_findings_mix(db)
+    finally:
+        db.close()
+
+
+def test_postgres_findings_sort_and_view_counter(pg_schema_url: str) -> None:
+    """latest / oldest / most_read ordering and the read counter run on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        exercise_findings_sort(db)
     finally:
         db.close()
 

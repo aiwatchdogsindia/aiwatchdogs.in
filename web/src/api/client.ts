@@ -782,6 +782,11 @@ function normalizeRecordEvent(raw: Record<string, unknown>): RecordEvent {
 }
 
 export const api = {
+  /** Count one read of a finding's dossier. */
+  async recordFindingView(findingId: string | number): Promise<void> {
+    await fetchJson<unknown>(`/api/findings/${encodeURIComponent(String(findingId))}/view`, { method: 'POST' });
+  },
+
   /** Total browsers that have visited the site. */
   async getVisitors(): Promise<number> {
     const raw = await fetchJson<{ visitors?: number }>('/api/visitors');
@@ -1001,6 +1006,8 @@ export const api = {
       offset?: number;
       /** 'projects' interleaves projects so no single one fills a page. */
       mix?: 'projects';
+      /** Order: newest first, oldest first, or most-read dossiers first. */
+      sort?: 'latest' | 'oldest' | 'most_read';
     } = {},
   ): Promise<PaginatedFindings> {
     const sp = new URLSearchParams();
@@ -1012,6 +1019,7 @@ export const api = {
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));
     if (params.mix) sp.set('mix', params.mix);
+    if (params.sort) sp.set('sort', params.sort);
     const qs = sp.toString();
     const raw = await fetchJson<unknown>(`/api/findings${qs ? `?${qs}` : ''}`);
     if (Array.isArray(raw)) {

@@ -236,10 +236,6 @@ code.font-mono {
   100% { background-color: var(--paper); }
 }
 
-.just-in.arriving {
-  animation: justInPulse 2s ease-out;
-}
-
 /* =========================================================================
    1. SITE HEADER (68px Broadsheet Masthead)
    ========================================================================= */
@@ -492,69 +488,6 @@ code.font-mono {
   color: var(--ink);
 }
 
-/* =========================================================================
-   2. JUST-IN BAR (Full-Bleed End-to-End Tiranga TV News Ticker Strip)
-   Saffron stripe on top, white field with continuous edge-to-edge broadcast
-   chyron marquee (inline live kicker per item), green stripe below.
-   ========================================================================= */
-.just-in {
-  margin: 0;
-  width: 100%;
-  max-width: none;
-  background: var(--paper);
-  color: var(--ink);
-  border-top: 1px solid var(--rule);
-  border-bottom: 1px solid var(--rule);
-  padding: 0;
-  padding-left: 0;
-  padding-right: 0;
-  height: 44px;
-  min-height: 44px;
-  display: flex;
-  align-items: stretch;
-  flex-wrap: nowrap;
-  overflow: hidden;
-  font-family: var(--font-sans);
-  font-size: 14px;
-  font-weight: 400;
-  line-height: 20px;
-}
-
-.just-in-kicker {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--flag-green-deep);
-  white-space: nowrap;
-  flex-shrink: 0;
-  user-select: none;
-}
-
-.just-in--review .just-in-kicker,
-.just-in--latest .just-in-kicker,
-.just-in--queue .just-in-kicker {
-  color: var(--in-work-ink);
-}
-
-.just-in-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--live);
-  flex-shrink: 0;
-  display: inline-block;
-  box-shadow: 0 0 0 0 var(--x-1fa319-a55);
-  animation: justInDotPulse 2.2s ease-in-out infinite;
-}
-
-.just-in--review .just-in-dot,
-.just-in--latest .just-in-dot,
-.just-in--queue .just-in-dot {
-  background: var(--accent);
-  box-shadow: 0 0 0 0 var(--x-ff9933-a55);
-  animation-name: justInDotPulseAmber;
-}
-
 @keyframes justInDotPulse {
   0%, 100% {
     box-shadow: 0 0 0 0 var(--x-1fa319-a55);
@@ -573,55 +506,6 @@ code.font-mono {
   }
 }
 
-.just-in-kicker-label {
-  font-family: var(--font-sans);
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  line-height: 1;
-}
-
-.just-in-viewport {
-  position: relative;
-  flex: 1 1 100%;
-  width: 100%;
-  min-width: 0;
-  height: 100%;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  -webkit-mask-image: linear-gradient(
-    to right,
-    transparent 0,
-    #000 18px,
-    #000 calc(100% - 18px),
-    transparent 100%
-  );
-  mask-image: linear-gradient(
-    to right,
-    transparent 0,
-    #000 18px,
-    #000 calc(100% - 18px),
-    transparent 100%
-  );
-}
-
-.just-in-track {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  width: max-content;
-  height: 100%;
-  will-change: transform;
-  animation: justInTicker var(--ticker-duration, 45s) linear infinite;
-}
-
-.just-in:hover .just-in-track,
-.just-in:focus-within .just-in-track {
-  animation-play-state: paused;
-}
-
 @keyframes justInTicker {
   from {
     transform: translate3d(0, 0, 0);
@@ -629,135 +513,6 @@ code.font-mono {
   to {
     transform: translate3d(-50%, 0, 0);
   }
-}
-
-.just-in-group {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  flex-shrink: 0;
-  height: 100%;
-}
-
-.just-in-entry {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  flex-shrink: 0;
-  height: 100%;
-  padding-left: 20px;
-}
-
-.just-in-item {
-  appearance: none;
-  background: transparent;
-  border: none;
-  margin: 0;
-  padding: 0 6px;
-  height: 100%;
-  min-height: 38px;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: nowrap;
-  white-space: nowrap;
-  color: var(--ink);
-  cursor: pointer;
-  text-align: left;
-  transition: color 0.15s ease;
-}
-
-.just-in-item--static {
-  cursor: default;
-}
-
-.just-in-item:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: -3px;
-  border-radius: var(--r-4);
-}
-
-.just-in-title {
-  color: var(--ink);
-  font-weight: 400;
-  white-space: nowrap;
-  max-width: none;
-  overflow: visible;
-  text-overflow: clip;
-  text-decoration: none;
-}
-
-.just-in-item:hover .just-in-title,
-.just-in-item:focus-visible .just-in-title {
-  text-decoration: underline;
-  text-decoration-color: var(--flag-saffron);
-  text-underline-offset: 3px;
-  text-decoration-thickness: 1.5px;
-}
-
-.just-in-amount {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: var(--r-4);
-  background: var(--green-bg);
-  border: 1px solid var(--x-c4dfc0);
-  color: var(--flag-green-deep);
-  font-family: var(--font-sans);
-  font-variant-numeric: tabular-nums;
-  font-size: 12px;
-  line-height: 1.35;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.just-in--review .just-in-amount,
-.just-in--latest .just-in-amount {
-  background: var(--sunk);
-  border-color: var(--rule-strong);
-  color: var(--ink-2);
-}
-
-.just-in-meta {
-  font-family: var(--font-sans);
-  font-variant-numeric: tabular-nums;
-  font-size: 12.5px;
-  color: var(--ink-4);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.just-in-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  color: var(--accent-deep);
-  font-size: 13px;
-  font-weight: 400;
-  text-decoration: none;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: color 0.15s ease;
-}
-
-.just-in-item:hover .just-in-cta,
-.just-in-item:focus-visible .just-in-cta {
-  color: var(--ink);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.just-in-sep {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin: 0 0 0 20px;
-  font-size: 8px;
-  line-height: 1;
-  color: var(--flag-saffron);
-  opacity: 0.88;
-  flex-shrink: 0;
-  user-select: none;
 }
 
 /* =========================================================================
@@ -4270,29 +4025,10 @@ code.font-mono {
   .live-dot,
   .pulse-dot,
   .gate-disc.pulsing::after,
-  .arrive,
-  .just-in.arriving,
-  .just-in-dot,
-  .just-in-track {
+  .arrive {
     animation: none !important;
   }
-  .just-in-viewport {
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: thin;
-    -webkit-mask-image: none;
-    mask-image: none;
-  }
-  .just-in-track {
-    transform: none !important;
-    will-change: auto;
-  }
-  .just-in-group--clone,
-  .just-in-entry--repeat {
-    display: none;
-  }
 }
-
 
 /* =========================================================================
    WHITE FIELD — every band of the page is white paper. The flag colours
@@ -4325,8 +4061,6 @@ code.font-mono {
   color: var(--ink-3);
   border-top: 1px solid var(--rule);
 }
-
-
 
 /* =========================================================================
    HERO DECLUTTER — calmer type scale, one stat row, tighter side rail
@@ -5582,75 +5316,6 @@ code.font-mono {
     padding: 10px 12px;
   }
 
-  /* 2. Crisp single-line TV news ticker strip (44px height, >=40px tap target) */
-  .just-in {
-    border-top-width: 2px;
-    border-bottom-width: 2px;
-    height: 44px;
-    min-height: 44px;
-    padding-left: 0;
-    padding-right: 0;
-    font-size: 13.5px;
-    line-height: 18px;
-  }
-
-  .just-in-kicker {
-    gap: 6px;
-  }
-
-  .just-in-kicker-label {
-    font-size: 10.5px;
-    letter-spacing: 0.1em;
-  }
-
-  .just-in-viewport {
-    -webkit-mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      #000 12px,
-      #000 calc(100% - 12px),
-      transparent 100%
-    );
-    mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      #000 12px,
-      #000 calc(100% - 12px),
-      transparent 100%
-    );
-  }
-
-  .just-in-item {
-    min-height: 40px;
-    gap: 8px;
-    padding: 0 4px;
-  }
-
-  .just-in-title {
-    font-size: 13.5px;
-  }
-
-  .just-in-amount {
-    font-size: 11.5px;
-    padding: 1px 6px;
-  }
-
-  .just-in-meta {
-    font-size: 11.5px;
-  }
-
-  .just-in-cta {
-    font-size: 12.5px;
-  }
-
-  .just-in-entry {
-    padding-left: 14px;
-  }
-
-  .just-in-sep {
-    margin: 0 0 0 14px;
-  }
-
   .offline-banner .btn {
     min-height: 40px;
     padding: 6px 12px;
@@ -6633,39 +6298,6 @@ code.font-mono {
 
   .hero-stat dt {
     font-size: 21px;
-  }
-}
-
-@media (max-width: 560px) {
-  .just-in-kicker {
-    gap: 5px;
-  }
-
-  .just-in-dot {
-    width: 6px;
-    height: 6px;
-  }
-
-  .just-in-kicker-label {
-    font-size: 10px;
-    letter-spacing: 0.08em;
-  }
-
-  .just-in-viewport {
-    -webkit-mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      #000 10px,
-      #000 calc(100% - 10px),
-      transparent 100%
-    );
-    mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      #000 10px,
-      #000 calc(100% - 10px),
-      transparent 100%
-    );
   }
 }
 

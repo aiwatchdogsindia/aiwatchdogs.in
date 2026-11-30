@@ -960,6 +960,13 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return {"visitors": desk.record_visit()}
 
+    @application.post("/api/findings/{finding_id}/view")
+    def api_record_finding_view(finding_id: str, request: Request, response: Response) -> dict[str, Any]:
+        """Count one read of a finding's dossier (the page sends it once per browser session)."""
+        desk.check_rate_limit(bucket_key=f"finding_view:{_extract_client_ip(request)}", limit=60, window_seconds=60)
+        response.headers["Cache-Control"] = "no-store"
+        return {"finding_id": finding_id, "view_count": desk.record_finding_view(finding_id)}
+
     @application.get("/api/head")
     def api_head(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
@@ -1291,11 +1298,12 @@ def create_app(
         limit: int = Query(default=24, ge=1, le=100),
         offset: int = Query(default=0, ge=0, le=50_000),
         mix: Literal["projects"] | None = Query(default=None),
+        sort: Literal["latest", "oldest", "most_read"] | None = Query(default=None),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
         return read_cache.get_or_compute(
             "/api/findings",
-            (status_filter, pillar, methodology, mission, search, limit, offset, mix),
+            (status_filter, pillar, methodology, mission, search, limit, offset, mix, sort),
             lambda: desk.list_findings(
                 status_filter=status_filter,
                 pillar=pillar,
@@ -1305,6 +1313,7 @@ def create_app(
                 limit=limit,
                 offset=offset,
                 mix=mix,
+                sort=sort,
             ),
         )
 

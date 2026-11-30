@@ -3,6 +3,18 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 133,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/133",
+      "mergedAt": "2026-11-30T05:03:39Z",
+      "title": "Findings: one project dropdown and Latest / Oldest / Most read; no more scrolling ticker",
+      "items": [
+        "The Findings page picks a project from one dropdown instead of the Trending word cloud, and a new dropdown sorts by Latest, Oldest or Most read.",
+        "Most read counts how often each finding's dossier is opened (once per finding per browser session; migration v20 adds findings.view_count, POST /api/findings/{id}/view records it, and /api/findings takes sort=latest|oldest|most_read).",
+        "Removed the scrolling 'Just verified' ticker under the header on every page.",
+        "Findings and Graveyard headers put the search and dropdowns on their own row so the tagline reads across."
+      ]
+    },
+    {
       "pr": 132,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/132",
       "mergedAt": "2026-11-30T04:41:27Z",
