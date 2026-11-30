@@ -1,5 +1,7 @@
 {
   "slug": "sewer-deaths-vs-manual-scavenging-count",
+  "project_code": "P23",
+  "priority": 3,
   "title": "Sewer deaths and the official manual scavenging count",
   "summary": "Union replies publish hundreds of sanitation-worker deaths from hazardous sewer and septic-tank cleaning since 2019 (NCSK), while often reporting zero deaths due to manual scavenging under the same Act. Check year-wise and state-wise death and compensation figures, NAMASTE delivery numbers, and successive Lok Sabha or PIB answers for consistency against the PEMSA 2013 definitions and the scheme's stated zero-fatality aim.",
   "posted_by": {
@@ -8,9 +10,14 @@
     "url": ""
   },
   "pillar": "scheme",
-  "status": "needs_data",
+  "status": "active",
+  "methodology_code": "S1",
   "jurisdiction": "Union of India",
   "authority": "Ministry of Social Justice and Empowerment; National Commission for Safai Karamcharis (NCSK)",
+  "statutory_anchors": [
+    "Prohibition of Employment as Manual Scavengers and their Rehabilitation Act, 2013 — Section 7 (hazardous cleaning of sewers and septic tanks)",
+    "PEMSA 2013 Section 2 definitions of manual scavenger and hazardous cleaning"
+  ],
   "scope": [
     "Year-wise and state-wise NCSK-reported deaths from hazardous sewer and septic-tank cleaning in successive Union replies since 2019",
     "Compensation paid, partial, and not-confirmed counts versus reported deaths in the same annexures",
@@ -21,10 +28,6 @@
     "Anything about private individuals",
     "Investigations beyond published public records",
     "Naming or profiling of workers, families, or contractors"
-  ],
-  "statutory_anchors": [
-    "Prohibition of Employment as Manual Scavengers and their Rehabilitation Act, 2013 — Section 7 (hazardous cleaning of sewers and septic tanks)",
-    "PEMSA 2013 Section 2 definitions of manual scavenger and hazardous cleaning"
   ],
   "sources": [
     {
@@ -43,26 +46,7 @@
       "url": "https://socialjustice.gov.in/writereaddata/UploadFile/76151765792993.pdf"
     }
   ],
-  "tasks": [],
   "planned_tasks": [
-    {
-      "title": "Locate successive official Lok Sabha and PIB replies that publish sewer or septic-tank death and compensation annexures",
-      "type": "find_sources",
-      "estimated_tokens": 1500000,
-      "estimate_basis": "rough guess: several multi-turn searches across Digital Sansad and PIB for 2019–2026 replies"
-    },
-    {
-      "title": "Extract year-wise and state-wise death and compensation tables from the pinned official answers",
-      "type": "extract_data",
-      "estimated_tokens": 2000000,
-      "estimate_basis": "rough guess: ~30–40 annexure pages across replies, multiple extraction passes plus context"
-    },
-    {
-      "title": "Extract NAMASTE delivery metrics from the Q.265 annexure and scheme guidelines",
-      "type": "extract_data",
-      "estimated_tokens": 1200000,
-      "estimate_basis": "opened AU265 annexure (~1 long table) plus guidelines PDF; multi-pass extraction"
-    },
     {
       "title": "Cross-check death totals and classification wording across successive Union replies",
       "type": "cross_check",
@@ -80,6 +64,153 @@
       "type": "summarise",
       "estimated_tokens": 800000,
       "estimate_basis": "rough guess: several drafting turns over extracted tables"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "swdm-s1-parliament-replies",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Lok Sabha & Rajya Sabha replies with state-wise death and compensation annexures",
+      "instructions": "Start from the pinned Lok Sabha Q.265 annexure and the Digital Sansad questions search, and locate up to 4 official Lok Sabha or Rajya Sabha answer PDFs (2019-2026) whose annexures give year-wise or state-wise deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-parliament-replies",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do year-wise and state-wise sewer and septic-tank deaths reported in successive Union replies compare with compensation paid and with the deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/186/AU265_gc5xEc.pdf",
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, the number of cases where full compensation was paid, and the cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-pib-msje-replies",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · PIB and Ministry of Social Justice statements on sewer deaths and NAMASTE",
+      "instructions": "Start from the pinned PIB written reply and the Ministry of Social Justice and Empowerment site, and locate up to 4 official PIB releases or ministry PDFs (2019-2026) that publish NCSK sewer and septic-tank death counts or state that no deaths were due to manual scavenging. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-pib-msje-replies",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Press Information Bureau; Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2204720",
+        "context": {
+          "discovery": {
+            "audit_question": "Do successive PIB and ministry statements report the same year-wise totals of sewer and septic-tank deaths, and how do they apply the PEMSA 2013 definitions of manual scavenging and hazardous cleaning?",
+            "seed_urls": [
+              "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2204720",
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "pib.gov.in",
+              "www.pib.gov.in",
+              "static.pib.gov.in",
+              "socialjustice.gov.in",
+              "ncsk.nic.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "sewer_death_statement_table",
+              "extraction_goal": "Extract year-wise or state-wise counts of deaths from hazardous cleaning of sewers and septic tanks, and any count stated for deaths due to manual scavenging, as printed in the official statement. Attribute every figure to the exact year or State/UT printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "period",
+                "deaths_reported"
+              ],
+              "numeric_fields": [
+                "deaths_reported"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-namaste-delivery",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · NAMASTE scheme delivery figures (workers profiled, PPE kits, safety devices, health cards)",
+      "instructions": "Start from the pinned Lok Sabha Q.265 annexure, the revised NAMASTE guidelines and the Ministry of Social Justice and Empowerment site, and locate up to 4 official PDFs with state-wise NAMASTE delivery figures: sewer and septic-tank workers profiled or validated, PPE kits and safety devices distributed, health cards issued. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-namaste-delivery",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 4 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://socialjustice.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do state-wise NAMASTE delivery figures (workers validated, PPE kits, safety devices, health cards) compare with the deaths reported in the same states over the same period?",
+            "seed_urls": [
+              "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/186/AU265_gc5xEc.pdf",
+              "https://socialjustice.gov.in/writereaddata/UploadFile/76151765792993.pdf",
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in",
+              "socialjustice.gov.in",
+              "pib.gov.in",
+              "www.pib.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "namaste_delivery_table",
+              "extraction_goal": "Extract state-wise NAMASTE delivery figures exactly as printed: workers profiled or validated, PPE kits distributed, safety devices or ERSU units provided, and health cards issued. Attribute every figure to the exact State/UT printed on that row; leave a field out rather than guess. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "workers_validated",
+                "ppe_kits_distributed"
+              ],
+              "numeric_fields": [
+                "workers_validated",
+                "ppe_kits_distributed"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
     }
   ]
 }
