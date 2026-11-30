@@ -362,3 +362,27 @@ def test_p28_just_released_manifest_is_registered() -> None:
     assert CANONICAL_PROJECT_CODES.get("just-released") == "P28" == data["project_code"]
     assert data["priority"] == 1 and data["status"] == "active"
     assert not validate_project(data, filename_stem="just-released")
+
+
+def test_alerts_only_post_releases_sent_to_the_swarm(tmp_path: Path, monkeypatch) -> None:
+    """Routine press notes are listed on /releases but never posted to Discord/Telegram."""
+    app = _hub(tmp_path, monkeypatch)
+    monkeypatch.setenv("CRON_SECRET", SECRET)
+    posted: list[list[str]] = []
+    monkeypatch.setattr(rw, "send_alerts", lambda items, **k: posted.append([i["title"] for i in items]) or {})
+    batches = iter([
+        [rw.FeedResult("pib", items=rw.parse_rss(PIB_RSS, _feed("pib")))],  # baseline
+        [rw.FeedResult("pib", items=rw.parse_rss(NEW_ITEMS_RSS, _feed("pib")))],  # bill + data + convocation
+    ])
+    monkeypatch.setattr(rw, "scan_feeds", lambda *a, **k: next(batches))
+    with TestClient(app) as client:
+        auth = {"Authorization": f"Bearer {SECRET}"}
+        assert client.post("/api/releases/scan", headers=auth).status_code == 200
+        res = client.post("/api/releases/scan", headers=auth).json()
+    assert res["new_count"] == 3
+    assert posted[-1] and sorted(posted[-1]) == sorted([
+        "Lok Sabha passes the Jan Vishwas (Amendment of Provisions) Bill, 2026",
+        "Index of Eight Core Industries for October 2026",
+    ])
+    assert all("convocation" not in t for batch in posted for t in batch)
+    app.state.db.close()

@@ -927,10 +927,11 @@ def create_app(
             raise HTTPException(status_code=503, detail="This deployment is read-only.")
         response.headers["Cache-Control"] = "no-store"
         summary = release_watch.store_results(db, release_watch.scan_feeds())
-        summary["alerts"] = release_watch.send_alerts(summary["new_items"])
         summary["new_count"] = len(summary["new_items"])
         # Part B: new audit reports, datasets and bills become Stage 1 tasks in the "Just Released" project.
         summary["tasks"] = release_watch.queue_release_tasks(db)
+        # Alert only on what the swarm will actually audit; routine press notes stay on /releases.
+        summary["alerts"] = release_watch.send_alerts(summary["tasks"]["queued"])
         return summary
 
     @application.post("/api/releases/scan", include_in_schema=False)

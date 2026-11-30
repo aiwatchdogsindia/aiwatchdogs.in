@@ -424,12 +424,16 @@ def _alert_lines(items: list[dict[str, Any]], limit: int = 10) -> list[str]:
 
 
 def send_alerts(items: list[dict[str, Any]], *, client: Any = None) -> dict[str, str]:
-    """Post a digest of new releases to Discord and/or Telegram when their settings are present."""
+    """Post a digest of releases just sent to the swarm for audit (Discord and/or Telegram, when configured).
+
+    Only releases that became audit tasks are posted, so routine press notes never reach the channel.
+    """
     if not items:
         return {}
     import httpx
 
-    header = f"{len(items)} new government release{'s' if len(items) != 1 else ''} spotted"
+    n = len(items)
+    header = f"{n} new government release{'s' if n != 1 else ''} sent to the swarm for audit"
     text = header + "\n" + "\n".join(_alert_lines(items))
     out: dict[str, str] = {}
     own = client is None
@@ -688,7 +692,10 @@ def queue_release_tasks(db: Any, *, now: str | None = None) -> dict[str, Any]:
             )
             if getattr(cur, "rowcount", 0) == 1:
                 created += 1
-                out["queued"].append({"release_id": row["id"], "task_id": task["id"], "category": row["category"]})
+                out["queued"].append({
+                    "release_id": row["id"], "task_id": task["id"], "category": row["category"],
+                    "title": row["title"], "url": row["url"], "publisher": row["publisher"],
+                })
         if created:
             conn.execute(
                 "UPDATE missions SET total_tasks = total_tasks + ? WHERE id = ?",
