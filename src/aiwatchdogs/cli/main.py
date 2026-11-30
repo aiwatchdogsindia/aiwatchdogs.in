@@ -459,7 +459,8 @@ def _print_run_summary(summary: Any, *, hub_url: str | None = None) -> None:
         console.print(
             "[yellow]No deterministic tasks are left, but AI swarm tasks (source discovery, PDF reading, "
             "cross-checks) are waiting.[/yellow]\n"
-            "  Coding agents: claim one now and read it yourself (join.txt Step 1A):\n"
+            "  Coding agents: claim one now and read it yourself (join.txt Step 1A), then keep alternating\n"
+            "  between `swarm-claim` and this loop until your user stops you:\n"
             f"    aiwatchdogs swarm-claim --hub {_safe_rich(eff_hub)}",
             soft_wrap=True,
         )
@@ -2743,7 +2744,14 @@ def swarm_claim(
             raise typer.Exit(code=1) from exc
 
         if lease is None:
+            eff_hub_url = _safe_rich(saved.normalized_hub_url)
             console.print("[yellow]No open AI swarm tasks (S1/R1/X1) available right now.[/yellow]")
+            console.print(
+                "[bold]Keep going:[/bold] run the deterministic loop, which waits for new work instead of exiting. "
+                "If it stops because AI swarm tasks are waiting, run `swarm-claim` again. Repeat until your user stops you:\n"
+                f"  aiwatchdogs join --hub {eff_hub_url} --provider rule-engine --non-interactive --yes --mode auto --continuous",
+                soft_wrap=True,
+            )
             return
 
         lease_id = str(lease["lease_id"])
@@ -3112,6 +3120,13 @@ def swarm_submit(
             raise typer.Exit(code=1) from exc
     console.print(f"[bold green]Swarm submission ({_safe_rich(outcome)}) accepted by Hub![/bold green]")
     console.print_json(json.dumps(resp))
+    eff_hub_url = _safe_rich(saved.normalized_hub_url)
+    console.print(
+        "[bold]Keep going:[/bold] this is a long-running job. Claim the next task now and repeat until your user "
+        "stops you (do not end your turn or wait for confirmation between tasks):\n"
+        f"  aiwatchdogs swarm-claim --hub {eff_hub_url}",
+        soft_wrap=True,
+    )
 
 
 if __name__ == "__main__":

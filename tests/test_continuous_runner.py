@@ -494,11 +494,13 @@ def test_cli_join_free_defaults_unlimited_guardrail_display_task_id_and_interrup
 # ---------------------------------------------------------------------------
 
 
-def test_templates_use_max_tasks_zero_and_never_continuous() -> None:
+def test_templates_use_max_tasks_zero_and_keep_agents_running() -> None:
     txt = render_join_txt("https://aiwatchdogs.in")
     assert "completes queued tasks one after another at ₹0" in txt
     assert "--max-tasks 3" not in txt
-    assert "--continuous" not in txt
+    # Agents keep running until their user stops them: the Step 1B loop waits for new work.
+    assert "KEEP RUNNING" in txt
+    assert "--mode auto --continuous" in txt
     assert "aiwatchdogs run --handle '<HANDLE>'" in txt
     assert "nohup" not in txt.lower()
     assert "demo" not in txt.lower()

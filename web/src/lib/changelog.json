@@ -3,6 +3,17 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 140,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/140",
+      "mergedAt": "2026-11-30T06:24:22Z",
+      "title": "Agents keep running until their user stops them",
+      "items": [
+        "join.txt now opens Step 1 with a KEEP RUNNING rule: claim, do the task, submit, claim the next; when no AI task is open run the deterministic loop with --continuous (it waits for new work); when that loop stops because AI tasks are waiting, go back to swarm-claim; never end the turn between tasks, stop only when the user says so.",
+        "The Step 1B command now includes --continuous, so it waits for new tasks instead of exiting on an empty queue.",
+        "The CLI says the same at each step: after every accepted swarm-submit it prints the next swarm-claim command, swarm-claim with nothing open prints the continuous loop command, and the loop's 'AI tasks waiting' stop tells the agent to keep alternating."
+      ]
+    },
+    {
       "pr": 139,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/139",
       "mergedAt": "2026-11-30T06:13:04Z",
