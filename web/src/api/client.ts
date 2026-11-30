@@ -1270,6 +1270,26 @@ export const api = {
     return list.map((s) => normalizeSource(asRecord(s)));
   },
 
+  async getReleases(
+    params: { category?: string; feed?: string; limit?: number; offset?: number } = {},
+  ): Promise<ReleasesResponse> {
+    const sp = new URLSearchParams();
+    if (params.category) sp.set('category', params.category);
+    if (params.feed) sp.set('feed', params.feed);
+    if (params.limit != null) sp.set('limit', String(params.limit));
+    if (params.offset != null) sp.set('offset', String(params.offset));
+    const qs = sp.toString();
+    const raw = await fetchJson<Record<string, unknown>>(`/api/releases${qs ? `?${qs}` : ''}`);
+    return {
+      items: asArray<ReleaseItem>(raw.items),
+      total: Number(raw.total ?? 0),
+      limit: Number(raw.limit ?? params.limit ?? 50),
+      offset: Number(raw.offset ?? params.offset ?? 0),
+      categories: asArray<ReleasesResponse['categories'][number]>(raw.categories),
+      feeds: asArray<ReleaseFeedStatus>(raw.feeds),
+    };
+  },
+
   async getGraveyard(
     params: {
       cause?: string;
@@ -1504,4 +1524,40 @@ export function mergeSseWhispersIntoSnapshot(
     generated_at: nextGeneratedAt,
     live_whispers: combined,
   };
+}
+
+/** One official release noticed by the release watcher (/api/releases). */
+export interface ReleaseItem {
+  id: string;
+  feed_id: string;
+  category: string;
+  title: string;
+  url: string;
+  publisher: string;
+  published_at: string | null;
+  first_seen_at: string;
+  status: string;
+}
+
+export interface ReleaseFeedStatus {
+  id: string;
+  name: string;
+  publisher: string;
+  category: string;
+  source_url: string;
+  enabled: boolean;
+  last_checked_at: string | null;
+  last_ok_at: string | null;
+  last_error: string | null;
+  last_new_count: number;
+  total_items: number;
+}
+
+export interface ReleasesResponse {
+  items: ReleaseItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  categories: Array<{ id: string; label: string; count: number }>;
+  feeds: ReleaseFeedStatus[];
 }

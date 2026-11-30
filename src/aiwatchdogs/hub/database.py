@@ -63,6 +63,8 @@ HUB_TABLES: frozenset[str] = frozenset(
         "github_verification_challenges",
         "site_counters",
         "finding_votes",
+        "release_items",
+        "release_feed_status",
     }
 )
 
@@ -73,7 +75,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 21
+LATEST_SCHEMA_VERSION = 22
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -127,6 +129,33 @@ CREATE TABLE IF NOT EXISTS finding_votes (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (finding_id, voter_key)
+);
+"""
+
+# Release watcher (hub/releases.py): official releases noticed by the scheduled feed scan, and each
+# feed's last scan result. Holds only public titles and links to official sites; titles are scrubbed of
+# personal data before they are stored.
+RELEASE_WATCH_SQL = """
+CREATE TABLE IF NOT EXISTS release_items (
+    id TEXT PRIMARY KEY,
+    feed_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL UNIQUE,
+    publisher TEXT NOT NULL,
+    published_at TEXT,
+    first_seen_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new'
+);
+CREATE INDEX IF NOT EXISTS idx_release_items_seen ON release_items(first_seen_at);
+CREATE INDEX IF NOT EXISTS idx_release_items_category_seen ON release_items(category, first_seen_at);
+CREATE TABLE IF NOT EXISTS release_feed_status (
+    feed_id TEXT PRIMARY KEY,
+    last_checked_at TEXT,
+    last_ok_at TEXT,
+    last_error TEXT,
+    last_new_count INTEGER NOT NULL DEFAULT 0,
+    total_items INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -526,7 +555,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at)
 CREATE INDEX IF NOT EXISTS idx_tasks_claimed_agent_status ON tasks(claimed_by_agent_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_completed_amt ON tasks(mission_id, status, monetary_audited_inr);
 CREATE INDEX IF NOT EXISTS idx_findings_mission_status_quar ON findings(mission_id, status, quarantined);
-""" + RESEARCH_BATCHES_SQL + SUMMARY_CACHE_SQL + GITHUB_VERIFICATION_CHALLENGES_SQL + SITE_COUNTERS_SQL + FINDING_VOTES_SQL
+""" + RESEARCH_BATCHES_SQL + SUMMARY_CACHE_SQL + GITHUB_VERIFICATION_CHALLENGES_SQL + SITE_COUNTERS_SQL + FINDING_VOTES_SQL + RELEASE_WATCH_SQL
 
 # Named editorial corrections for the 4 confirmed defective published dossiers from the
 # 24 November 2026 public audit. Applied idempotently during migration v4 if those IDs exist.
@@ -2668,6 +2697,12 @@ def _migrate_v21_finding_votes(conn: Any, *, is_postgres: bool) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_vote_score ON findings(vote_score)")
 
 
+def _migrate_v22_release_watch(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v22: release_items and release_feed_status for the release watcher (/releases)."""
+    _ = is_postgres
+    _execute_statements(conn, RELEASE_WATCH_SQL)
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2690,6 +2725,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (19, "019_site_counters", _migrate_v19_site_counters),
     (20, "020_finding_view_count", _migrate_v20_finding_view_count),
     (21, "021_finding_votes", _migrate_v21_finding_votes),
+    (22, "022_release_watch", _migrate_v22_release_watch),
 )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import math
 import mimetypes
@@ -27,6 +28,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from pydantic import BaseModel, Field
 
 from aiwatchdogs.core.safety import compute_token_digest
+from aiwatchdogs.hub import releases as release_watch
 from aiwatchdogs.core.usage import MAX_TOKENS, UsageReport
 from aiwatchdogs.hub.agent_access import (
     build_link_header,
@@ -905,6 +907,59 @@ def create_app(
             f"AI Watchdogs India: {row['title']}",
             f"/projects/{row['slug']}",
             entries,
+        )
+
+    # ------------------------------------------------------------------ release watcher
+    def _release_scan_authorized(authorization: str | None) -> None:
+        secrets_ok = [
+            v for v in (os.environ.get("CRON_SECRET", "").strip(), os.environ.get("AIWATCHDOGS_RELEASES_SECRET", "").strip())
+            if len(v) >= 16
+        ]
+        if not secrets_ok:
+            raise HTTPException(status_code=503, detail="Release scanning is not configured on this hub.")
+        presented = (authorization or "").strip()
+        if not any(hmac.compare_digest(presented, f"Bearer {v}") for v in secrets_ok):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    def _run_release_scan(response: Response, authorization: str | None) -> dict[str, Any]:
+        _release_scan_authorized(authorization)
+        if read_only:
+            raise HTTPException(status_code=503, detail="This deployment is read-only.")
+        response.headers["Cache-Control"] = "no-store"
+        summary = release_watch.store_results(db, release_watch.scan_feeds())
+        summary["alerts"] = release_watch.send_alerts(summary["new_items"])
+        summary["new_count"] = len(summary["new_items"])
+        return summary
+
+    @application.post("/api/releases/scan", include_in_schema=False)
+    def api_releases_scan_post(response: Response, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        """Scan official release feeds now. Called every 15 minutes by the Vercel schedule (Bearer CRON_SECRET)."""
+        return _run_release_scan(response, authorization)
+
+    @application.get("/api/releases/scan", include_in_schema=False)
+    def api_releases_scan_get(response: Response, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        return _run_release_scan(response, authorization)
+
+    @application.get("/api/releases")
+    def api_releases(
+        response: Response,
+        category: str | None = Query(default=None, max_length=32),
+        feed: str | None = Query(default=None, max_length=64),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=50_000),
+    ) -> dict[str, Any]:
+        """Official releases the watcher has noticed, newest first."""
+        response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
+        data = release_watch.list_releases(db, category=category, feed_id=feed, limit=limit, offset=offset)
+        data["feeds"] = release_watch.feed_statuses(db)
+        return data
+
+    @application.get("/releases.atom")
+    @application.head("/releases.atom", include_in_schema=False)
+    def releases_atom(request: Request) -> Response:
+        return _atom(
+            request, "/releases.atom", "AI Watchdogs India: new government releases", "/releases",
+            release_watch.atom_entries(db),
         )
 
     @application.get("/join.txt", response_class=PlainTextResponse)

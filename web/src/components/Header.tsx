@@ -13,6 +13,7 @@ interface HeaderProps {
 const NAV_ITEMS = [
   { to: '/projects', label: 'Projects', key: 'projects' },
   { to: '/findings', label: 'Findings', key: 'findings' },
+  { to: '/releases', label: 'New releases', key: 'releases' },
   { to: '/contributors', label: 'Contributors', key: 'contributors' },
   { to: '/how-it-works', label: 'How it works', key: 'how-it-works' },
   { to: '/graveyard', label: 'Graveyard', key: 'graveyard' },

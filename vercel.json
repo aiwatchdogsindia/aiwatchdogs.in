@@ -116,7 +116,7 @@
       ]
     },
     {
-      "source": "/(projects|missions|findings|graveyard|live|leaderboard|contributors|how-it-works|brief|changelog|back|sponsors|ledger)",
+      "source": "/(projects|missions|findings|graveyard|live|leaderboard|contributors|how-it-works|brief|changelog|back|sponsors|ledger|releases)",
       "headers": [
         {
           "key": "Vary",
@@ -408,6 +408,16 @@
     {
       "source": "/how-it-works",
       "destination": "/index.html"
+    },
+    {
+      "source": "/releases",
+      "destination": "/index.html"
     }
-  ]
+  ],
+  "schedules": {
+    "release-watch": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/releases/scan"
+    }
+  }
 }

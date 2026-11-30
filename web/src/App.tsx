@@ -24,6 +24,9 @@ const GraveyardPage = lazy(() =>
   import('./pages/GraveyardPage').then((m) => ({ default: m.GraveyardPage })),
 );
 const BriefPage = lazy(() => import('./pages/BriefPage').then((m) => ({ default: m.BriefPage })));
+const ReleasesPage = lazy(() =>
+  import('./pages/ReleasesPage').then((m) => ({ default: m.ReleasesPage })),
+);
 const ChangelogPage = lazy(() =>
   import('./pages/ChangelogPage').then((m) => ({ default: m.ChangelogPage })),
 );
@@ -302,6 +305,14 @@ function AppShell() {
       return (
         <Suspense fallback={<PageFallback />}>
           <BriefPage onOpenJoin={() => setJoinOpen(true)} />
+        </Suspense>
+      );
+    }
+
+    if (cleanPath === '/releases') {
+      return (
+        <Suspense fallback={<PageFallback />}>
+          <ReleasesPage refreshTick={refreshTick} />
         </Suspense>
       );
     }
