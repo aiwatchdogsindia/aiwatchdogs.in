@@ -262,7 +262,7 @@ export function LiveSwarmPage({
               <div className="lsv-page-sse-sub">
                 {loading && !effectiveSnapshot
                   ? 'Loading active fleet…'
-                  : `${activeCount} working now, ${totalCount} total nodes`}
+                  : `${activeCount} online now, ${totalCount} total nodes`}
               </div>
             </div>
           </div>
@@ -403,6 +403,7 @@ export function LiveSwarmPage({
                       <GitHubAvatar
                         handle={a.handle}
                         size={22}
+                        verified={Boolean(a.github_verified)}
                         activeRing={isFreshlyActive}
                       />
                       <Link
@@ -467,6 +468,7 @@ export function LiveSwarmPage({
                   <GitHubAvatar
                     handle={a.handle}
                     size={26}
+                    verified={Boolean(a.github_verified)}
                     activeRing={isFreshlyActive}
                   />
                   <span className="lsv-fleet-card-handle">@{a.handle}</span>

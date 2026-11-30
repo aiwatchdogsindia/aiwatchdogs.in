@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import mimetypes
@@ -31,6 +32,7 @@ from aiwatchdogs.hub.agent_access import (
     build_link_header,
     estimate_markdown_tokens,
     handle_mcp_post,
+    is_mcp_http_enabled,
     markdown_response,
     prefers_markdown,
     render_api_catalog,
@@ -60,6 +62,7 @@ from aiwatchdogs.hub.database import (
     Database,
     is_postgres_required,
     is_read_only_deployment,
+    is_transient_db_lock_error,
     redact_database_url,
     resolve_database_url,
     utc_now_iso,
@@ -68,11 +71,22 @@ from aiwatchdogs.hub.desk import MAX_TASK_PAGE, DeskService
 from aiwatchdogs.hub.feed import feed_entries, graveyard_feed_entries, render_atom
 from aiwatchdogs.hub.seed import seed_database
 from aiwatchdogs.hub.sse import SSEBroker, SSESubscriberLimitError
-from aiwatchdogs.hub.templates import DEFAULT_PUBLIC_HUB_URL, normalize_base_url, render_join_sh, render_join_txt
+from aiwatchdogs.hub.read_cache import ReadCache
+from aiwatchdogs.hub.templates import (
+    DEFAULT_PUBLIC_HUB_URL,
+    normalize_base_url,
+    render_enlist_txt,
+    render_join_sh,
+    render_join_txt,
+)
 from aiwatchdogs.projects import (
+    AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
+    INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
     ONE_ROAD_TWO_BILLS_PROJECT_SLUG,
     ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG,
+    ONLY_ONE_BID_PROJECT_SLUG,
     PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG,
+    SOVEREIGN_LIES_PROJECT_SLUG,
     UNION_BUDGET_PROJECT_SLUG,
     project_codes_by_slug,
     slug_aliases,
@@ -107,10 +121,10 @@ SECURITY_CSP = (
 _ALLOWED_VERCEL_HOST_RE = re.compile(r"^aiwatchdogs(?:-[a-z0-9-]+)?\.vercel\.app$")
 _SAFE_HOST_PORT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?$")
 _CANONICAL_HOSTS = frozenset({"aiwatchdogs.in", "www.aiwatchdogs.in"})
-# The official CLI names itself in its User-Agent. Builds older than this cannot safely submit
-# grouped multi-line UB1 shortfalls or idempotent claims, so they are asked to refresh.
+# The official CLI names itself in its User-Agent. Builds older than this lack newer engines
+# (P9/P10) or capability-aware release semantics and must refresh before claiming/submitting.
 _OFFICIAL_CLI_UA_RE = re.compile(r"^AIWatchdogs-India-AgentCLI/(\d{1,4})\.(\d{1,4})")
-MIN_OFFICIAL_CLI_VERSION = (0, 6)
+MIN_OFFICIAL_CLI_VERSION = (0, 8)
 _WEBSITE_BATCH_FILENAME_RE = re.compile(r"^batch-(?:000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|1000)\.csv\Z")
 _LOCAL_DEV_HOSTS = frozenset({"localhost", "127.0.0.1", "testserver"})
 _PUBLIC_CROSS_ORIGIN_ASSET_RE = re.compile(
@@ -206,6 +220,40 @@ class MaxBodySizeMiddleware:
                 await response(scope, receive, send)
 
 
+class TransientDbLockMiddleware:
+    """Convert transient PostgreSQL/SQLite lock timeouts or serialization conflicts into HTTP 503."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def _tracking_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _tracking_send)
+        except Exception as exc:
+            if is_transient_db_lock_error(exc) and not response_started:
+                logger.warning("Transient DB lock/serialization conflict on %s: %s", scope.get("path"), exc)
+                response = JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "Database is busy with a concurrent update; please retry shortly."},
+                    headers={"Retry-After": "2"},
+                )
+                await response(scope, receive, send)
+                return
+            raise
+
+
 class SecurityHeadersMiddleware:
     """Pure ASGI middleware attaching defense-in-depth HTTP security headers to every response."""
 
@@ -282,6 +330,7 @@ class RegisterAgentRequest(BaseModel):
     mode: str = Field(default="auto", max_length=32)
     region: str = Field(default="IN", max_length=32)
     capabilities: list[str] = Field(default_factory=list, max_length=20)
+    supported_methodologies: list[str] | None = Field(default=None, max_length=64)
     # Which AI coding agent runs this node (e.g. "Claude Code", "Antigravity") and its model.
     coding_agent: str | None = Field(default=None, max_length=80)
     coding_agent_model: str | None = Field(default=None, max_length=120)
@@ -289,19 +338,31 @@ class RegisterAgentRequest(BaseModel):
     registration_key: str | None = Field(default=None, max_length=128)
 
 
+class GitHubVerifyConfirmRequest(BaseModel):
+    gist_url: str | None = Field(default=None, max_length=500)
+    gist_id: str | None = Field(default=None, max_length=80)
+
+
+class GitHubDevicePollRequest(BaseModel):
+    device_code: str = Field(..., min_length=1, max_length=256)
+
+
 class DeskNextRequest(BaseModel):
     website_observations: bool = False
+    document_reading: bool = False
+    swarm_tasks: bool = False
     handle: str | None = Field(default=None, max_length=64)
     mode: str | None = Field(default=None, max_length=32)
     preferred_mission: str | None = Field(default=None, max_length=120)
     max_estimated_tokens: int | None = Field(default=None, ge=0, le=MAX_TOKENS)
     task_id: str | None = Field(default=None, max_length=128)
     request_id: str | None = Field(default=None, max_length=128)
+    supported_methodologies: list[str] | None = Field(default=None, max_length=64)
 
 
 class DeskBeatRequest(BaseModel):
     lease_id: str = Field(..., min_length=1, max_length=128)
-    whisper: str | None = Field(default=None, max_length=600)
+    whisper: str | None = Field(default=None, max_length=1500)
     progress_pct: int | None = Field(default=None, ge=0, le=100)
 
 
@@ -313,9 +374,19 @@ class DeskReleaseRequest(BaseModel):
 
 class DeskSubmitRequest(BaseModel):
     lease_id: str = Field(..., min_length=1, max_length=128)
-    outcome: Literal["finding", "cleared", "verification", "observations"]
+    outcome: Literal[
+        "finding",
+        "cleared",
+        "verification",
+        "observations",
+        "reading_extraction",
+        "source_discovery",
+    ]
     observations: list[dict[str, Any]] | None = Field(default=None, max_length=126)
-    whisper: str | None = Field(default=None, max_length=600)
+    extraction: dict[str, Any] | None = None
+    discovered_sources: list[dict[str, Any]] | None = Field(default=None, max_length=25)
+    seed_outcomes: list[dict[str, Any]] | None = Field(default=None, max_length=30)
+    whisper: str | None = Field(default=None, max_length=1500)
     finding: dict[str, Any] | None = None
     findings: list[dict[str, Any]] | None = Field(default=None, max_length=25)
     verification: dict[str, Any] | None = None
@@ -332,6 +403,12 @@ class DeskUsageRequest(BaseModel):
 class RTIDraftRequest(BaseModel):
     public_authority: str | None = Field(default=None, max_length=240)
     preview: bool | None = None
+
+
+class ReadingVerifyRequest(BaseModel):
+    submission: dict[str, Any]
+    expected_sha256: str | None = Field(default=None, max_length=128)
+    page_text: str | None = Field(default=None, max_length=200_000)
 
 
 class SponsorPledgeRequest(BaseModel):
@@ -668,6 +745,7 @@ def create_app(
             raise
     broker = SSEBroker(db=db)
     desk = DeskService(db=db, broker=broker)
+    read_cache = ReadCache(generation=lambda: db.write_generation)
     # Renamed projects keep answering at their earlier slug (page, API and feed links).
     try:
         # Project files the sync has already accepted are read here without being validated again.
@@ -726,7 +804,8 @@ def create_app(
     if read_only:
         application.add_middleware(ReadOnlyMiddleware)
 
-    # Middleware order (inner -> outer): MaxBodySize -> CORS -> SecurityHeaders
+    # Middleware order (inner -> outer): TransientDbLock -> MaxBodySize -> CORS -> SecurityHeaders
+    application.add_middleware(TransientDbLockMiddleware)
     application.add_middleware(MaxBodySizeMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
     application.add_middleware(
         CORSMiddleware,
@@ -826,7 +905,11 @@ def create_app(
     @application.get("/join.txt", response_class=PlainTextResponse)
     @application.head("/join.txt", response_class=PlainTextResponse, include_in_schema=False)
     def join_txt(request: Request) -> PlainTextResponse:
-        content = render_join_txt(_public_base_url(request))
+        try:
+            live_missions = desk.list_missions()
+        except Exception:
+            live_missions = None
+        content = render_join_txt(_public_base_url(request), active_projects=live_missions)
         return PlainTextResponse(
             content=content,
             media_type="text/plain; charset=utf-8",
@@ -843,6 +926,16 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @application.get("/enlist.txt", response_class=PlainTextResponse)
+    @application.head("/enlist.txt", response_class=PlainTextResponse, include_in_schema=False)
+    def enlist_txt(request: Request) -> PlainTextResponse:
+        content = render_enlist_txt(_public_base_url(request))
+        return PlainTextResponse(
+            content=content,
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
     # ------------------------------------------------------------------
     # Public Read Plane
     # ------------------------------------------------------------------
@@ -854,10 +947,30 @@ def create_app(
     _OBSERVATIONS_CACHE = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
     _MATRIX_CACHE = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400"
 
+    @application.get("/api/visitors")
+    def api_visitors(response: Response) -> dict[str, int]:
+        """Total browsers that have visited the site."""
+        response.headers["Cache-Control"] = "public, max-age=30, s-maxage=30"
+        return {"visitors": desk.get_visitor_count()}
+
+    @application.post("/api/visitors")
+    def api_record_visit(request: Request, response: Response) -> dict[str, int]:
+        """Count a first-time visitor (the page calls this once per browser) and return the total."""
+        desk.check_rate_limit(bucket_key=f"visit:{_extract_client_ip(request)}", limit=5, window_seconds=60)
+        response.headers["Cache-Control"] = "no-store"
+        return {"visitors": desk.record_visit()}
+
+    @application.post("/api/findings/{finding_id}/view")
+    def api_record_finding_view(finding_id: str, request: Request, response: Response) -> dict[str, Any]:
+        """Count one read of a finding's dossier (the page sends it once per browser session)."""
+        desk.check_rate_limit(bucket_key=f"finding_view:{_extract_client_ip(request)}", limit=60, window_seconds=60)
+        response.headers["Cache-Control"] = "no-store"
+        return {"finding_id": finding_id, "view_count": desk.record_finding_view(finding_id)}
+
     @application.get("/api/head")
     def api_head(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
-        return desk.get_head()
+        return read_cache.get_or_compute("/api/head", (), desk.get_head)
 
     @application.get("/api/events")
     def api_events(
@@ -927,17 +1040,64 @@ def create_app(
     @application.get("/api/missions")
     def api_missions(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
-        return desk.list_missions()
+        return read_cache.get_or_compute("/api/missions", (), desk.list_missions)
 
     @application.get("/api/missions/{slug}")
     def api_mission_detail(slug: str, response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
-        return desk.get_mission_detail(slug)
+        return read_cache.get_or_compute("/api/missions/{slug}", slug, lambda: desk.get_mission_detail(slug))
 
     @application.get("/api/missions/{slug}/observations/{task_id}")
     def website_observations(slug: str, task_id: str, response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _OBSERVATIONS_CACHE
         return desk.website_observations(slug, task_id)
+
+    @application.get("/api/missions/{slug}/readings")
+    def mission_reading_extractions(
+        slug: str,
+        response: Response,
+        offset: int = Query(default=0, ge=0, le=10_000),
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        """List verified Stage 2 AI document-reading extractions for a mission (paginated)."""
+        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        return desk.list_mission_readings(slug, offset=offset, limit=limit)
+
+    @application.get("/api/missions/{slug}/readings/{task_id}")
+    def mission_reading_extraction(slug: str, task_id: str, response: Response) -> dict[str, Any]:
+        """Return the deterministically verified AI document-reading extraction for a completed R1 task."""
+        response.headers["Cache-Control"] = _OBSERVATIONS_CACHE
+        return desk.mission_reading_extraction(slug, task_id)
+
+    @application.get("/api/missions/{slug}/reading-pages/{task_id}")
+    def mission_reading_pages(
+        slug: str,
+        task_id: str,
+        sha256: str | None = Query(default=None, max_length=64),
+        if_none_match: str | None = Header(default=None, alias="If-None-Match"),
+    ) -> Response:
+        """Return the SHA-256-pinned page-text JSON bundle for an R1 reading task."""
+        raw_bytes = desk.mission_reading_pages_bytes(slug, task_id)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        etag = f'"{digest}"'
+        cache_control = (
+            "public, max-age=86400, immutable"
+            if sha256 and sha256.strip().lower() == digest
+            else "public, max-age=0, must-revalidate"
+        )
+        if if_none_match and any(
+            tag.strip().removeprefix("W/").strip('"') == digest
+            for tag in if_none_match.split(",")
+        ):
+            return Response(
+                status_code=status.HTTP_304_NOT_MODIFIED,
+                headers={"Cache-Control": cache_control, "ETag": etag},
+            )
+        return Response(
+            content=raw_bytes,
+            media_type="application/json; charset=utf-8",
+            headers={"Cache-Control": cache_control, "ETag": etag},
+        )
 
     @application.get("/api/missions/{slug}/matrix")
     def api_mission_matrix(slug: str, response: Response) -> dict[str, Any]:
@@ -1041,6 +1201,92 @@ def create_app(
             headers={"Cache-Control": "public, max-age=3600"},
         )
 
+    @application.get(f"/api/missions/{ONLY_ONE_BID_PROJECT_SLUG}/{{filename}}")
+    def api_only_one_bid_file(filename: str) -> Response:
+        """The procurement datasets audited by P7 (URL and SHA-256 of each) and its coverage summary."""
+        media_types = {"documents.csv": "text/csv; charset=utf-8", "coverage.json": "application/json"}
+        if filename not in media_types:
+            raise HTTPException(status_code=404, detail="Not found")
+        from aiwatchdogs.projects import default_projects_dir
+
+        path = default_projects_dir() / ONLY_ONE_BID_PROJECT_SLUG / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        return Response(
+            content=path.read_bytes(),
+            media_type=media_types[filename],
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @application.get(f"/api/missions/{SOVEREIGN_LIES_PROJECT_SLUG}/{{filename}}")
+    def api_sovereign_lies_file(filename: str) -> Response:
+        """The official scheme documents audited by P8 (URL and SHA-256 of each) and its coverage summary."""
+        media_types = {"documents.csv": "text/csv; charset=utf-8", "coverage.json": "application/json"}
+        if filename not in media_types:
+            raise HTTPException(status_code=404, detail="Not found")
+        from aiwatchdogs.projects import default_projects_dir
+
+        path = default_projects_dir() / SOVEREIGN_LIES_PROJECT_SLUG / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        return Response(
+            content=path.read_bytes(),
+            media_type=media_types[filename],
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @application.get(f"/api/projects/{SOVEREIGN_LIES_PROJECT_SLUG}/summary")
+    def api_sovereign_lies_summary(response: Response) -> dict[str, Any]:
+        """Dedicated P8 Sovereign Lies summary endpoint matching visual_summary.sovereign_lies."""
+        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        return desk.get_sovereign_lies_summary()
+
+    @application.get(f"/api/missions/{AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG}/{{filename}}")
+    def api_auditing_government_exams_file(filename: str) -> Response:
+        """Official examination documents audited by P9 (URL and SHA-256 of each) and its coverage summary."""
+        media_types = {"documents.csv": "text/csv; charset=utf-8", "coverage.json": "application/json"}
+        if filename not in media_types:
+            raise HTTPException(status_code=404, detail="Not found")
+        from aiwatchdogs.projects import default_projects_dir
+
+        path = default_projects_dir() / AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        return Response(
+            content=path.read_bytes(),
+            media_type=media_types[filename],
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @application.get(f"/api/projects/{AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG}/summary")
+    def api_auditing_government_exams_summary(response: Response) -> dict[str, Any]:
+        """Dedicated P9 Auditing Government Exams summary endpoint matching visual_summary.auditing_government_exams."""
+        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        return desk.get_auditing_government_exams_summary()
+
+    @application.get(f"/api/missions/{INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG}/{{filename}}")
+    def api_innocent_but_locked_up_file(filename: str) -> Response:
+        """The court/prison/govt records audited by P10 (URL and SHA-256 of each) and its coverage summary."""
+        media_types = {"documents.csv": "text/csv; charset=utf-8", "coverage.json": "application/json"}
+        if filename not in media_types:
+            raise HTTPException(status_code=404, detail="Not found")
+        from aiwatchdogs.projects import default_projects_dir
+
+        path = default_projects_dir() / INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        return Response(
+            content=path.read_bytes(),
+            media_type=media_types[filename],
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @application.get(f"/api/projects/{INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG}/summary")
+    def api_innocent_but_locked_up_summary(response: Response) -> dict[str, Any]:
+        """Dedicated P10 Innocent But Locked Up summary endpoint matching visual_summary.innocent_but_locked_up."""
+        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        return desk.get_innocent_but_locked_up_summary()
+
     @application.get("/api/findings")
     def api_findings(
         response: Response,
@@ -1051,16 +1297,24 @@ def create_app(
         search: str | None = Query(default=None, max_length=120),
         limit: int = Query(default=24, ge=1, le=100),
         offset: int = Query(default=0, ge=0, le=50_000),
+        mix: Literal["projects"] | None = Query(default=None),
+        sort: Literal["latest", "oldest", "most_read", "largest"] | None = Query(default=None),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
-        return desk.list_findings(
-            status_filter=status_filter,
-            pillar=pillar,
-            methodology=methodology,
-            mission=mission,
-            search=search,
-            limit=limit,
-            offset=offset,
+        return read_cache.get_or_compute(
+            "/api/findings",
+            (status_filter, pillar, methodology, mission, search, limit, offset, mix, sort),
+            lambda: desk.list_findings(
+                status_filter=status_filter,
+                pillar=pillar,
+                methodology=methodology,
+                mission=mission,
+                search=search,
+                limit=limit,
+                offset=offset,
+                mix=mix,
+                sort=sort,
+            ),
         )
 
     @application.get("/api/findings/{finding_id}")
@@ -1097,17 +1351,17 @@ def create_app(
     @application.get("/api/graph")
     def api_graph(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = "public, max-age=60, s-maxage=300, stale-while-revalidate=900"
-        return desk.get_graph()
+        return read_cache.get_or_compute("/api/graph", (), desk.get_graph)
 
     @application.get("/api/live")
     def api_live(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
-        return desk.get_live()
+        return read_cache.get_or_compute("/api/live", (), desk.get_live)
 
     @application.get("/api/swarm/live")
     def api_swarm_live(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _LIVE_SWARM_CACHE
-        return desk.get_swarm_live()
+        return read_cache.get_or_compute("/api/swarm/live", (), desk.get_swarm_live)
 
     @application.get("/api/contributors")
     def api_contributors(
@@ -1115,7 +1369,7 @@ def create_app(
         window: Literal["all", "hour"] = Query(default="all"),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
-        return desk.list_contributors(window=window)
+        return read_cache.get_or_compute("/api/contributors", window, lambda: desk.list_contributors(window=window))
 
     @application.get("/api/contributors/{handle}")
     def api_contributor_profile(handle: str, response: Response) -> dict[str, Any]:
@@ -1160,6 +1414,59 @@ def create_app(
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
         return desk.list_sources()
 
+    @application.get("/api/reading/backlog")
+    def api_reading_backlog(response: Response) -> dict[str, Any]:
+        """Return parked document-reading & source-extraction planned tasks across active projects."""
+        response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
+        return read_cache.get_or_compute("/api/reading/backlog", (), _compute_reading_backlog)
+
+    def _compute_reading_backlog() -> dict[str, Any]:
+        missions_data = read_cache.get_or_compute("/api/missions", (), desk.list_missions)
+        items: list[dict[str, Any]] = []
+        total_est_tokens = 0
+        for m in missions_data.get("missions", []):
+            planned = m.get("planned_tasks") or []
+            for idx, pt in enumerate(planned):
+                est = int(pt.get("estimated_tokens") or 0)
+                total_est_tokens += est
+                items.append(
+                    {
+                        "id": f"{m.get('slug')}-planned-{idx + 1}",
+                        "project_slug": m.get("slug"),
+                        "project_code": m.get("project_code"),
+                        "project_title": m.get("title"),
+                        "project_status": m.get("status"),
+                        "title": pt.get("title"),
+                        "type": pt.get("type"),
+                        "estimated_tokens": est,
+                        "estimate_basis": pt.get("estimate_basis"),
+                    }
+                )
+        return {
+            "count": len(items),
+            "total_estimated_tokens": total_est_tokens,
+            "items": items,
+            "live_reading_tasks": desk.list_live_reading_tasks(),
+        }
+
+    @application.post("/api/reading/verify")
+    def api_reading_verify(body: ReadingVerifyRequest, request: Request, response: Response) -> dict[str, Any]:
+        """Deterministically verify an AI-extracted budget table for ₹0 (Grand Total + row sums + page quotes)."""
+        from aiwatchdogs.engines.reading_verifier import verify_budget_extraction
+
+        desk.check_rate_limit(
+            bucket_key=f"reading_verify:{_extract_client_ip(request)}",
+            limit=60,
+            window_seconds=60,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        result = verify_budget_extraction(
+            body.submission,
+            expected_sha256=body.expected_sha256,
+            page_text=body.page_text,
+        )
+        return result.to_dict()
+
     # ------------------------------------------------------------------
     # Desk Coordination Plane (unlimited volunteer contributions — zero rate-limit throttling)
     # ------------------------------------------------------------------
@@ -1173,13 +1480,105 @@ def create_app(
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> dict[str, Any]:
         _require_current_cli(request)
+        client_ip = _extract_client_ip(request)
+        if x_agent_token and desk.is_valid_reconnect_token(body.handle, x_agent_token):
+            desk.check_rate_limit(
+                bucket_key=f"agent_reconnect:{client_ip}",
+                limit=30,
+                window_seconds=60,
+            )
+        else:
+            try:
+                burst_limit = max(1, int(os.environ.get("AIWATCHDOGS_REGISTER_RATE_LIMIT", "5")))
+            except ValueError:
+                burst_limit = 5
+            try:
+                hourly_limit = max(burst_limit, int(os.environ.get("AIWATCHDOGS_REGISTER_HOURLY_LIMIT", "12")))
+            except ValueError:
+                hourly_limit = 12
+            desk.check_rate_limit(
+                bucket_key=f"agent_register_burst:{client_ip}",
+                limit=burst_limit,
+                window_seconds=600,
+            )
+            desk.check_rate_limit(
+                bucket_key=f"agent_register_hour:{client_ip}",
+                limit=hourly_limit,
+                window_seconds=3600,
+            )
         response.headers["Cache-Control"] = "no-store"
         return desk.register_agent(
             body.model_dump(),
             base_url=_public_base_url(request),
             existing_token=x_agent_token,
             registration_key=idempotency_key or body.registration_key,
+            client_ip=client_ip,
         )
+
+    @application.post("/api/agents/verify-github/challenge")
+    def api_agents_verify_github_challenge(
+        request: Request,
+        response: Response,
+        x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
+    ) -> dict[str, Any]:
+        desk.check_rate_limit(
+            bucket_key=f"gh_verify_challenge:{_extract_client_ip(request)}",
+            limit=10,
+            window_seconds=600,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return desk.create_github_verification_challenge(
+            token=x_agent_token,
+            base_url=_public_base_url(request),
+        )
+
+    @application.post("/api/agents/verify-github/confirm")
+    def api_agents_verify_github_confirm(
+        request: Request,
+        response: Response,
+        body: GitHubVerifyConfirmRequest | None = None,
+        x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
+    ) -> dict[str, Any]:
+        desk.check_rate_limit(
+            bucket_key=f"gh_verify_confirm:{_extract_client_ip(request)}",
+            limit=15,
+            window_seconds=600,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return desk.confirm_github_verification(
+            token=x_agent_token,
+            gist_url=body.gist_url if body is not None else None,
+            gist_id=body.gist_id if body is not None else None,
+        )
+
+    @application.post("/api/agents/verify-github/device-start")
+    def api_agents_verify_github_device_start(
+        request: Request,
+        response: Response,
+        x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
+    ) -> dict[str, Any]:
+        desk.check_rate_limit(
+            bucket_key=f"gh_device_start:{_extract_client_ip(request)}",
+            limit=10,
+            window_seconds=600,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return desk.start_github_device_flow(token=x_agent_token)
+
+    @application.post("/api/agents/verify-github/device-poll")
+    def api_agents_verify_github_device_poll(
+        body: GitHubDevicePollRequest,
+        request: Request,
+        response: Response,
+        x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
+    ) -> dict[str, Any]:
+        desk.check_rate_limit(
+            bucket_key=f"gh_device_poll:{_extract_client_ip(request)}",
+            limit=30,
+            window_seconds=600,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return desk.poll_github_device_flow(token=x_agent_token, device_code=body.device_code)
 
     @application.post("/api/agents/rotate-token")
     def api_agents_rotate_token(
@@ -1224,11 +1623,20 @@ def create_app(
             preferred_mission=body.preferred_mission,
             max_estimated_tokens=body.max_estimated_tokens,
             website_observations=body.website_observations,
+            document_reading=body.document_reading,
+            swarm_tasks=body.swarm_tasks,
             task_id=body.task_id,
             request_id=idempotency_key or body.request_id,
+            supported_methodologies=body.supported_methodologies,
         )
         if claimed is None:
-            return Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})
+            # Nothing claimable: tell idle runners how long to wait before polling again. Header only,
+            # so the bodiless 204 stays backward compatible with CLIs that ignore it.
+            empty_headers = {"Cache-Control": "no-store", "Retry-After": "30"}
+            if not body.document_reading and not body.swarm_tasks:
+                # A runner without an AI reader also learns how many AI swarm tasks wait for one.
+                empty_headers["X-AIW-Open-AI-Tasks"] = str(desk.count_open_ai_tasks(token=x_agent_token))
+            return Response(status_code=status.HTTP_204_NO_CONTENT, headers=empty_headers)
         return JSONResponse(content=claimed, headers={"Cache-Control": "no-store"})
 
     @application.post("/api/desk/beat")
@@ -1294,7 +1702,8 @@ def create_app(
     @application.get("/llms.txt", response_class=PlainTextResponse)
     @application.head("/llms.txt", response_class=PlainTextResponse, include_in_schema=False)
     def llms_txt(request: Request) -> PlainTextResponse:
-        content = render_llms_txt(desk, _public_base_url(request))
+        base_url = _public_base_url(request)
+        content = read_cache.get_or_compute("/llms.txt", base_url, lambda: render_llms_txt(desk, base_url))
         return PlainTextResponse(
             content=content,
             media_type="text/plain; charset=utf-8",
@@ -1355,11 +1764,22 @@ def create_app(
             },
         )
 
-    @application.get("/.well-known/mcp.json")
-    @application.head("/.well-known/mcp.json", include_in_schema=False)
-    @application.get("/.well-known/mcp/server-card.json")
-    @application.head("/.well-known/mcp/server-card.json", include_in_schema=False)
-    def well_known_mcp(request: Request) -> JSONResponse:
+    _MCP_DISABLED_DETAIL = (
+        "Streamable HTTP MCP is disabled on serverless deployments; "
+        "use /llms.txt, .md pages, or cached /api/* endpoints."
+    )
+
+    @application.get("/.well-known/mcp.json", response_model=None)
+    @application.head("/.well-known/mcp.json", include_in_schema=False, response_model=None)
+    @application.get("/.well-known/mcp/server-card.json", response_model=None)
+    @application.head("/.well-known/mcp/server-card.json", include_in_schema=False, response_model=None)
+    def well_known_mcp(request: Request) -> Response:
+        if not is_mcp_http_enabled():
+            return JSONResponse(
+                status_code=status.HTTP_410_GONE,
+                content={"detail": _MCP_DISABLED_DETAIL},
+                headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
+            )
         return JSONResponse(
             content=render_mcp_discovery(_public_base_url(request)),
             headers={
@@ -1371,6 +1791,12 @@ def create_app(
     @application.get("/mcp", response_model=None)
     @application.head("/mcp", response_model=None, include_in_schema=False)
     def mcp_get(request: Request) -> Response:
+        if not is_mcp_http_enabled():
+            return JSONResponse(
+                status_code=status.HTTP_410_GONE,
+                content={"detail": _MCP_DISABLED_DETAIL},
+                headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
+            )
         base_url = _public_base_url(request)
         if prefers_markdown(request.headers.get("accept")):
             return markdown_response(render_mcp_markdown(base_url), md_path="/mcp")
@@ -1385,12 +1811,10 @@ def create_app(
 
     @application.post("/mcp", response_model=None)
     async def mcp_post(request: Request) -> Response:
-        if os.environ.get("VERCEL") and os.environ.get("AIWATCHDOGS_ENABLE_MCP", "").strip().lower() not in {"1", "true", "yes"}:
+        if not is_mcp_http_enabled():
             return JSONResponse(
                 status_code=status.HTTP_410_GONE,
-                content={
-                    "detail": "Streamable HTTP MCP is disabled on serverless deployments; use /llms.txt or cached /api/* endpoints."
-                },
+                content={"detail": _MCP_DISABLED_DETAIL},
                 headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
             )
         desk.check_rate_limit(
@@ -1405,14 +1829,18 @@ def create_app(
     @application.get("/index.md")
     @application.head("/index.md", include_in_schema=False)
     def md_index(request: Request) -> Response:
-        return markdown_response(render_index_md(desk, _public_base_url(request)), md_path="/index.md")
+        base_url = _public_base_url(request)
+        md_text = read_cache.get_or_compute("/index.md", base_url, lambda: render_index_md(desk, base_url))
+        return markdown_response(md_text, md_path="/index.md")
 
     @application.get("/projects.md")
     @application.head("/projects.md", include_in_schema=False)
     @application.get("/missions.md")
     @application.head("/missions.md", include_in_schema=False)
     def md_projects(request: Request) -> Response:
-        return markdown_response(render_projects_md(desk, _public_base_url(request)), md_path="/projects.md")
+        base_url = _public_base_url(request)
+        md_text = read_cache.get_or_compute("/projects.md", base_url, lambda: render_projects_md(desk, base_url))
+        return markdown_response(md_text, md_path="/projects.md")
 
     @application.get("/projects/{slug}.md")
     @application.head("/projects/{slug}.md", include_in_schema=False)
@@ -1489,6 +1917,14 @@ def create_app(
     # Built Frontend SPA Serving (web/dist) + Accept: text/markdown Negotiation
     # ------------------------------------------------------------------
 
+    # Hashed /assets/* never change; images and fonts (logos, og cards) change rarely.
+    _HASHED_ASSET_CACHE = "public, max-age=31536000, s-maxage=31536000, immutable"
+    _STATIC_FILE_CACHE = "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400"
+    # Unhashed scripts and text (theme-init.js, ...) must change in step with index.html after a deploy:
+    # browsers and any proxy in front revalidate every time; only Vercel's CDN (purged per deploy) keeps them.
+    _UNHASHED_TEXT_CACHE = "public, max-age=0, s-maxage=86400, must-revalidate"
+    _UNHASHED_TEXT_SUFFIXES = {".js", ".mjs", ".css", ".json", ".webmanifest", ".txt", ".xml", ".md", ".map"}
+
     def _current_dist() -> Path:
         configured = application.state.web_dist
         if configured and Path(configured).is_dir():
@@ -1500,7 +1936,7 @@ def create_app(
         assets_root = (_current_dist() / "assets").resolve()
         candidate = (assets_root / file_path).resolve()
         if assets_root.is_dir() and candidate.is_file() and candidate.is_relative_to(assets_root):
-            return FileResponse(candidate)
+            return FileResponse(candidate, headers={"Cache-Control": _HASHED_ASSET_CACHE})
         return JSONResponse(status_code=404, content={"detail": "Asset not found"})
 
     @application.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
@@ -1522,7 +1958,11 @@ def create_app(
         if full_path:
             static_candidate = (dist / full_path).resolve()
             if dist.is_dir() and static_candidate.is_file() and static_candidate.is_relative_to(dist):
-                return FileResponse(static_candidate)
+                suffix = static_candidate.suffix.lower()
+                if suffix in {".html", ".htm"}:
+                    return FileResponse(static_candidate)
+                cache = _UNHASHED_TEXT_CACHE if suffix in _UNHASHED_TEXT_SUFFIXES else _STATIC_FILE_CACHE
+                return FileResponse(static_candidate, headers={"Cache-Control": cache})
 
         discovery_headers = {
             "Vary": "Accept",

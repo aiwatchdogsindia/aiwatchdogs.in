@@ -1,3 +1,4 @@
+import { themed, useTheme } from '../lib/theme';
 import {
   ArrowRight,
   Check,
@@ -50,6 +51,8 @@ export interface LiveSwarmNode {
   verifications_done?: number;
   findings_submitted?: number;
   score?: number;
+  github_verified?: boolean;
+  github_verified_at?: string | null;
   last_seen_at?: string | null;
   created_at?: string | null;
 }
@@ -61,6 +64,7 @@ export interface LiveRecentJoin {
   coding_agent_model?: string | null;
   provider?: string | null;
   model?: string | null;
+  github_verified?: boolean;
   created_at: string;
   last_seen_at?: string | null;
   is_working?: boolean;
@@ -93,7 +97,10 @@ export interface LiveSwarmSnapshot {
   generated_at: string;
   latest_event_id?: number;
   live_window_seconds?: number;
+  /** Agents seen within the live window (online), whether or not they hold a task. */
   working_now: number;
+  /** Agents among them that hold a task lease right now. */
+  agents_with_tasks?: number;
   active_leases_count?: number;
   total_agents: number;
   total_sessions?: number;
@@ -506,6 +513,32 @@ export function computeEffectiveWorkingNow(
     : 0;
 }
 
+/**
+ * Agents that hold a task right now: freshly live nodes leasing a task (`working` / `verifying`
+ * with a current task). Agents that are only connected and asking for work are not counted.
+ */
+export function computeAgentsWithTasks(
+  snapshot: LiveSwarmSnapshot | null | undefined,
+  nowMs: number,
+): number {
+  if (!snapshot) return 0;
+  const windowSec = snapshot.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+  const seen = new Set<string>();
+  for (const n of snapshot.active_nodes ?? []) {
+    const key = normalizeHandle(n.handle).toLowerCase();
+    const s = (n.status || '').toLowerCase();
+    if (
+      key &&
+      (s === 'working' || s === 'verifying') &&
+      n.current_task_id &&
+      isTimestampFreshlyLive(n.last_seen_at, nowMs, windowSec)
+    ) {
+      seen.add(key);
+    }
+  }
+  return seen.size;
+}
+
 function resolveRoleVisual(node: LiveSwarmNode): RoleVisual {
   const status = (node.status || '').toLowerCase();
   const role = (node.role || '').toLowerCase();
@@ -543,10 +576,14 @@ const SYNTHETIC_NON_GITHUB_HANDLES = new Set([
 ]);
 
 /**
- * Return the canonical GitHub profile URL for a real GitHub username, or null
- * for synthetic / `civic-*` sandbox fallback handles.
+ * Return the canonical GitHub profile URL ONLY for cryptographically verified
+ * GitHub usernames, or null for unverified / synthetic / `civic-*` handles.
  */
-export function githubProfileUrl(rawHandle: string | null | undefined): string | null {
+export function githubProfileUrl(
+  rawHandle: string | null | undefined,
+  githubVerified?: boolean,
+): string | null {
+  if (!githubVerified) return null;
   const clean = normalizeHandle(rawHandle || '');
   if (!clean) return null;
   if (NON_GITHUB_FALLBACK_RE.test(clean)) return null;
@@ -746,7 +783,7 @@ function formatHubEventPill(
         ? progress.tasks_total - progress.tasks_completed
         : 0;
     return {
-      verb: 'quorum 2-of-2',
+      verb: 'quorum 3-of-3',
       target: open > 0 ? `${open.toLocaleString('en-IN')} tasks open` : 'ready for agents',
       rel: null,
       tone: 'neutral',
@@ -816,6 +853,7 @@ export function LiveSwarmViewer({
   hideHeader = false,
   className = '',
 }: LiveSwarmViewerProps) {
+  const theme = useTheme();
   const HeadingTag = headingAs;
   const toast = useToast();
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -929,7 +967,7 @@ export function LiveSwarmViewer({
           {
             kind: 'standby',
             standbyRole: 'Peer Verifier',
-            standbyLabel: 'Independent 2-of-2 check slot',
+            standbyLabel: 'Independent 3-of-3 check slot',
           },
           {
             kind: 'standby',
@@ -1076,8 +1114,6 @@ export function LiveSwarmViewer({
     () => canvasLiveNodes.some((n) => (n.status || '').toLowerCase() === 'recent'),
     [canvasLiveNodes],
   );
-  const activeLeases = workingNow > 0 ? (snapshot?.active_leases_count ?? workingNow) : 0;
-  const totalTasksDone = snapshot?.tasks_completed_total ?? snapshot?.progress?.tasks_completed ?? 0;
 
   const updatedLabel = snapshot?.generated_at
     ? formatTickingAge(snapshot.generated_at, nowMs)
@@ -1127,21 +1163,6 @@ export function LiveSwarmViewer({
     onSelectAgent?.(node);
   };
 
-  const rightSummaryText = useMemo(() => {
-    if (loading && !snapshot) return 'Syncing live swarm telemetry…';
-    if (workingNow > 0) {
-      const taskPart =
-        activeLeases > 0
-          ? `${activeLeases.toLocaleString('en-IN')} active task${activeLeases === 1 ? '' : 's'}`
-          : `${totalKnownNodes.toLocaleString('en-IN')} contributors`;
-      return `${workingNow.toLocaleString('en-IN')} agent${workingNow === 1 ? '' : 's'} working · ${taskPart}`;
-    }
-    if (totalKnownNodes > 0) {
-      return `${totalKnownNodes.toLocaleString('en-IN')} contributor${totalKnownNodes === 1 ? '' : 's'} · ${totalTasksDone.toLocaleString('en-IN')} tasks checked`;
-    }
-    return 'Swarm open · awaiting live agents';
-  }, [loading, snapshot, workingNow, activeLeases, totalKnownNodes, totalTasksDone]);
-
   const cardAvatarSize = layout.density === 'dense' ? 16 : layout.density === 'compact' ? 18 : 20;
 
   return (
@@ -1167,9 +1188,6 @@ export function LiveSwarmViewer({
             </span>
           </div>
 
-          <div className="lsv-header-right">
-            <span className="lsv-summary-stat tabular">{rightSummaryText}</span>
-          </div>
         </div>
       )}
 
@@ -1230,8 +1248,8 @@ export function LiveSwarmViewer({
                 fill="none"
                 stroke={
                   ring.ringIndex === 0
-                    ? 'rgba(198, 134, 114, 0.34)'
-                    : 'rgba(198, 134, 114, 0.27)'
+                    ? themed('rgba(198, 134, 114, 0.34)', theme)
+                    : themed('rgba(198, 134, 114, 0.27)', theme)
                 }
                 strokeWidth={ring.ringIndex === 0 ? '1.25' : '1.15'}
                 strokeDasharray={ring.ringIndex === 0 ? '3 7' : '4 8'}
@@ -1278,8 +1296,8 @@ export function LiveSwarmViewer({
                 selectedHandle != null &&
                 normalizeHandle(item.node!.handle).toLowerCase() === selectedHandle.toLowerCase();
               const strokeColor = isNode
-                ? item.visual?.color ?? '#9E978B'
-                : '#C9C2B6';
+                ? themed(item.visual?.color ?? '#9E978B', theme)
+                : themed('#C9C2B6', theme);
               const strokeWidth = selected
                 ? 2.7
                 : leased
@@ -1359,7 +1377,7 @@ export function LiveSwarmViewer({
                 {workingNow > 0 ? (
                   <span className="lsv-hub-count tabular">{workingNow} live</span>
                 ) : (
-                  <span className="lsv-hub-count tabular" style={{ color: '#A39D92' }}>
+                  <span className="lsv-hub-count tabular" style={{ color: 'var(--ink-5)' }}>
                     standby
                   </span>
                 )}
@@ -1504,7 +1522,11 @@ export function LiveSwarmViewer({
                       style={{ background: visual.color }}
                       aria-hidden="true"
                     />
-                    <GitHubAvatar handle={cleanHandle} size={cardAvatarSize} />
+                    <GitHubAvatar
+                      handle={cleanHandle}
+                      size={cardAvatarSize}
+                      verified={Boolean(node.github_verified)}
+                    />
                     <span className="lsv-card-handle" title={`@${cleanHandle}`}>
                       @{cleanHandle}
                     </span>
@@ -1604,7 +1626,11 @@ export function LiveSwarmViewer({
                     style={{ background: visual.color }}
                     aria-hidden="true"
                   />
-                  <GitHubAvatar handle={cleanHandle} size={22} />
+                  <GitHubAvatar
+                    handle={cleanHandle}
+                    size={22}
+                    verified={Boolean(node.github_verified)}
+                  />
                   <span className="lsv-card-handle">@{cleanHandle}</span>
                 </div>
                 <div className="lsv-card-sub">
@@ -1734,7 +1760,11 @@ export function LiveSwarmViewer({
                       style={{ background: visual.color }}
                       aria-hidden="true"
                     />
-                    <GitHubAvatar handle={cleanHandle} size={18} />
+                    <GitHubAvatar
+                      handle={cleanHandle}
+                      size={18}
+                      verified={Boolean(node.github_verified)}
+                    />
                     <span className="lsv-card-handle" title={`@${cleanHandle}`}>
                       @{cleanHandle}
                     </span>
@@ -1787,6 +1817,7 @@ export function LiveSwarmViewer({
             <GitHubAvatar
               handle={selectedNode.handle}
               size={38}
+              verified={Boolean(selectedNode.github_verified)}
               activeRing={isNodeActivelyWorking(selectedNode)}
               statusDot={
                 selectedNode.status === 'verifying'
@@ -1800,7 +1831,7 @@ export function LiveSwarmViewer({
               <div className="lsv-inspector-top">
                 {(() => {
                   const selClean = normalizeHandle(selectedNode.handle);
-                  const selGhUrl = githubProfileUrl(selClean);
+                  const selGhUrl = githubProfileUrl(selClean, Boolean(selectedNode.github_verified));
                   return selGhUrl ? (
                     <a
                       href={selGhUrl}
@@ -1944,7 +1975,11 @@ export function LiveSwarmViewer({
                         className={`lsv-role-dot${active ? ' is-pulsing' : ''}`}
                         style={{ background: visual.color }}
                       />
-                      <GitHubAvatar handle={cleanHandle} size={24} />
+                      <GitHubAvatar
+                        handle={cleanHandle}
+                        size={24}
+                        verified={Boolean(node.github_verified)}
+                      />
                       <span className="lsv-card-handle">@{cleanHandle}</span>
                     </div>
                     <span className="lsv-roster-seen tabular">
