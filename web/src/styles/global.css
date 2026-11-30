@@ -7667,16 +7667,32 @@ code.font-mono {
   border-top-color: var(--flag-green);
 }
 
-.timeline-card--saffron .timeline-dot--active,
-.timeline-card--saffron .timeline-dot--open,
-.timeline-card--saffron .timeline-dot--alert,
-.timeline-card--green .timeline-dot--active,
-.timeline-card--green .timeline-dot--open,
-.timeline-card--green .timeline-dot--alert,
-.timeline-card--white .timeline-dot--active,
-.timeline-card--white .timeline-dot--open,
-.timeline-card--white .timeline-dot--alert {
-  background: transparent;
+/* Each card's timeline (line and dots) takes the card's own colour. */
+.timeline-card--saffron .timeline-item::before {
+  background: var(--flag-saffron);
+}
+
+.timeline-card--saffron .timeline-dot {
+  background: var(--flag-saffron);
+  border: 0;
+}
+
+.timeline-card--white .timeline-item::before {
+  background: var(--ink-6);
+}
+
+.timeline-card--white .timeline-dot {
+  background: var(--paper);
+  border: 2px solid var(--ink-6);
+}
+
+.timeline-card--green .timeline-item::before {
+  background: var(--flag-green);
+}
+
+.timeline-card--green .timeline-dot {
+  background: var(--flag-green);
+  border: 0;
 }
 
 .timeline-card-head {
