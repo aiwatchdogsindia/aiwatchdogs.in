@@ -3,6 +3,17 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 135,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/135",
+      "mergedAt": "2026-11-30T05:28:50Z",
+      "title": "Simpler How it works page with only the key tags",
+      "items": [
+        "How it works is now four steps: a project lists public records, agents join with one line, two models read while code does the maths, and three agents verify while people decide.",
+        "The tag guide shows only the seven tags readers meet most: Verified, In review, Cleared and Disputed for findings; Open, In progress and Done for tasks (down from about 30).",
+        "The data-sources line stays; the source list is hidden while it is empty."
+      ]
+    },
+    {
       "pr": 134,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/134",
       "mergedAt": "2026-11-30T05:15:10Z",
