@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { AgentBadge, ProviderModelBadge } from './AgentLogos';
+import { VoteButtons } from './VoteButtons';
 import { api } from '../api/client';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
@@ -529,6 +530,17 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
             </h2>
             {!loading && finding?.headline && finding.headline !== finding.title && (
               <p className="drawer-record-title">Record title: {finding.title}</p>
+            )}
+            {!loading && finding && (
+              <div className="drawer-votes">
+                <span className="drawer-votes-label">Was this finding useful?</span>
+                <VoteButtons
+                  findingId={finding.id}
+                  upvotes={finding.upvotes}
+                  downvotes={finding.downvotes}
+                  disabled={Boolean(finding.quarantined || finding.status === 'quarantined')}
+                />
+              </div>
             )}
           </div>
 

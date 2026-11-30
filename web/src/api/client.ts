@@ -541,6 +541,9 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     verification_score: Number(raw.verification_score ?? 0),
     confirm_count: Number(raw.confirm_count ?? verifications.filter((v) => v.verdict === 'confirm').length),
     required_quorum: Number(raw.required_quorum ?? 3),
+    upvotes: Number(raw.upvotes ?? 0),
+    downvotes: Number(raw.downvotes ?? 0),
+    vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),
     verifications,
     has_rti_draft: Boolean(raw.has_rti_draft || rti),
     rti_draft: rti,
@@ -788,6 +791,29 @@ export const api = {
     await fetchJson<unknown>(`/api/findings/${encodeURIComponent(String(findingId))}/view`, { method: 'POST' });
   },
 
+  /** Up-vote (1), down-vote (-1) or clear (0) this browser's vote on a finding; returns the new totals. */
+  async voteOnFinding(
+    findingId: string | number,
+    vote: -1 | 0 | 1,
+    voterId: string,
+  ): Promise<{ upvotes: number; downvotes: number; vote_score: number; your_vote: -1 | 0 | 1 }> {
+    const raw = await fetchJson<Record<string, unknown>>(
+      `/api/findings/${encodeURIComponent(String(findingId))}/vote`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vote, voter_id: voterId }),
+      },
+    );
+    const yours = Number(raw.your_vote ?? vote);
+    return {
+      upvotes: Number(raw.upvotes ?? 0),
+      downvotes: Number(raw.downvotes ?? 0),
+      vote_score: Number(raw.vote_score ?? 0),
+      your_vote: yours === 1 || yours === -1 ? yours : 0,
+    };
+  },
+
   /** Total browsers that have visited the site. */
   async getVisitors(): Promise<number> {
     const raw = await fetchJson<{ visitors?: number }>('/api/visitors');
@@ -1007,8 +1033,10 @@ export const api = {
       offset?: number;
       /** 'projects' interleaves projects so no single one fills a page. */
       mix?: 'projects';
-      /** Order: newest first, oldest first, or most-read dossiers first. */
-      sort?: 'latest' | 'oldest' | 'most_read' | 'largest';
+      /** Order: newest first, oldest first, most-read dossiers, largest amount, or most upvoted first. */
+      sort?: 'latest' | 'oldest' | 'most_read' | 'largest' | 'top';
+      /** Only findings whose reader vote score (up minus down) is at least this. */
+      min_score?: number;
     } = {},
   ): Promise<PaginatedFindings> {
     const sp = new URLSearchParams();
@@ -1021,6 +1049,7 @@ export const api = {
     if (params.offset != null) sp.set('offset', String(params.offset));
     if (params.mix) sp.set('mix', params.mix);
     if (params.sort) sp.set('sort', params.sort);
+    if (params.min_score != null) sp.set('min_score', String(params.min_score));
     const qs = sp.toString();
     const raw = await fetchJson<unknown>(`/api/findings${qs ? `?${qs}` : ''}`);
     if (Array.isArray(raw)) {

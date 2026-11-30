@@ -545,6 +545,99 @@
   text-decoration: underline;
 }
 
+/* Reader votes: up / net score / down, shown on finding cards and in the dossier. */
+.vote-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12.5px;
+  line-height: 1;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.pulse-votes {
+  margin-top: 8px;
+}
+
+.vote-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: none;
+  color: var(--ink-4);
+  cursor: pointer;
+}
+
+.vote-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--ink-4);
+}
+
+.vote-btn:focus-visible {
+  outline: 2px solid var(--navy-ink);
+  outline-offset: 2px;
+}
+
+.vote-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.vote-up.is-active {
+  color: var(--flag-green-deep);
+  border-color: var(--flag-green-deep);
+}
+
+.vote-down.is-active {
+  color: var(--saffron-ink);
+  border-color: var(--saffron-ink);
+}
+
+.vote-score {
+  min-width: 26px;
+  text-align: center;
+  font-weight: 600;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.vote-buttons.is-busy .vote-btn {
+  cursor: progress;
+}
+
+.vote-buttons.has-error .vote-score {
+  color: var(--saffron-ink);
+}
+
+.pulse-featured {
+  margin-top: 26px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.pulse-featured-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--saffron-ink);
+}
+
+.pulse-featured-note {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-4);
+}
+
+.pulse-featured .pulse-list {
+  margin-top: 16px;
+}
+
 .drawer-record-title {
   margin: 6px 0 0;
   font-size: 12.5px;
@@ -1159,4 +1252,14 @@
 
 .changelog-items {
   margin: 0;
+}
+
+.drawer-votes {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--ink-4);
 }

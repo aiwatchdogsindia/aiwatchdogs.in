@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -345,8 +346,23 @@ _FINDING_SUMMARY_COLUMNS = (
     "submitted_coding_agent, submitted_coding_agent_model, legal_lint_passed, "
     "pii_scrubbed, status, editorial_status, quarantined, quarantine_reason, "
     "verification_score, confirm_count, dispute_count, required_quorum, "
-    "created_at, verified_at"
+    "upvotes, downvotes, vote_score, created_at, verified_at"
 )
+_VOTER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_VOTE_SALT_FALLBACK = "aiwatchdogs-finding-votes-v1"
+
+
+def finding_voter_key(voter_id: str) -> str:
+    """Salted HMAC-SHA256 of the browser's random voter id: the only voter identifier stored.
+
+    The salt is AIWATCHDOGS_VOTE_SALT, else AIWATCHDOGS_TOKEN_PEPPER, else a fixed string.
+    """
+    salt = (
+        os.environ.get("AIWATCHDOGS_VOTE_SALT", "").strip()
+        or os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
+        or _VOTE_SALT_FALLBACK
+    )
+    return hmac.new(salt.encode("utf-8"), voter_id.encode("utf-8"), hashlib.sha256).hexdigest()
 # A peer check of a lead that is held for privacy or legal review is not listed.
 _TASK_NOT_QUARANTINED = (
     "(t.target_finding_id IS NULL OR NOT EXISTS ("
@@ -1270,6 +1286,9 @@ class DeskService:
             "confirm_count": int(row["confirm_count"] or 0),
             "dispute_count": int(row["dispute_count"] or 0),
             "required_quorum": int(row["required_quorum"] or DEFAULT_REQUIRED_QUORUM),
+            "upvotes": int(_row_get(row, "upvotes", 0) or 0),
+            "downvotes": int(_row_get(row, "downvotes", 0) or 0),
+            "vote_score": int(_row_get(row, "vote_score", 0) or 0),
             "has_rti_draft": has_rti_draft,
             "correction_count": len(corr_list),
             "has_corrections": len(corr_list) > 0,
@@ -8525,12 +8544,17 @@ class DeskService:
         offset: int = 0,
         mix: str | None = None,
         sort: str | None = None,
+        min_score: int | None = None,
     ) -> dict[str, Any]:
         """List public findings, best status first and newest first within it.
 
         ``sort`` overrides that order: ``"latest"`` (newest first), ``"oldest"``, ``"most_read"``
-        (most opened dossiers first, newest first among equals) or ``"largest"`` (biggest rupee amount
-        first, which ranks P22's subsidies from the largest to the smallest).
+        (most opened dossiers first, newest first among equals), ``"largest"`` (biggest rupee amount
+        first, which ranks P22's subsidies from the largest to the smallest) or ``"top"`` (highest
+        reader vote score, up minus down, first; newest first among equals).
+
+        ``min_score`` keeps only findings whose vote score is at least that number (the Findings
+        page's "Most upvoted" section asks for ``sort="top", min_score=1``).
 
         ``mix="projects"`` interleaves projects round-robin within each status: every project's
         newest finding, then every project's second newest, and so on. Without it one project that
@@ -8538,7 +8562,7 @@ class DeskService:
         """
         eff_limit = max(1, min(int(limit), 100))
         eff_offset = max(0, min(int(offset), 50_000))
-        sort_key = sort if sort in ("latest", "oldest", "most_read", "largest") else None
+        sort_key = sort if sort in ("latest", "oldest", "most_read", "largest", "top") else None
         mix_projects = mix == "projects" and not (methodology and methodology != "all") and sort_key is None
         clauses: list[str] = []
         params: list[Any] = []
@@ -8581,6 +8605,9 @@ class DeskService:
                 "OR LOWER(rule_triggered) LIKE LOWER(?) ESCAPE '\\'))"
             )
             params.extend([like, like, like, like, like])
+        if min_score is not None:
+            clauses.append("COALESCE(vote_score, 0) >= ?")
+            params.append(int(min_score))
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.db.read() as conn:
@@ -8614,6 +8641,8 @@ class DeskService:
                     "oldest": "COALESCE(verified_at, created_at) ASC, id ASC",
                     "most_read": "COALESCE(view_count, 0) DESC, COALESCE(verified_at, created_at) DESC, id ASC",
                     "largest": "COALESCE(monetary_exposure_inr, 0) DESC, COALESCE(verified_at, created_at) DESC, id ASC",
+                    "top": "COALESCE(vote_score, 0) DESC, COALESCE(upvotes, 0) DESC, "
+                    "COALESCE(verified_at, created_at) DESC, id ASC",
                 }[sort_key]
                 list_sql = f"""
                 SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings {where_sql}
@@ -11664,6 +11693,56 @@ class DeskService:
         with self.db.read() as conn:
             row = conn.execute("SELECT view_count FROM findings WHERE id = ?", (fid,)).fetchone()
         return int(row["view_count"] or 0) if row is not None else 0
+
+    def record_finding_vote(self, finding_id: str, *, voter_id: str, vote: int) -> dict[str, Any]:
+        """Set one reader's vote on a public finding and return the new totals.
+
+        ``vote`` is 1 (up), -1 (down) or 0 (clear). Each voter has at most one vote per finding:
+        voting again replaces it. Votes are keyed by a salted hash of the browser's random
+        ``voter_id``. Unknown findings give 404 and withheld (quarantined) ones 403.
+        """
+        fid = (finding_id or "").strip()[:80]
+        clean_voter = (voter_id or "").strip()
+        if vote not in (-1, 0, 1):
+            raise HTTPException(status_code=422, detail="vote must be 1, -1 or 0")
+        if not _VOTER_ID_RE.fullmatch(clean_voter):
+            raise HTTPException(status_code=422, detail="voter_id must be 8-128 letters, digits, '-' or '_'")
+        if getattr(self.db, "read_only", False):
+            raise HTTPException(status_code=503, detail="Voting is not available on this read-only deployment")
+        voter_key = finding_voter_key(clean_voter)
+        lock_clause = " FOR UPDATE" if self.db.is_postgres else ""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            # Lock the finding row so concurrent votes on it recount one after another.
+            row = conn.execute(
+                f"SELECT id, status, quarantined FROM findings WHERE id = ?{lock_clause}", (fid,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"Finding '{fid}' not found")
+            if _is_quarantined_row(row):
+                raise HTTPException(status_code=403, detail="Withheld findings cannot be voted on")
+            if vote == 0:
+                conn.execute("DELETE FROM finding_votes WHERE finding_id = ? AND voter_key = ?", (fid, voter_key))
+            else:
+                conn.execute(
+                    "INSERT INTO finding_votes (finding_id, voter_key, vote, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT (finding_id, voter_key) DO UPDATE SET "
+                    "vote = excluded.vote, updated_at = excluded.updated_at",
+                    (fid, voter_key, vote, now, now),
+                )
+            tally = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN vote = 1 THEN 1 ELSE 0 END), 0) AS up, "
+                "COALESCE(SUM(CASE WHEN vote = -1 THEN 1 ELSE 0 END), 0) AS down "
+                "FROM finding_votes WHERE finding_id = ?",
+                (fid,),
+            ).fetchone()
+            up = int(tally["up"] or 0)
+            down = int(tally["down"] or 0)
+            conn.execute(
+                "UPDATE findings SET upvotes = ?, downvotes = ?, vote_score = ? WHERE id = ?",
+                (up, down, up - down, fid),
+            )
+        return {"finding_id": fid, "upvotes": up, "downvotes": down, "vote_score": up - down, "your_vote": vote}
 
     VISITOR_COUNTER_KEY = "visitors_total"
 

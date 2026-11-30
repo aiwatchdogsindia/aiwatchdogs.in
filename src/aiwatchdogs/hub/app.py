@@ -405,6 +405,11 @@ class RTIDraftRequest(BaseModel):
     preview: bool | None = None
 
 
+class FindingVoteRequest(BaseModel):
+    vote: Literal[-1, 0, 1]
+    voter_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
 class ReadingVerifyRequest(BaseModel):
     submission: dict[str, Any]
     expected_sha256: str | None = Field(default=None, max_length=128)
@@ -967,6 +972,24 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return {"finding_id": finding_id, "view_count": desk.record_finding_view(finding_id)}
 
+    @application.post("/api/findings/{finding_id}/vote")
+    def api_record_finding_vote(
+        finding_id: str, body: FindingVoteRequest, request: Request, response: Response
+    ) -> dict[str, Any]:
+        """Up-vote (1), down-vote (-1) or clear (0) one reader's vote on a public finding.
+
+        One vote per browser per finding, keyed by a salted hash of the browser's random ``voter_id``.
+        Each network address may vote 30 times a minute and change one finding 10 times an hour;
+        the address is hashed into a short-lived rate-limit key and never stored with the vote.
+        """
+        ip_key = hashlib.sha256(_extract_client_ip(request).encode("utf-8")).hexdigest()[:24]
+        desk.check_rate_limit(bucket_key=f"finding_vote:{ip_key}", limit=30, window_seconds=60)
+        desk.check_rate_limit(
+            bucket_key=f"finding_vote:{ip_key}:{finding_id[:80]}", limit=10, window_seconds=3600
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return desk.record_finding_vote(finding_id, voter_id=body.voter_id, vote=body.vote)
+
     @application.get("/api/head")
     def api_head(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
@@ -1298,12 +1321,15 @@ def create_app(
         limit: int = Query(default=24, ge=1, le=100),
         offset: int = Query(default=0, ge=0, le=50_000),
         mix: Literal["projects"] | None = Query(default=None),
-        sort: Literal["latest", "oldest", "most_read", "largest"] | None = Query(default=None),
+        sort: Literal["latest", "oldest", "most_read", "largest", "top"] | None = Query(default=None),
+        min_score: int | None = Query(default=None, ge=-1_000_000, le=1_000_000),
     ) -> dict[str, Any]:
-        response.headers["Cache-Control"] = _DETAIL_READ_CACHE
+        # Vote-ordered lists change with every vote, so shared caches keep them only briefly.
+        voted = sort == "top" or min_score is not None
+        response.headers["Cache-Control"] = _PUBLIC_READ_CACHE if voted else _DETAIL_READ_CACHE
         return read_cache.get_or_compute(
             "/api/findings",
-            (status_filter, pillar, methodology, mission, search, limit, offset, mix, sort),
+            (status_filter, pillar, methodology, mission, search, limit, offset, mix, sort, min_score),
             lambda: desk.list_findings(
                 status_filter=status_filter,
                 pillar=pillar,
@@ -1314,6 +1340,7 @@ def create_app(
                 offset=offset,
                 mix=mix,
                 sort=sort,
+                min_score=min_score,
             ),
         )
 

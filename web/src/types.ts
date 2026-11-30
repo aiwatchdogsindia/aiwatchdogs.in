@@ -1736,6 +1736,10 @@ export interface FindingItem {
   verification_score?: number;
   confirm_count?: number;
   required_quorum?: number;
+  /** Reader votes: up, down, and the net score (up minus down). */
+  upvotes?: number;
+  downvotes?: number;
+  vote_score?: number;
   verifications?: PeerVerification[];
   has_rti_draft?: boolean;
   rti_draft?: RtiDraft | null;

@@ -1,6 +1,7 @@
 import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { VoteButtons } from '../components/VoteButtons';
 import { FINDING_FILTER_OPTIONS, getFindingTag } from '../lib/tags';
 import type { FindingItem, MissionItem } from '../types';
 import { formatRelativeTime, isProposalMission, projectCodeFor, safeExternalUrl } from '../utils';
@@ -11,14 +12,17 @@ interface FindingsPageProps {
 }
 
 const PAGE_SIZE = 30;
+/** How many of the most upvoted findings lead the default view. */
+const FEATURED_COUNT = 3;
 
-type SortKey = 'latest' | 'oldest' | 'most_read' | 'largest';
+type SortKey = 'latest' | 'oldest' | 'most_read' | 'largest' | 'top';
 
 const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
   { value: 'latest', label: 'Latest' },
   { value: 'oldest', label: 'Oldest' },
   { value: 'most_read', label: 'Most read' },
   { value: 'largest', label: 'Largest amount' },
+  { value: 'top', label: 'Most upvoted' },
 ];
 
 // Each live project, keyed by mission slug (so multi-stage S1/X1 projects P11–P21 never collide),
@@ -130,6 +134,14 @@ function PulseItem({
           </a>
         )}
       </div>
+      <div className="pulse-votes">
+        <VoteButtons
+          findingId={finding.id}
+          upvotes={finding.upvotes}
+          downvotes={finding.downvotes}
+          disabled={withheld}
+        />
+      </div>
     </li>
   );
 }
@@ -146,6 +158,26 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectTrend[]>([]);
+  const [featured, setFeatured] = useState<FindingItem[]>([]);
+
+  // The default view (no filter, search or chosen order) leads with the most upvoted findings.
+  const defaultView = !status && !topic && !search.trim() && sort === 'latest';
+
+  useEffect(() => {
+    if (!defaultView) return;
+    let cancelled = false;
+    api
+      .getFindings({ sort: 'top', min_score: 1, limit: FEATURED_COUNT })
+      .then((res) => {
+        if (!cancelled) setFeatured(res.items);
+      })
+      .catch(() => {
+        if (!cancelled) setFeatured([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [defaultView, refreshTick]);
 
   useEffect(() => {
     let cancelled = false;
@@ -267,6 +299,20 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
           </select>
         </div>
       </header>
+
+      {defaultView && page === 0 && featured.length > 0 && (
+        <section className="pulse-featured" aria-labelledby="pulse-featured-title">
+          <h2 className="pulse-featured-title" id="pulse-featured-title">
+            Most upvoted
+          </h2>
+          <p className="pulse-featured-note">The findings readers found most useful. All findings follow below.</p>
+          <ul className="pulse-list">
+            {featured.map((f) => (
+              <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />
+            ))}
+          </ul>
+        </section>
+      )}
 
       <p className="pulse-count" aria-live="polite">
         {loading
