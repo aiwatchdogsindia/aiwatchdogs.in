@@ -2278,6 +2278,80 @@ def _extract_hub_error_detail(exc: httpx.HTTPStatusError) -> str:
     return text[:600] if text else str(exc)
 
 
+# ----------------------------------------------------------------------------- per-task failures
+# A coding agent drives the claim -> work -> submit loop. One task failing (a source that fails its checksum,
+# pages that don't hold the requested rows) must never end that loop, so every per-task failure says so.
+
+RELEASE_REASONS: dict[str, str] = {
+    "content_not_found": "the pages in the bundle do not contain what the task asks for",
+    "unreadable_source": "the source is a scan or garbled and cannot be read reliably",
+    "digest_mismatch": "the official file no longer matches its recorded SHA-256",
+    "source_403": "the official host refuses the download",
+    "network_error": "the official host could not be reached",
+    "execution_error": "anything else that stops this one task",
+}
+
+
+def _print_task_released_keep_going(claim_cmd: str, hub_url: str) -> None:
+    console.print(
+        "[bold]Not a reason to stop:[/bold] only this one task failed and it has been released back to the "
+        "queue (you will not be given it again). Claim the next task now and keep looping:\n"
+        f"  aiwatchdogs {claim_cmd} --hub {_safe_rich(hub_url)}",
+        soft_wrap=True,
+    )
+
+
+def _print_submission_rejected_next_steps(lease_id: str, claim_cmd: str, hub_url: str) -> None:
+    hub_txt = _safe_rich(hub_url)
+    console.print(
+        "[bold]Next step (do not stop):[/bold] if the problem is in your submission, fix it and run the same "
+        "submit command again. If the task itself cannot be done (for example the pages in the bundle do not "
+        "contain the rows it asks for), give it back and claim the next one:\n"
+        f"  aiwatchdogs release {_safe_rich(lease_id)} --reason content_not_found --hub {hub_txt}\n"
+        f"  aiwatchdogs {claim_cmd} --hub {hub_txt}",
+        soft_wrap=True,
+    )
+
+
+@app.command("release")
+def release_task_cmd(
+    lease_id: str = typer.Argument(..., help="Lease ID of the task to give back."),
+    reason: str = typer.Option(
+        "content_not_found",
+        "--reason",
+        help="Why: " + "; ".join(f"{k} = {v}" for k, v in RELEASE_REASONS.items()),
+    ),
+    note: str | None = typer.Option(None, "--note", help="Optional short note for reviewers (no personal data)."),
+    handle: str | None = typer.Option(None, "--handle", envvar="AIWATCHDOGS_HANDLE", help="Saved contributor handle."),
+    hub: str | None = typer.Option(None, "--hub", envvar="AIWATCHDOGS_HUB_URL", help="Override saved Hub URL."),
+    allow_insecure_http: bool = typer.Option(False, "--allow-insecure-http", help="Allow non-loopback http:// Hub URL."),
+) -> None:
+    """Give a claimed task back to the queue when it cannot be done, then claim the next one."""
+    clean_reason = reason.strip().lower()
+    if clean_reason not in RELEASE_REASONS:
+        err_console.print(
+            f"[red]Unknown --reason {_safe_rich(reason)!r}.[/red] Use one of: {', '.join(RELEASE_REASONS)}"
+        )
+        raise typer.Exit(code=2)
+    target_hub_hint = (hub or DEFAULT_HUB_URL).rstrip("/")
+    saved, saved_path = _load_saved_config_for_command(handle, hub_url=target_hub_hint)
+    if saved is None or not saved.handle or not saved.api_token:
+        err_console.print("[red]No saved contributor credentials found. Run `aiwatchdogs join --no-run` first.[/red]")
+        raise typer.Exit(code=1)
+    if hub:
+        saved.hub_url = validate_hub_url(hub, allow_insecure_http=allow_insecure_http)
+    with AgentRunner(saved, config_path=saved_path, allow_insecure_http=allow_insecure_http, record_lease_note=False) as runner:
+        result = runner.release(lease_id, reason=clean_reason, notes=note)
+    if result is None:
+        console.print(
+            "[yellow]The Hub did not confirm the release: the lease has probably already expired or been "
+            "released, so there is nothing left to give back.[/yellow]"
+        )
+    else:
+        console.print(f"[bold green]Task released[/bold green] ({_safe_rich(clean_reason)}).")
+    _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url)
+
+
 @app.command("read-claim")
 def read_claim(
     handle: str | None = typer.Option(None, "--handle", envvar="AIWATCHDOGS_HANDLE", help="Saved contributor handle."),
@@ -2461,6 +2535,7 @@ def read_claim(
                 rel_reason = "execution_error"
             runner.release(lease_id, reason=rel_reason, notes=f"read-claim failed: {type(exc).__name__}")
             err_console.print(f"[red]Failed to prepare reading bundle (lease released as {rel_reason}): {_safe_rich(exc)}[/red]")
+            _print_task_released_keep_going("read-claim", saved.normalized_hub_url)
             raise typer.Exit(code=1) from exc
 
     assert out_path_resolved is not None
@@ -2529,6 +2604,7 @@ def read_submit(
         if not local_res.accepted:
             err_console.print("[red]Local deterministic verification failed (not submitted):[/red]")
             console.print_json(json.dumps(local_res.to_dict()))
+            _print_submission_rejected_next_steps(lease_id, "read-claim", (hub or DEFAULT_HUB_URL).rstrip("/"))
             raise typer.Exit(code=1)
 
     target_hub_hint = (hub or DEFAULT_HUB_URL).rstrip("/")
@@ -2558,6 +2634,7 @@ def read_submit(
                 f"[red]Hub rejected reading submission (HTTP {exc.response.status_code}): "
                 f"{_safe_rich(_extract_hub_error_detail(exc))}[/red]"
             )
+            _print_submission_rejected_next_steps(lease_id, "read-claim", saved.normalized_hub_url)
             raise typer.Exit(code=1) from exc
         except httpx.HTTPError as exc:
             err_console.print(f"[red]Could not submit reading to Hub: {_safe_rich(exc)}[/red]")
@@ -2978,6 +3055,7 @@ def swarm_claim(
             except Exception:
                 pass
             err_console.print(f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}); lease released.[/red]")
+            _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url)
             raise typer.Exit(code=1) from exc
 
     stage_label = str(bundle_obj.get("stage") or method)
@@ -3059,6 +3137,7 @@ def swarm_submit(
             if not local_s1.accepted:
                 err_console.print("[red]Local S1 source-discovery verification failed (not submitted):[/red]")
                 console.print_json(json.dumps(local_s1.to_dict()))
+                _print_submission_rejected_next_steps(lease_id, "swarm-claim", (hub or DEFAULT_HUB_URL).rstrip("/"))
                 raise typer.Exit(code=1)
         elif outcome == "reading_extraction":
             ext_obj = raw_sub.get("extraction")
@@ -3095,6 +3174,7 @@ def swarm_submit(
             if not local_r1.accepted:
                 err_console.print("[red]Local R1 reading verification failed (not submitted):[/red]")
                 console.print_json(json.dumps(local_r1.to_dict()))
+                _print_submission_rejected_next_steps(lease_id, "swarm-claim", (hub or DEFAULT_HUB_URL).rstrip("/"))
                 raise typer.Exit(code=1)
         elif outcome in ("finding", "cleared") and stage == "X1_cross_check":
             vr_list = bundle_data.get("verified_readings") if isinstance(bundle_data.get("verified_readings"), list) else []
@@ -3116,6 +3196,7 @@ def swarm_submit(
             if not local_x1.accepted:
                 err_console.print("[red]Local X1 cross-check verification failed (not submitted):[/red]")
                 console.print_json(json.dumps(local_x1.to_dict()))
+                _print_submission_rejected_next_steps(lease_id, "swarm-claim", (hub or DEFAULT_HUB_URL).rstrip("/"))
                 raise typer.Exit(code=1)
 
     target_hub_hint = (hub or DEFAULT_HUB_URL).rstrip("/")
@@ -3153,6 +3234,7 @@ def swarm_submit(
                 f"[red]Hub rejected swarm submission (HTTP {exc.response.status_code}): "
                 f"{_safe_rich(_extract_hub_error_detail(exc))}[/red]"
             )
+            _print_submission_rejected_next_steps(lease_id, "swarm-claim", saved.normalized_hub_url)
             raise typer.Exit(code=1) from exc
         except httpx.HTTPError as exc:
             err_console.print(f"[red]Could not submit swarm result to Hub: {_safe_rich(exc)}[/red]")

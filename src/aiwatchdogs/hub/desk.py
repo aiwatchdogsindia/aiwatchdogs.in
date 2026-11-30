@@ -364,6 +364,11 @@ def finding_voter_key(voter_id: str) -> str:
         or _VOTE_SALT_FALLBACK
     )
     return hmac.new(salt.encode("utf-8"), voter_id.encode("utf-8"), hashlib.sha256).hexdigest()
+# Release reasons meaning "this worker cannot do this task": the task goes back to the queue with the usual
+# retry budget, but is never offered to the releasing handle again.
+TASK_SKIP_REASONS_EXCLUDE_RELEASER = frozenset(
+    {"content_not_found", "unreadable_source", "digest_mismatch", "source_403"}
+)
 _IST = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -13322,6 +13327,15 @@ class DeskService:
                         delay_sec = min(120, max(0, base_delay))
                         available_at = _future_iso_seconds(delay_sec) if delay_sec > 0 else now
             else:
+                if clean_reason in TASK_SKIP_REASONS_EXCLUDE_RELEASER:
+                    # This worker could not do the task (pages lack the requested rows, the source failed its
+                    # checksum, ...). Never hand it straight back to the same handle, or it loops on one task.
+                    excl = loads_json(_row_get(task, "excluded_handles_json", "[]") or "[]", [])
+                    if not isinstance(excl, list):
+                        excl = []
+                    if str(authed["handle"]) not in excl and len(excl) < 50:
+                        excl.append(str(authed["handle"]))
+                        new_excluded_json = dumps_json(excl)
                 new_retry = existing_retry + 1
                 # Never allow a single unprivileged client (e.g. reason='permanent_error') to bypass max_retries
                 # and destroy queued backlog; all client releases follow bounded backoff & retry_count escalation.
