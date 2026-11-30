@@ -1,5 +1,5 @@
 import { CHANGELOG_ENTRIES, type ChangelogEntry } from '../lib/changelog';
-import { Link } from '../router';
+import { TimelineCard, type TimelineItem } from './TimelineCard';
 
 const SHORT_DATE = new Intl.DateTimeFormat('en-GB', {
   day: 'numeric',
@@ -30,38 +30,29 @@ function shortDate(iso: string): string {
 
 /** Homepage card: the latest releases on a vertical timeline. */
 export function ChangelogCard({ limit = 6 }: { limit?: number }) {
-  const entries = CHANGELOG_ENTRIES.slice(0, limit);
-  if (entries.length === 0) return null;
-
+  const items: TimelineItem[] = CHANGELOG_ENTRIES.slice(0, limit).map((entry) => {
+    const anchor = changelogAnchor(entry);
+    return {
+      key: anchor,
+      meta: (
+        <>
+          {changelogKind(entry.title)}
+          {' · '}
+          <time dateTime={entry.mergedAt}>{shortDate(entry.mergedAt)}</time>
+        </>
+      ),
+      title: entry.title,
+      to: `/changelog#${anchor}`,
+    };
+  });
+  if (items.length === 0) return null;
   return (
-    <section className="changelog-card" aria-labelledby="changelog-card-title">
-      <header className="changelog-card-head">
-        <h2 id="changelog-card-title">Changelog</h2>
-        <Link to="/changelog" className="changelog-card-open" aria-label="Open the full changelog">
-          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-            <path d="M5 11L11 5M6 5h5v5" fill="none" stroke="currentColor" strokeWidth="1.6" />
-          </svg>
-        </Link>
-      </header>
-
-      <ol className="changelog-timeline">
-        {entries.map((entry) => {
-          const anchor = changelogAnchor(entry);
-          return (
-            <li key={anchor} className="changelog-timeline-item">
-              <span className="changelog-timeline-dot" aria-hidden="true" />
-              <div className="changelog-timeline-meta">
-                {changelogKind(entry.title)}
-                {' · '}
-                <time dateTime={entry.mergedAt}>{shortDate(entry.mergedAt)}</time>
-              </div>
-              <Link to={`/changelog#${anchor}`} className="changelog-timeline-title">
-                {entry.title}
-              </Link>
-            </li>
-          );
-        })}
-      </ol>
-    </section>
+    <TimelineCard
+      id="changelog-card"
+      heading="Changelog"
+      moreTo="/changelog"
+      moreLabel="Open the full changelog"
+      items={items}
+    />
   );
 }

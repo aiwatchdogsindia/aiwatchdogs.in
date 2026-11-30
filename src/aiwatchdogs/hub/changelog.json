@@ -3,6 +3,17 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 124,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/124",
+      "mergedAt": "2026-11-30T01:52:21Z",
+      "title": "Projects and latest-record timeline cards beside the changelog",
+      "items": [
+        "The homepage's bottom row now shows three timeline cards side by side: Changelog, Projects (newest six, with tasks done and verified counts) and Latest from the record (newest six records; click one to open its dossier).",
+        "Dots show state: green for done or verified, a saffron ring for in progress or in review, a dashed ring for not started, a red ring for disputed.",
+        "When the leaderboard's 10-minute or this-hour view is empty, it now says when the last check happened and by whom."
+      ]
+    },
+    {
       "pr": 123,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/123",
       "mergedAt": "2026-11-30T01:20:27Z",

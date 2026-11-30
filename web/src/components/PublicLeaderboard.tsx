@@ -506,7 +506,10 @@ export function PublicLeaderboard({
           <div className="lb-peq-empty" role="status">
             <span className="lb-peq-empty-text">
               No {metric === 'checks' ? 'audit checks' : 'points'} recorded in{' '}
-              {windowMode === '10m' ? 'the last 10 minutes' : 'the last hour'} yet.
+              {windowMode === '10m' ? 'the last 10 minutes' : 'the last hour'}.
+              {lastActive?.isCheck && lastActive.ts
+                ? ` The last check was ${formatRelativeTime(lastActive.ts)}, by @${normalizeHandle(lastActive.agent.handle)}.`
+                : ''}
             </span>
             {dedupedAgents.length > 0 ? (
               <button

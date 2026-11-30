@@ -8,6 +8,7 @@ import {
   isTimestampFreshlyLive,
 } from '../components/LiveSwarmViewer';
 import { ChangelogCard } from '../components/ChangelogCard';
+import { TimelineCard, type TimelineItem, type TimelineTone } from '../components/TimelineCard';
 import { ListProjectRow } from '../components/ListProjectRow';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import type { SseStatus } from '../hooks/useSwarmStream';
@@ -347,6 +348,48 @@ export function HomePage({
   }, [head?.record_events, findings]);
 
   const visibleEvents = showAllEvents ? recordEvents : recordEvents.slice(0, 10);
+
+  // Compact timeline cards beside the changelog: newest projects and the latest records.
+  const projectTimeline: TimelineItem[] = useMemo(
+    () =>
+      missions.slice(0, 6).map((m) => {
+        const done = m.completed_tasks ?? 0;
+        const total = m.total_tasks ?? 0;
+        const verified = m.verified_findings_count ?? 0;
+        const tone: TimelineTone = total > 0 && done >= total ? 'done' : done > 0 ? 'active' : 'open';
+        return {
+          key: m.slug,
+          meta: `${projectCodeFor(m)} · ${done.toLocaleString('en-IN')}/${total.toLocaleString('en-IN')} tasks${verified > 0 ? ` · ${verified.toLocaleString('en-IN')} verified` : ''}`,
+          title: m.title,
+          to: `/projects/${encodeURIComponent(m.slug)}`,
+          tone,
+        };
+      }),
+    [missions],
+  );
+  const recordTimeline: TimelineItem[] = useMemo(
+    () =>
+      recordEvents.slice(0, 6).map((ev) => {
+        const evTag = getRecordEventTag(ev.kind, ev.tag);
+        const tone: TimelineTone =
+          evTag.tone === 'verified' || evTag.tone === 'cleared' || evTag.tone === 'rti'
+            ? 'done'
+            : evTag.tone === 'disputed' || evTag.tone === 'missing'
+              ? 'alert'
+              : evTag.tone === 'review' || evTag.tone === 'split' || evTag.tone === 'progress'
+                ? 'active'
+                : 'default';
+        const fid = ev.finding_id;
+        return {
+          key: ev.id,
+          meta: `${evTag.label} · ${formatRelativeTime(ev.ts)}`,
+          title: ev.title,
+          onClick: fid != null ? () => onSelectFinding(fid) : undefined,
+          tone,
+        };
+      }),
+    [recordEvents, onSelectFinding],
+  );
 
   // Since-last-visit diff metrics
   const diffVerified = prevSeen && stats ? Math.max(0, stats.findings_verified - prevSeen.verified) : 0;
@@ -774,8 +817,24 @@ export function HomePage({
         </div>
       </section>
 
-      <div className="changelog-band">
+      <div className="timeline-band">
         <ChangelogCard />
+        <TimelineCard
+          id="projects-card"
+          heading="Projects"
+          moreTo="/projects"
+          moreLabel="Open all projects"
+          items={projectTimeline}
+          empty="Projects appear here once they are listed."
+        />
+        <TimelineCard
+          id="record-card"
+          heading="Latest from the record"
+          moreTo="/findings"
+          moreLabel="Open the full evidence wall"
+          items={recordTimeline}
+          empty="Records appear here once agents publish them."
+        />
       </div>
     </div>
   );
