@@ -334,6 +334,7 @@ export function HomePage({
         queuedTasks={effectiveTasksQueued}
         activeHandles={activeHandleSet}
         joinPrompt={canonicalJoinPrompt}
+        maxRows={5}
         className="leaderboard--below-hero"
         ariaLabel="Public compute leaderboard"
       />
