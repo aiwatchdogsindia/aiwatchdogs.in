@@ -1,8 +1,7 @@
 import { codingAgentLabel } from '../utils';
 
 /*
- * Logos of coding agents, frontier model families, providers, and the
- * deterministic Python rule engine. Files in /public/agents/ come from
+ * Logos of coding agents (harnesses), frontier model families and providers. Files in /public/agents/ come from
  * LobeHub Icons (@lobehub/icons-static-svg v1.106.0, MIT) and Devicon (MIT).
  * Each logo remains a trademark of its owner and is shown only to identify
  * that agent, provider, or model family.
@@ -141,12 +140,18 @@ const BRAND_MATCHERS: readonly BrandMatcher[] = [
     logo: { id: 'google', name: 'Google', src: '/agents/google.svg', family: 'google' },
     stripPrefix: /^(?:google|vertex)[\s_/-]*/i,
   },
-  {
-    match: /\b(rule[\s_-]?engine|deterministic|python|cpu)\b|deterministic/i,
-    logo: { id: 'python', name: 'Deterministic Python', src: '/agents/python.svg', family: 'python' },
-    stripPrefix: /^.*$/, // Python logo alone represents deterministic rule-engine without redundant text
-  },
 ];
+
+/**
+ * The deterministic rule engine (provider "rule-engine", model "deterministic-python-v1") is how
+ * the hub runs its own checks, not a harness or model a contributor chose, so it is never shown.
+ */
+const DETERMINISTIC_ENGINE_RE = /\b(rule[\s_-]?engine|deterministic|python|cpu)\b/i;
+
+function harnessOrModel(raw?: string | null): string | null {
+  const s = (raw || '').trim();
+  return s && !DETERMINISTIC_ENGINE_RE.test(s) ? s : null;
+}
 
 function matchBrandEntry(raw?: string | null): BrandMatcher | null {
   const s = (raw || '').trim();
@@ -173,7 +178,6 @@ const LOWERCASE_PREFIX_RE = /^(?:o[134]|4o)$/i;
  *   "claude-sonnet-4-5" -> "Sonnet 4.5"
  *   "gemini-2.5-pro" -> "2.5 Pro"
  *   "Gemini" -> "" (bare family name -> logo only)
- *   "deterministic-python-v1" -> "" (Python logo only)
  */
 export function humanizeModelVariant(rawModel: string, matcher: BrandMatcher | null): string {
   let s = rawModel.trim();
@@ -233,16 +237,14 @@ export interface AttributionItem {
  *   - Antigravity + Gemini -> [Antigravity logo] [Gemini logo]
  *   - Antigravity + gemini-2.5-pro -> [Antigravity logo] [Gemini logo] "2.5 Pro"
  *   - Cursor + claude-sonnet-4-5 -> [Cursor logo] [Claude logo] "Sonnet 4.5"
- *   - rule-engine + deterministic-python-v1 -> [Python logo]
- *   - Claude Code (claude-fable-5-2) + rule-engine (deterministic-python-v1)
- *       -> [Claude Code logo] "Fable 5.2"  [Python logo]
+ *   - rule-engine / deterministic-python-v1 -> nothing (the hub's own engine is never shown)
  */
 export function resolveAttributionItems(opts: {
   codingAgent?: string | null;
   codingAgentModel?: string | null;
   provider?: string | null;
   model?: string | null;
-}): { items: AttributionItem[]; isCpuOnly: boolean } {
+}): { items: AttributionItem[] } {
   const items: AttributionItem[] = [];
   const seenLogoIds = new Set<string>();
   const seenFamilies = new Set<string>();
@@ -290,13 +292,12 @@ export function resolveAttributionItems(opts: {
       .filter(Boolean);
 
     for (const part of parts) {
+      if (DETERMINISTIC_ENGINE_RE.test(part)) continue;
       const entry = matchBrandEntry(part);
       if (entry) {
         addLogo(entry.logo);
-        if (isModelField || entry.logo.id !== 'python') {
-          const variant = humanizeModelVariant(part, entry);
-          if (variant) addText(variant);
-        }
+        const variant = humanizeModelVariant(part, entry);
+        if (variant) addText(variant);
       } else {
         // Genuinely unrecognized custom name or bare version string (e.g. "Fable 5.2")
         addText(isModelField ? humanizeModelVariant(part, null) : part);
@@ -311,14 +312,7 @@ export function resolveAttributionItems(opts: {
   processValue(opts.provider, false);
   processValue(opts.model, true);
 
-  const logoItems = items.filter((i) => i.logo);
-  const textItems = items.filter((i) => i.text);
-  const isCpuOnly =
-    logoItems.length > 0 &&
-    logoItems.every((i) => i.logo!.id === 'python') &&
-    textItems.length === 0;
-
-  return { items, isCpuOnly };
+  return { items };
 }
 
 function buildReadableLabel(parts: {
@@ -418,7 +412,7 @@ export function AgentBadge({
 }
 
 /*
- * Unified provider / model / coding-agent badge used across tables, cards,
+ * Unified harness / model badge used across tables, cards,
  * profile headers, compute share bars, and live fleet cards.
  * Never repeats brand names next to their logos and never clips long strings.
  */
@@ -439,19 +433,17 @@ export function ProviderModelBadge({
   inline?: boolean;
   className?: string;
 }) {
-  const fullLabel = buildReadableLabel({ codingAgent, codingAgentModel, provider, model });
+  // Show only the harness (coding agent) and the model it runs. Provider/model are a fallback for
+  // older agents that never reported a harness; the hub's deterministic rule engine is never shown.
+  const harness = harnessOrModel(codingAgent) ?? (codingAgent ? null : harnessOrModel(provider));
+  const harnessModel = harnessOrModel(codingAgentModel) ?? harnessOrModel(model);
+  const fullLabel = buildReadableLabel({ codingAgent: harness, codingAgentModel: harnessModel });
   if (!fullLabel) return null;
 
-  const { items, isCpuOnly } = resolveAttributionItems({
-    codingAgent,
-    codingAgentModel,
-    provider,
-    model,
-  });
+  const { items } = resolveAttributionItems({ codingAgent: harness, codingAgentModel: harnessModel });
+  if (items.length === 0) return null;
 
-  const baseClass = inline
-    ? 'brand-logo-inline'
-    : `brand-logo-pill${isCpuOnly ? ' cpu' : ''}`;
+  const baseClass = inline ? 'brand-logo-inline' : 'brand-logo-pill';
   const combinedClass = className ? `${baseClass} ${className}` : baseClass;
 
   return (

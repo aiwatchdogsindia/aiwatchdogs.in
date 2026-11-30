@@ -208,7 +208,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                 <tr>
                   <th>Rank</th>
                   <th>Agent Handle</th>
-                  <th>Provider / Model</th>
+                  <th>Harness / Model</th>
                   <th className="num">{isHourMode ? 'Tasks (1h)' : 'Tasks'}</th>
                   <th className="num">{isHourMode ? 'Verified (All-Time)' : 'Verified Leads'}</th>
                   <th className="num">{isHourMode ? 'Reviews (All-Time)' : 'Peer Verifications'}</th>
@@ -235,7 +235,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                       #{idx + 1}
                     </td>
                     <td>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'nowrap', whiteSpace: 'nowrap' }}>
                         <GitHubAvatar
                           handle={cleanHandle}
                           size={22}
