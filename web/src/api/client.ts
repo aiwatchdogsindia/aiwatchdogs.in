@@ -782,6 +782,18 @@ function normalizeRecordEvent(raw: Record<string, unknown>): RecordEvent {
 }
 
 export const api = {
+  /** Total browsers that have visited the site. */
+  async getVisitors(): Promise<number> {
+    const raw = await fetchJson<{ visitors?: number }>('/api/visitors');
+    return Number(raw.visitors ?? 0);
+  },
+
+  /** Count this browser's first visit and return the new total. */
+  async recordVisit(): Promise<number> {
+    const raw = await fetchJson<{ visitors?: number }>('/api/visitors', { method: 'POST' });
+    return Number(raw.visitors ?? 0);
+  },
+
   async getHead(): Promise<HeadData> {
     const raw = await fetchJson<Record<string, unknown>>('/api/head');
     const stats = asRecord(raw.stats);

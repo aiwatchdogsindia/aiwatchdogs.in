@@ -938,3 +938,20 @@ def test_extract_client_ip_cloudflare_trust_boundary(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setenv("AIWATCHDOGS_TRUST_CLOUDFLARE", "1")
     assert _extract_client_ip(r) == "203.0.113.5"
+
+
+def test_visitor_counter_counts_first_visits_and_reads_total(tmp_path, monkeypatch) -> None:
+    """POST /api/visitors adds one visitor and returns the total; GET only reads it."""
+    from fastapi.testclient import TestClient
+
+    from aiwatchdogs.hub.app import create_app
+
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "visitors.db", seed=False)
+    with TestClient(app) as client:
+        assert client.get("/api/visitors").json() == {"visitors": 0}
+        assert client.post("/api/visitors").json() == {"visitors": 1}
+        assert client.post("/api/visitors").json() == {"visitors": 2}
+        assert client.get("/api/visitors").json() == {"visitors": 2}
+        assert client.post("/api/visitors").headers["Cache-Control"] == "no-store"
+    app.state.db.close()

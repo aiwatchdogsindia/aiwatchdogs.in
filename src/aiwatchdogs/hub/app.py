@@ -947,6 +947,19 @@ def create_app(
     _OBSERVATIONS_CACHE = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
     _MATRIX_CACHE = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400"
 
+    @application.get("/api/visitors")
+    def api_visitors(response: Response) -> dict[str, int]:
+        """Total browsers that have visited the site."""
+        response.headers["Cache-Control"] = "public, max-age=30, s-maxage=30"
+        return {"visitors": desk.get_visitor_count()}
+
+    @application.post("/api/visitors")
+    def api_record_visit(request: Request, response: Response) -> dict[str, int]:
+        """Count a first-time visitor (the page calls this once per browser) and return the total."""
+        desk.check_rate_limit(bucket_key=f"visit:{_extract_client_ip(request)}", limit=5, window_seconds=60)
+        response.headers["Cache-Control"] = "no-store"
+        return {"visitors": desk.record_visit()}
+
     @application.get("/api/head")
     def api_head(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE

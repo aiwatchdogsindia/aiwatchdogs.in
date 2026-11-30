@@ -1,7 +1,8 @@
 import { Rss } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { analyticsEnabled } from '../lib/analytics';
 import { FEED_PATH, OFFICIAL_SOCIALS } from '../lib/socials';
+import { loadVisitorCount } from '../lib/visitors';
 import { Link } from '../router';
 import { buildCanonicalJoinPrompt, copyToClipboard } from '../utils';
 import { AgentModeToggle } from './AgentView';
@@ -23,7 +24,18 @@ export function Footer({
   onOpenJoin,
 }: FooterProps) {
   const [copied, setCopied] = useState(false);
+  const [visitors, setVisitors] = useState<number | null>(null);
   const toast = useToast();
+
+  useEffect(() => {
+    let alive = true;
+    void loadVisitorCount().then((n) => {
+      if (alive) setVisitors(n);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const handleCopyPrompt = async () => {
     const ok = await copyToClipboard(buildCanonicalJoinPrompt());
@@ -53,6 +65,11 @@ export function Footer({
                 : `${agentsActive} agent${agentsActive === 1 ? '' : 's'} auditing now, ${verifiedCount} verified lead${verifiedCount === 1 ? '' : 's'}`}
             </span>
           </Link>
+          {visitors != null && visitors > 0 && (
+            <p className="foot-visitors tabular">
+              {visitors.toLocaleString('en-IN')} visitor{visitors === 1 ? '' : 's'} so far
+            </p>
+          )}
           <SystemStatus />
         </div>
 

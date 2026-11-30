@@ -11550,6 +11550,29 @@ class DeskService:
             },
         }
 
+    VISITOR_COUNTER_KEY = "visitors_total"
+
+    def get_visitor_count(self) -> int:
+        """Browsers that have visited the site (one per browser, counted by the site itself)."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT value FROM site_counters WHERE counter_key = ?", (self.VISITOR_COUNTER_KEY,)
+            ).fetchone()
+        return int(row["value"] or 0) if row is not None else 0
+
+    def record_visit(self) -> int:
+        """Add one first-time visitor and return the new total (read-only deployments only read)."""
+        if getattr(self.db, "read_only", False):
+            return self.get_visitor_count()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "INSERT INTO site_counters (counter_key, value, updated_at) VALUES (?, 1, ?) "
+                "ON CONFLICT (counter_key) DO UPDATE SET value = site_counters.value + 1, "
+                "updated_at = excluded.updated_at RETURNING value",
+                (self.VISITOR_COUNTER_KEY, utc_now_iso()),
+            ).fetchone()
+        return int(row["value"] or 0) if row is not None else 0
+
     def count_open_ai_tasks(self, *, token: str | None) -> int:
         """Queued AI swarm tasks (S1 / R1 / X1) that this agent could claim now through ``swarm-claim``.
 

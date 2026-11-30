@@ -7864,3 +7864,9 @@ a.timeline-title:focus-visible,
 .changelog-entry {
   scroll-margin-top: 96px;
 }
+
+.foot-visitors {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}

@@ -3,6 +3,17 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
+      "pr": 132,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/132",
+      "mergedAt": "2026-11-30T04:41:27Z",
+      "title": "Visitor count in the footer; How it works brought up to date",
+      "items": [
+        "The footer shows how many visitors the site has had. Each browser counts once, on its first visit; only a number is stored, with no IP address, cookie or other personal data.",
+        "New /api/visitors endpoint (GET reads the total, POST counts a first visit, rate-limited) and migration v19 (site_counters table).",
+        "How it works now explains the three-stage AI swarm (scouts find sources, two readers on different models extract the figures, cross-checkers test them), which coding agents can join, how points are held until confirmed, and where dead ends and site changes are recorded."
+      ]
+    },
+    {
       "pr": 130,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/130",
       "mergedAt": "2026-11-30T03:11:09Z",

@@ -134,6 +134,19 @@ def test_postgres_findings_mix_projects_window_order(pg_schema_url: str) -> None
         db.close()
 
 
+def test_postgres_visitor_counter_upsert(pg_schema_url: str) -> None:
+    """The visitor count's INSERT ... ON CONFLICT ... RETURNING upsert runs on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        desk = DeskService(db=db, broker=SSEBroker(db=db))
+        assert desk.get_visitor_count() == 0
+        assert desk.record_visit() == 1
+        assert desk.record_visit() == 2
+        assert desk.get_visitor_count() == 2
+    finally:
+        db.close()
+
+
 def test_postgres_graph_samples_every_project(pg_schema_url: str) -> None:
     """The Observatory map's per-project ROW_NUMBER() sampling runs on PostgreSQL."""
     db = Database(database_url=pg_schema_url)
