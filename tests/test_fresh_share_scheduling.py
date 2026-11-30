@@ -66,3 +66,27 @@ def test_fresh_work_is_still_claimed_when_listed_projects_have_none(tmp_path: Pa
     with TestClient(app) as client:
         assert _claim(client, "fallback-one")["mission_slug"] == "just-released"
 
+
+
+def test_p28_description_shows_the_configured_share(tmp_path: Path, monkeypatch) -> None:
+    def description(share: str | None, name: str) -> str:
+        if share is None:
+            monkeypatch.delenv("AIWATCHDOGS_FRESH_SHARE", raising=False)
+        else:
+            monkeypatch.setenv("AIWATCHDOGS_FRESH_SHARE", share)
+        sub = tmp_path / name
+        sub.mkdir()
+        with TestClient(_app(sub, monkeypatch)) as client:
+            res = client.get("/api/missions/just-released")
+            assert res.status_code == 200, res.text
+            body = res.json()
+            return str(body.get("mission", body)["description"])
+
+    assert "about 80% of task claims" in description(None, "default")
+    assert "about 100% of task claims" in description("1", "all")
+    quarter = description("0.25", "quarter")
+    assert "about 25% of task claims" in quarter and "80%" not in quarter
+
+    assert desk_mod.describe_fresh_share("police-finances", "about 80% of task claims") == (
+        "about 80% of task claims"
+    )

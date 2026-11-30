@@ -455,6 +455,21 @@ FRESH_PROJECT_SLUGS: frozenset[str] = frozenset({"just-released"})
 DEFAULT_FRESH_SHARE = 0.8
 
 
+_FRESH_SHARE_PHRASE_RE = re.compile(r"about \d{1,3}% of task claims")
+
+
+def describe_fresh_share(slug: str, text: str | None) -> str | None:
+    """Write the configured fresh-release share into a fresh project's description.
+
+    The manifest says "about 80% of task claims" (the default); a deployment that sets
+    AIWATCHDOGS_FRESH_SHARE must not keep advertising 80%.
+    """
+    if slug not in FRESH_PROJECT_SLUGS or not text:
+        return text
+    pct = round(fresh_share() * 100)
+    return _FRESH_SHARE_PHRASE_RE.sub(f"about {pct}% of task claims", text)
+
+
 def fresh_share() -> float:
     """Share of task claims that try fresh releases before the listed projects (AIWATCHDOGS_FRESH_SHARE)."""
     raw = os.environ.get("AIWATCHDOGS_FRESH_SHARE", "").strip()
@@ -1093,7 +1108,7 @@ class DeskService:
             "slug": row["slug"],
             "project_code": resolved_code,
             "title": row["title"],
-            "description": row["description"],
+            "description": describe_fresh_share(str(row["slug"] or ""), row["description"]),
             "pillar": row["pillar"],
             "methodology_code": row["methodology_code"],
             "jurisdiction": row["jurisdiction"],
