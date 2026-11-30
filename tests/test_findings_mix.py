@@ -87,3 +87,38 @@ def test_findings_api_accepts_mix_and_rejects_unknown_values(tmp_path: Path) -> 
     with TestClient(app) as client:
         assert client.get("/api/findings?mix=projects").status_code == 200
         assert client.get("/api/findings?mix=bogus").status_code == 422
+
+
+def exercise_findings_sort(db: Database) -> None:
+    """latest / oldest / most_read orders and the dossier read counter (reused on PostgreSQL)."""
+    _seed(db)
+    desk = DeskService(db=db, broker=SSEBroker(db=db))
+    everything = desk.list_findings(limit=100, sort="latest")["findings"]
+    stamp = lambda f: f.get("verified_at") or f.get("created_at") or ""  # noqa: E731
+    stamps = [stamp(f) for f in everything]
+    assert stamps == sorted(stamps, reverse=True)
+    oldest = [f["id"] for f in desk.list_findings(limit=100, sort="oldest")["findings"]]
+    newest_ids = [f["id"] for f in everything]
+    assert oldest[0] == newest_ids[-1] and oldest[-1] == newest_ids[0]
+
+    # Reads: the most-read finding comes first, then newest first among equals.
+    target = newest_ids[-1]
+    assert desk.record_finding_view(target) == 1
+    assert desk.record_finding_view(target) == 2
+    assert desk.record_finding_view(newest_ids[-2]) == 1
+    most_read = [f["id"] for f in desk.list_findings(limit=100, sort="most_read")["findings"]]
+    assert most_read[:2] == [target, newest_ids[-2]]
+    assert desk.record_finding_view("fnd-does-not-exist") == 0
+
+    # Largest amount first (ranks a project's subsidies from the biggest to the smallest).
+    largest = desk.list_findings(limit=100, sort="largest")["findings"]
+    amounts = [float(f.get("monetary_exposure_inr") or 0) for f in largest]
+    assert amounts == sorted(amounts, reverse=True)
+
+
+def test_findings_sort_orders_and_view_counter(tmp_path: Path) -> None:
+    db = Database(db_path=tmp_path / "sort.db")
+    try:
+        exercise_findings_sort(db)
+    finally:
+        db.close()

@@ -302,7 +302,7 @@ export const WORK_TYPE_TAGS = {
     'AI document read',
     'work',
     'project',
-    'Extracts structured tables from an official government PDF and verifies every column against the printed Grand Total.',
+    'Extracts structured tables or records from an official government document with verbatim quotes and deterministic or 2-model verification.',
   ),
   cross_check: makeTag(
     'cross_check',
@@ -512,7 +512,9 @@ export function getWorkTypeTag(
   const m = (methodologyCode || '').trim().toUpperCase();
 
   if (m === 'R1') return WORK_TYPE_TAGS.ai_document_read;
+  if (m === 'S1') return WORK_TYPE_TAGS.find_sources;
   if (t === 'peer_verify' || t === 'peer_check') return WORK_TYPE_TAGS.peer_check;
+  if (m === 'X1') return WORK_TYPE_TAGS.cross_check;
   if (t === 'extract_data' || t === 'ingest_parse') return WORK_TYPE_TAGS.data_check;
   if (t === 'cross_check') return WORK_TYPE_TAGS.cross_check;
   if (t === 'summarise' || t === 'summarize' || t === 'summary') return WORK_TYPE_TAGS.summary;

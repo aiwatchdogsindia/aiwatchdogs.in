@@ -310,8 +310,18 @@
 }
 
 /* "Three plain facts" grid also breathes comfortably at 980px */
+.how-video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  margin: 28px 0 8px;
+  background: #000;
+  border-radius: 16px;
+  border: 1px solid var(--rule);
+}
+
 .how-facts {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 24px 32px;
 }
 
@@ -325,9 +335,9 @@
 
 .pulse-header {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 12px 32px;
+  gap: 16px 32px;
 }
 
 .pulse-title {
@@ -347,7 +357,9 @@
 }
 
 .pulse-tools {
+  grid-column: 1 / -1;
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -382,6 +394,11 @@
 .pulse-status-filter {
   padding: 6px 10px;
   font-size: 13px;
+}
+
+.pulse-tools .pulse-status-filter {
+  width: auto;
+  max-width: 220px;
 }
 
 .pulse-trending {
