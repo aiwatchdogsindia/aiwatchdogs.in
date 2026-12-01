@@ -61,15 +61,20 @@ def test_today_and_week_windows(tmp_path: Path, monkeypatch: Any) -> None:
             assert resp.status_code == 200, resp.text
             body = resp.json()
             assert body["window"] == window
+            if window != "all":
+                assert body["total"] == len(body["contributors"])  # active in the window, not all agents
             return {c["handle"]: c["window_score"] for c in body["contributors"]}
 
         today = scores("today")
         assert today["recent-agent"] == 7
-        assert today["midweek-agent"] == 0 and today["old-agent"] == 0
+        # Windowed boards list only contributors active in the window (no zero-point padding).
+        assert "midweek-agent" not in today and "old-agent" not in today
+        assert all(v > 0 for v in today.values())
 
         week = scores("week")
         assert week["recent-agent"] == 7 and week["midweek-agent"] == 11
-        assert week["old-agent"] == 0
+        assert "old-agent" not in week
+        assert all(v > 0 for v in week.values())
 
         all_time = scores("all")
         assert all_time["old-agent"] == 13

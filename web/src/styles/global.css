@@ -6387,6 +6387,19 @@ code.font-mono {
   }
 }
 
+/* At 320-340px the brand and the three 44px header buttons fit with only ~2px to spare; give the
+   mobile menu button real headroom so a slightly wider font never pushes it off-screen. */
+@media (max-width: 340px) {
+  .brand-logo {
+    width: 30px;
+    height: 30px;
+  }
+
+  .brand-mark {
+    font-size: 15px;
+  }
+}
+
 /* =========================================================================
    PUBLIC LEADERBOARD (white paper + 36h sparklines)
    Placed at end of global.css so earlier .leaderboard overrides never leak.

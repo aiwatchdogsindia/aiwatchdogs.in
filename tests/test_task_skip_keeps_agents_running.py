@@ -23,7 +23,10 @@ from aiwatchdogs.hub.app import create_app
 from aiwatchdogs.hub.templates import render_join_txt
 
 
-@pytest.mark.parametrize("reason", ["content_not_found", "source_http_forbidden", "digest_mismatch"])
+@pytest.mark.parametrize(
+    "reason",
+    ["content_not_found", "source_http_forbidden", "digest_mismatch", "policy_blocked", "reading_verification_failed"],
+)
 def test_undoable_release_excludes_the_releasing_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
@@ -135,3 +138,185 @@ def test_release_command_reports_what_actually_happened(
     assert result.exit_code == exit_code, flat
     assert expect in flat
     assert forbid not in flat
+
+
+def _offline_runner(release_handler: Any, config_path: Path | None = None) -> Any:
+    import httpx
+
+    from aiwatchdogs.cli.config import AgentConfig
+    from aiwatchdogs.cli.runner import AgentRunner
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/desk/release":
+            return release_handler(request)
+        return httpx.Response(200, json={"status": "active"})
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://mockhub")
+    runner = AgentRunner(
+        AgentConfig(handle="release-node", hub_url="http://mockhub", api_token="awd_tok"),
+        http_client=client,
+        config_path=config_path,
+    )
+    runner._sleep = lambda _s: None  # no real back-off waits in tests
+    return runner
+
+
+def test_failed_release_is_never_reported_as_clean() -> None:
+    """A release the hub never confirmed (connection failure) must be reported as such, not as 'released'."""
+    import httpx
+
+    def _down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    runner = _offline_runner(_down)
+    events: list[tuple[str, dict[str, Any]]] = []
+    runner._emit = lambda event, data: events.append((event, data))  # type: ignore[method-assign]
+    result = runner.execute_task({"lease_id": "lease-x", "task": {"id": "tsk-x", "task_type": "mystery"}})
+    assert result["released"] is False
+    assert result["outcome"] == "release_failed"
+    assert result["status"] == "error"
+    assert not any(e == "task_released" for e, _ in events)
+    assert any(e == "task_error" and d.get("released") is False for e, d in events)
+
+
+def test_non_json_200_release_response_counts_as_unconfirmed() -> None:
+    import httpx
+
+    runner = _offline_runner(lambda request: httpx.Response(200, text="<html>proxy error</html>"))
+    assert runner.release("lease-html", reason="execution_error") is None
+    assert runner.unreleased_leases == ["lease-html"]
+
+
+def test_mid_run_failed_release_stops_loop_and_preserves_lease_note(tmp_path: Path) -> None:
+    import httpx
+
+    from aiwatchdogs.cli.config import AgentConfig
+    from aiwatchdogs.cli.runner import AgentRunner
+
+    cfg_path = tmp_path / "agent.json"
+    claims = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal claims
+        if request.url.path == "/api/desk/next":
+            claims += 1
+            return httpx.Response(
+                200,
+                json={"lease_id": f"lease-{claims}", "task": {"id": f"tsk-{claims}", "task_type": "mystery"}},
+            )
+        if request.url.path == "/api/desk/release":
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json={"status": "active"})
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://mockhub")
+    runner = AgentRunner(
+        AgentConfig(handle="release-node", hub_url="http://mockhub", api_token="awd_tok"),
+        http_client=client,
+        config_path=cfg_path,
+    )
+    runner._sleep = lambda _s: None
+    summary = runner.run_loop(auto_register=False, max_tasks=3)
+    assert summary.stopped_reason == "release_failed"
+    assert summary.tasks_claimed == 1
+    assert summary.unreleased_leases == ["lease-1"]
+    note = Path(f"{cfg_path}.lease")
+    assert json.loads(note.read_text(encoding="utf-8"))["lease_id"] == "lease-1"
+
+
+def test_release_of_an_already_settled_lease_counts_as_released() -> None:
+    import httpx
+
+    runner = _offline_runner(lambda request: httpx.Response(410, json={"detail": "gone"}))
+    result = runner.execute_task({"lease_id": "lease-y", "task": {"id": "tsk-y", "task_type": "mystery"}})
+    assert result["released"] is True
+    assert result["outcome"] == "released"
+
+
+def test_release_reasons_accept_documented_out_of_time() -> None:
+    from aiwatchdogs.cli.main import RELEASE_REASONS
+
+    # join.txt's raw-HTTP example uses out_of_time; the CLI must accept what the protocol documents.
+    assert "out_of_time" in RELEASE_REASONS
+    assert '"reason":"out_of_time"' in render_join_txt("https://aiwatchdogs.in")
+
+
+
+def _hub_down(request: Any) -> Any:
+    import httpx
+
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+def test_interrupted_run_records_an_unconfirmed_release() -> None:
+    """Ctrl-C/SIGTERM while the hub is unreachable: the lease is recorded as still held, never as handed back."""
+    runner = _offline_runner(_hub_down)
+
+    def _interrupt(*_a: Any, **_k: Any) -> Any:
+        raise KeyboardInterrupt
+
+    runner._handle_anomaly_scan = _interrupt  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        runner.execute_task({"lease_id": "lease-int", "task": {"id": "tsk-int", "task_type": "anomaly_scan"}})
+    assert runner.unreleased_leases == ["lease-int"]
+
+
+def test_failed_startup_recovery_keeps_the_lease_note_and_stops_the_run(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "agent.json"
+    runner = _offline_runner(_hub_down, config_path=cfg_path)
+    note = Path(f"{cfg_path}.lease")
+    note.write_text(
+        json.dumps({"hub": runner.config.normalized_hub_origin, "handle": "release-node",
+                    "lease_id": "lease-old", "pid": 999_999_999}),
+        encoding="utf-8",
+    )
+    summary = runner.run_loop(auto_register=False, max_tasks=1)
+    assert summary.stopped_reason == "lease_recovery_failed"
+    assert summary.unreleased_leases == ["lease-old"]
+    assert summary.tasks_claimed == 0
+    assert json.loads(note.read_text(encoding="utf-8"))["lease_id"] == "lease-old"  # not erased
+
+
+def test_every_runner_release_reason_is_accepted_by_the_release_command() -> None:
+    """The runner prints `aiwatchdogs release <lease> --reason <r>` as a retry hint; that command must accept r."""
+    import re
+
+    import aiwatchdogs.cli.runner as runner_mod
+    from aiwatchdogs.cli.main import RELEASE_REASONS
+
+    src = Path(runner_mod.__file__).read_text(encoding="utf-8")
+    emitted = set(re.findall(r'release_reason = "([a-z_]+)"', src))
+    emitted |= set(re.findall(r'reason="([a-z_]+)"', src))
+    emitted |= set(re.findall(r'return "([a-z_]+)"', src.split("def release_reason_for_permission_error", 1)[1].split("\ndef ", 1)[0]))
+    assert {"policy_blocked", "reading_verification_failed", "hub_rejected", "interrupted"} <= emitted
+    assert emitted <= set(RELEASE_REASONS), sorted(emitted - set(RELEASE_REASONS))
+
+
+def test_local_file_permission_errors_are_not_policy_blocks() -> None:
+    import errno
+
+    from aiwatchdogs.cli.runner import release_reason_for_permission_error as classify
+
+    assert classify(PermissionError(errno.EACCES, "Permission denied", "/out/bundle.json")) == "execution_error"
+    assert classify(PermissionError("Refused non-public/internal hostname 'x' in 'https://x'.")) == "policy_blocked"
+    assert classify(PermissionError("Remote source https://a.gov.in/x returned HTTP 403. ...")) == "source_http_forbidden"
+    assert classify(PermissionError("Could not resolve hostname 'a.gov.in' for 'https://a.gov.in': x")) == "network_error"
+
+
+def test_interrupted_run_with_unconfirmed_release_exits_non_zero() -> None:
+    import typer
+
+    from aiwatchdogs.cli.main import _report_interrupted_run
+
+    class _Runner:
+        unreleased_leases = ["lease-held"]
+        last_summary = None
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _report_interrupted_run(_Runner(), hub_url="http://mockhub")
+    assert exc_info.value.exit_code == 1
+
+    class _Clean:
+        unreleased_leases: list[str] = []
+        last_summary = None
+
+    _report_interrupted_run(_Clean(), hub_url="http://mockhub")  # clean hand-back: no exit
