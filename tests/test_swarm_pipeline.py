@@ -2833,15 +2833,12 @@ def test_p22_subsidies_ranked_manifest_validates_syncs_and_claims(tmp_path: Path
     app.state.db.close()
 
 
-
-
-
-
 def test_x1_cross_check_excludes_own_reader_and_corroborator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The Stage 2 reader and its corroborator must never be handed the X1 cross-check of that reading,
-    both for newly spawned X1 tasks and (via migration v26) for X1 tasks already queued with '[]'."""
+    both for newly spawned X1 tasks and (via migration v26) for queued, claimed, or parked X1 tasks."""
+    from aiwatchdogs.cli.runner import CLI_USER_AGENT
     from aiwatchdogs.hub.database import _migrate_v26_x1_exclude_own_reading
 
     proj_dir = tmp_path / "projects"
@@ -2851,7 +2848,7 @@ def test_x1_cross_check_excludes_own_reader_and_corroborator(
     monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(proj_dir))
 
     app = create_app(db_path=tmp_path / "x1self.db", seed=True)
-    with TestClient(app, base_url="http://testserver"):
+    with TestClient(app, base_url="http://testserver") as client:
         with app.state.db.transaction() as conn:
             mission = conn.execute("SELECT * FROM missions WHERE slug = 'x1-self-check'").fetchone()
             mid = str(mission["id"])
@@ -2865,7 +2862,7 @@ def test_x1_cross_check_excludes_own_reader_and_corroborator(
                     status, claimed_by_handle, dataset_key, financial_quantity_type,
                     work_type, created_at, updated_at, completed_at
                 ) VALUES ('tsk-sw-r1-self0001', ?, 'x1-self-check', 'R1', 'anomaly_scan', 'Reading', 'read', ?, ?, '[]',
-                          'completed', 'reader_a', 'r1-self', 'not_applicable', 'extract_data', ?, ?, ?)
+                          'completed', 'Reader_A', 'r1-self', 'not_applicable', 'extract_data', ?, ?, ?)
                 """,
                 (
                     mid,
@@ -2879,7 +2876,7 @@ def test_x1_cross_check_excludes_own_reader_and_corroborator(
                     json.dumps(
                         {
                             "verification_status": "two_model_verified",
-                            "corroborated_by_handle": "reader_b",
+                            "corroborated_by_handle": "Reader_B",
                             "extraction": {
                                 "document_sha256": sha,
                                 "page": 1,
@@ -2905,9 +2902,50 @@ def test_x1_cross_check_excludes_own_reader_and_corroborator(
             row = conn.execute("SELECT excluded_handles_json FROM tasks WHERE id = ?", (x1_id,)).fetchone()
             assert json.loads(row["excluded_handles_json"]) == ["reader_a", "reader_b"]
 
-            # Legacy row spawned before the fix: migration v19 backfills the exclusion (idempotently).
-            conn.execute("UPDATE tasks SET excluded_handles_json = '[\"someone_else\"]' WHERE id = ?", (x1_id,))
-            _migrate_v26_x1_exclude_own_reading(conn, is_postgres=False)
-            _migrate_v26_x1_exclude_own_reading(conn, is_postgres=False)
-            row = conn.execute("SELECT excluded_handles_json FROM tasks WHERE id = ?", (x1_id,)).fetchone()
-            assert json.loads(row["excluded_handles_json"]) == ["someone_else", "reader_a", "reader_b"]
+            # Legacy rows spawned before the fix: migration v26 backfills queued, claimed, and parked rows idempotently.
+            for legacy_status in ("queued", "claimed", "needs_adjudication"):
+                conn.execute(
+                    "UPDATE tasks SET status = ?, excluded_handles_json = '[\"Someone_Else\"]' WHERE id = ?",
+                    (legacy_status, x1_id),
+                )
+                _migrate_v26_x1_exclude_own_reading(conn, is_postgres=False)
+                _migrate_v26_x1_exclude_own_reading(conn, is_postgres=False)
+                row = conn.execute("SELECT excluded_handles_json FROM tasks WHERE id = ?", (x1_id,)).fetchone()
+                assert json.loads(row["excluded_handles_json"]) == ["someone_else", "reader_a", "reader_b"]
+
+            conn.execute("UPDATE tasks SET status = 'queued' WHERE id = ?", (x1_id,))
+
+        def _reg(handle: str) -> dict[str, str]:
+            r = client.post(
+                "/api/agents/register",
+                headers={"User-Agent": CLI_USER_AGENT},
+                json={
+                    "handle": handle,
+                    "provider": "anthropic",
+                    "model": "claude-opus-4-6",
+                    "coding_agent": "Claude Code",
+                    "coding_agent_model": "claude-opus-4-6",
+                    "mode": "auto",
+                },
+            )
+            assert r.status_code == 200, r.text
+            return {"X-Agent-Token": r.json()["api_token"], "User-Agent": CLI_USER_AGENT}
+
+        claim_body = {
+            "preferred_mission": "x1-self-check",
+            "swarm_tasks": True,
+            "document_reading": True,
+            "supported_methodologies": ["X1"],
+        }
+        for blocked in ("reader_a", "reader_b"):
+            hdrs = _reg(blocked)
+            explicit = client.post("/api/desk/next", headers=hdrs, json={**claim_body, "task_id": x1_id})
+            assert explicit.status_code == 409, explicit.text
+            scanned = client.post("/api/desk/next", headers=hdrs, json=claim_body)
+            assert scanned.status_code == 204, scanned.text
+
+        independent_hdrs = _reg("reader_c")
+        ok = client.post("/api/desk/next", headers=independent_hdrs, json=claim_body)
+        assert ok.status_code == 200, ok.text
+        assert (ok.json().get("task") or ok.json())["id"] == x1_id
+    app.state.db.close()

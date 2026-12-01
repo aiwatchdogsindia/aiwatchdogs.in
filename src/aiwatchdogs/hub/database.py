@@ -731,11 +731,12 @@ def dumps_json(value: Any) -> str:
 def x1_excluded_handles(*handles: Any, existing: Sequence[Any] = ()) -> list[str]:
     """Handles barred from an X1 cross-check: its Stage 2 reader and second-model corroborator.
 
-    Merges with any ``existing`` exclusions, drops blanks, and keeps first-seen order.
+    Normalizes handles to lowercase (matching ``agents.handle`` and case-sensitive SQL filters),
+    merges with any ``existing`` exclusions, drops blanks, and keeps first-seen order.
     """
     out: list[str] = []
     for h in (*existing, *handles):
-        s = str(h or "").strip()
+        s = str(h or "").strip().lower()
         if s and s not in out:
             out.append(s)
     return out
@@ -2743,15 +2744,21 @@ def _migrate_v25_hide_non_english_releases(conn: Any, *, is_postgres: bool) -> N
     from aiwatchdogs.hub.releases import hide_non_english_releases
 
     hide_non_english_releases(conn)
+
+
 def _migrate_v26_x1_exclude_own_reading(conn: Any, *, is_postgres: bool) -> None:
-    """Bar Stage 2 readers/corroborators from the queued X1 cross-checks of their own readings.
+    """Bar Stage 2 readers/corroborators from open/parked X1 cross-checks of their own readings.
 
     X1 tasks were previously spawned with ``excluded_handles_json = '[]'``, so the hub could hand an
-    agent the cross-check of a reading it had produced itself. Idempotent: re-running only merges.
+    agent the cross-check of a reading it had produced itself. Covers ``queued``, ``claimed`` (which
+    may expire or be released back to the queue), and ``needs_adjudication`` (which ``_requeue_parked_tasks``
+    returns to ``queued``). Idempotent: re-running only merges.
     """
+    _ = is_postgres
     rows = conn.execute(
         "SELECT id, payload_json, excluded_handles_json FROM tasks "
-        "WHERE methodology_code = 'X1' AND COALESCE(work_type, '') = 'cross_check' AND status = 'queued'"
+        "WHERE methodology_code = 'X1' AND COALESCE(work_type, '') = 'cross_check' "
+        "AND status IN ('queued', 'claimed', 'needs_adjudication')"
     ).fetchall()
     for r in rows:
         payload = loads_json(r["payload_json"], {})
