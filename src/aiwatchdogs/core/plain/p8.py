@@ -201,6 +201,8 @@ def _crore(value: Any) -> str:
     if n is None or n < 0:
         return ""
     if 0 < n < 1:
+        if round(n * 100, 2) >= 100:
+            return "₹1 crore"
         return f"₹{fmt_num(n * 100, 2)} lakh"
     return f"₹{fmt_num(n, 2)} crore"
 
@@ -423,6 +425,8 @@ def _nsap_cap(finding: dict[str, Any], m: dict[str, Any]) -> tuple[str, str] | N
     if not hit or not state:
         return None
     since, count = _DOTTED_DATE.sub(_dotted, hit.group(1)), _n(hit.group(2))
+    if not count:
+        return None
     headline = _pick(
         [
             f"Central pension cap for {state} held at {count} beneficiaries since {since}",
@@ -501,6 +505,8 @@ def _mgnrega_delay(finding: dict[str, Any], m: dict[str, Any]) -> tuple[str, str
     if not hit or not state:
         return None
     logged, done = _n(hit.group(1)), _n(hit.group(2))
+    if not logged or not done:
+        return None
     claims = "claim" if logged == "1" else "claims"
     headline = _pick(
         [
@@ -530,6 +536,8 @@ def _cho_vacancies(finding: dict[str, Any], m: dict[str, Any]) -> tuple[str, str
     if not hit or not state:
         return None
     count, as_on = _n(hit.group(1)), _DOTTED_DATE.sub(_dotted, hit.group(2))
+    if not count:
+        return None
     posts = "post" if count == "1" else "posts"
     headline = _pick(
         [
@@ -557,6 +565,8 @@ def _pm_kusum(finding: dict[str, Any], m: dict[str, Any]) -> tuple[str, str] | N
         return None
     total, installed, pct, pending = _n(sanctioned.group(1)), _n(done.group(1)), done.group(2), _n(done.group(3))
     pct = fmt_num(pct, 1)
+    if not total or not installed or not pct or not pending:
+        return None
     headline = _pick(
         [
             f"{state}: {installed} of {total} sanctioned PM-KUSUM solar pumps and feeders installed",
@@ -579,6 +589,8 @@ def _gst_compensation(finding: dict[str, Any], m: dict[str, Any]) -> tuple[str, 
     if not hit or not state or "Apr–Nov 2020" not in clean(m.get("revised_metric")):
         return None
     due = _crore(hit.group(1))
+    if not due:
+        return None
     headline = f"{state} was owed {due} in GST compensation for April to November 2020"
     borrowed = "The record says the gap was moved to a special borrowing window."
     if "special borrowing window" not in clean(m.get("revised_metric")):
@@ -603,6 +615,8 @@ def _pm_kisan(finding: dict[str, Any], m: dict[str, Any]) -> tuple[str, str] | N
     if not hit or not state:
         return None
     before, after = _crore(hit.group(1)), _crore(hit.group(2))
+    if not before or not after:
+        return None
     farmers = _n(hit.group(3)) if hit.group(3) else ""
     headline = _pick(
         [
@@ -655,6 +669,8 @@ def _ev_share(finding: dict[str, Any], m: dict[str, Any]) -> tuple[str, str] | N
     if not hit or not state:
         return None
     share, evs, total, national = hit.group(1), _n(hit.group(2)), _n(hit.group(3)), hit.group(4)
+    if not evs or not total:
+        return None
     headline = _pick(
         [
             f"Electric vehicles were {share}% of registrations in {state}, against {national}% nationally",

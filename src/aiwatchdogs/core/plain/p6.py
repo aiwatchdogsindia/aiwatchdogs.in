@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from aiwatchdogs.core.safety import scan_forbidden_terms
+
 from ._common import clean, fmt_date, fmt_days, metrics, num
 
 _HEADLINE_AIM = 94
@@ -150,6 +152,13 @@ def _opening(ministry: str, house: str, subject: str, promise_date: str, headlin
 
 
 def render(finding: dict[str, Any]) -> tuple[str, str]:
+    headline, brief = _render_inner(finding)
+    if headline and scan_forbidden_terms(f"{headline} {brief}"):
+        return "", ""
+    return headline, brief
+
+
+def _render_inner(finding: dict[str, Any]) -> tuple[str, str]:
     if not isinstance(finding, dict):
         return "", ""
     # Wrong-typed fields (lists, dicts, booleans) are treated as missing, never printed.

@@ -27,7 +27,9 @@ from pydantic import BaseModel, Field
 from aiwatchdogs.cli.config import (
     DEFAULT_PAID_MAX_TASKS,
     AgentConfig,
+    _atomic_write_text_0600,
     get_spend_ledger_path,
+    load_daily_spend,
     normalize_hub_origin,
     save_config,
     save_config_with_fallback,
@@ -1366,6 +1368,7 @@ class AgentRunner:
         self.config_path = config_path
         self.keepalive_interval = float(keepalive_interval)
         self._beat_lock = threading.RLock()
+        self._client_lock = threading.RLock()
         self._last_heartbeat_monotonic: float = 0.0
         self._active_keepalive_stop: Callable[[], None] | None = None
 
@@ -1404,31 +1407,56 @@ class AgentRunner:
         if path is None:
             return
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(
-                    {
-                        "hub": self.config.normalized_hub_origin,
-                        "handle": self.config.handle,
-                        "lease_id": lease_id,
-                        "pid": os.getpid(),
-                    },
-                    fh,
-                )
-        except OSError:
+            payload = json.dumps(
+                {
+                    "hub": self.config.normalized_hub_origin,
+                    "handle": self.config.handle,
+                    "lease_id": lease_id,
+                    "pid": os.getpid(),
+                }
+            )
+            _atomic_write_text_0600(path, payload)
+        except (OSError, ValueError):
             pass
+
+    def _read_lease_note(self, path: Path) -> dict[str, Any] | None:
+        if path.is_symlink():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(path), flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            import stat as _stat
+
+            if not _stat.S_ISREG(st.st_mode):
+                return None
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                return None
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = -1
+                parsed = json.loads(fh.read())
+            return parsed if isinstance(parsed, dict) else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def _clear_lease_note(self, *, lease_id: str | None = None) -> None:
         path = self._lease_note_path()
         if path is None:
             return
         try:
+            if path.is_symlink():
+                return
             if path.is_file():
-                try:
-                    note = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    note = None
+                note = self._read_lease_note(path)
                 if isinstance(note, dict):
                     owner_pid = note.get("pid")
                     if (
@@ -1448,12 +1476,9 @@ class AgentRunner:
     def recover_interrupted_lease(self) -> bool:
         """Release the lease a previous run of this handle was holding when it was killed, if any."""
         path = self._lease_note_path()
-        if path is None or not path.is_file() or not self.config.api_token:
+        if path is None or path.is_symlink() or not path.is_file() or not self.config.api_token:
             return False
-        try:
-            note = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            note = None
+        note = self._read_lease_note(path)
         if isinstance(note, dict):
             owner_pid = note.get("pid")
             if (
@@ -1509,13 +1534,14 @@ class AgentRunner:
         retried = 0
         while True:
             try:
-                resp = self._client.request(
-                    method,
-                    self._url(path),
-                    headers=headers,
-                    json=json_body,
-                    **self._request_kwargs(),
-                )
+                with self._client_lock:
+                    resp = self._client.request(
+                        method,
+                        self._url(path),
+                        headers=headers,
+                        json=json_body,
+                        **self._request_kwargs(),
+                    )
             except httpx.TransportError as exc:
                 connect_phase = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
                 if retried >= transport_retries or not (retry_read_errors or connect_phase):
@@ -1548,7 +1574,8 @@ class AgentRunner:
 
     def close(self) -> None:
         if not self._external_client:
-            self._client.close()
+            with self._client_lock:
+                self._client.close()
 
     def __enter__(self) -> AgentRunner:
         return self
@@ -1582,14 +1609,29 @@ class AgentRunner:
         return resp.json()
 
     def _can_run_document_reading(self) -> bool:
-        """Return True when this runner has an enabled AI reader capable of executing R1 tasks."""
+        """Return True when this runner has an enabled AI reader with remaining budget to execute R1 tasks."""
+        if is_paid_provider(self.provider_cfg):
+            tracker = self.budget_tracker
+            if not tracker.allow_paid_provider:
+                return False
+            if tracker.hard_stopped:
+                return False
+            if tracker.session_max_usd <= 0.0 or tracker.daily_max_usd <= 0.0:
+                return False
+            if tracker.session_spent_usd >= tracker.session_max_usd - 1e-12:
+                return False
+            daily_spent = tracker.daily_spent_usd
+            if tracker.ledger_path is not None:
+                daily_spent = load_daily_spend(tracker.ledger_path, date_utc=tracker.date_utc)
+                tracker.daily_spent_usd = daily_spent
+            if daily_spent >= tracker.daily_max_usd - 1e-12:
+                return False
+            return True
         if self.enable_document_reading:
             return True
         prov = str(self.provider_cfg.provider or "").strip().lower()
         if not prov or prov == "rule-engine":
             return False
-        if is_paid_provider(self.provider_cfg):
-            return bool(self.config.allow_paid_provider and self.config.max_usd > 0.0)
         return True
 
     def register(
@@ -2664,7 +2706,61 @@ class AgentRunner:
                 "update the CLI (uvx --refresh ...) to verify it."
             )
 
-        # A finding made under different rules cannot be confirmed or refuted by this build's rules.
+        # Fast-path: if the peer_verify payload already declares a different engine/ruleset version,
+        # release immediately without extra Hub fetches or voting.
+        version_conflict = _finding_version_mismatch(finding, methodology_code)
+        if version_conflict:
+            raise RulesetMismatch(
+                f"Finding {finding_id or '?'} was produced under {version_conflict}; releasing without a vote."
+            )
+
+        # Merge authoritative finding metadata BEFORE post-enrichment version-mismatch and neutrality/PII
+        # checks so missing engine_version, ruleset_version, fiscal_year, or editorial_interpretation are
+        # audited accurately. Do NOT copy scan-task agent_trace.verifier_script_hash from fetched findings
+        # when the peer_verify task payload omitted it (the scan task's effective_config can differ from
+        # the peer_verify task's finding-scoped jurisdiction/fiscal_year context).
+        merged_payload: dict[str, Any] = {**payload, "finding": finding}
+        trace_obj = finding.get("agent_trace") if isinstance(finding.get("agent_trace"), dict) else {}
+        needs_manifest_enrichment = (
+            _extract_target_ref(merged_payload, allow_local_files=self.allow_local_files) is None
+            or not (finding.get("engine_version") or trace_obj.get("engine_version"))
+            or not (finding.get("ruleset_version") or trace_obj.get("ruleset_version"))
+            or not finding.get("fiscal_year")
+            or "editorial_interpretation" not in finding
+        )
+        if finding_id and needs_manifest_enrichment:
+            fetched = self._fetch_finding(finding_id)
+            if isinstance(fetched, dict) and not fetched.get("quarantined"):
+                merged_finding = dict(finding)
+                fetched_trace = fetched.get("agent_trace") if isinstance(fetched.get("agent_trace"), dict) else {}
+                for key, val in fetched.items():
+                    if key == "agent_trace":
+                        if isinstance(val, dict):
+                            existing_trace = (
+                                dict(merged_finding["agent_trace"])
+                                if isinstance(merged_finding.get("agent_trace"), dict)
+                                else {}
+                            )
+                            for tk, tv in val.items():
+                                if tk in ("verifier_script_hash", "script_hash"):
+                                    continue
+                                if existing_trace.get(tk) in (None, "", []):
+                                    existing_trace[tk] = tv
+                            if existing_trace:
+                                merged_finding["agent_trace"] = existing_trace
+                        continue
+                    if key in ("verifier_script_hash", "script_hash"):
+                        continue
+                    if merged_finding.get(key) in (None, "", []):
+                        merged_finding[key] = val
+                if not merged_finding.get("engine_version") and fetched_trace.get("engine_version"):
+                    merged_finding["engine_version"] = fetched_trace["engine_version"]
+                if not merged_finding.get("ruleset_version") and fetched_trace.get("ruleset_version"):
+                    merged_finding["ruleset_version"] = fetched_trace["ruleset_version"]
+                finding = merged_finding
+                merged_payload = {**payload, "finding": finding}
+
+        # Re-check engine/ruleset compatibility after Hub finding enrichment before voting or downloading.
         version_conflict = _finding_version_mismatch(finding, methodology_code)
         if version_conflict:
             raise RulesetMismatch(
@@ -2708,25 +2804,6 @@ class AgentRunner:
             if (lint_res.passed and editorial_lint_ok and len(benign) > 0 and len(pii_hits) == 0)
             else CHECK_FAIL
         )
-
-        # Merge authoritative finding metadata if target_ref or manifest bindings are missing from task payload
-        merged_payload: dict[str, Any] = {**payload, "finding": finding}
-        trace_obj = finding.get("agent_trace") if isinstance(finding.get("agent_trace"), dict) else {}
-        needs_manifest_enrichment = (
-            _extract_target_ref(merged_payload, allow_local_files=self.allow_local_files) is None
-            or not (finding.get("engine_version") or trace_obj.get("engine_version"))
-            or not (finding.get("ruleset_version") or trace_obj.get("ruleset_version"))
-            or not finding.get("fiscal_year")
-        )
-        if finding_id and needs_manifest_enrichment:
-            fetched = self._fetch_finding(finding_id)
-            if isinstance(fetched, dict) and not fetched.get("quarantined"):
-                merged_finding = dict(finding)
-                for key, val in fetched.items():
-                    if merged_finding.get(key) in (None, "", []):
-                        merged_finding[key] = val
-                finding = merged_finding
-                merged_payload = {**payload, "finding": finding}
 
         # Prefer server-pinned task payload URLs over any untrusted finding-embedded URLs!
         server_has_target = (
@@ -3035,6 +3112,9 @@ class AgentRunner:
             elif isinstance(exc, RulesetMismatch):
                 release_reason = "ruleset_mismatch"
                 safe_release_note = "The finding was produced under a different engine/ruleset version than this CLI runs."
+            elif type(exc).__name__ == "BudgetExhaustedError":
+                release_reason = "unsupported_methodology"
+                safe_release_note = "Paid LLM document-reading budget exhausted; releasing task without retry penalty."
             elif type(exc).__name__ == "ReadingExtractionError":
                 release_reason = "reading_verification_failed"
                 safe_release_note = "AI document reading extraction failed deterministic verification."
@@ -3150,6 +3230,10 @@ class AgentRunner:
         # empties (or continuous polls), Ctrl+C/SIGTERM interrupts, or consecutive source failures trip.
         try:
             while effective_max == 0 or summary.tasks_claimed < effective_max:
+                if self.unreleased_leases:
+                    summary.stopped_reason = "release_failed"
+                    self._emit("release_failed", {"unreleased_leases": list(self.unreleased_leases)})
+                    break
                 try:
                     lease = self.claim_next(preferred_mission=preferred_mission, task_id=target_task_id)
                 except httpx.HTTPStatusError as exc:
@@ -3232,15 +3316,12 @@ class AgentRunner:
                 status = result.get("status")
                 if status == "completed":
                     summary.roles[role] = summary.roles.get(role, 0) + 1
-                if status == "error" and result.get("reason") in SOURCE_FAILURE_REASONS:
-                    source_failures += 1
+                    source_failures = 0
                     consecutive_task_errors = 0
                 elif status == "error":
-                    source_failures = 0
                     consecutive_task_errors += 1
-                else:
-                    source_failures = 0
-                    consecutive_task_errors = 0
+                    if result.get("reason") in SOURCE_FAILURE_REASONS:
+                        source_failures += 1
                 if status == "aborted_410":
                     summary.aborted_410 += 1
                 elif status == "error":
@@ -3278,6 +3359,7 @@ class AgentRunner:
                     # The hub did not confirm releasing the last lease. Stop before claiming another
                     # task, which would overwrite the on-disk recovery note for the unreleased lease.
                     summary.stopped_reason = "release_failed"
+                    self._emit("release_failed", {"unreleased_leases": list(self.unreleased_leases)})
                     break
                 if source_failures >= MAX_CONSECUTIVE_SOURCE_FAILURES:
                     summary.stopped_reason = "sources_unreachable"
@@ -3287,10 +3369,12 @@ class AgentRunner:
                     summary.stopped_reason = "consecutive_errors"
                     self._emit("consecutive_errors", {"errors": consecutive_task_errors})
                     break
-                if source_failures > 0 and (effective_max == 0 or summary.tasks_claimed < effective_max):
+                if status == "error" and result.get("reason") in SOURCE_FAILURE_REASONS and (
+                    effective_max == 0 or summary.tasks_claimed < effective_max
+                ):
                     delay = min(8.0, SOURCE_FAILURE_BACKOFF_SECONDS * source_failures)
                     self._sleep(delay)
-                elif consecutive_task_errors > 0 and (effective_max == 0 or summary.tasks_claimed < effective_max):
+                elif status == "error" and (effective_max == 0 or summary.tasks_claimed < effective_max):
                     delay = min(5.0, 0.5 * consecutive_task_errors)
                     self._sleep(delay)
         except KeyboardInterrupt:

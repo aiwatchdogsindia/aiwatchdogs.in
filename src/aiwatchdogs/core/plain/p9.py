@@ -161,7 +161,7 @@ def _plural(count_text: str, singular: str, plural: str) -> str:
 def _fix_caps(text: str) -> str:
     """Turn a mostly upper-case name into title case, keeping short acronyms."""
     letters = [c for c in text if c.isalpha()]
-    if len(text.split()) < 4 or sum(c.isupper() for c in letters) / len(letters) < 0.75:
+    if len(text.split()) < 4 or not letters or sum(c.isupper() for c in letters) / len(letters) < 0.75:
         return text
     words = []
     for word in text.split(" "):

@@ -17,6 +17,8 @@ from collections.abc import Callable
 from importlib import import_module
 from typing import Any
 
+from aiwatchdogs.core.safety import scan_forbidden_terms
+
 from ._common import BRIEF_MAX, HEADLINE_MAX, clean, clip, generic
 
 logger = logging.getLogger(__name__)
@@ -61,8 +63,20 @@ def plain_brief(finding: dict[str, Any]) -> dict[str, str]:
         except Exception:
             logger.exception("plain-language writer for %s failed on finding %s", code, finding.get("id"))
             headline = brief = ""
+    if clean(headline) and scan_forbidden_terms(f"{headline} {brief}"):
+        logger.warning(
+            "plain-language writer for %s emitted forbidden BNS Sec 356 term(s) on finding %s; falling back to generic",
+            code,
+            finding.get("id"),
+        )
+        headline = brief = ""
     if not clean(headline):
         headline, brief = generic(finding)
+        if scan_forbidden_terms(f"{headline} {brief}"):
+            if scan_forbidden_terms(headline):
+                headline = "Public record observation"
+            if scan_forbidden_terms(brief):
+                brief = ""
     headline = clip(headline, HEADLINE_MAX)
     brief = clip(brief, BRIEF_MAX)
     if brief and brief[-1] not in ".…!?":

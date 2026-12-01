@@ -21,6 +21,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from aiwatchdogs.core.safety import scan_forbidden_terms
+
 from ._common import clean, fmt_inr, fmt_num, metrics, num
 
 _REPORT_NO = re.compile(r"Report\s+No\.?\s*(\d{1,3})\s+of\s+((?:19|20)\d{2})\b", re.IGNORECASE)
@@ -133,6 +135,8 @@ def _amount(finding: dict[str, Any]) -> str:
     if n is None or n <= 0 or n > _AMOUNT_MAX:
         return ""
     if 1e5 <= n < 1e7:
+        if round(n / 1e5, 2) >= 100:
+            return "₹1 crore"
         return f"₹{fmt_num(n / 1e5, 2)} lakh"
     return fmt_inr(n)
 
@@ -208,4 +212,6 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
         brief = brief_with(use_extra, use_bodies, use_section)
         if len(brief) <= _BRIEF_ROOM:
             break
+    if scan_forbidden_terms(f"{headline} {brief}"):
+        return "", ""
     return headline, brief

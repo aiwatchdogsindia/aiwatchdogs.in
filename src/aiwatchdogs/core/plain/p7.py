@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from typing import Any, NamedTuple
 
+from aiwatchdogs.core.safety import scan_forbidden_terms
+
 from ._common import clean, fmt_date, fmt_num, fmt_pct, metrics, num, parse_date, place
 from ._common import fmt_inr as _common_fmt_inr
 
@@ -809,11 +811,15 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
     category = raw_category.strip().lower() if isinstance(raw_category, str) else ""
 
     if rule == "P7-COMBINED-SB-RW" or category == "single_bidder_repeat_winner":
-        return _combined(finding, m, state, body)
-    if rule == "P7-SINGLE-BID" or category == "unexplained_single_bidder":
-        return _single_bid(finding, m, state, body)
-    if rule == "P7-REPEAT-WINNER" or category == "repeat_winner_concentration":
-        return _repeat_winner(finding, m, state, body)
-    if rule == "P7-PROCESS-GAP" or category == "short_window_or_process_gap":
-        return _process_gap(finding, m, state, body)
-    return "", ""
+        headline, brief = _combined(finding, m, state, body)
+    elif rule == "P7-SINGLE-BID" or category == "unexplained_single_bidder":
+        headline, brief = _single_bid(finding, m, state, body)
+    elif rule == "P7-REPEAT-WINNER" or category == "repeat_winner_concentration":
+        headline, brief = _repeat_winner(finding, m, state, body)
+    elif rule == "P7-PROCESS-GAP" or category == "short_window_or_process_gap":
+        headline, brief = _process_gap(finding, m, state, body)
+    else:
+        return "", ""
+    if scan_forbidden_terms(f"{headline} {brief}"):
+        return "", ""
+    return headline, brief

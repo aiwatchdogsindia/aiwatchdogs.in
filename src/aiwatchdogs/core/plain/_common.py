@@ -81,6 +81,8 @@ def fmt_inr(rupees: Any) -> str:
         crore = n / 1e7
         return f"₹{fmt_num(crore, 2 if crore < 100 else 0)} crore"
     if n >= 1e5:
+        if round(n / 1e5, 1) >= 100:
+            return "₹1 crore"
         return f"₹{fmt_num(n / 1e5, 1)} lakh"
     return f"₹{fmt_num(n, 0)}"
 

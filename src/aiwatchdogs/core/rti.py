@@ -239,7 +239,8 @@ _STATE_ALIASES: tuple[tuple[str, str], ...] = (
     ("jorhat", "assam"),
     ("arwal", "bihar"),
     ("araria", "bihar"),
-    ("krishna", "andhra pradesh"),
+    ("krishna district", "andhra pradesh"),
+    ("district krishna", "andhra pradesh"),
     ("bhopal", "madhya pradesh"),
 )
 
@@ -455,15 +456,19 @@ def resolve_rti_jurisdiction(
             raw_state = raw_jurisdiction.split(":", 1)[1].strip()
             state_key = _match_state_key(raw_state) or raw_state.lower()
         else:
-            # Multi-state / All-India / unprefixed jurisdiction: inspect authority & entity first.
-            state_key = (
-                _match_state_key(suggested_text)
-                or _match_state_key(entity_text)
-                or _match_state_key(raw_jurisdiction)
-            )
-            if state_key is None:
-                combined_auth = f"{suggested_text} {entity_text}".lower()
-                if any(cue in combined_auth for cue in _CENTRAL_AUTHORITY_CUES) or jur_lower in {"", "all-india"}:
+            # Multi-state / All-India / unprefixed jurisdiction: check explicit Central authority cues
+            # before state/district aliases so Central bodies naming a river/city (e.g. Krishna River
+            # Management Board under Ministry of Jal Shakti) never misroute to a State RTI portal.
+            combined_auth = f"{suggested_text} {entity_text}".lower()
+            if any(cue in combined_auth for cue in _CENTRAL_AUTHORITY_CUES):
+                explicit_central = True
+            else:
+                state_key = (
+                    _match_state_key(suggested_text)
+                    or _match_state_key(entity_text)
+                    or _match_state_key(raw_jurisdiction)
+                )
+                if state_key is None and jur_lower in {"", "all-india"}:
                     explicit_central = True
 
     if explicit_central or state_key is None:

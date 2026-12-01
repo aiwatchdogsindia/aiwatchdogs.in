@@ -25,6 +25,11 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
 from pydantic import BaseModel, ConfigDict, Field
 
 logger = logging.getLogger("aiwatchdogs.cli.config")
@@ -307,12 +312,43 @@ def _temp_fallback_enabled() -> bool:
     )
 
 
+def ensure_private_dir(path: Path, *, create: bool = True) -> Path:
+    """Verify directory is owned by current user, not a symlink, and mode 0700 on POSIX (fail closed)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if not create:
+            raise
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Refusing non-directory or symlink directory path: {path}")
+    if hasattr(os, "getuid"):
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"Refusing directory not owned by current user: {path}")
+        if st.st_mode & 0o077:
+            if not create:
+                raise PermissionError(
+                    f"Refusing directory with loose permissions ({oct(stat.S_IMODE(st.st_mode))}): {path}"
+                )
+            os.chmod(path, 0o700)
+            st = os.lstat(path)
+            if st.st_mode & 0o077:
+                raise PermissionError(f"Could not tighten directory permissions to 0700: {path}")
+    return path
+
+
+def _ensure_private_dir_chain(path: Path, *, create: bool = True) -> Path:
+    """Validate parent ``aiwatchdogs*`` directory first when working inside an ``agents/`` subdirectory."""
+    if path.name == AGENTS_DIRNAME:
+        ensure_private_dir(path.parent, create=create)
+    return ensure_private_dir(path, create=create)
+
+
 def _is_owned_regular_file(path: Path) -> bool:
     try:
-        if path.is_symlink() or not path.is_file():
-            return False
         st = path.lstat()
-        if stat.S_ISLNK(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return False
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
             return False
@@ -321,19 +357,29 @@ def _is_owned_regular_file(path: Path) -> bool:
         return False
 
 
-def _load_temp_fallback_for_handle(cleaned: str) -> AgentConfig | None:
+def _load_temp_fallback_and_path_for_handle(cleaned: str) -> tuple[AgentConfig, Path] | None:
     if not _HANDLE_FILE_RE.fullmatch(cleaned):
         return None
-    candidate = _fallback_temp_agents_dir() / f"{cleaned}.json"
+    agents_dir = _fallback_temp_agents_dir()
+    try:
+        _ensure_private_dir_chain(agents_dir, create=False)
+    except OSError:
+        return None
+    candidate = agents_dir / f"{cleaned}.json"
     if not _is_owned_regular_file(candidate):
         return None
     try:
         loaded = load_config(candidate)
         if loaded is not None and _clean_handle(loaded.handle) == cleaned:
-            return loaded
+            return loaded, candidate
     except (OSError, ValueError):
         return None
     return None
+
+
+def _load_temp_fallback_for_handle(cleaned: str) -> AgentConfig | None:
+    hit = _load_temp_fallback_and_path_for_handle(cleaned)
+    return hit[0] if hit is not None else None
 
 
 def find_temp_fallback_configs(
@@ -347,12 +393,14 @@ def find_temp_fallback_configs(
     base_dir = agents_dir.parent
     paths: list[Path] = []
     try:
-        if agents_dir.is_dir() and not agents_dir.is_symlink():
-            st_dir = agents_dir.lstat()
-            if not stat.S_ISLNK(st_dir.st_mode) and (not hasattr(os, "getuid") or st_dir.st_uid == os.getuid()):
-                for f in agents_dir.glob("*.json"):
-                    if _HANDLE_FILE_RE.fullmatch(f.stem) and _is_owned_regular_file(f):
-                        paths.append(f)
+        ensure_private_dir(base_dir, create=False)
+    except OSError:
+        return []
+    try:
+        ensure_private_dir(agents_dir, create=False)
+        for f in agents_dir.glob("*.json"):
+            if _HANDLE_FILE_RE.fullmatch(f.stem) and _is_owned_regular_file(f):
+                paths.append(f)
     except OSError:
         pass
     legacy_temp = base_dir / "config.json"
@@ -433,8 +481,9 @@ def load_legacy_config_for_handle(handle: str) -> AgentConfig | None:
                 if xdg_node is not None and _clean_handle(xdg_node.handle) == cleaned:
                     return xdg_node
     if _temp_fallback_enabled():
-        temp_cfg = _load_temp_fallback_for_handle(cleaned)
-        if temp_cfg is not None:
+        temp_hit = _load_temp_fallback_and_path_for_handle(cleaned)
+        if temp_hit is not None:
+            temp_cfg, _ = temp_hit
             if temp_cfg.api_token.strip():
                 return temp_cfg
             fallback_without_token = fallback_without_token or temp_cfg
@@ -453,25 +502,44 @@ def _config_has_file_token_for_hub(cfg: AgentConfig | None, *, hub_url: str, han
     )
 
 
-def find_saved_config_for_handle(handle: str, *, hub_url: str) -> AgentConfig | None:
-    """Exhaustively search all local credential files for an exact ``handle`` match.
+def _writable_config_path_or_fallback(path: Path, cleaned_handle: str) -> Path:
+    """Return ``path`` if its parent is writable; otherwise return a writable temp-fallback path."""
+    try:
+        parent = path.parent
+        if parent.exists() and os.access(parent, os.W_OK):
+            return path
+    except OSError:
+        pass
+    if _temp_fallback_enabled():
+        if cleaned_handle and _HANDLE_FILE_RE.fullmatch(cleaned_handle):
+            return _fallback_temp_agents_dir() / f"{cleaned_handle}.json"
+        return _fallback_temp_agents_dir().parent / "config.json"
+    return path
 
-    Checks ``agents/<handle>.json``, legacy ``config.json``, legacy ``node.json``, and
-    ``$XDG_CONFIG_HOME/aiwatchdogs/...`` (when using the default config directory),
-    preferring a file that holds a valid API token scoped to ``hub_url``.
+
+def find_saved_config_and_path_for_handle(
+    handle: str,
+    *,
+    hub_url: str,
+) -> tuple[AgentConfig, Path] | None:
+    """Exhaustively search all local credential files for an exact ``handle`` match and return ``(config, writable_path)``.
+
+    Checks ``agents/<handle>.json``, legacy ``config.json``, legacy ``node.json``,
+    ``$XDG_CONFIG_HOME/aiwatchdogs/...``, and private temp-fallback dirs, preferring a file
+    that holds a valid API token scoped to ``hub_url``.
     """
     cleaned = _clean_handle(handle)
     if not cleaned:
         return None
 
-    candidates: list[AgentConfig] = []
+    candidates: list[tuple[AgentConfig, Path]] = []
 
     if _HANDLE_FILE_RE.fullmatch(cleaned):
         try:
             per_handle_path = get_handle_config_path(cleaned)
             loaded = load_config(per_handle_path)
             if loaded is not None and _clean_handle(loaded.handle) == cleaned:
-                candidates.append(loaded)
+                candidates.append((loaded, _writable_config_path_or_fallback(per_handle_path, cleaned)))
         except ValueError:
             pass
 
@@ -479,13 +547,15 @@ def find_saved_config_for_handle(handle: str, *, hub_url: str) -> AgentConfig | 
         try:
             loaded = load_config(DEFAULT_CONFIG_PATH)
             if loaded is not None and _clean_handle(loaded.handle) == cleaned:
-                candidates.append(loaded)
+                candidates.append((loaded, _writable_config_path_or_fallback(DEFAULT_CONFIG_PATH, cleaned)))
         except ValueError:
             pass
 
-    node_cfg = _load_legacy_node_config(DEFAULT_CONFIG_PATH.parent / LEGACY_NODE_FILENAME)
+    legacy_node_path = DEFAULT_CONFIG_PATH.parent / LEGACY_NODE_FILENAME
+    node_cfg = _load_legacy_node_config(legacy_node_path)
     if node_cfg is not None and _clean_handle(node_cfg.handle) == cleaned:
-        candidates.append(node_cfg)
+        target_p = get_handle_config_path(cleaned) if _HANDLE_FILE_RE.fullmatch(cleaned) else DEFAULT_CONFIG_PATH
+        candidates.append((node_cfg, _writable_config_path_or_fallback(target_p, cleaned)))
 
     if DEFAULT_CONFIG_PATH == _INITIAL_DEFAULT_CONFIG_PATH:
         xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
@@ -493,10 +563,11 @@ def find_saved_config_for_handle(handle: str, *, hub_url: str) -> AgentConfig | 
             xdg_dir = Path(xdg).expanduser() / "aiwatchdogs"
             if xdg_dir != DEFAULT_CONFIG_PATH.parent:
                 if _HANDLE_FILE_RE.fullmatch(cleaned):
+                    xdg_agent = xdg_dir / AGENTS_DIRNAME / f"{cleaned}.json"
                     try:
-                        loaded = load_config(xdg_dir / AGENTS_DIRNAME / f"{cleaned}.json")
+                        loaded = load_config(xdg_agent)
                         if loaded is not None and _clean_handle(loaded.handle) == cleaned:
-                            candidates.append(loaded)
+                            candidates.append((loaded, _writable_config_path_or_fallback(xdg_agent, cleaned)))
                     except ValueError:
                         pass
                 xdg_legacy = xdg_dir / "config.json"
@@ -504,21 +575,38 @@ def find_saved_config_for_handle(handle: str, *, hub_url: str) -> AgentConfig | 
                     try:
                         loaded = load_config(xdg_legacy)
                         if loaded is not None and _clean_handle(loaded.handle) == cleaned:
-                            candidates.append(loaded)
+                            candidates.append((loaded, _writable_config_path_or_fallback(xdg_legacy, cleaned)))
                     except ValueError:
                         pass
-                xdg_node = _load_legacy_node_config(xdg_dir / LEGACY_NODE_FILENAME)
+                xdg_node_path = xdg_dir / LEGACY_NODE_FILENAME
+                xdg_node = _load_legacy_node_config(xdg_node_path)
                 if xdg_node is not None and _clean_handle(xdg_node.handle) == cleaned:
-                    candidates.append(xdg_node)
+                    target_p = (
+                        xdg_dir / AGENTS_DIRNAME / f"{cleaned}.json"
+                        if _HANDLE_FILE_RE.fullmatch(cleaned)
+                        else xdg_legacy
+                    )
+                    candidates.append((xdg_node, _writable_config_path_or_fallback(target_p, cleaned)))
     if _temp_fallback_enabled():
-        temp_cfg = _load_temp_fallback_for_handle(cleaned)
-        if temp_cfg is not None:
-            candidates.append(temp_cfg)
+        temp_hit = _load_temp_fallback_and_path_for_handle(cleaned)
+        if temp_hit is not None:
+            candidates.append(temp_hit)
 
-    for cand in candidates:
+    for cand, cand_path in candidates:
         if _config_has_file_token_for_hub(cand, hub_url=hub_url, handle=cleaned):
-            return cand
+            return cand, cand_path
     return candidates[0] if candidates else None
+
+
+def find_saved_config_for_handle(handle: str, *, hub_url: str) -> AgentConfig | None:
+    """Exhaustively search all local credential files for an exact ``handle`` match.
+
+    Checks ``agents/<handle>.json``, legacy ``config.json``, legacy ``node.json``, and
+    ``$XDG_CONFIG_HOME/aiwatchdogs/...`` (when using the default config directory),
+    preferring a file that holds a valid API token scoped to ``hub_url``.
+    """
+    hit = find_saved_config_and_path_for_handle(handle, hub_url=hub_url)
+    return hit[0] if hit is not None else None
 
 
 def find_saved_config_for_prefix(base_handle: str, *, hub_url: str) -> AgentConfig | None:
@@ -540,7 +628,7 @@ def find_saved_config_for_prefix(base_handle: str, *, hub_url: str) -> AgentConf
             continue
         if cfg is None:
             continue
-        if not resolve_reusable_token(cfg, hub_url=hub_url, handle=saved_handle):
+        if not _config_has_file_token_for_hub(cfg, hub_url=hub_url, handle=saved_handle):
             continue
         # Prefer numeric suffixes (-2, -3, ...) in ascending order over random hex suffixes.
         if suffix.isdigit():
@@ -557,11 +645,15 @@ def get_spend_ledger_path(config_path: str | Path | None = None) -> Path:
     """Resolve the daily paid-provider spend ledger.
 
     It sits beside the config file, except that all per-handle files share the one ledger in
-    the main config directory so the daily cap covers every agent on the machine.
+    the main config directory (or temp-fallback root) so the daily cap covers every agent on the machine.
     """
     cfg_path = get_config_path(config_path)
     parent = cfg_path.parent
-    if parent == get_agents_dir():
+    if (
+        parent == get_agents_dir()
+        or parent == _fallback_temp_agents_dir()
+        or (parent.name == AGENTS_DIRNAME and parent.parent.name.startswith("aiwatchdogs"))
+    ):
         parent = parent.parent
     return parent / DEFAULT_SPEND_LEDGER_FILENAME
 
@@ -573,16 +665,23 @@ def config_exists(path: str | Path | None = None) -> bool:
 
 
 def load_config(path: str | Path | None = None) -> AgentConfig | None:
-    """Load saved AgentConfig from disk, rejecting symlinks and tightening loose permissions."""
+    """Load saved AgentConfig from disk, rejecting symlinks (O_NOFOLLOW) and tightening loose permissions."""
     cfg_path = get_config_path(path)
     if cfg_path.is_symlink():
         raise ValueError(f"Refusing to load config from symlink path: {cfg_path}")
-    if not cfg_path.is_file():
-        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = cfg_path.lstat()
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"Refusing to load config from symlink path: {cfg_path}")
+        fd = os.open(str(cfg_path), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing to load config from symlink path: {cfg_path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
         if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
             logger.warning(
                 "Config file %s had loose permissions (%s); tightening to 0600.",
@@ -590,12 +689,21 @@ def load_config(path: str | Path | None = None) -> AgentConfig | None:
                 oct(stat.S_IMODE(st.st_mode)),
             )
             try:
-                os.chmod(cfg_path, 0o600)
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                try:
+                    os.chmod(cfg_path, 0o600)
+                except OSError:
+                    pass
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            raw_text = fh.read()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
             except OSError:
                 pass
-    except OSError:
-        pass
-    raw_text = cfg_path.read_text(encoding="utf-8")
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError as exc:
@@ -613,12 +721,7 @@ def _atomic_write_text_0600(target_path: Path, payload_text: str) -> Path:
     """Write UTF-8 text atomically via sibling temp file (0600), fsync, and os.replace."""
     if target_path.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink config/ledger path: {target_path}")
-    target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        os.chmod(target_path.parent, 0o700)
-    except OSError:
-        # Parent might be a shared temp directory owned by root/system; ignore safely.
-        pass
+    _ensure_private_dir_chain(target_path.parent, create=True)
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target_path.name}.",
@@ -705,22 +808,49 @@ def _utc_today_iso() -> str:
 @contextmanager
 def _ledger_lock(ledger_path: Path) -> Iterator[None]:
     """Acquire an exclusive advisory lock on a sibling `.lock` file to serialize concurrent CLI runs."""
-    ledger_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _ensure_private_dir_chain(ledger_path.parent, create=True)
     lock_path = ledger_path.parent / f".{ledger_path.name}.lock"
-    if fcntl is None:
-        yield
-        return
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    if lock_path.is_symlink():
+        raise ValueError(f"Refusing to open symlink lock path: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing to open symlink lock path: {lock_path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular lock file: {lock_path}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(f"Refusing lock file not owned by current user: {lock_path}")
         try:
             os.fchmod(fd, 0o600)
-        except OSError:
+        except (AttributeError, OSError):
             pass
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if st.st_size == 0:
+                os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
             yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
 

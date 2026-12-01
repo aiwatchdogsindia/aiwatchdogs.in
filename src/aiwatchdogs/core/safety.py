@@ -5,16 +5,21 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import logging
 import math
 import os
 import re
 import sys
 import unicodedata
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
 from aiwatchdogs.core.models import LegalLintResult
+
+logger = logging.getLogger(__name__)
+_UNSALTED_IP_HASH_WARNED = False
 
 # Verhoeff dihedral group D5 multiplication table, permutation table, and inverses
 # Used by UIDAI to validate 12-digit Indian Aadhaar numbers.
@@ -87,8 +92,9 @@ _POST_IFSC_ACCT_RE = re.compile(
 _PHONE_PREFIXED_RE = re.compile(
     rf"(?<![\w])(?:\+?91{_SEP}?|0)([6-9]\d{{4}}{_SEP}?\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}})(?![\w])"
 )
-# 2) Bare 10-digit mobile numbers starting with 6-9 (filtered to avoid round fiscal rupee amounts).
-_PHONE_BARE_RE = re.compile(r"(?<![\w₹.])([6-9]\d{9})(?![\w])")
+# 2) Bare 10-digit mobile numbers starting with 6-9 (filtered to avoid round fiscal rupee amounts
+# and decimal fractions like 0.9876543210, while catching Mob.9876543210 / Ph.9811223344).
+_PHONE_BARE_RE = re.compile(r"(?<![\w₹])(?<!\d\.)([6-9]\d{9})(?![\w])")
 _PHONE_BARE_SPLIT_RE = re.compile(
     rf"(?<![\w])([6-9]\d{{4}}{_SEP}\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}})(?![\w])"
 )
@@ -129,9 +135,10 @@ def _is_statistical_table_digits(
     adjacent_col = bool(re.search(r"\b\d+\s+$", before_on_line) or re.match(r"^\s+\d+\b", after_on_line))
     return adjacent_col and len(re.findall(r"\b\d+\b", line)) >= 5
 
-# Email addresses — linear-time anchored pattern (prevents O(N^2) backtracking ReDoS).
+# Email addresses — linear-time anchored pattern (prevents O(N^2) backtracking ReDoS while
+# still matching sentence-ending emails such as "Contact rahul.sharma@gmail.com.").
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?![A-Za-z0-9.-])"
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?![A-Za-z0-9-]|(?:\.[A-Za-z0-9-]))"
 )
 
 # Sensitive structured-record keys whose bare digit/string values are scrubbed even without inline labels.
@@ -163,6 +170,129 @@ _SENSITIVE_PHONE_KEYS = frozenset(
 )
 _SENSITIVE_AADHAAR_KEYS = frozenset({"aadhaar", "aadhar", "aadhaar_no", "aadhaar_number", "uidai"})
 _SENSITIVE_PAN_KEYS = frozenset({"pan", "pan_no", "pan_number", "personal_pan"})
+
+# Clearly non-PII numeric/financial/statistical keys whose integer values are never misclassified as phone/Aadhaar.
+_NON_PII_NUMERIC_KEYS = frozenset(
+    {
+        "amount",
+        "value",
+        "budget",
+        "spend",
+        "cost",
+        "outlay",
+        "allocation",
+        "expenditure",
+        "revenue",
+        "estimate",
+        "actual",
+        "be",
+        "re",
+        "total",
+        "subtotal",
+        "sum",
+        "count",
+        "size",
+        "length",
+        "bytes",
+        "timestamp",
+        "epoch",
+        "numerator",
+        "denominator",
+        "population",
+        "enrolment",
+        "enrollment",
+        "candidates",
+        "voters",
+        "schools",
+        "teachers",
+        "students",
+        "beds",
+        "seats",
+        "rows",
+        "pages",
+        "page",
+        "offset",
+        "limit",
+        "id",
+        "task_id",
+        "finding_id",
+        "mission_id",
+        "agent_id",
+        "run_id",
+        "lease_id",
+        "event_id",
+        "github_user_id",
+        "tender_id",
+        "award_id",
+        "contract_id",
+        "work_id",
+        "scheme_id",
+        "record_id",
+        "row_id",
+        "doc_id",
+        "document_id",
+        "project_id",
+        "sponsor_id",
+        "pid",
+        "port",
+        "status_code",
+        "http_status",
+        "retry_count",
+        "duration_ms",
+        "year",
+        "days",
+        "months",
+        "quantity",
+        "qty",
+    }
+)
+_NON_PII_NUMERIC_SUFFIXES = (
+    "_inr",
+    "_rupees",
+    "_rs",
+    "_crore",
+    "_cr",
+    "_lakh",
+    "_lakhs",
+    "_usd",
+    "_amt",
+    "_amount",
+    "_value",
+    "_cost",
+    "_price",
+    "_budget",
+    "_spend",
+    "_outlay",
+    "_exposure",
+    "_total",
+    "_sum",
+    "_count",
+    "_cnt",
+    "_qty",
+    "_pct",
+    "_percent",
+    "_ratio",
+    "_rate",
+    "_share",
+    "_score",
+    "_rank",
+    "_index",
+    "_days",
+    "_months",
+    "_years",
+    "_year",
+    "_ms",
+    "_sec",
+    "_seconds",
+    "_ts",
+    "_timestamp",
+    "_bytes",
+    "_size",
+    "_len",
+    "_length",
+    "_rows",
+    "_pages",
+)
 
 # Official generic public-office mailboxes on .gov.in / .nic.in that are public statutory contacts.
 _OFFICIAL_ROLE_LOCAL_PARTS = frozenset(
@@ -464,6 +594,127 @@ def _unicode_digit_tables() -> tuple[dict[int, str], re.Pattern[str]]:
     return _DIGIT_TRANSLATION, _FORMAT_CHAR_RE
 
 
+def _build_normalized_views(text: str) -> tuple[str, tuple[str, list[int], list[int]] | None]:
+    """Return ``(nd_translated, dropped_cf_view)`` for Unicode Nd digit & Cf invisible-char matching."""
+    if text.isascii():
+        return text, None
+    digit_table, format_re = _unicode_digit_tables()
+    keep = text.translate(digit_table)  # one ASCII digit per non-ASCII digit: positions are unchanged
+    dropped: tuple[str, list[int], list[int]] | None = None
+    if format_re.search(keep):
+        parts: list[str] = []
+        view_starts: list[int] = []
+        orig_starts: list[int] = []
+        pos = view_len = 0
+        for m in format_re.finditer(keep):
+            if m.start() > pos:
+                parts.append(keep[pos : m.start()])
+                view_starts.append(view_len)
+                orig_starts.append(pos)
+                view_len += m.start() - pos
+            pos = m.end()
+        if pos < len(keep):
+            parts.append(keep[pos:])
+            view_starts.append(view_len)
+            orig_starts.append(pos)
+        dropped = ("".join(parts), view_starts, orig_starts)
+    return keep, dropped
+
+
+def _map_dropped_span(
+    a: int,
+    b: int,
+    view_starts: list[int],
+    orig_starts: list[int],
+) -> tuple[int, int]:
+    if a >= b or not view_starts:
+        return (0, 0)
+
+    def _one(i: int) -> int:
+        seg = bisect_right(view_starts, i) - 1
+        return orig_starts[seg] + (i - view_starts[seg])
+
+    return _one(a), _one(b - 1) + 1
+
+
+def _replace_spans_with_views(
+    text: str,
+    pattern: re.Pattern[str],
+    replacement: str,
+    *,
+    group: int = 0,
+    predicate: Callable[[re.Match[str], str], bool] | None = None,
+) -> tuple[str, bool]:
+    """Match ``pattern`` on Nd-translated and Cf-stripped views, replacing matched spans in ``text``."""
+    keep, dropped = _build_normalized_views(text)
+    spans: set[tuple[int, int]] = set()
+    for m in pattern.finditer(keep):
+        if predicate is not None and not predicate(m, keep):
+            continue
+        s, e = m.span(group)
+        if s < e:
+            spans.add((s, e))
+    if dropped is not None:
+        d_view, v_starts, o_starts = dropped
+        for m in pattern.finditer(d_view):
+            if predicate is not None and not predicate(m, d_view):
+                continue
+            s, e = m.span(group)
+            if s < e:
+                spans.add(_map_dropped_span(s, e, v_starts, o_starts))
+    if not spans:
+        return text, False
+    pieces: list[str] = []
+    last = 0
+    for start, end in sorted(spans):
+        if start < last:
+            last = max(last, end)
+            continue
+        pieces.append(text[last:start])
+        pieces.append(replacement)
+        last = end
+    pieces.append(text[last:])
+    return "".join(pieces), True
+
+
+def _normalize_pii_scalar(val: Any) -> str:
+    """Normalize structured field values by stripping NUL/Cf characters and translating Unicode Nd digits."""
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        raw = str(int(val))
+    else:
+        raw = str(val)
+    raw = raw.replace("\x00", "").strip()
+    if not raw or raw.isascii():
+        return raw
+    digit_table, format_re = _unicode_digit_tables()
+    return format_re.sub("", raw.translate(digit_table)).strip()
+
+
+def _is_non_pii_numeric_key(key: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", "_", key.replace("\x00", "").strip().lower()).strip("_")
+    if not norm:
+        return False
+    if norm in _NON_PII_NUMERIC_KEYS:
+        return True
+    return norm.endswith(_NON_PII_NUMERIC_SUFFIXES)
+
+
+def _scrub_pii_int(val: int, redactions: list[str]) -> tuple[bool, Any]:
+    if 200_000_000_000 <= val <= 999_999_999_999:
+        if _is_valid_aadhaar(str(val)):
+            _record_redaction(redactions, "aadhaar")
+            return True, "[REDACTED_AADHAAR]"
+    if 6_000_000_000 <= val <= 9_999_999_999:
+        if not str(val).endswith("00000"):
+            _record_redaction(redactions, "phone")
+            return True, "[REDACTED_PHONE]"
+    if 916_000_000_000 <= val <= 919_999_999_999:
+        if not str(val).endswith("00000"):
+            _record_redaction(redactions, "phone")
+            return True, "[REDACTED_PHONE]"
+    return False, val
+
+
 def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], bool]:
     """Spans of ``text`` holding valid Aadhaar numbers to redact, and whether any was kept as a table column.
 
@@ -473,30 +724,7 @@ def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[t
     "1\u200b2345 6789 0124" still is. The numeric-table exemption is decided once, against neighbouring numbers
     that are not themselves Aadhaar candidates, so the result does not depend on the order of redactions.
     """
-    if text.isascii():
-        keep = text
-        dropped: tuple[str, list[int], list[int]] | None = None
-    else:
-        digit_table, format_re = _unicode_digit_tables()
-        keep = text.translate(digit_table)  # one ASCII digit per non-ASCII digit: positions are unchanged
-        dropped = None
-        if format_re.search(keep):
-            parts: list[str] = []
-            view_starts: list[int] = []
-            orig_starts: list[int] = []
-            pos = view_len = 0
-            for m in format_re.finditer(keep):
-                if m.start() > pos:
-                    parts.append(keep[pos : m.start()])
-                    view_starts.append(view_len)
-                    orig_starts.append(pos)
-                    view_len += m.start() - pos
-                pos = m.end()
-            if pos < len(keep):
-                parts.append(keep[pos:])
-                view_starts.append(view_len)
-                orig_starts.append(pos)
-            dropped = ("".join(parts), view_starts, orig_starts)
+    keep, dropped = _build_normalized_views(text)
 
     if dropped is None and _AADHAAR_CANDIDATE_RE.search(keep) is None:
         return [], False  # nearly every string: no 12-digit candidate at all
@@ -515,15 +743,7 @@ def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[t
     _collect(keep, lambda a, b: (a, b))
     if dropped is not None:
         view, view_starts, orig_starts = dropped
-
-        def _to_orig(a: int, b: int) -> tuple[int, int]:
-            def one(i: int) -> int:
-                seg = bisect_right(view_starts, i) - 1
-                return orig_starts[seg] + (i - view_starts[seg])
-
-            return one(a), one(b - 1) + 1
-
-        _collect(view, _to_orig)
+        _collect(view, lambda a, b: _map_dropped_span(a, b, view_starts, orig_starts))
     if not found:
         return [], False
     candidates = sorted(found)
@@ -594,6 +814,11 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
     if not text:
         return text, []
 
+    if "\x00" in text:
+        text = text.replace("\x00", "")
+        if not text:
+            return text, []
+
     cleaned, redactions, kept_table_numbers = _scrub_pii_once(text)
     # A number kept as a table column can be exposed once its neighbour is redacted (e.g. a phone number
     # beside an Aadhaar number), so repeat until nothing changes: scrubbing twice must equal scrubbing once.
@@ -634,6 +859,7 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
         last = 0
         for start, end in aadhaar_spans:
             if start < last:  # overlapping matches from the two views: extend the redaction
+                last = max(last, end)
                 continue
             pieces.append(cleaned[last:start])
             pieces.append("[REDACTED_AADHAAR]")
@@ -641,73 +867,123 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
         pieces.append(cleaned[last:])
         cleaned = "".join(pieces)
 
-    # 2. Standalone PAN (case-insensitive)
-    def _replace_pan(match: re.Match[str]) -> str:
-        _record_redaction(redactions, "pan")
-        return "[REDACTED_PAN]"
+    # 2. Standalone PAN (case-insensitive; Unicode Nd digits & Cf chars normalized when non-ASCII)
+    if cleaned.isascii():
+        def _replace_pan(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "pan")
+            return "[REDACTED_PAN]"
 
-    cleaned = _PAN_RE.sub(_replace_pan, cleaned)
+        cleaned = _PAN_RE.sub(_replace_pan, cleaned)
+    else:
+        cleaned, pan_hit = _replace_spans_with_views(cleaned, _PAN_RE, "[REDACTED_PAN]")
+        if pan_hit:
+            _record_redaction(redactions, "pan")
 
-    # 3. Bank IFSC codes (case-insensitive)
-    def _replace_ifsc(match: re.Match[str]) -> str:
-        _record_redaction(redactions, "ifsc")
-        return "[REDACTED_IFSC]"
+    # 3. Bank IFSC codes (case-insensitive; Unicode Nd digits & Cf chars normalized when non-ASCII)
+    if cleaned.isascii():
+        def _replace_ifsc(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "ifsc")
+            return "[REDACTED_IFSC]"
 
-    cleaned = _IFSC_RE.sub(_replace_ifsc, cleaned)
+        cleaned = _IFSC_RE.sub(_replace_ifsc, cleaned)
+    else:
+        cleaned, ifsc_hit = _replace_spans_with_views(cleaned, _IFSC_RE, "[REDACTED_IFSC]")
+        if ifsc_hit:
+            _record_redaction(redactions, "ifsc")
 
     # 4. Bank account numbers (in explicit banking context or adjacent to IFSC)
-    def _replace_bank_acct(match: re.Match[str]) -> str:
-        _record_redaction(redactions, "bank_account")
-        return f"{match.group(1)}[REDACTED_BANK_ACCOUNT]"
+    if cleaned.isascii():
+        def _replace_bank_acct(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "bank_account")
+            return f"{match.group(1)}[REDACTED_BANK_ACCOUNT]"
 
-    cleaned = _BANK_ACCT_CONTEXT_RE.sub(_replace_bank_acct, cleaned)
-    cleaned = _POST_IFSC_ACCT_RE.sub(_replace_bank_acct, cleaned)
+        cleaned = _BANK_ACCT_CONTEXT_RE.sub(_replace_bank_acct, cleaned)
+        cleaned = _POST_IFSC_ACCT_RE.sub(_replace_bank_acct, cleaned)
+    else:
+        cleaned, acct_hit_1 = _replace_spans_with_views(
+            cleaned, _BANK_ACCT_CONTEXT_RE, "[REDACTED_BANK_ACCOUNT]", group=2
+        )
+        cleaned, acct_hit_2 = _replace_spans_with_views(
+            cleaned, _POST_IFSC_ACCT_RE, "[REDACTED_BANK_ACCOUNT]", group=2
+        )
+        if acct_hit_1 or acct_hit_2:
+            _record_redaction(redactions, "bank_account")
 
     # 5. Personal email addresses (short-circuit if '@' absent)
     if "@" in cleaned:
-        def _replace_email(match: re.Match[str]) -> str:
+        def _is_personal_email(match: re.Match[str], _view: str = "") -> bool:
             local = match.group(1).lower()
             domain = match.group(2).lower()
-            if (domain.endswith(".gov.in") or domain.endswith(".nic.in")) and (
-                local in _OFFICIAL_ROLE_LOCAL_PARTS
-            ):
-                return match.group(0)
-            _record_redaction(redactions, "email")
-            return "[REDACTED_EMAIL]"
+            return not (
+                (domain.endswith(".gov.in") or domain.endswith(".nic.in"))
+                and local in _OFFICIAL_ROLE_LOCAL_PARTS
+            )
 
-        cleaned = _EMAIL_RE.sub(_replace_email, cleaned)
+        if cleaned.isascii():
+            def _replace_email(match: re.Match[str]) -> str:
+                if not _is_personal_email(match):
+                    return match.group(0)
+                _record_redaction(redactions, "email")
+                return "[REDACTED_EMAIL]"
+
+            cleaned = _EMAIL_RE.sub(_replace_email, cleaned)
+        else:
+            cleaned, email_hit = _replace_spans_with_views(
+                cleaned, _EMAIL_RE, "[REDACTED_EMAIL]", predicate=_is_personal_email
+            )
+            if email_hit:
+                _record_redaction(redactions, "email")
 
     # 6. Indian mobile numbers
-    def _replace_prefixed_phone(match: re.Match[str]) -> str:
-        _record_redaction(redactions, "phone")
-        return "[REDACTED_PHONE]"
-
-    def _replace_bare_split_phone(match: re.Match[str]) -> str:
+    def _is_bare_split_phone(match: re.Match[str], view: str) -> bool:
         nonlocal kept_table_numbers
-        matched = match.group(0)
-        if _is_statistical_table_digits(cleaned, match.start(), match.end(), matched, _PHONE_CONTEXT_CUE_RE):
+        if _is_statistical_table_digits(view, match.start(), match.end(), match.group(0), _PHONE_CONTEXT_CUE_RE):
             kept_table_numbers = True
-            return matched
-        _record_redaction(redactions, "phone")
-        return "[REDACTED_PHONE]"
+            return False
+        return True
 
-    cleaned = _PHONE_PREFIXED_RE.sub(_replace_prefixed_phone, cleaned)
-    cleaned = _PHONE_BARE_SPLIT_RE.sub(_replace_bare_split_phone, cleaned)
-
-    def _replace_bare_phone(match: re.Match[str]) -> str:
+    def _is_bare_phone(match: re.Match[str], view: str) -> bool:
         digits = match.group(1)
         start = match.start()
-        prefix_window = cleaned[max(0, start - 24) : start].lower()
+        prefix_window = view[max(0, start - 24) : start].lower()
         # Avoid false-positive redaction of large round fiscal amounts (e.g. ₹750,00,00,000 -> 7500000000).
         if digits.endswith("00000") or re.search(
             r"(?:inr|rs\.?|rupees|amount|value|budget|spend|crore|lakh|cost)\s*[:=\-]?\s*$",
             prefix_window,
         ):
-            return match.group(0)
-        _record_redaction(redactions, "phone")
-        return "[REDACTED_PHONE]"
+            return False
+        return True
 
-    cleaned = _PHONE_BARE_RE.sub(_replace_bare_phone, cleaned)
+    if cleaned.isascii():
+        def _replace_prefixed_phone(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "phone")
+            return "[REDACTED_PHONE]"
+
+        def _replace_bare_split_phone(match: re.Match[str]) -> str:
+            if not _is_bare_split_phone(match, cleaned):
+                return match.group(0)
+            _record_redaction(redactions, "phone")
+            return "[REDACTED_PHONE]"
+
+        def _replace_bare_phone(match: re.Match[str]) -> str:
+            if not _is_bare_phone(match, cleaned):
+                return match.group(0)
+            _record_redaction(redactions, "phone")
+            return "[REDACTED_PHONE]"
+
+        cleaned = _PHONE_PREFIXED_RE.sub(_replace_prefixed_phone, cleaned)
+        cleaned = _PHONE_BARE_SPLIT_RE.sub(_replace_bare_split_phone, cleaned)
+        cleaned = _PHONE_BARE_RE.sub(_replace_bare_phone, cleaned)
+    else:
+        cleaned, phone_hit_1 = _replace_spans_with_views(cleaned, _PHONE_PREFIXED_RE, "[REDACTED_PHONE]")
+        cleaned, phone_hit_2 = _replace_spans_with_views(
+            cleaned, _PHONE_BARE_SPLIT_RE, "[REDACTED_PHONE]", predicate=_is_bare_split_phone
+        )
+        cleaned, phone_hit_3 = _replace_spans_with_views(
+            cleaned, _PHONE_BARE_RE, "[REDACTED_PHONE]", predicate=_is_bare_phone
+        )
+        if phone_hit_1 or phone_hit_2 or phone_hit_3:
+            _record_redaction(redactions, "phone")
 
     return cleaned, redactions, kept_table_numbers
 
@@ -716,26 +992,27 @@ def scrub_sensitive_field_value(key: str, val: Any, redactions: list[str]) -> tu
     """Key-aware redaction for structured CSV/JSON/XLSX records whose labels are dictionary keys."""
     if not isinstance(key, str) or val is None or isinstance(val, bool):
         return False, val
-    norm_key = re.sub(r"[^a-z0-9]+", "_", key.strip().lower()).strip("_")
+    clean_key = _normalize_pii_scalar(key)
+    norm_key = re.sub(r"[^a-z0-9]+", "_", clean_key.lower()).strip("_")
     if norm_key in _SENSITIVE_BANK_ACCT_KEYS:
-        raw = str(val).strip()
+        raw = _normalize_pii_scalar(val)
         digits = _DASH_SEP_RE.sub("", raw)
         if digits.isdigit() and 9 <= len(digits) <= 18:
             _record_redaction(redactions, "bank_account")
             return True, "[REDACTED_BANK_ACCOUNT]"
     if norm_key in _SENSITIVE_PHONE_KEYS:
-        raw = str(val).strip()
+        raw = _normalize_pii_scalar(val)
         digits = _DASH_SEP_RE.sub("", raw.lstrip("+"))
         if digits.isdigit() and (len(digits) == 10 or (len(digits) == 12 and digits.startswith("91"))):
             _record_redaction(redactions, "phone")
             return True, "[REDACTED_PHONE]"
     if norm_key in _SENSITIVE_AADHAAR_KEYS:
-        raw = str(val).strip()
+        raw = _normalize_pii_scalar(val)
         if _is_valid_aadhaar(raw):
             _record_redaction(redactions, "aadhaar")
             return True, "[REDACTED_AADHAAR]"
     if norm_key in _SENSITIVE_PAN_KEYS:
-        raw = str(val).strip()
+        raw = _normalize_pii_scalar(val)
         if _PAN_RE.fullmatch(raw):
             _record_redaction(redactions, "pan")
             return True, "[REDACTED_PAN]"
@@ -743,7 +1020,7 @@ def scrub_sensitive_field_value(key: str, val: Any, redactions: list[str]) -> tu
 
 
 def scrub_pii_in_obj(value: Any, *, max_depth: int = 32) -> tuple[Any, list[str]]:
-    """Recursively scrub PII from strings inside nested dicts, lists, tuples, and sets.
+    """Recursively scrub PII from strings and sensitive integers inside nested dicts, lists, tuples, and sets.
 
     Both string values and string dictionary keys containing personal PII are redacted,
     and key-aware banking/identity fields are scrubbed even without inline text prefixes.
@@ -751,7 +1028,7 @@ def scrub_pii_in_obj(value: Any, *, max_depth: int = 32) -> tuple[Any, list[str]
     """
     redactions: list[str] = []
 
-    def _walk(item: Any, depth: int) -> Any:
+    def _walk(item: Any, depth: int, *, allow_raw_int: bool = False) -> Any:
         if depth > max_depth:
             return "[TRUNCATED_DEPTH]"
         if isinstance(item, str):
@@ -759,27 +1036,36 @@ def scrub_pii_in_obj(value: Any, *, max_depth: int = 32) -> tuple[Any, list[str]
             for tag in tags:
                 _record_redaction(redactions, tag)
             return cleaned
+        if isinstance(item, int) and not isinstance(item, bool):
+            if not allow_raw_int:
+                matched, redacted_int = _scrub_pii_int(item, redactions)
+                if matched:
+                    return redacted_int
+            return item
         if isinstance(item, list):
-            return [_walk(v, depth + 1) for v in item]
+            return [_walk(v, depth + 1, allow_raw_int=allow_raw_int) for v in item]
         if isinstance(item, tuple):
-            return tuple(_walk(v, depth + 1) for v in item)
+            return tuple(_walk(v, depth + 1, allow_raw_int=allow_raw_int) for v in item)
         if isinstance(item, set):
-            return {_walk(v, depth + 1) for v in item}
+            return {_walk(v, depth + 1, allow_raw_int=allow_raw_int) for v in item}
         if isinstance(item, dict):
             out: dict[Any, Any] = {}
             for k, v in item.items():
                 clean_k = k
+                child_allow_int = False
                 if isinstance(k, str):
                     candidate_k, k_tags = scrub_pii(k)
                     if k_tags:
                         for tag in k_tags:
                             _record_redaction(redactions, tag)
+                    if candidate_k != k:
                         clean_k = candidate_k
-                    matched, redacted_v = scrub_sensitive_field_value(k, v, redactions)
+                    matched, redacted_v = scrub_sensitive_field_value(clean_k, v, redactions)
                     if matched:
                         out[clean_k] = redacted_v
                         continue
-                out[clean_k] = _walk(v, depth + 1)
+                    child_allow_int = _is_non_pii_numeric_key(clean_k)
+                out[clean_k] = _walk(v, depth + 1, allow_raw_int=child_allow_int)
             return out
         return item
 
@@ -967,4 +1253,11 @@ def compute_client_ip_hash(client_ip: str | None) -> str:
     msg = f"awd-ip-v1:{canonical}".encode("utf-8")
     if secret:
         return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+    global _UNSALTED_IP_HASH_WARNED
+    if not _UNSALTED_IP_HASH_WARNED:
+        _UNSALTED_IP_HASH_WARNED = True
+        logger.warning(
+            "Neither AIWATCHDOGS_IP_HASH_SECRET nor AIWATCHDOGS_TOKEN_PEPPER is configured; "
+            "falling back to unsalted SHA-256 for client IP hashes."
+        )
     return hashlib.sha256(msg).hexdigest()[:32]
