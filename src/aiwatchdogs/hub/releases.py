@@ -182,21 +182,8 @@ NON_ENGLISH_STATUS = "non_english"
 _BRACKETED_RE = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
 
 
-def is_english_title(title: str) -> bool:
-    """True when a title is written mainly in English.
-
-    Works on words, not letters (Indic vowel signs used to outweigh English): every run of letters and
-    combining marks is one word, attributed to the script of its first letter.
-
-    - Text in (...) or [...] is ignored: English titles routinely quote a scheme name there, e.g.
-      "Launch of the PM-KISAN (पीएम-किसान) portal for farmers".
-    - A Latin word counts as English only if it has a lowercase letter, so acronyms such as PM-KISAN,
-      GDP or CAG -- which Hindi headlines carry too -- are not evidence either way.
-
-    A title with no non-Latin words is English. Otherwise it is English when its English words are at
-    least as many as its other-script words, so "PM-KISAN: किस्त जारी" is dropped.
-    """
-    text = _BRACKETED_RE.sub(" ", title or "")
+def _script_word_counts(text: str) -> tuple[int, int]:
+    """Count (english_words, other_script_words) where all-caps Latin acronyms count as neither."""
     english_words = other_words = 0
     word: list[str] = []
 
@@ -218,7 +205,33 @@ def is_english_title(title: str) -> bool:
         else:
             _close()
     _close()
-    return other_words == 0 or english_words >= other_words
+    return english_words, other_words
+
+
+def is_english_title(title: str) -> bool:
+    """True when a title is written mainly in English.
+
+    Works on words, not letters (Indic vowel signs used to outweigh English): every run of letters and
+    combining marks is one word, attributed to the script of its first letter.
+
+    - Text in (...) or [...] is ignored when there is English prose outside the brackets, so English
+      titles quoting a scheme name stay ("Launch of the PM-KISAN (पीएम-किसान) portal for farmers"),
+      while acronym + bracketed Hindi ("PM-KISAN (पीएम किसान की किस्त जारी)") is dropped.
+    - A Latin word counts as English only if it has a lowercase letter, so acronyms such as PM-KISAN,
+      GDP or CAG -- which Hindi headlines carry too -- are not evidence either way.
+
+    A title with no non-Latin words anywhere is English. When non-Latin words appear outside brackets,
+    strictly more English words than other-script words are required, so "PM-KISAN: किस्त जारी" and
+    "Press Release: किस्त जारी" are dropped.
+    """
+    raw = title or ""
+    _, oth_all = _script_word_counts(raw)
+    if oth_all == 0:
+        return True
+    eng_out, oth_out = _script_word_counts(_BRACKETED_RE.sub(" ", raw))
+    if oth_out == 0:
+        return eng_out >= 1
+    return eng_out > oth_out
 
 
 def hide_non_english_releases(conn: Any) -> dict[str, int]:
@@ -492,16 +505,14 @@ def store_results(db: Any, results: list[FeedResult], *, now: str | None = None)
                 "skipped": res.skipped,
                 "error": res.error,
             }
-        # Rows stored under an older English rule are re-judged on every scan, so a rule fix takes effect
-        # without a migration: wrongly hidden English releases return, newly caught non-English ones go.
-        summary["language"] = reconcile_release_languages(conn)
     return summary
 
 
 def restore_english_releases(conn: Any) -> int:
     """Un-hide stored releases that the current English rule accepts (they were hidden by an older rule).
 
-    A restored row comes back as ``baseline`` -- listed on /releases, but never alerted on or turned into
+    A restored row comes back as ``baseline`` (with stale ``task_id`` / ``queued_at`` cleared so /releases
+    does not render a false 'Being audited' badge) -- listed on /releases, never alerted on or turned into
     a task after the fact -- or as ``queued`` when its audit task still exists.
     """
     rows = conn.execute(
@@ -513,10 +524,13 @@ def restore_english_releases(conn: Any) -> int:
     for row in rows:
         if not is_english_title(str(row["title"] or "")):
             continue
-        conn.execute(
-            "UPDATE release_items SET status = ? WHERE id = ?",
-            ("queued" if row["live_task"] else "baseline", row["id"]),
-        )
+        if row["live_task"]:
+            conn.execute("UPDATE release_items SET status = 'queued' WHERE id = ?", (row["id"],))
+        else:
+            conn.execute(
+                "UPDATE release_items SET status = 'baseline', task_id = NULL, queued_at = NULL WHERE id = ?",
+                (row["id"],),
+            )
         restored += 1
     return restored
 

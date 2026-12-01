@@ -176,6 +176,51 @@ def test_failed_release_is_never_reported_as_clean() -> None:
     assert result["outcome"] == "release_failed"
     assert result["status"] == "error"
     assert not any(e == "task_released" for e, _ in events)
+    assert any(e == "task_error" and d.get("released") is False for e, d in events)
+
+
+def test_non_json_200_release_response_counts_as_unconfirmed() -> None:
+    import httpx
+
+    runner = _offline_runner(lambda request: httpx.Response(200, text="<html>proxy error</html>"))
+    assert runner.release("lease-html", reason="execution_error") is None
+    assert runner.unreleased_leases == ["lease-html"]
+
+
+def test_mid_run_failed_release_stops_loop_and_preserves_lease_note(tmp_path: Path) -> None:
+    import httpx
+
+    from aiwatchdogs.cli.config import AgentConfig
+    from aiwatchdogs.cli.runner import AgentRunner
+
+    cfg_path = tmp_path / "agent.json"
+    claims = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal claims
+        if request.url.path == "/api/desk/next":
+            claims += 1
+            return httpx.Response(
+                200,
+                json={"lease_id": f"lease-{claims}", "task": {"id": f"tsk-{claims}", "task_type": "mystery"}},
+            )
+        if request.url.path == "/api/desk/release":
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json={"status": "active"})
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://mockhub")
+    runner = AgentRunner(
+        AgentConfig(handle="release-node", hub_url="http://mockhub", api_token="awd_tok"),
+        http_client=client,
+        config_path=cfg_path,
+    )
+    runner._sleep = lambda _s: None
+    summary = runner.run_loop(auto_register=False, max_tasks=3)
+    assert summary.stopped_reason == "release_failed"
+    assert summary.tasks_claimed == 1
+    assert summary.unreleased_leases == ["lease-1"]
+    note = Path(f"{cfg_path}.lease")
+    assert json.loads(note.read_text(encoding="utf-8"))["lease_id"] == "lease-1"
 
 
 def test_release_of_an_already_settled_lease_counts_as_released() -> None:

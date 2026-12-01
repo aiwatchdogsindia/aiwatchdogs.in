@@ -154,6 +154,10 @@ def test_only_english_titles_are_kept() -> None:
     # Exact docstring example (no padding words) and an English title quoting a long Hindi scheme name.
     assert rw.is_english_title("Launch of the PM-KISAN (पीएम-किसान) portal for farmers")
     assert not rw.is_english_title("PM-KISAN: \u0915\u093f\u0938\u094d\u0924 \u091c\u093e\u0930\u0940")
+    assert not rw.is_english_title("PM-KISAN (\u092a\u0940\u090f\u092e \u0915\u093f\u0938\u093e\u0928 \u0915\u0940 \u0915\u093f\u0938\u094d\u0924 \u091c\u093e\u0930\u0940)")
+    assert not rw.is_english_title("PIB (\u092a\u094d\u0930\u0947\u0938 \u0935\u093f\u091c\u094d\u091e\u092a\u094d\u0924\u093f: \u0928\u0908 \u092f\u094b\u091c\u0928\u093e)")
+    assert not rw.is_english_title("Press Release: \u0915\u093f\u0938\u094d\u0924 \u091c\u093e\u0930\u0940")
+    assert rw.is_english_title("CABINET APPROVES NEW NATIONAL HIGHWAY PROJECT")
     assert rw.is_english_title("Cabinet approves PM-KISAN (प्रधानमंत्री किसान सम्मान निधि योजना) extension")
     assert not rw.is_english_title("पीएम किसान की किस्त जारी PM-KISAN")
     assert not rw.is_english_title("பிரதமர் கிசான் தவணை வெளியீடு PM-KISAN")
@@ -186,8 +190,6 @@ def test_stored_non_english_rows_are_hidden_and_their_unclaimed_tasks_withdrawn(
     rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T00:00:00Z")
     hindi_id = items[1].id
     with db.transaction() as conn:
-        # store_results now re-judges languages itself; simulate rows stored before the English-only rule.
-        conn.execute("UPDATE release_items SET status = 'new'")
         mission = conn.execute("SELECT id FROM missions WHERE slug = 'just-released'").fetchone()
         conn.execute(
             "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, "
@@ -420,9 +422,9 @@ def test_tasks_of_hidden_releases_are_never_claimable(tmp_path: Path, monkeypatc
         assert explicit.status_code == 409, explicit.text
         assert "no longer listed" in explicit.text
 
-        # An R1 reading spawned from a hidden release's S1 task (by a scout already in flight) is hidden too.
+        # An R1 reading and a pre-existing X1 cross-check spawned from a hidden release's S1 task are hidden too.
         with db.transaction() as conn:
-            mission = conn.execute("SELECT id FROM missions WHERE slug = 'just-released'").fetchone()
+            mission = conn.execute("SELECT id, slug, description, ministry_or_authority, project_scope_json, statutory_anchors_json FROM missions WHERE slug = 'just-released'").fetchone()
             conn.execute(
                 "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, "
                 "payload_json, excluded_handles_json, status, work_type, created_at, updated_at) VALUES "
@@ -431,13 +433,33 @@ def test_tasks_of_hidden_releases_are_never_claimable(tmp_path: Path, monkeypatc
                 (mission["id"], '{"context":{"reading":{"discovered_by_task_id":"' + hidden_ids[1] + '"}}}',
                  "2026-11-30T00:00:00Z", "2026-11-30T00:00:00Z"),
             )
+            conn.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, "
+                "payload_json, excluded_handles_json, status, work_type, created_at, updated_at) VALUES "
+                "('tsk-sw-x1-hiddenkid', ?, 'just-released', 'X1', 'anomaly_scan', 't', 'i', ?, '[]', 'queued', "
+                "'cross_check', ?, ?)",
+                (mission["id"], '{"context":{"cross_check":{"trigger_reading_task_id":"tsk-sw-r1-hiddenkid"}}}',
+                 "2026-11-30T00:00:00Z", "2026-11-30T00:00:00Z"),
+            )
+            # And _maybe_spawn_cross_check_task refuses to spawn a new X1 from a hidden release's reading.
+            spawned_x1, _ = app.state.desk._maybe_spawn_cross_check_task(
+                conn,
+                mission=mission,
+                verified_reading_task_id="tsk-sw-r1-hiddenkid",
+                task_payload={"financial_quantity_type": "not_applicable"},
+                reading_ctx={"spawn_cross_check": True, "discovered_by_task_id": hidden_ids[1]},
+                now="2026-11-30T00:00:00Z",
+            )
+            assert spawned_x1 is None
         kid = client.post("/api/desk/next", headers=headers, json={**body, "task_id": "tsk-sw-r1-hiddenkid"})
         assert kid.status_code == 409, kid.text
+        x1_kid = client.post("/api/desk/next", headers=headers, json={**body, "task_id": "tsk-sw-x1-hiddenkid"})
+        assert x1_kid.status_code == 409, x1_kid.text
 
         # Hidden work is not advertised as waiting AI work either: removing it changes nothing in the count.
         advertised = app.state.desk.count_open_ai_tasks(token=reg["api_token"])
         with db.transaction() as conn:
-            for tid in [*hidden_ids, "tsk-sw-r1-hiddenkid"]:
+            for tid in [*hidden_ids, "tsk-sw-r1-hiddenkid", "tsk-sw-x1-hiddenkid"]:
                 conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
         assert app.state.desk.count_open_ai_tasks(token=reg["api_token"]) == advertised
 
@@ -449,7 +471,9 @@ def test_tasks_of_hidden_releases_are_never_claimable(tmp_path: Path, monkeypatc
     app.state.db.close()
 
 
-def test_rescan_restores_english_releases_hidden_by_an_older_rule(tmp_path: Path, monkeypatch) -> None:
+def test_reconcile_restores_english_releases_hidden_by_an_older_rule(tmp_path: Path, monkeypatch) -> None:
+    from aiwatchdogs.hub.database import _migrate_v27_reconcile_release_languages
+
     db = _hub(tmp_path, monkeypatch).state.db
     pib = "Press Information Bureau"
     english = "Launch of the PM-KISAN (\u092a\u0940\u090f\u092e-\u0915\u093f\u0938\u093e\u0928) portal for farmers"
@@ -460,16 +484,23 @@ def test_rescan_restores_english_releases_hidden_by_an_older_rule(tmp_path: Path
     ]
     rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T00:00:00Z")
     with db.transaction() as conn:
-        # As left by the old letter-counting rule: English hidden, Hindi-with-acronym listed.
-        conn.execute("UPDATE release_items SET status = 'non_english' WHERE id = ?", (items[0].id,))
+        # As left by the old letter-counting rule: English hidden (with stale deleted task_id), Hindi-with-acronym listed.
+        conn.execute(
+            "UPDATE release_items SET status = 'non_english', task_id = 'tsk-deleted-by-v25', "
+            "queued_at = '2026-11-30T00:05:00Z' WHERE id = ?",
+            (items[0].id,),
+        )
         conn.execute("UPDATE release_items SET status = 'new' WHERE id = ?", (items[1].id,))
+        _migrate_v27_reconcile_release_languages(conn, is_postgres=False)
 
-    out = rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T01:00:00Z")
-    assert out["language"]["restored"] == 1 and out["language"]["hidden"] == 1
     assert [i["title"] for i in rw.list_releases(db)["items"]] == [english]
     with db.read() as conn:
-        status = conn.execute("SELECT status FROM release_items WHERE id = ?", (items[0].id,)).fetchone()["status"]
-    assert status == "baseline"  # listed again, but no retroactive alert or task
+        row = conn.execute(
+            "SELECT status, task_id, queued_at FROM release_items WHERE id = ?", (items[0].id,)
+        ).fetchone()
+    assert row["status"] == "baseline"  # listed again, but no retroactive alert or task
+    assert row["task_id"] is None and row["queued_at"] is None  # no false "Being audited" badge on /releases
+    db.close()
 
 
 def test_daily_cap_kill_switch_and_categories(tmp_path: Path, monkeypatch) -> None:

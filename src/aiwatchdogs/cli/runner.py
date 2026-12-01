@@ -1893,7 +1893,7 @@ class AgentRunner:
             self._forget_unreleased(lease_id)
             self._emit("task_released", {"lease_id": lease_id, "reason": reason})
             return data
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError):
             # Keep the lease note: the next run must still be able to hand this lease back.
             if lease_id not in self.unreleased_leases:
                 self.unreleased_leases.append(lease_id)
@@ -1975,7 +1975,7 @@ class AgentRunner:
         )
         resp.raise_for_status()
         data = resp.json() if resp.content.strip() else {"status": "submitted"}
-        self._clear_lease_note()
+        self._clear_lease_note(lease_id=lease_id)
         self._emit("task_submitted", {"lease_id": lease_id, "outcome": outcome, "response": data})
         return data
 
@@ -2964,6 +2964,17 @@ class AgentRunner:
                 reason="unsupported_task_type",
                 notes=f"Unsupported task_type: {task_type}",
             ) is not None
+            if not released:
+                self._emit(
+                    "task_error",
+                    {
+                        "lease_id": lease_id,
+                        "task_id": task.get("id"),
+                        "reason": "unsupported_task_type",
+                        "error": f"Unsupported task_type: {task_type}",
+                        "released": False,
+                    },
+                )
             return {
                 "status": "released" if released else "error",
                 "task_id": task.get("id"),
@@ -3234,6 +3245,11 @@ class AgentRunner:
                         },
                     )
 
+                if self.unreleased_leases:
+                    # The hub did not confirm releasing the last lease. Stop before claiming another
+                    # task, which would overwrite the on-disk recovery note for the unreleased lease.
+                    summary.stopped_reason = "release_failed"
+                    break
                 if source_failures >= MAX_CONSECUTIVE_SOURCE_FAILURES:
                     summary.stopped_reason = "sources_unreachable"
                     self._emit("sources_unreachable", {"failures": source_failures})

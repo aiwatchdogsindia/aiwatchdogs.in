@@ -370,11 +370,17 @@ def finding_voter_key(voter_id: str) -> str:
 # A release hidden from /releases (non-English, see releases.NON_ENGLISH_STATUS) must never have its audit
 # task handed out. Migration v25 only deleted tasks that were queued at that moment; a task that was claimed
 # or parked then is requeued later (lease expiry, _requeue_parked_tasks), so the claim itself must check.
-# R1 readings spawned from a hidden release's S1 task are covered through "discovered_by_task_id".
+# R1 readings (and -r2 / X1 tasks carrying it) are covered through "discovered_by_task_id"; pre-existing X1
+# tasks in just-released are also matched through their trigger R1 task's "discovered_by_task_id".
 _HIDDEN_RELEASE_TASK_SQL = (
     "(COALESCE(t.mission_slug, '') != 'just-released' OR NOT EXISTS ("
     "SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND ("
-    "ri.task_id = t.id OR t.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%')))"
+    "ri.task_id = t.id "
+    "OR t.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%' "
+    "OR (t.methodology_code = 'X1' AND EXISTS ("
+    "SELECT 1 FROM tasks r WHERE r.mission_slug = 'just-released' AND r.methodology_code = 'R1' "
+    "AND t.payload_json LIKE '%\"trigger_reading_task_id\":\"' || r.id || '\"%' "
+    "AND r.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%')))))"
 )
 
 TASK_SKIP_REASONS_EXCLUDE_RELEASER = frozenset(
@@ -4895,6 +4901,16 @@ class DeskService:
         """
         if not reading_ctx.get("spawn_cross_check"):
             return None, {}
+        disc_tid = str(reading_ctx.get("discovered_by_task_id") or "").strip()
+        if disc_tid and str(mission["slug"] or "") == "just-released":
+            if (
+                conn.execute(
+                    "SELECT 1 FROM release_items WHERE task_id = ? AND status = 'non_english'",
+                    (disc_tid,),
+                ).fetchone()
+                is not None
+            ):
+                return None, {}
         active_x1_row = conn.execute(
             "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? AND methodology_code = 'X1' "
             "AND task_type != 'peer_verify' AND status IN ('queued', 'claimed')",
@@ -4967,6 +4983,7 @@ class DeskService:
                         or mission["description"]
                     )[:600],
                     "trigger_reading_task_id": verified_reading_task_id,
+                    **({"discovered_by_task_id": disc_tid} if disc_tid else {}),
                     "verified_reading_ids": verified_ids,
                     "total_verified_readings": total_verified,
                     "mission_scope": scope_list[:10],

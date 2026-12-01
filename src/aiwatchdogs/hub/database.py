@@ -75,7 +75,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 26
+LATEST_SCHEMA_VERSION = 27
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -2785,6 +2785,19 @@ def _migrate_v26_x1_exclude_own_reading(conn: Any, *, is_postgres: bool) -> None
             )
 
 
+def _migrate_v27_reconcile_release_languages(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v27: re-judge stored release_items once under the word-based English rule.
+
+    Restores English titles that the earlier letter-counting rule hid (clearing stale task_id when
+    their task was withdrawn) and hides newly caught non-English headlines, without scanning the
+    entire release_items table on every 15-minute feed poll.
+    """
+    _ = is_postgres
+    from aiwatchdogs.hub.releases import reconcile_release_languages
+
+    reconcile_release_languages(conn)
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2812,6 +2825,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (24, "024_purge_raw_ip_rate_buckets", _migrate_v24_purge_raw_ip_rate_buckets),
     (25, "025_hide_non_english_releases", _migrate_v25_hide_non_english_releases),
     (26, "026_x1_exclude_own_reading", _migrate_v26_x1_exclude_own_reading),
+    (27, "027_reconcile_release_languages", _migrate_v27_reconcile_release_languages),
 )
 
 

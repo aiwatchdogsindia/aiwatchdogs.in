@@ -2418,7 +2418,7 @@ def release_task_cmd(
     body: dict[str, Any] = {"lease_id": lease_id, "reason": clean_reason}
     if note:
         body["notes"] = note[:500]
-    with AgentRunner(saved, config_path=saved_path, allow_insecure_http=allow_insecure_http, record_lease_note=False) as runner:
+    with AgentRunner(saved, config_path=saved_path, allow_insecure_http=allow_insecure_http, record_lease_note=True) as runner:
         try:
             resp = runner._hub_send(
                 "POST", "/api/desk/release", headers=runner._auth_headers(), json_body=body, what="release"
@@ -2429,6 +2429,8 @@ def release_task_cmd(
                 "Run the same `aiwatchdogs release` command again once the connection is back."
             )
             raise typer.Exit(code=1) from exc
+        if resp.status_code in (404, 410) or resp.is_success:
+            runner._clear_lease_note(lease_id=lease_id)
     if resp.status_code in (404, 410):
         console.print(
             "[yellow]You no longer hold this lease (it expired or was already released), "
@@ -2622,7 +2624,7 @@ def read_claim(
         except Exception as exc:
             if isinstance(exc, PermissionError):
                 rel_reason = release_reason_for_permission_error(exc)
-            elif isinstance(exc, (httpx.HTTPError, OSError)):
+            elif isinstance(exc, (httpx.HTTPError, ConnectionError, TimeoutError)):
                 rel_reason = "network_error"
             elif "SHA-256" in str(exc) or "digest" in str(exc).lower():
                 rel_reason = "digest_mismatch"
