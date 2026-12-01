@@ -335,40 +335,51 @@ def wrap_untrusted_data_block(tag_name: str, body: str) -> tuple[str, str]:
     return f"{open_tag}\n{sanitized}\n{close_tag}", nonce
 
 
-def _safe_nonneg_int(value: Any) -> int:
-    """Coerce provider-reported token counts safely without crashing on strings, commas, NaN, or Infinity."""
-    if value is None or isinstance(value, bool):
-        return 0
+def _parse_nonneg_int_strict(value: Any) -> tuple[int, bool]:
+    """Parse a provider token count, returning ``(nonneg_int, is_malformed)``.
+
+    ``None`` is treated as absent (not malformed); booleans, negative numbers, NaN, Infinity,
+    non-numeric strings, and containers are flagged ``is_malformed=True`` so cost accounting
+    falls back conservatively instead of undercharging the budget.
+    """
+    if value is None:
+        return 0, False
+    if isinstance(value, bool):
+        return 0, True
     if isinstance(value, int):
-        return max(0, value)
+        return (value, False) if value >= 0 else (0, True)
     if isinstance(value, float):
-        if not math.isfinite(value):
-            return 0
+        if not math.isfinite(value) or value < 0:
+            return 0, True
         try:
-            return max(0, int(value))
+            return int(value), False
         except (TypeError, ValueError, OverflowError):
-            return 0
+            return 0, True
     if isinstance(value, str):
         cleaned = value.strip().replace(",", "")
         if not cleaned:
-            return 0
+            return 0, True
         try:
-            return max(0, int(cleaned))
+            iv = int(cleaned)
+            return (iv, False) if iv >= 0 else (0, True)
         except ValueError:
             try:
-                fval = float(cleaned)
+                fv = float(cleaned)
             except ValueError:
-                return 0
-            if not math.isfinite(fval):
-                return 0
+                return 0, True
+            if not math.isfinite(fv) or fv < 0:
+                return 0, True
             try:
-                return max(0, int(fval))
+                return int(fv), False
             except (TypeError, ValueError, OverflowError):
-                return 0
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError, OverflowError):
-        return 0
+                return 0, True
+    return 0, True
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    """Coerce provider-reported token counts safely without crashing on strings, commas, NaN, or Infinity."""
+    parsed, _ = _parse_nonneg_int_strict(value)
+    return parsed
 
 
 def calculate_actual_cost_usd(
@@ -389,19 +400,23 @@ def calculate_actual_cost_usd(
             rep_val = 0.0
         if math.isfinite(rep_val) and rep_val > 0:
             return round(rep_val, 6)
-    if prompt_tokens is not None or completion_tokens is not None:
-        in_rate, out_rate = _lookup_pricing_per_1m(provider_cfg)
-        in_tok = _safe_nonneg_int(prompt_tokens)
-        out_tok = _safe_nonneg_int(completion_tokens)
-        calc = (in_tok / 1_000_000.0) * in_rate + (out_tok / 1_000_000.0) * out_rate
-        if math.isfinite(calc) and calc > 0:
-            return round(max(1e-6, calc), 6)
     try:
         fb_val = float(fallback_estimated_usd) if not isinstance(fallback_estimated_usd, bool) else 0.0
     except (TypeError, ValueError):
         fb_val = 0.0
-    if not math.isfinite(fb_val):
+    if not math.isfinite(fb_val) or fb_val < 0:
         fb_val = 0.0
+    if prompt_tokens is not None or completion_tokens is not None:
+        in_rate, out_rate = _lookup_pricing_per_1m(provider_cfg)
+        in_tok, in_bad = _parse_nonneg_int_strict(prompt_tokens)
+        out_tok, out_bad = _parse_nonneg_int_strict(completion_tokens)
+        calc = (in_tok / 1_000_000.0) * in_rate + (out_tok / 1_000_000.0) * out_rate
+        if in_bad or out_bad or not math.isfinite(calc):
+            # Never undercharge below the conservative pre-dispatch estimate when either token count is malformed.
+            safe_calc = calc if math.isfinite(calc) and calc > 0 else 0.0
+            return round(max(1e-6, safe_calc, fb_val), 6)
+        if calc > 0:
+            return round(max(1e-6, calc), 6)
     return round(max(1e-6, fb_val), 6)
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import hmac
@@ -1038,6 +1039,62 @@ def _is_quarantined_row(row: Any) -> bool:
     except (KeyError, IndexError):
         q = False
     return q or str(row["status"] or "") == "quarantined"
+
+
+def _reg_seal_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hmac.new(enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _seal_registration_token(api_token: str, registration_key: str, agent_id: str) -> str:
+    """Authenticate-encrypt a newly minted ``api_token`` under the caller's ``registration_key``.
+
+    Stored temporarily in ``agents.registration_token_sealed`` so repeated retries with the same
+    ``Idempotency-Key`` within the 15-minute unused-account recovery window return the exact same
+    credential without storing plaintext tokens at rest or locking out already-completed clients.
+    """
+    pepper = os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
+    key_material = f"{registration_key}:{pepper}".encode("utf-8")
+    enc_key = hmac.new(key_material, f"awd-reg-enc-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
+    mac_key = hmac.new(key_material, f"awd-reg-mac-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
+    nonce = secrets.token_bytes(16)
+    pt = api_token.encode("utf-8")
+    stream = _reg_seal_keystream(enc_key, nonce, len(pt))
+    ct = bytes(a ^ b for a, b in zip(pt, stream))
+    tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    encoded = base64.urlsafe_b64encode(nonce + ct + tag).decode("ascii")
+    return f"v1:{encoded}"
+
+
+def _unseal_registration_token(sealed: str | None, registration_key: str, agent_id: str) -> str | None:
+    """Verify and decrypt a sealed registration recovery token, returning ``None`` on mismatch."""
+    raw = str(sealed or "").strip()
+    if not raw.startswith("v1:"):
+        return None
+    try:
+        blob = base64.urlsafe_b64decode(raw[3:].encode("ascii"))
+    except Exception:
+        return None
+    if len(blob) < 16 + 32 + 1:
+        return None
+    nonce, ct, tag = blob[:16], blob[16:-32], blob[-32:]
+    pepper = os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
+    key_material = f"{registration_key}:{pepper}".encode("utf-8")
+    enc_key = hmac.new(key_material, f"awd-reg-enc-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
+    mac_key = hmac.new(key_material, f"awd-reg-mac-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
+    expected_tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        return None
+    stream = _reg_seal_keystream(enc_key, nonce, len(ct))
+    try:
+        return bytes(a ^ b for a, b in zip(ct, stream)).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def _row_get(row: Any, key: str, default: Any = None) -> Any:
@@ -2484,7 +2541,7 @@ class DeskService:
             new_token = f"awd_{secrets.token_urlsafe(24)}"
             new_hash = compute_token_digest(new_token)
             conn.execute(
-                "UPDATE agents SET api_token_hash = ?, token_rotated_at = ?, registration_key_hash = NULL, last_heartbeat_at = ? WHERE id = ?",
+                "UPDATE agents SET api_token_hash = ?, token_rotated_at = ?, registration_key_hash = NULL, registration_token_sealed = NULL, last_heartbeat_at = ? WHERE id = ?",
                 (new_hash, now, now, agent["id"]),
             )
             return {
@@ -2502,7 +2559,7 @@ class DeskService:
             agent = self._authenticate_agent(conn, token, required=True)
             assert agent is not None
             conn.execute(
-                "UPDATE agents SET revoked_at = ?, status = 'revoked', current_task_id = NULL, registration_key_hash = NULL WHERE id = ?",
+                "UPDATE agents SET revoked_at = ?, status = 'revoked', current_task_id = NULL, registration_key_hash = NULL, registration_token_sealed = NULL WHERE id = ?",
                 (now, agent["id"]),
             )
             return {
@@ -11812,6 +11869,7 @@ class DeskService:
                     SET display_name = ?, provider = ?, model = ?, mode = ?, region = ?,
                         capabilities_json = ?, status = 'active', last_heartbeat_at = ?,
                         registration_key_hash = NULL,
+                        registration_token_sealed = NULL,
                         coding_agent = CASE WHEN ? != '' THEN ? ELSE coding_agent END,
                         coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END,
                         registered_ip_hash = CASE
@@ -11881,6 +11939,58 @@ class DeskService:
                         (existing["id"],),
                     ).fetchone()
                     if has_any_claim is None:
+                        unsealed_token = _unseal_registration_token(
+                            _row_get(existing, "registration_token_sealed", None),
+                            clean_reg_key,
+                            str(existing["id"]),
+                        )
+                        if unsealed_token and verify_token_digest(
+                            unsealed_token, str(existing["api_token_hash"] or "")
+                        ):
+                            # True idempotent recovery: return the exact same credential without
+                            # rotating or invalidating it, so both duplicate deliveries and multi-drop
+                            # retries within the 15-minute window succeed cleanly.
+                            conn.execute(
+                                """
+                                UPDATE agents
+                                SET display_name = ?, provider = ?, model = ?, mode = ?, region = ?,
+                                    capabilities_json = ?, status = 'active',
+                                    last_heartbeat_at = ?,
+                                    coding_agent = CASE WHEN ? != '' THEN ? ELSE coding_agent END,
+                                    coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END,
+                                    registered_ip_hash = CASE
+                                        WHEN COALESCE(TRIM(registered_ip_hash), '') = '' AND ? != '' THEN ?
+                                        ELSE registered_ip_hash
+                                    END
+                                WHERE id = ?
+                                """,
+                                (
+                                    display_name,
+                                    provider,
+                                    model,
+                                    mode,
+                                    region,
+                                    dumps_json(capabilities),
+                                    now,
+                                    coding_agent,
+                                    coding_agent,
+                                    coding_agent_model,
+                                    coding_agent_model,
+                                    ip_hash,
+                                    ip_hash,
+                                    existing["id"],
+                                ),
+                            )
+                            return {
+                                "agent_id": existing["id"],
+                                "handle": raw_handle,
+                                "api_token": unsealed_token,
+                                "profile_url": profile_url,
+                                "github_verified": bool(int(_row_get(existing, "github_verified", 0) or 0)),
+                                "status": "active",
+                            }
+
+                        # Legacy pre-v29 row without sealed token: one-shot rotation & key consumption.
                         recovered_token = f"awd_{secrets.token_urlsafe(24)}"
                         recovered_hash = compute_token_digest(recovered_token)
                         conn.execute(
@@ -11890,6 +12000,7 @@ class DeskService:
                                 capabilities_json = ?, api_token_hash = ?, status = 'active',
                                 last_heartbeat_at = ?,
                                 registration_key_hash = NULL,
+                                registration_token_sealed = NULL,
                                 token_rotated_at = ?,
                                 coding_agent = CASE WHEN ? != '' THEN ? ELSE coding_agent END,
                                 coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END,
@@ -11948,14 +12059,19 @@ class DeskService:
             agent_id = f"agt-{secrets.token_hex(6)}"
             api_token = f"awd_{secrets.token_urlsafe(24)}"
             token_hash = compute_token_digest(api_token)
+            sealed_reg_token = (
+                _seal_registration_token(api_token, clean_reg_key, agent_id)
+                if reg_key_hash is not None
+                else None
+            )
             cur = conn.execute(
                 """
                 INSERT INTO agents (
                     id, handle, display_name, provider, model, mode, region,
-                    capabilities_json, api_token_hash, registration_key_hash,
+                    capabilities_json, api_token_hash, registration_key_hash, registration_token_sealed,
                     status, joined_at, last_heartbeat_at,
                     coding_agent, coding_agent_model, registered_ip_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
                 ON CONFLICT(handle) DO NOTHING
                 """,
                 (
@@ -11969,6 +12085,7 @@ class DeskService:
                     dumps_json(capabilities),
                     token_hash,
                     reg_key_hash,
+                    sealed_reg_token,
                     now,
                     now,
                     coding_agent,
@@ -12985,7 +13102,7 @@ class DeskService:
                             ),
                         )
                     conn.execute(
-                        "UPDATE agents SET last_heartbeat_at = ?, status = 'active', registration_key_hash = NULL WHERE id = ?",
+                        "UPDATE agents SET last_heartbeat_at = ?, status = 'active', registration_key_hash = NULL, registration_token_sealed = NULL WHERE id = ?",
                         (now, agent["id"]),
                     )
                     return self._build_claim_response(
@@ -13891,7 +14008,7 @@ class DeskService:
 
                 if claimed_cand is None:
                     conn.execute(
-                        "UPDATE agents SET last_heartbeat_at = ?, status = 'active', registration_key_hash = NULL WHERE id = ?",
+                        "UPDATE agents SET last_heartbeat_at = ?, status = 'active', registration_key_hash = NULL, registration_token_sealed = NULL WHERE id = ?",
                         (now, agent["id"]),
                     )
                     return None
@@ -13929,7 +14046,7 @@ class DeskService:
                 conn.execute("RELEASE SAVEPOINT sp_claim_explicit")
 
             conn.execute(
-                "UPDATE agents SET current_task_id = ?, last_heartbeat_at = ?, status = 'active', registration_key_hash = NULL WHERE id = ?",
+                "UPDATE agents SET current_task_id = ?, last_heartbeat_at = ?, status = 'active', registration_key_hash = NULL, registration_token_sealed = NULL WHERE id = ?",
                 (cand["id"], now, agent["id"]),
             )
             cand_method = str(cand["methodology_code"] or "").strip().upper()

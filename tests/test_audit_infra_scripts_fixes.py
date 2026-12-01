@@ -117,10 +117,16 @@ def test_h18_dockerfile_and_docker_compose_hardening() -> None:
         "AIWATCHDOGS_ADMIN_SECRET",
     ):
         assert var in env, f"docker-compose.yml missing forwarded env var {var}"
-    # Fail-closed by default: direct Compose publishes 127.0.0.1:8000 (Docker bridge gateway),
-    # so X-Real-IP must NOT be trusted unless operators opt in behind a proxy that overwrites it.
-    assert str(env["AIWATCHDOGS_TRUST_PROXY"]) == "${AIWATCHDOGS_TRUST_PROXY:-0}"
-    assert str(env["AIWATCHDOGS_TRUSTED_PROXY_IPS"]) == "${AIWATCHDOGS_TRUSTED_PROXY_IPS:-}"
+    # Production TLS profile (make docker-prod) pins Caddy to static IP 172.28.0.250 on the backend
+    # network and trusts ONLY that peer, while direct Compose traffic (from gateway 172.28.0.1) and
+    # dynamic backend containers (172.28.0.0/25) remain fail-closed against spoofed X-Real-IP headers.
+    assert str(env["AIWATCHDOGS_TRUST_PROXY"]) == "${AIWATCHDOGS_TRUST_PROXY:-1}"
+    assert str(env["AIWATCHDOGS_TRUSTED_PROXY_IPS"]) == "${AIWATCHDOGS_TRUSTED_PROXY_IPS:-172.28.0.250}"
+    caddy = compose["services"]["caddy"]
+    assert caddy["networks"]["backend"]["ipv4_address"] == "172.28.0.250"
+    backend_ipam = compose["networks"]["backend"]["ipam"]["config"][0]
+    assert backend_ipam["gateway"] == "172.28.0.1"
+    assert backend_ipam["ip_range"] == "172.28.0.0/25"
 
 
 def test_h18_and_m23_ci_workflow_container_smoke_and_pinned_audit() -> None:

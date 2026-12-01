@@ -46,6 +46,14 @@ _AUTO_CHANGELOG_BRANCHES = frozenset({"chore/auto-changelog-sync", "auto/changel
 # to the document's "excludedPrs", so the changelog lists only merged pull requests whose changes are live.
 SUPPRESSED_PR_NUMBERS: frozenset[int] = frozenset({65, 66, 67, 68})
 _REVERT_TITLE_RE = re.compile(r"^\s*(?:revert\b|Revert\s+\")", re.IGNORECASE)
+_STRICT_REVERT_TITLE_RE = re.compile(
+    r'^\s*(?:reverts?(?:\([^)]*\))?:\s*|revert\s+["\'])',
+    re.IGNORECASE,
+)
+_BODY_REVERTS_COMMIT_RE = re.compile(
+    r"^\s*this\s+reverts\s+commit\s+[0-9a-f]{7,40}\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 _PR_REF_RE = re.compile(r"#(\d+)(?:\s*[\u2013\u2014-]\s*#?(\d+))?")
 _TRAILING_PR_PAREN_RE = re.compile(
     r"\(\s*(#\d+(?:\s*(?:,|and|&|[\u2013\u2014-])\s*#?\d+)*)\s*\)\s*[\"']?\s*$",
@@ -173,6 +181,7 @@ def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
     # Strip a squash-merge self-suffix like `Revert "Add foo (#49)" (#160)` when `#160` is the
     # revert PR's own number, so the quoted reverted PR `(#49)` becomes the trailing suffix.
     effective_title = title
+    stripped_self_suffix = False
     if has_revert_num:
         stripped_self = re.sub(
             rf"\s*\(\s*#{revert_number}\s*\)\s*$",
@@ -181,6 +190,7 @@ def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
         )
         if stripped_self != effective_title and stripped_self.strip():
             effective_title = stripped_self
+            stripped_self_suffix = True
 
     explicit_match = _EXPLICIT_REVERT_REF_RE.match(effective_title)
     if explicit_match:
@@ -194,7 +204,13 @@ def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
     for body_match in _BODY_REVERTS_RE.finditer(body):
         numbers.add(int(body_match.group(1)))
 
-    if numbers and has_revert_num:
+    is_confirmed_revert = (
+        bool(numbers)
+        or stripped_self_suffix
+        or bool(_STRICT_REVERT_TITLE_RE.match(title))
+        or bool(_BODY_REVERTS_COMMIT_RE.search(body))
+    )
+    if is_confirmed_revert and has_revert_num:
         numbers.add(revert_number)
     return numbers
 

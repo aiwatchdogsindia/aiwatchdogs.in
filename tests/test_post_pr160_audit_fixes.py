@@ -553,38 +553,483 @@ def test_extract_client_ip_rejects_non_ip_and_loopback_proxy_headers(
 
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     hub_env = compose["services"]["hub"]["environment"]
-    assert str(hub_env["AIWATCHDOGS_TRUST_PROXY"]) == "${AIWATCHDOGS_TRUST_PROXY:-0}"
+    assert str(hub_env["AIWATCHDOGS_TRUST_PROXY"]) == "${AIWATCHDOGS_TRUST_PROXY:-1}"
+    assert str(hub_env["AIWATCHDOGS_TRUSTED_PROXY_IPS"]) == "${AIWATCHDOGS_TRUSTED_PROXY_IPS:-172.28.0.250}"
+    caddy_ip = compose["services"]["caddy"]["networks"]["backend"]["ipv4_address"]
+    assert caddy_ip == "172.28.0.250"
+
+    # With the default Compose proxy config, Caddy (172.28.0.250) is trusted while direct
+    # host-published traffic (bridge gateway 172.28.0.1) and dynamic backend containers (.2) are NOT.
+    monkeypatch.setenv("AIWATCHDOGS_TRUSTED_PROXY_IPS", "172.28.0.250")
+    from_caddy = SimpleNamespace(
+        headers={"x-real-ip": "203.0.113.42"},
+        client=SimpleNamespace(host="172.28.0.250"),
+    )
+    from_gateway = SimpleNamespace(
+        headers={"x-real-ip": "203.0.113.42"},
+        client=SimpleNamespace(host="172.28.0.1"),
+    )
+    from_peer_container = SimpleNamespace(
+        headers={"x-real-ip": "203.0.113.42"},
+        client=SimpleNamespace(host="172.28.0.2"),
+    )
+    assert _extract_client_ip(from_caddy) == "203.0.113.42"  # type: ignore[arg-type]
+    assert _extract_client_ip(from_gateway) == "172.28.0.1"  # type: ignore[arg-type]
+    assert _extract_client_ip(from_peer_container) == "172.28.0.2"  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
-# 19. hub/desk.py — registration recovery consumes registration_key_hash (one-shot)
+# 19. hub/desk.py — idempotent registration recovery (sealed token, no lockout)
 # ---------------------------------------------------------------------------
 
 
-def test_registration_recovery_is_strictly_one_shot(tmp_path: Path) -> None:
+def test_registration_recovery_is_idempotent_without_rotating_or_storing_plaintext(tmp_path: Path) -> None:
     from fastapi import HTTPException
 
-    db = Database(tmp_path / "reg_oneshot.db")
+    db = Database(tmp_path / "reg_idempotent.db")
     db.init_schema()
     desk = DeskService(db, SSEBroker(db))
     key = "reg-idempotency-key-1234567890"
 
     r1 = desk.register_agent({"handle": "alice"}, base_url="http://localhost:8000", registration_key=key)
-    # First retry recovers token (simulating lost reply on initial POST)
-    r2 = desk.register_agent({"handle": "alice"}, base_url="http://localhost:8000", registration_key=key)
-    assert r2["api_token"] != r1["api_token"]
-    assert desk.is_valid_reconnect_token("alice", r2["api_token"]) is True
-
-    # Key is consumed and token_rotated_at is stamped — a second recovery attempt MUST fail with 409
+    # Sealed token stored at rest must NEVER contain plaintext api_token
     with db.read() as conn:
         row = conn.execute(
-            "SELECT registration_key_hash, token_rotated_at FROM agents WHERE handle = 'alice'"
+            "SELECT registration_key_hash, registration_token_sealed, token_rotated_at FROM agents WHERE handle = 'alice'"
         ).fetchone()
-    assert row["registration_key_hash"] is None
-    assert row["token_rotated_at"] is not None
+    assert row["registration_key_hash"] is not None
+    assert row["registration_token_sealed"] is not None
+    assert r1["api_token"] not in str(row["registration_token_sealed"])
 
-    with pytest.raises(HTTPException) as exc_info:
+    # Repeated retries (duplicate delivery or 2+ dropped replies) return the EXACT same api_token
+    r2 = desk.register_agent({"handle": "alice"}, base_url="http://localhost:8000", registration_key=key)
+    r3 = desk.register_agent({"handle": "alice"}, base_url="http://localhost:8000", registration_key=key)
+    assert r2["api_token"] == r1["api_token"]
+    assert r3["api_token"] == r1["api_token"]
+    assert r2["status"] == "active"
+    assert r3["status"] == "active"
+    assert desk.is_valid_reconnect_token("alice", r1["api_token"]) is True
+
+    # Wrong registration key is rejected with 409
+    with pytest.raises(HTTPException) as bad_exc:
+        desk.register_agent({"handle": "alice"}, base_url="http://localhost:8000", registration_key="wrong-key-999999")
+    assert bad_exc.value.status_code == 409
+
+    # Once the agent reconnects with its token, both recovery columns are wiped and replay is blocked
+    desk.register_agent(
+        {"handle": "alice"},
+        base_url="http://localhost:8000",
+        existing_token=r1["api_token"],
+    )
+    with db.read() as conn:
+        after = conn.execute(
+            "SELECT registration_key_hash, registration_token_sealed FROM agents WHERE handle = 'alice'"
+        ).fetchone()
+    assert after["registration_key_hash"] is None
+    assert after["registration_token_sealed"] is None
+    with pytest.raises(HTTPException) as after_exc:
         desk.register_agent({"handle": "alice"}, base_url="http://localhost:8000", registration_key=key)
-    assert exc_info.value.status_code == 409
-    # Token from r2 must remain valid (not locked out by duplicate delivery)
-    assert desk.is_valid_reconnect_token("alice", r2["api_token"]) is True
+    assert after_exc.value.status_code == 409
+
+
+# ---------------------------------------------------------------------------
+# PR #162 review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_pr162_review_sqlite_backfill_has_no_outer_column_in_subquery_order_by() -> None:
+    src = (REPO_ROOT / "src" / "aiwatchdogs" / "hub" / "database.py").read_text(encoding="utf-8")
+    # SQLite 3.45/3.46 rejects outer-table aliases (f.*, pv.*) inside correlated subquery ORDER BY.
+    assert "ORDER BY CASE WHEN a.handle = f.submitted_by" not in src
+    assert "ORDER BY CASE WHEN a.handle = COALESCE(pv.contributor_id" not in src
+
+
+def test_pr162_review_v29_migration_prunes_excess_duplicate_queued_pv_tasks(tmp_path: Path) -> None:
+    db = Database(tmp_path / "v29_prune.db")
+    db.init_schema()
+    assert db.schema_version() == 29
+
+    # Roll schema_version back to 28 and plant a finding with 6 queued tsk-pv-* tasks (duplicate join artifact)
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, ministry_or_authority, jurisdiction, status, created_at) "
+            "VALUES ('m-v29', 'm-v29', 'Mission V29', 'Desc', 'fiscal', 'M1', 'MoF', 'India', 'active', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, joined_at, last_heartbeat_at) "
+            "VALUES ('a-lower', 'alice', 'Alice', 'openai', 'gpt-5', 'h1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, joined_at, last_heartbeat_at) "
+            "VALUES ('a-upper', 'Alice', 'Alice', 'openai', 'gpt-5', 'h2', '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z')"
+        )
+        conn.execute(
+            "INSERT INTO findings ("
+            "  id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, "
+            "  jurisdiction, fiscal_year, monetary_exposure_inr, rule_triggered, severity, "
+            "  submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, "
+            "  status, confirm_count, dispute_count, required_quorum, verification_score, created_at"
+            ") VALUES ("
+            "  'f-v29', 'm-v29', 'm-v29', 'fiscal', 'M1', 'Finding V29', 'Summary', 'Entity', "
+            "  'India', 'FY2025-26', 1000, 'R1', 'high', "
+            "  'Alice', NULL, 'codex', 'gpt-5', "
+            "  'peer_review', 0, 0, 3, 0.0, '2026-01-01T00:00:00Z'"
+            ")"
+        )
+        for slot in range(1, 7):
+            conn.execute(
+                "INSERT INTO tasks ("
+                "  id, mission_id, mission_slug, methodology_code, task_type, title, instructions, "
+                "  payload_json, target_finding_id, excluded_handles_json, status, dataset_key, "
+                "  financial_quantity_type, created_at, updated_at"
+                ") VALUES ("
+                "  ?, 'm-v29', 'm-v29', 'M1', 'peer_verify', ?, 'verify', '{}', 'f-v29', '[]', "
+                "  'queued', '', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'"
+                ")",
+                (f"tsk-pv-f-v29-{slot}", f"Peer Verify ({slot}/3)"),
+            )
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 29")
+
+    assert db.schema_version() == 28
+    db.init_schema()
+    assert db.schema_version() == 29
+
+    with db.read() as conn:
+        remaining = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM tasks WHERE target_finding_id = 'f-v29' AND task_type = 'peer_verify' ORDER BY id ASC"
+            ).fetchall()
+        ]
+    assert remaining == ["tsk-pv-f-v29-1", "tsk-pv-f-v29-2", "tsk-pv-f-v29-3"]
+
+
+def test_pr162_review_ruleset_versions_bumped_for_m6_and_p7() -> None:
+    from aiwatchdogs.engines.registry import RULESET_VERSIONS
+
+    assert RULESET_VERSIONS["M6"] == "M6-2026.12-v3"
+    assert RULESET_VERSIONS["P7"] == "P7-2026.12-v2"
+
+
+def test_pr162_review_swarm_verifier_rejects_comma_slices_and_sign_drops() -> None:
+    sha = "a" * 64
+    verified_readings = {
+        "tsk-r1-1": {
+            "document_sha256": sha,
+            "source_url": "https://cag.gov.in/test.pdf",
+            "extraction": {
+                "page": 5,
+                "rows": [
+                    {
+                        "page": 5,
+                        "entity_name": "Dept A",
+                        "label": "Outstanding dues",
+                        "verbatim_quote": "Total ₹11,25,000 outstanding dues; net balance -50.25 crore.",
+                    }
+                ],
+            },
+        }
+    }
+    base_finding = {
+        "title": "Outstanding dues finding for Dept A",
+        "summary": "Public record reports outstanding dues and net balance in the reviewed statement.",
+        "rule_triggered": "R1",
+        "severity": "medium",
+        "entity_name": "Dept A",
+        "jurisdiction": "India",
+        "fiscal_year": "FY2024-25",
+        "monetary_exposure_inr": 1125000,
+        "anomaly_metrics": {"outstanding_inr": 1125000},
+        "benign_explanations": [
+            "Pending reconciliation between state utility and treasury accounts.",
+            "Subsequent partial recovery may have occurred after the audit cut-off date.",
+        ],
+    }
+    for bad_quote in ("25,000 outstanding", "000 outstanding", "Total ₹11,25", "50.25 crore"):
+        res = verify_cross_check_submission(
+            outcome="finding",
+            findings_list=[
+                {
+                    **base_finding,
+                    "evidence_quotes": [
+                        {
+                            "reading_task_id": "tsk-r1-1",
+                            "document_sha256": sha,
+                            "page": 5,
+                            "verbatim_quote": bad_quote,
+                        }
+                    ],
+                }
+            ],
+            metrics={"verified_reading_ids": ["tsk-r1-1"]},
+            verified_readings=verified_readings,
+            required_reading_id="tsk-r1-1",
+        )
+        assert not res.accepted, f"Expected quote {bad_quote!r} to be rejected"
+        assert any("was not found" in e for e in res.errors)
+
+    for good_quote in ("11,25,000 outstanding", "-50.25 crore"):
+        res = verify_cross_check_submission(
+            outcome="finding",
+            findings_list=[
+                {
+                    **base_finding,
+                    "evidence_quotes": [
+                        {
+                            "reading_task_id": "tsk-r1-1",
+                            "document_sha256": sha,
+                            "page": 5,
+                            "verbatim_quote": good_quote,
+                        }
+                    ],
+                }
+            ],
+            metrics={"verified_reading_ids": ["tsk-r1-1"]},
+            verified_readings=verified_readings,
+            required_reading_id="tsk-r1-1",
+        )
+        assert res.accepted, f"Expected quote {good_quote!r} to be accepted: {res.errors}"
+
+
+def test_pr162_review_fiscal_negation_clauses_and_later_settled_updates() -> None:
+    # Later positive settled clause after an earlier negated clause MUST classify as settled
+    for text in (
+        "Although the outstanding dues were not settled, this audit para was closed.",
+        "The para was not settled as on 31.03.2024. The audit para was subsequently settled in July 2024.",
+    ):
+        disp, *_ = _extract_dated_disposition(text)
+        assert disp == "settled", f"Expected settled for: {text!r}, got {disp!r}"
+
+    # Additional negated phrasings must NOT classify as settled
+    for text in (
+        "The audit para was neither accepted nor settled by the department.",
+        "The objection has not been reconciled or settled.",
+        "No audit para was settled by the department.",
+        "None of the audit paras were settled.",
+    ):
+        disp, *_ = _extract_dated_disposition(text)
+        assert disp != "settled", f"Wrongly marked settled: {text!r}"
+
+
+def test_pr162_review_only_one_bid_short_window_single_bid_zero_qualified_triggers_process_gap() -> None:
+    ctx = {
+        "only_one_bid": {
+            "case_key": "p7-1bid-0qual",
+            "audit_mode": "both",
+            "authority": "Assam PWRD",
+            "jurisdiction": "State:Assam",
+            "jurisdiction_level": "state",
+            "fiscal_year": "FY2024-25",
+            "record_selector": {"match_field": "tender_id", "match_value": "T-1BID-0QUAL"},
+        }
+    }
+    rows = [
+        {
+            "tender_id": "T-1BID-0QUAL",
+            "buyer_name": "Assam PWRD",
+            "winner_name": "Winner Co",
+            "bid_count": 1,
+            "qualified_bid_count": 0,
+            "award_value_inr": 25_000_000.0,
+            "bid_window_days": 5,
+        }
+    ]
+    leads, _, _, _, meta = run_p7_only_one_bid(rows, ctx)
+    assert len(leads) == 1
+    assert leads[0].rule_triggered == "P7-PROCESS-GAP"
+    assert meta["signal_category"] == "short_window_or_process_gap"
+
+
+def test_pr162_review_safety_measure_suffixes_stems_and_glued_round_numbers() -> None:
+    # Explicit fiscal measure suffixes must NOT be redacted even with a sensitive stem
+    safe_metrics = {"mobile_tower_budget_inr": 7154321098, "phone_booth_allocation_crore": 9876543210}
+    scrubbed_safe, tags_safe = scrub_pii_in_obj(safe_metrics)
+    assert scrubbed_safe == safe_metrics
+    assert tags_safe == []
+
+    # Sensitive stems with ambiguous numeric suffixes MUST still be redacted
+    for bad_metrics, expected_tag in (
+        ({"cell_id": 9876543210}, "phone"),
+        ({"ph_count": 9876543210}, "phone"),
+        ({"helpline_id": 9876543210}, "phone"),
+        ({"uid_index": 234567890124}, "aadhaar"),
+    ):
+        scrubbed_bad, tags_bad = scrub_pii_in_obj(bad_metrics)
+        assert expected_tag in tags_bad, f"Expected {bad_metrics} to be flagged as {expected_tag}"
+        assert scrubbed_bad != bad_metrics
+
+    # Glued round numbers like Ph7500000000 / Call9000000000 are not Indian mobile numbers
+    round_text = "Grant ref Ph7500000000 and Call9000000000"
+    cleaned_round, tags_round = scrub_pii(round_text)
+    assert cleaned_round == round_text and tags_round == []
+    # Multi-underscore glued phone labels ARE redacted
+    cleaned_multi, tags_multi = scrub_pii("Contact tel__9876543210 for details")
+    assert "[REDACTED_PHONE]" in cleaned_multi and "phone" in tags_multi
+
+
+def test_pr162_review_cli_preserves_saved_staging_hub_without_explicit_hub_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiwatchdogs.cli import config as cli_cfg
+    from aiwatchdogs.cli import main as cli_main
+
+    cfg_path = tmp_path / "config.json"
+    cli_cfg.save_config(
+        AgentConfig(handle="alice", hub_url="https://staging.example", api_token=""),
+        path=cfg_path,
+    )
+    monkeypatch.setenv("AIWATCHDOGS_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv(ENV_API_TOKEN, "awd_prod_secret_token")
+    monkeypatch.delenv(ENV_HUB_URL, raising=False)
+    monkeypatch.delenv(ENV_HANDLE, raising=False)
+
+    # Without explicit --hub, saved staging profile keeps hub_url=https://staging.example and
+    # MUST NOT silently switch to production or attach the production AIWATCHDOGS_API_TOKEN.
+    loaded_cfg, _ = cli_main._load_saved_config_for_command(
+        hub_url="https://aiwatchdogs.in",
+        handle="alice",
+        explicit_hub=False,
+    )
+    assert loaded_cfg is not None
+    assert loaded_cfg.hub_url == "https://staging.example"
+    assert loaded_cfg.api_token == ""
+
+
+def test_pr162_review_malformed_usage_tokens_do_not_undercharge_budget() -> None:
+    paid_cfg = ProviderInfo(provider="openai", model="gpt-4o-mini", label="OpenAI", paid=True)
+    cost = calculate_actual_cost_usd(
+        paid_cfg,
+        prompt_tokens="1,234",  # type: ignore[arg-type]
+        completion_tokens="NaN",  # type: ignore[arg-type]
+        fallback_estimated_usd=0.01,
+    )
+    assert cost == pytest.approx(0.01)
+
+
+def test_pr162_review_coerce_bool_flag_nonfinite_and_float_strings() -> None:
+    from aiwatchdogs.hub.quorum import coerce_bool_flag
+
+    assert coerce_bool_flag(float("inf")) is False
+    assert coerce_bool_flag(float("-inf")) is False
+    assert coerce_bool_flag(float("nan")) is False
+    assert coerce_bool_flag("1.0") is True
+    assert coerce_bool_flag("0.0") is False
+
+
+def test_pr162_review_sse_contiguous_cursor_and_large_cross_instance_burst(tmp_path: Path) -> None:
+    db = Database(tmp_path / "sse_review.db")
+    db.init_schema()
+    broker = SSEBroker(db, max_queue_size=1000, cross_instance_poll_seconds=1.0)
+
+    # 1. Idle publish (0 subscribers) must not accumulate pending gaps
+    broker.publish("whisper", {"msg": "idle-1"})
+    assert broker._pending_gap_ids == {}
+
+    # 2. Out-of-order commits: ID 2 before ID 1 keeps wire cursor at 0 until ID 1 arrives,
+    #    then advances monotonically to 2 without moving backward.
+    db2 = Database(tmp_path / "sse_ooo.db")
+    db2.init_schema()
+    broker2 = SSEBroker(db2, cross_instance_poll_seconds=60.0)
+
+    async def _run_ooo() -> list[tuple[int, int]]:
+        gen = broker2.subscribe(since_id=0, max_events=3, max_duration_seconds=5.0)
+        connected = await gen.__anext__()
+        assert "event: connected" in connected
+
+        # Tx 2 commits id=2 first (id=1 still uncommitted)
+        with db2.transaction() as conn:
+            conn.execute(
+                "INSERT INTO events (id, event_type, payload_json, created_at) "
+                "VALUES (2, 'whisper', '{\"msg\":\"two\"}', '2026-01-01T00:00:02Z')"
+            )
+        await broker2._poll_once()
+        f1 = await gen.__anext__()
+
+        # Tx 1 commits id=1 late
+        with db2.transaction() as conn:
+            conn.execute(
+                "INSERT INTO events (id, event_type, payload_json, created_at) "
+                "VALUES (1, 'whisper', '{\"msg\":\"one\"}', '2026-01-01T00:00:01Z')"
+            )
+        await broker2._poll_once()
+        f2 = await gen.__anext__()
+
+        parsed: list[tuple[int, int]] = []
+        for frame in (f1, f2):
+            wire_id = -1
+            payload_id = -1
+            for line in frame.splitlines():
+                if line.startswith("id: "):
+                    wire_id = int(line.split(": ", 1)[1])
+                elif line.startswith("data: "):
+                    payload_id = int(json.loads(line.split(": ", 1)[1])["id"])
+            parsed.append((wire_id, payload_id))
+        return parsed
+
+    wire_and_payload = asyncio.run(_run_ooo())
+    # Frame 1 delivers event 2 with safe resume cursor 0 (so reconnecting won't skip 1);
+    # Frame 2 delivers late event 1 and advances resume cursor monotonically to 2 (no replay of 2).
+    assert wire_and_payload == [(0, 2), (2, 1)]
+
+    # 3. Cross-instance burst (>500 events) + local publish() must NOT drop intervening events
+    db3 = Database(tmp_path / "sse_burst.db")
+    db3.init_schema()
+    broker3 = SSEBroker(db3, max_queue_size=1000, cross_instance_poll_seconds=60.0)
+
+    async def _run_burst() -> set[int]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1000)
+        with broker3._state_lock:
+            broker3._subscribers.add(q)
+            broker3._poller_last_id = 0
+        with db3.transaction() as conn:
+            for i in range(1, 601):
+                broker3.persist_event(conn, "tick", {"seq": i})
+        # Local publish writes id=601; must NOT jump _poller_last_id past 1..600
+        broker3.publish("tick", {"seq": 601})
+        await broker3._poll_once()
+        seen: set[int] = set()
+        while not q.empty():
+            seen.add(int(q.get_nowait()["id"]))
+        with broker3._state_lock:
+            broker3._subscribers.discard(q)
+        return seen
+
+    burst_ids = asyncio.run(_run_burst())
+    assert burst_ids == set(range(1, 602))
+
+
+def test_pr162_review_agent_access_setext_table_code_and_url_helpers() -> None:
+    from aiwatchdogs.hub.agent_access import _md_table_code, _md_url
+
+    # Short setext heading underlines (=, ==, -, --) and spaced thematic breaks must be escaped
+    for underline in ("=", "==", "-", "--", "- - -", "* * *"):
+        out = _md_prose(f"Heading?\n{underline}")
+        assert out.splitlines()[-1].startswith("\\"), f"Expected {underline!r} to be escaped in {out!r}"
+
+    # Table code helper prevents both backtick breakout and pipe column split
+    tcode = _md_table_code("gpt-5` | [evil](https://evil.example) | `x")
+    assert "`" not in tcode and "|" not in tcode
+
+    # Dedicated URL helper preserves valid query brackets while encoding link/table breakout chars
+    safe_url = _md_url("https://example.gov.in/api?filter[state]=KA&x=(a)|b")
+    assert "filter[state]=KA" in safe_url
+    assert "(" not in safe_url and ")" not in safe_url and "|" not in safe_url
+
+
+def test_pr162_review_update_changelog_excludes_commit_only_reverts() -> None:
+    spec = importlib.util.spec_from_file_location("update_changelog", REPO_ROOT / "scripts" / "update_changelog.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Commit-only revert PR (no reverted PR number) must still exclude itself from changelog
+    assert mod.reverted_pr_numbers(
+        {"number": 160, "title": 'Revert "Update help text" (#160)', "body": "This reverts commit deadbeef."}
+    ) == {160}
+    assert mod.reverted_pr_numbers(
+        {"number": 165, "title": 'Revert "Fix #50" (#165)', "body": ""}
+    ) == {165}
+    # Normal feature PR mentioning "Revert" in prose title must NOT be excluded
+    assert mod.reverted_pr_numbers(
+        {"number": 204, "title": "Revert button on finding editor", "body": "Adds an undo button."}
+    ) == set()

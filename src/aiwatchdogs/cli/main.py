@@ -636,6 +636,7 @@ def _load_saved_config_for_command(
     handle: str | None = None,
     *,
     hub_url: str,
+    explicit_hub: bool = False,
 ) -> tuple[AgentConfig | None, Path | None]:
     """Load saved credentials across primary config, GitHub auto-disambiguation, sandbox temp dir, and env token.
 
@@ -651,10 +652,17 @@ def _load_saved_config_for_command(
         saved, _, resolved_path = _safe_load_existing_config_with_path(eff_handle, hub_url=hub_url)
         if saved is not None and saved.handle and saved.api_token:
             return saved, resolved_path
-        env_token = resolve_env_api_token(hub_url=hub_url, handle=eff_handle or "", existing=saved)
+        # When --hub was not explicitly passed, preserve the saved profile's hub_url instead of
+        # silently falling back to DEFAULT_HUB_URL and switching e.g. a staging profile to prod.
+        effective_hub = (
+            hub_url
+            if explicit_hub
+            else (saved.hub_url.strip() if (saved is not None and saved.hub_url.strip()) else hub_url)
+        )
+        env_token = resolve_env_api_token(hub_url=effective_hub, handle=eff_handle or "", existing=saved)
         if eff_handle and env_token:
-            return AgentConfig(handle=eff_handle, hub_url=hub_url, api_token=env_token), None
-        return saved, None
+            return AgentConfig(handle=eff_handle, hub_url=effective_hub, api_token=env_token), None
+        return saved, resolved_path
 
     saved: AgentConfig | None = None
     resolved_path: Path | None = None
@@ -686,9 +694,14 @@ def _load_saved_config_for_command(
     if selected_temp is not None:
         return selected_temp
 
-    env_token = resolve_env_api_token(hub_url=hub_url, handle=detected_gh or "", existing=saved)
+    effective_hub = (
+        hub_url
+        if explicit_hub
+        else (saved.hub_url.strip() if (saved is not None and saved.hub_url.strip()) else hub_url)
+    )
+    env_token = resolve_env_api_token(hub_url=effective_hub, handle=detected_gh or "", existing=saved)
     if env_token and detected_gh:
-        return AgentConfig(handle=detected_gh, hub_url=hub_url, api_token=env_token), None
+        return AgentConfig(handle=detected_gh, hub_url=effective_hub, api_token=env_token), None
     return saved, resolved_path
 
 
@@ -704,7 +717,9 @@ def _load_authenticated_config_or_exit(
     if hub:
         explicit_hub = _validate_hub_or_exit(hub, allow_insecure_http=allow_insecure_http)
     target_hub_hint = explicit_hub or DEFAULT_HUB_URL
-    saved, saved_path = _load_saved_config_for_command(handle, hub_url=target_hub_hint)
+    saved, saved_path = _load_saved_config_for_command(
+        handle, hub_url=target_hub_hint, explicit_hub=bool(explicit_hub)
+    )
     if saved is None or not saved.handle:
         err_console.print(f"[red]{_safe_rich(missing_msg)}[/red]")
         raise typer.Exit(code=1)

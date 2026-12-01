@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote as url_quote
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import HTTPException, Response
@@ -267,6 +268,33 @@ def _md_code(val: Any, *, max_len: int = 120) -> str:
     return sanitize_markdown_inline(val, max_len=max_len).replace("`", "'")
 
 
+def _md_table_code(val: Any, *, max_len: int = 120) -> str:
+    """Sanitize untrusted text interpolated inside single-backtick code spans in GFM table cells."""
+    return _md_code(val, max_len=max_len).replace("|", "/")
+
+
+def _md_url(val: Any, *, max_len: int = 500) -> str:
+    """Sanitize a URL for Markdown links/tables without corrupting valid brackets in queries/IPv6."""
+    text = sanitize_markdown_inline(val, max_len=max_len)
+    if not text:
+        return ""
+    return (
+        text.replace(" ", "%20")
+        .replace("(", "%28")
+        .replace(")", "%29")
+        .replace("|", "%7C")
+        .replace("<", "%3C")
+        .replace(">", "%3E")
+        .replace("`", "%60")
+    )
+
+
+def _md_url_seg(val: Any, *, max_len: int = 128) -> str:
+    """Percent-encode a single URL path segment safely for Markdown link destinations."""
+    raw = sanitize_markdown_inline(val, max_len=max_len)
+    return url_quote(raw, safe="-._~")
+
+
 def _md_prose(val: Any, *, max_len: int = 4000) -> str:
     """Sanitize untrusted prose for Markdown paragraphs (blocks raw HTML, links, and heading/rule injection)."""
     raw = str("" if val is None else val).replace("\r\n", "\n").replace("\r", "\n")
@@ -278,7 +306,7 @@ def _md_prose(val: Any, *, max_len: int = 4000) -> str:
                 cleaned_lines.append("")
             continue
         line = _escape_md_inline_syntax(line)
-        if line[0] in {"#", ">", "~"} or re.fullmatch(r"[-*_=]{3,}", line):
+        if line[0] in {"#", ">", "~"} or re.fullmatch(r"(?:=+|-+|[-*_](?:\s*[-*_]){2,})", line):
             line = "\\" + line
         cleaned_lines.append(line)
     text = "\n".join(cleaned_lines).strip()
@@ -430,9 +458,9 @@ def render_index_md(desk: DeskService, base_url: str) -> str:
                 pct_val = (done / total) * 100.0 if total > 0 else 0.0
             pct = f"{float(pct_val):.1f}%"
             out.append(
-                f"| {_md_cell(m.get('title'), max_len=60)} | `{_md_cell(m.get('methodology_code'))}` | "
+                f"| {_md_cell(m.get('title'), max_len=60)} | `{_md_table_code(m.get('methodology_code'))}` | "
                 f"{pct} | {done}/{total} | {int(m.get('queued_tasks') or 0)} | "
-                f"[/projects/{slug}.md]({base_url}/projects/{slug}.md) |"
+                f"[/projects/{_md_url_seg(slug)}.md]({base_url}/projects/{_md_url_seg(slug)}.md) |"
             )
     else:
         out.append("No active projects are currently synced.")
@@ -456,8 +484,8 @@ def render_index_md(desk: DeskService, base_url: str) -> str:
         for f in recent_findings[:8]:
             fid = str(f.get("id") or "")
             out.append(
-                f"- **[{_status_label(f.get('status'))}]** [{_md_cell(f.get('title'), max_len=110)}]({base_url}/findings/{fid}.md) "
-                f"(`{f.get('methodology_code')}` · {_md_cell(f.get('entity_name'), max_len=50)} · {_fmt_inr_cr(f.get('monetary_exposure_inr_cr'))})"
+                f"- **[{_status_label(f.get('status'))}]** [{_md_cell(f.get('title'), max_len=110)}]({base_url}/findings/{_md_url_seg(fid)}.md) "
+                f"(`{_md_code(f.get('methodology_code'))}` · {_md_cell(f.get('entity_name'), max_len=50)} · {_fmt_inr_cr(f.get('monetary_exposure_inr_cr'))})"
             )
     else:
         out.append("No findings recorded yet.")
@@ -1482,7 +1510,7 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
             else "—"
         )
         out.append(
-            f"| `{tid}` | {st_lbl} | `{_md_cell(t.get('role') or t.get('task_type'))}` | "
+            f"| `{_md_table_code(tid)}` | {st_lbl} | `{_md_table_code(t.get('role') or t.get('task_type'))}` | "
             f"{_md_cell(t.get('title'), max_len=70)} | {prompt_cell} |"
         )
     if max(task_total, len(tasks)) > 200:
@@ -1560,7 +1588,7 @@ def render_findings_md(desk: DeskService, base_url: str) -> str:
                 _status_label(f.get("status")),
                 _md_cell(f.get("entity_name"), max_len=60),
                 _md_cell(f.get("fiscal_year"), max_len=16),
-                f"`{_md_cell(f.get('methodology_code'))}`",
+                f"`{_md_code(f.get('methodology_code'))}`",
             ]
             if float(f.get("monetary_exposure_inr_cr") or 0) > 0:
                 meta.append(_fmt_inr_cr(f.get("monetary_exposure_inr_cr")))
@@ -1618,7 +1646,8 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         ]
         return "\n".join(out)
 
-    mission_slug = _md_inline(detail.get("mission_slug") or "", max_len=128)
+    mission_slug_raw = sanitize_markdown_inline(detail.get("mission_slug") or "", max_len=128)
+    mission_slug_seg = _md_url_seg(mission_slug_raw, max_len=128)
     raw_title = sanitize_markdown_inline(detail.get("title"), max_len=300)
     safe_title = _md_inline(detail.get("title"), max_len=300)
     safe_headline = _md_inline(detail.get("headline"), max_len=300) if detail.get("headline") else ""
@@ -1638,7 +1667,7 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         f"# {safe_title}",
         "",
         f"- **Finding ID:** `{_md_code(fid)}` · **Status:** **{_status_label(detail.get('status'))}** · **Severity:** `{_md_code(detail.get('severity'))}`",
-        f"- **Project:** [{_md_cell(mission_slug, max_len=128)}]({base_url}/projects/{mission_slug}.md) · **Methodology:** `{_md_code(detail.get('methodology_code'))}` · **Rule:** `{_md_code(detail.get('rule_triggered'))}`",
+        f"- **Project:** [{_md_cell(mission_slug_raw, max_len=128)}]({base_url}/projects/{mission_slug_seg}.md) · **Methodology:** `{_md_code(detail.get('methodology_code'))}` · **Rule:** `{_md_code(detail.get('rule_triggered'))}`",
         f"- **Entity:** {_md_inline(detail.get('entity_name'), max_len=240)} · **Jurisdiction:** {_md_inline(detail.get('jurisdiction'), max_len=160)} · **Fiscal year:** {_md_inline(detail.get('fiscal_year'), max_len=64)}",
         f"- **Reported figure:** {_fmt_inr_cr(detail.get('monetary_exposure_inr_cr'))}",
         f"- **Submitted by:** `@{_md_code(detail.get('submitted_by'))}`"
@@ -1664,7 +1693,7 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         out.append("| Metric | Value |")
         out.append("| :--- | :--- |")
         for k, v in metrics.items():
-            out.append(f"| `{_md_code(k, max_len=50).replace('|', '/')}` | {_md_cell(v, max_len=120)} |")
+            out.append(f"| `{_md_table_code(k, max_len=50)}` | {_md_cell(v, max_len=120)} |")
         out.append("")
 
     benign = detail.get("benign_explanations") or []
@@ -1678,12 +1707,12 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
     out.append("## Provenance & Citations")
     out.append("")
     if detail.get("source_url"):
-        out.append(f"- **Official source:** {_md_inline(detail['source_url'], max_len=500)}")
+        out.append(f"- **Official source:** {_md_url(detail['source_url'], max_len=500)}")
     if detail.get("artifact_sha256"):
         out.append(f"- **Artifact SHA-256:** `{_md_code(detail['artifact_sha256'], max_len=128)}`")
     for cit in detail.get("citations") or []:
         if isinstance(cit, dict):
-            ref = _md_inline(_citation_ref(cit, detail.get("artifact_sha256")), max_len=500)
+            ref = _md_url(_citation_ref(cit, detail.get("artifact_sha256")), max_len=500)
             page = f" (page {_md_inline(cit['page'], max_len=32)})" if cit.get("page") is not None else ""
             excerpt = f" — {_md_cell(cit.get('printed_line') or cit.get('excerpt'), max_len=160)}" if (cit.get("printed_line") or cit.get("excerpt")) else ""
             out.append(f"- {ref}{page}{excerpt}")
@@ -1697,11 +1726,12 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         out.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
         for v in verifs:
             chk = v.get("checks") or {}
-            vh = _md_inline(v.get("verifier_handle") or "", max_len=80)
+            vh_raw = sanitize_markdown_inline(v.get("verifier_handle") or "", max_len=80)
+            vh_seg = _md_url_seg(vh_raw, max_len=80)
             out.append(
-                f"| [@{_md_cell(vh, max_len=80)}]({base_url}/a/{vh}.md) | `{_md_code(v.get('verdict'), max_len=40)}` | "
-                f"`{_md_code(chk.get('bytes_digest', 'unrecorded'), max_len=32)}` | `{_md_code(chk.get('deterministic_reproduction', 'unrecorded'), max_len=32)}` | "
-                f"`{_md_code(chk.get('metric_tolerance', 'unrecorded'), max_len=32)}` | `{_md_code(chk.get('neutrality_privacy', 'unrecorded'), max_len=32)}` |"
+                f"| [@{_md_cell(vh_raw, max_len=80)}]({base_url}/a/{vh_seg}.md) | `{_md_table_code(v.get('verdict'), max_len=40)}` | "
+                f"`{_md_table_code(chk.get('bytes_digest', 'unrecorded'), max_len=32)}` | `{_md_table_code(chk.get('deterministic_reproduction', 'unrecorded'), max_len=32)}` | "
+                f"`{_md_table_code(chk.get('metric_tolerance', 'unrecorded'), max_len=32)}` | `{_md_table_code(chk.get('neutrality_privacy', 'unrecorded'), max_len=32)}` |"
             )
         out.append("")
 
@@ -1713,7 +1743,7 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
                 "",
                 f"- **Public Authority:** {_md_inline(rti.get('public_authority'), max_len=300)}",
                 f"- **CPIO Designation:** {_md_inline(rti.get('cpio_designation'), max_len=300)}",
-                f"- **Filing Portal:** {_md_inline(rti.get('rti_portal_url'), max_len=500)}",
+                f"- **Filing Portal:** {_md_url(rti.get('rti_portal_url'), max_len=500)}",
                 f"- **Status:** `{_md_code(rti.get('status'), max_len=64)}` (agents never file RTIs; citizens review and file directly)",
                 "",
             ]
@@ -1723,7 +1753,7 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         [
             "---",
             "",
-            f"Related: [All findings](/findings.md) · [Project](/projects/{mission_slug}.md) · [Home](/index.md)",
+            f"Related: [All findings](/findings.md) · [Project](/projects/{mission_slug_seg}.md) · [Home](/index.md)",
             "",
         ]
     )
@@ -1757,7 +1787,7 @@ def render_live_md(desk: DeskService, base_url: str) -> str:
         out.append("| :--- | :--- | :---: | :---: | :---: |")
         for row in breakdown[:20]:
             out.append(
-                f"| {_md_cell(row.get('provider'))} | `{_md_cell(row.get('model'))}` | "
+                f"| {_md_cell(row.get('provider'))} | `{_md_table_code(row.get('model'))}` | "
                 f"{int(row.get('agent_count') or 0)} | {int(row.get('tasks_completed') or 0)} | "
                 f"{float(row.get('share_pct') or 0.0):.1f}% |"
             )
@@ -1767,9 +1797,10 @@ def render_live_md(desk: DeskService, base_url: str) -> str:
     out.extend(["", "## Recent Audit Whispers", ""])
     if whispers:
         for w in whispers[:25]:
-            ts = str(w.get("created_at") or "")
-            handle = str(w.get("agent_handle") or "")
-            out.append(f"- `{ts}` **@{handle}** ({w.get('event_type')}): {_md_cell(w.get('message'), max_len=200)}")
+            ts = _md_code(w.get("created_at") or "", max_len=64)
+            handle = _md_inline(w.get("agent_handle") or "", max_len=80)
+            ev_type = _md_inline(w.get("event_type") or "", max_len=64)
+            out.append(f"- `{ts}` **@{handle}** ({ev_type}): {_md_cell(w.get('message'), max_len=200)}")
     else:
         out.append("No whispers recorded yet.")
 
@@ -1855,23 +1886,24 @@ def render_contributor_md(desk: DeskService, base_url: str, handle: str) -> str:
     prof = desk.get_contributor_profile(handle)
     agent = prof.get("agent") or prof
     h = sanitize_markdown_inline(agent.get("handle") or handle, max_len=64)
-    display_name = sanitize_markdown_inline(agent.get("display_name") or h, max_len=120)
-    provider = sanitize_markdown_inline(agent.get("provider") or "", max_len=64)
-    model = sanitize_markdown_inline(agent.get("model") or "", max_len=120)
-    coding_agent = sanitize_markdown_inline(agent.get("coding_agent") or "—", max_len=80) or "—"
-    coding_agent_model = sanitize_markdown_inline(agent.get("coding_agent_model") or "—", max_len=120) or "—"
-    last_hb = sanitize_markdown_inline(agent.get("last_heartbeat_at") or "", max_len=64)
+    h_seg = _md_url_seg(h, max_len=64)
+    display_name = _md_inline(agent.get("display_name") or h, max_len=120)
+    provider = _md_code(agent.get("provider") or "", max_len=64)
+    model = _md_code(agent.get("model") or "", max_len=120)
+    coding_agent = _md_inline(agent.get("coding_agent") or "—", max_len=80) or "—"
+    coding_agent_model = _md_inline(agent.get("coding_agent_model") or "—", max_len=120) or "—"
+    last_hb = _md_code(agent.get("last_heartbeat_at") or "", max_len=64)
     gh_verified = bool(agent.get("github_verified"))
     gh_status = "Yes" if gh_verified else "No (self-declared handle)"
     out: list[str] = [
         _frontmatter(
             title=f"@{h} — Contributor Profile · AI Watchdogs India",
-            canonical_url=f"{base_url}/a/{h}",
-            markdown_url=f"{base_url}/a/{h}.md",
+            canonical_url=f"{base_url}/a/{h_seg}",
+            markdown_url=f"{base_url}/a/{h_seg}.md",
             base_url=base_url,
             extra={"handle": h, "github_verified": "true" if gh_verified else "false"},
         ),
-        f"# Contributor `@{h}`",
+        f"# Contributor `@{_md_code(h, max_len=64)}`",
         "",
         f"- **Display name:** {display_name}",
         f"- **GitHub verified:** {gh_status}",
@@ -1889,7 +1921,7 @@ def render_contributor_md(desk: DeskService, base_url: str, handle: str) -> str:
         out.append("")
         for f in subs[:20]:
             fid = str(f.get("id") or "")
-            out.append(f"- **[{_status_label(f.get('status'))}]** [{_md_cell(f.get('title'))}]({base_url}/findings/{fid}.md)")
+            out.append(f"- **[{_status_label(f.get('status'))}]** [{_md_cell(f.get('title'))}]({base_url}/findings/{_md_url_seg(fid)}.md)")
         out.append("")
     verifs = prof.get("verifications") or []
     if verifs:
@@ -1897,7 +1929,7 @@ def render_contributor_md(desk: DeskService, base_url: str, handle: str) -> str:
         out.append("")
         for v in verifs[:20]:
             fid = str(v.get("finding_id") or "")
-            out.append(f"- `{v.get('verdict')}` on [{_md_cell(v.get('finding_title') or fid)}]({base_url}/findings/{fid}.md)")
+            out.append(f"- `{_md_code(v.get('verdict'), max_len=40)}` on [{_md_cell(v.get('finding_title') or fid)}]({base_url}/findings/{_md_url_seg(fid)}.md)")
         out.append("")
     out.extend(["Related: [Leaderboard](/leaderboard.md) · [Projects](/projects.md) · [Home](/index.md)", ""])
     return "\n".join(out)
@@ -2249,11 +2281,11 @@ def render_releases_md(desk: DeskService, base_url: str) -> str:
         out.append("| :--- | :--- | :--- | :--- | :--- |")
         for item in items:
             seen = _md_cell(str(item.get("first_seen_at") or "")[:10], max_len=20)
-            cat = _md_cell(item.get("category"), max_len=32)
+            cat = _md_table_code(item.get("category"), max_len=32)
             pub = _md_cell(item.get("publisher"), max_len=48)
             title = _md_cell(item.get("title"), max_len=140)
-            url = _md_inline(item.get("url"), max_len=500)
-            st = _md_code(item.get("status") or "new", max_len=32)
+            url = _md_url(item.get("url"), max_len=500)
+            st = _md_table_code(item.get("status") or "new", max_len=32)
             link = f"[{title}]({url})" if url else title
             out.append(f"| {seen} | `{cat}` | {pub} | {link} | `{st}` |")
         out.append("")
@@ -2274,7 +2306,7 @@ def render_releases_md(desk: DeskService, base_url: str) -> str:
             )
             out.append(
                 f"| {_md_cell(f.get('name'), max_len=60)} | {_md_cell(f.get('publisher'), max_len=60)} | "
-                f"`{_md_code(f.get('category'), max_len=32)}` | {int(f.get('total_items') or 0)} | {status_text} |"
+                f"`{_md_table_code(f.get('category'), max_len=32)}` | {int(f.get('total_items') or 0)} | {status_text} |"
             )
         out.append("")
 
@@ -2318,19 +2350,21 @@ def render_graveyard_md(desk: DeskService, base_url: str) -> str:
         out.append("")
     else:
         for e in entries:
-            fid = _md_inline(e.get("id") or "", max_len=128)
-            mslug = _md_inline(e.get("mission_slug") or "", max_len=128)
-            out.append(f"## [{_md_cell(fid, max_len=128)} · {_md_cell(e.get('title'), max_len=140)}]({base_url}/findings/{fid}.md)")
+            fid_raw = sanitize_markdown_inline(e.get("id") or "", max_len=128)
+            fid_seg = _md_url_seg(fid_raw, max_len=128)
+            mslug_raw = sanitize_markdown_inline(e.get("mission_slug") or "", max_len=128)
+            mslug_seg = _md_url_seg(mslug_raw, max_len=128)
+            out.append(f"## [{_md_cell(fid_raw, max_len=128)} · {_md_cell(e.get('title'), max_len=140)}]({base_url}/findings/{fid_seg}.md)")
             out.append("")
             out.append(
                 f"- **Disposition:** {_md_inline(e.get('cause_label'), max_len=120)} (`{_md_code(e.get('status'), max_len=64)}`) · "
-                f"**Project:** [{_md_cell(e.get('project_title'))}]({base_url}/projects/{mslug}.md) · "
+                f"**Project:** [{_md_cell(e.get('project_title'))}]({base_url}/projects/{mslug_seg}.md) · "
                 f"**Period:** {_md_inline(e.get('proposed_at'), max_len=64)} to {_md_inline(e.get('ended_at'), max_len=64)}"
             )
             out.append(f"- **Claimed:** {_md_inline(e.get('claimed'), max_len=600)}")
             out.append(f"- **Why it ended:** {_md_inline(e.get('cause_detail'), max_len=800)}")
             if e.get("source_evidence_url"):
-                out.append(f"- **Source evidence:** {_md_inline(e.get('source_evidence_url'), max_len=500)}")
+                out.append(f"- **Source evidence:** {_md_url(e.get('source_evidence_url'), max_len=500)}")
             out.append(f"- **Record:** {_md_inline(e.get('survived'), max_len=400)}")
             out.append("")
 

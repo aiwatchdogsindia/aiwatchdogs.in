@@ -1170,9 +1170,13 @@ _ATN_NEGATED_SETTLED_RE = re.compile(
     r"(?i)\b(?:"
     r"(?:can|could|will|would|shall|should|may|might|has|have|had|is|are|was|were|do|does|did)\s+not|"
     r"cannot|can't|couldn't|won't|wouldn't|hasn't|haven't|isn't|aren't|wasn't|weren't|"
-    r"not|never|yet\s+to\s+be"
-    r")\s+(?:(?:yet|still|so\s+far|as\s+yet|finally|fully|to\s+be|been|be|reconciled\s+and)\s+){0,4}"
+    r"not|never|nor|yet\s+to\s+be|"
+    r"neither\s+(?:[a-z]+\s+){0,3}nor"
+    r")\s+(?:(?:yet|still|so\s+far|as\s+yet|finally|fully|to\s+be|been|be|"
+    r"reconciled\s+(?:and|or)|accepted\s+(?:and|or))\s+){0,4}"
     r"(?:settled|dropped|closed)\b"
+    r"|\b(?:no|none\s+of(?:\s+the)?)\s+(?:audit\s+)?(?:para(?:graph)?s?|observations?|objections?|atns?)\b"
+    r"[^\n.,;:]{0,40}?\b(?:settled|dropped|closed)\b"
 )
 
 
@@ -1184,15 +1188,21 @@ def _extract_dated_disposition(
     Never defaults ATN status to ``pending`` or fabricates ``years_pending = 2`` without dated/explicit evidence.
     """
     atn_status = "unrecorded"
-    settled_match = _ATN_SETTLED_RE.search(text)
-    if settled_match:
-        clause_start = max(
-            text.rfind("\n", 0, settled_match.start()) + 1,
-            text.rfind(".", 0, settled_match.start()) + 1,
+    for settled_match in _ATN_SETTLED_RE.finditer(text):
+        # Bound negation checks to the same clause as the matched settlement verb so an earlier
+        # concessive clause ("Although dues were not settled, this audit para was closed") does
+        # not falsely negate the later settlement statement, and chronological updates are found.
+        clause_sep = max(
+            text.rfind("\n", 0, settled_match.end()),
+            text.rfind(".", 0, settled_match.end()),
+            text.rfind(",", 0, settled_match.end()),
+            text.rfind(";", 0, settled_match.end()),
+            text.rfind(":", 0, settled_match.end()),
         )
-        clause_window = text[clause_start : settled_match.end()]
+        clause_window = text[clause_sep + 1 : settled_match.end()]
         if not _ATN_NEGATED_SETTLED_RE.search(clause_window):
             atn_status = "settled"
+            break
     if atn_status != "settled" and re.search(
         r"(?i)\b(?:atn|action\s+taken\s+note|departmental\s+reply|reply|response)\b[^\n.]{0,60}?"
         r"\b(?:unresolved|awaited|not\s+furnished|not\s+received|pending|still\s+awaited|no\s+reply)\b",

@@ -534,7 +534,9 @@ test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog st
   const statusSrc = readSrc('components/SystemStatus.tsx');
   assert.match(statusSrc, /addEventListener\('visibilitychange'/);
   assert.match(statusSrc, /new AbortController\(\)/);
-  assert.match(statusSrc, /reqId === seq/);
+  assert.match(statusSrc, /reqId > appliedSeq/);
+  assert.match(statusSrc, /window\.setTimeout\(/);
+  assert.doesNotMatch(statusSrc, /window\.setInterval\(/);
 
   const headerSrc = readSrc('components/Header.tsx');
   assert.match(headerSrc, /pathname === '\/missions'/);
@@ -544,8 +546,9 @@ test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog st
   assert.match(appSrc, /if \(!tabVisible \|\| !needsLiveUpdates\) return;/);
 
   const sseSrc = readSrc('hooks/useSwarmStream.ts');
-  assert.match(sseSrc, /COOLDOWN_STATUSES = new Set\(\[[^\]]*503[^\]]*\]\)/);
-  assert.doesNotMatch(sseSrc, /PERMANENT_DISABLE_STATUSES = new Set\(\[[^\]]*(?:404|503)[^\]]*\]\)/);
+  assert.match(sseSrc, /COOLDOWN_STATUSES = new Set\(\[[^\]]*429[^\]]*503[^\]]*\]\)/);
+  assert.doesNotMatch(sseSrc, /PERMANENT_DISABLE_STATUSES = new Set\(\[[^\]]*(?:404|429|503)[^\]]*\]\)/);
   assert.match(sseSrc, /scheduleCooldownRetry/);
+  assert.match(sseSrc, /cooldownUntilMs/);
   assert.match(sseSrc, /MAX_IMMEDIATE_FAILURES/);
 });

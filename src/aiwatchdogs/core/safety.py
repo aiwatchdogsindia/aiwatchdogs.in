@@ -99,11 +99,11 @@ _PHONE_BARE_SPLIT_RE = re.compile(
     rf"(?<![\w])([6-9]\d{{4}}{_SEP}\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}})(?![\w])"
 )
 # 3) Phone numbers with an explicit contact/phone label glued directly onto the digits
-# (e.g. Mob9876543210, Phone9876543210, contact_9876543210, tel_no9876543210) while keeping
-# unrelated alphanumeric IDs and hex digests untouched.
+# (e.g. Mob9876543210, Phone9876543210, contact_9876543210, tel__9876543210) while keeping
+# unrelated alphanumeric IDs, hex digests, and round fiscal figures untouched.
 _PHONE_GLUED_LABEL_RE = re.compile(
     rf"(?i)(\b(?:phone|mobile|mob|tel|telephone|ph|cell|contact|call|helpline|whatsapp)"
-    rf"(?:_?no\.?|_?num(?:ber)?)?_?)"
+    rf"(?:_*no\.?|_*num(?:ber)?)?_*)"
     rf"((?:\+?91{_SEP}?|0)?(?:[6-9]\d{{4}}{_SEP}?\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}}))(?![\w])"
 )
 _PHONE_CONTEXT_CUE_RE = re.compile(
@@ -254,7 +254,10 @@ _NON_PII_NUMERIC_KEYS = frozenset(
         "qty",
     }
 )
-_NON_PII_NUMERIC_SUFFIXES = (
+# Explicit currency / rate / duration / size suffixes that identify financial or statistical
+# measurements even when the key mentions a domain term like "mobile" or "aadhaar"
+# (e.g. mobile_tower_budget_inr, aadhaar_seeding_pct).
+_EXPLICIT_MEASURE_NUMERIC_SUFFIXES = (
     "_inr",
     "_rupees",
     "_rs",
@@ -265,26 +268,17 @@ _NON_PII_NUMERIC_SUFFIXES = (
     "_usd",
     "_amt",
     "_amount",
-    "_value",
     "_cost",
     "_price",
     "_budget",
     "_spend",
     "_outlay",
     "_exposure",
-    "_total",
-    "_sum",
-    "_count",
-    "_cnt",
-    "_qty",
     "_pct",
     "_percent",
     "_ratio",
     "_rate",
     "_share",
-    "_score",
-    "_rank",
-    "_index",
     "_days",
     "_months",
     "_years",
@@ -292,15 +286,29 @@ _NON_PII_NUMERIC_SUFFIXES = (
     "_ms",
     "_sec",
     "_seconds",
+    "_bytes",
+)
+# Generic/ambiguous structural suffixes that must NOT exempt keys carrying sensitive PII stems
+# (e.g. aadhaar_index, mobile_index, ph_count, uid_index, cell_id).
+_AMBIGUOUS_NUMERIC_SUFFIXES = (
+    "_value",
+    "_total",
+    "_sum",
+    "_count",
+    "_cnt",
+    "_qty",
+    "_score",
+    "_rank",
+    "_index",
     "_ts",
     "_timestamp",
-    "_bytes",
     "_size",
     "_len",
     "_length",
     "_rows",
     "_pages",
 )
+_NON_PII_NUMERIC_SUFFIXES = _EXPLICIT_MEASURE_NUMERIC_SUFFIXES + _AMBIGUOUS_NUMERIC_SUFFIXES
 
 # Official generic public-office mailboxes on .gov.in / .nic.in that are public statutory contacts.
 _OFFICIAL_ROLE_LOCAL_PARTS = frozenset(
@@ -703,13 +711,17 @@ _SENSITIVE_NUMERIC_KEY_TOKENS = frozenset(
         "aadhaar",
         "aadhar",
         "uidai",
+        "uid",
         "phone",
         "mobile",
         "mob",
+        "ph",
+        "cell",
         "tel",
         "telephone",
         "whatsapp",
         "contact",
+        "helpline",
     }
 )
 
@@ -718,11 +730,14 @@ def _is_non_pii_numeric_key(key: str) -> bool:
     norm = re.sub(r"[^a-z0-9]+", "_", key.replace("\x00", "").strip().lower()).strip("_")
     if not norm:
         return False
+    # Explicit currency/unit/percentage/duration keys (e.g. mobile_tower_budget_inr) are never personal PII.
+    if norm.endswith(_EXPLICIT_MEASURE_NUMERIC_SUFFIXES):
+        return True
     if set(norm.split("_")) & _SENSITIVE_NUMERIC_KEY_TOKENS:
         return False
     if norm in _NON_PII_NUMERIC_KEYS:
         return True
-    return norm.endswith(_NON_PII_NUMERIC_SUFFIXES)
+    return norm.endswith(_AMBIGUOUS_NUMERIC_SUFFIXES)
 
 
 def _scrub_pii_int(val: int, redactions: list[str]) -> tuple[bool, Any]:
@@ -980,8 +995,18 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
             return False
         return True
 
+    def _is_glued_phone(match: re.Match[str], _view: str = "") -> bool:
+        raw_num = match.group(2)
+        digits = re.sub(r"\D+", "", raw_num)
+        # Skip round fiscal-style 10-digit numbers ending in 00000 when glued to unprefixed labels (e.g. Ph7500000000).
+        if len(digits) == 10 and digits.endswith("00000"):
+            return False
+        return True
+
     if cleaned.isascii():
         def _replace_glued_phone(match: re.Match[str]) -> str:
+            if not _is_glued_phone(match, cleaned):
+                return match.group(0)
             _record_redaction(redactions, "phone")
             return f"{match.group(1)}[REDACTED_PHONE]"
 
@@ -1007,7 +1032,7 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
         cleaned = _PHONE_BARE_RE.sub(_replace_bare_phone, cleaned)
     else:
         cleaned, phone_hit_0 = _replace_spans_with_views(
-            cleaned, _PHONE_GLUED_LABEL_RE, "[REDACTED_PHONE]", group=2
+            cleaned, _PHONE_GLUED_LABEL_RE, "[REDACTED_PHONE]", group=2, predicate=_is_glued_phone
         )
         cleaned, phone_hit_1 = _replace_spans_with_views(cleaned, _PHONE_PREFIXED_RE, "[REDACTED_PHONE]")
         cleaned, phone_hit_2 = _replace_spans_with_views(

@@ -34,13 +34,13 @@ services:
       AIWATCHDOGS_TOKEN_PEPPER: ${AIWATCHDOGS_TOKEN_PEPPER:-}
       AIWATCHDOGS_IP_HASH_SECRET: ${AIWATCHDOGS_IP_HASH_SECRET:-}
       AIWATCHDOGS_VOTE_SALT: ${AIWATCHDOGS_VOTE_SALT:-}
-      # Fail closed by default: the default Compose stack publishes 127.0.0.1:8000 directly
-      # (traffic arrives from the Docker bridge gateway), so caller-supplied X-Real-IP headers
-      # must NOT be trusted unless running behind a reverse proxy that overwrites X-Real-IP
-      # (e.g. `docker compose --profile tls up` with AIWATCHDOGS_TRUST_PROXY=1 and a pinned
-      # AIWATCHDOGS_TRUSTED_PROXY_IPS allowlist for the proxy container IP).
-      AIWATCHDOGS_TRUST_PROXY: ${AIWATCHDOGS_TRUST_PROXY:-0}
-      AIWATCHDOGS_TRUSTED_PROXY_IPS: ${AIWATCHDOGS_TRUSTED_PROXY_IPS:-}
+      # Trust X-Real-IP ONLY from the pinned Caddy container IP (172.28.0.250) on the backend
+      # bridge network. Direct connections to 127.0.0.1:8000 arrive from the bridge gateway
+      # (172.28.0.1), and dynamic backend containers are allocated from 172.28.0.0/25 (.2-.127),
+      # so caller-supplied X-Real-IP headers are ignored unless traffic passes through Caddy
+      # (`make docker-prod` / `docker compose --profile tls up`) where Caddy overwrites X-Real-IP.
+      AIWATCHDOGS_TRUST_PROXY: ${AIWATCHDOGS_TRUST_PROXY:-1}
+      AIWATCHDOGS_TRUSTED_PROXY_IPS: ${AIWATCHDOGS_TRUSTED_PROXY_IPS:-172.28.0.250}
       AIWATCHDOGS_ADMIN_SECRET: ${AIWATCHDOGS_ADMIN_SECRET:-}
     volumes:
       - aiwatchdogs_data:/app/data
@@ -63,8 +63,9 @@ services:
       - "443:443"
       - "443:443/udp"
     networks:
-      - backend
-      - edge
+      backend:
+        ipv4_address: 172.28.0.250
+      edge: {}
     cap_drop:
       - ALL
     cap_add:
@@ -88,6 +89,11 @@ services:
 networks:
   backend:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          ip_range: 172.28.0.0/25
+          gateway: 172.28.0.1
   edge:
     driver: bridge
 

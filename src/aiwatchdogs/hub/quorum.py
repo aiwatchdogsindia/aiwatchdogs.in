@@ -7,6 +7,7 @@ live enforcement and retroactive migration follow one exact specification.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from typing import Any, Callable, Iterable
@@ -174,13 +175,15 @@ def build_attr_conflict_sql(
 
 
 def coerce_bool_flag(value: Any) -> bool:
-    """Safely coerce a DB/dict boolean flag without crashing on non-numeric strings."""
+    """Safely coerce a DB/dict boolean flag without crashing on non-numeric strings or inf/NaN."""
     if isinstance(value, bool):
         return value
     if value is None:
         return False
-    if isinstance(value, (int, float)):
-        return bool(value) and value == value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, float):
+        return math.isfinite(value) and value != 0.0
     if isinstance(value, str):
         cleaned = value.strip().lower()
         if cleaned in {"1", "true", "yes", "on", "t", "y"}:
@@ -190,7 +193,11 @@ def coerce_bool_flag(value: Any) -> bool:
         try:
             return int(cleaned) != 0
         except ValueError:
-            return False
+            try:
+                fval = float(cleaned)
+            except ValueError:
+                return False
+            return math.isfinite(fval) and fval != 0.0
     return bool(value)
 
 

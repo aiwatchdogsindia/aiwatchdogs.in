@@ -22,13 +22,31 @@ export function SystemStatus() {
   useEffect(() => {
     let cancelled = false;
     let seq = 0;
-    let activeController: AbortController | null = null;
+    let appliedSeq = 0;
+    let timer: number | null = null;
+    const activeControllers = new Set<AbortController>();
+
+    const clearScheduled = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearScheduled();
+      if (cancelled || document.visibilityState === 'hidden') return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        void check();
+      }, RECHECK_MS);
+    };
 
     const check = async () => {
-      if (document.visibilityState === 'hidden') return;
-      activeController?.abort();
+      if (cancelled || document.visibilityState === 'hidden') return;
+      clearScheduled();
       const controller = new AbortController();
-      activeController = controller;
+      activeControllers.add(controller);
       const reqId = ++seq;
       try {
         const res = await fetch('/health', {
@@ -36,33 +54,43 @@ export function SystemStatus() {
           signal: controller.signal,
         });
         const body = (await res.json()) as { status?: string };
-        if (!cancelled && reqId === seq) {
+        if (!cancelled && reqId > appliedSeq) {
+          appliedSeq = reqId;
           setStatus(res.ok && body.status === 'ok' ? 'ok' : 'degraded');
         }
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') return;
-        if (!cancelled && reqId === seq) setStatus('unreachable');
+        if (!cancelled && reqId > appliedSeq) {
+          appliedSeq = reqId;
+          setStatus('unreachable');
+        }
       } finally {
-        if (activeController === controller) activeController = null;
+        activeControllers.delete(controller);
+        if (!cancelled && reqId === seq) {
+          scheduleNext();
+        }
       }
     };
 
     const onVisibilityChange = () => {
-      if (document.visibilityState !== 'hidden') {
+      if (document.visibilityState === 'hidden') {
+        clearScheduled();
+      } else {
         void check();
       }
     };
 
     void check();
     document.addEventListener('visibilitychange', onVisibilityChange);
-    const timer = window.setInterval(check, RECHECK_MS);
     return () => {
       cancelled = true;
       seq += 1;
-      activeController?.abort();
-      activeController = null;
+      clearScheduled();
+      for (const controller of activeControllers) {
+        controller.abort();
+      }
+      activeControllers.clear();
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.clearInterval(timer);
     };
   }, []);
 

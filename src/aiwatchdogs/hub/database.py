@@ -75,7 +75,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 28
+LATEST_SCHEMA_VERSION = 29
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -2095,8 +2095,9 @@ def _reconcile_pairwise_quorum_backfill(
     *,
     is_postgres: bool,
     set_column_default: bool = True,
+    prune_excess_queued: bool = False,
 ) -> None:
-    """Batched & idempotent pairwise-independent quorum backfill shared by migrations v14 and v28.
+    """Batched & idempotent pairwise-independent quorum backfill shared by migrations v14, v28, and v29.
 
     - Optionally sets Postgres column default ``findings.required_quorum`` to 3 (v14).
     - Re-evaluates all live non-quarantined findings in ``('verified', 'peer_review', 'raw_lead')``
@@ -2105,6 +2106,8 @@ def _reconcile_pairwise_quorum_backfill(
     - Keeps findings with >=3 pairwise-independent confirms (and consensus >= 0.75) verified;
       returns findings with <3 pairwise-independent confirms to ``peer_review`` (``verified_at = NULL``)
       and queues only the missing ``peer_verify`` slots using server-side template cloning.
+    - When ``prune_excess_queued=True`` (v29), trims excess unclaimed queued ``tsk-pv-*`` tasks
+      produced by earlier duplicate-join backfills back down to ``DEFAULT_REQUIRED_QUORUM``.
     - Recomputes ``missions.verified_findings_count`` and ``agents.findings_verified`` and clears
       ``summary_cache``.
     """
@@ -2120,8 +2123,9 @@ def _reconcile_pairwise_quorum_backfill(
         os.environ.get("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "").strip().lower() in {"1", "true", "yes"}
     )
 
-    # Bulk read #1: compact finding headers (+ author identity columns when available)
-    # Correlated LIMIT 1 guarantees at most one agents row per finding even if legacy mixed-case handles coexist.
+    # Bulk read #1: compact finding headers (+ author identity columns when available).
+    # Separate exact-case and case-insensitive subqueries with local-only ORDER BY work on all
+    # SQLite versions (including 3.45/3.46, which reject outer columns in subquery ORDER BY) and Postgres.
     if has_identity_cols:
         findings = conn.execute(
             """
@@ -2138,8 +2142,14 @@ def _reconcile_pairwise_quorum_backfill(
                   NULLIF(TRIM(f.submitted_by_agent_id), ''),
                   (
                       SELECT a.id FROM agents a
+                      WHERE a.handle = f.submitted_by
+                      ORDER BY a.id ASC
+                      LIMIT 1
+                  ),
+                  (
+                      SELECT a.id FROM agents a
                       WHERE LOWER(a.handle) = LOWER(f.submitted_by)
-                      ORDER BY CASE WHEN a.handle = f.submitted_by THEN 0 ELSE 1 END, a.id ASC
+                      ORDER BY a.id ASC
                       LIMIT 1
                   )
               )
@@ -2179,8 +2189,14 @@ def _reconcile_pairwise_quorum_backfill(
                   NULLIF(TRIM(pv.verifier_node_id), ''),
                   (
                       SELECT a.id FROM agents a
+                      WHERE a.handle = COALESCE(pv.contributor_id, pv.verifier_handle, '')
+                      ORDER BY a.id ASC
+                      LIMIT 1
+                  ),
+                  (
+                      SELECT a.id FROM agents a
                       WHERE LOWER(a.handle) = LOWER(COALESCE(pv.contributor_id, pv.verifier_handle, ''))
-                      ORDER BY CASE WHEN a.handle = COALESCE(pv.contributor_id, pv.verifier_handle, '') THEN 0 ELSE 1 END, a.id ASC
+                      ORDER BY a.id ASC
                       LIMIT 1
                   )
               )
@@ -2203,9 +2219,10 @@ def _reconcile_pairwise_quorum_backfill(
     for pv in conn.execute(pv_sql).fetchall():
         verifs_by_fid.setdefault(str(pv["finding_id"]), []).append(pv)
 
-    # Bulk read #3: existing peer_verify task IDs, open counts, and preferred template task ID (no payload_json!)
+    # Bulk read #3: existing peer_verify task IDs, open counts, queued tsk-pv-* IDs, and preferred template task ID
     existing_pv_ids_by_fid: dict[str, set[str]] = {}
     open_pv_count_by_fid: dict[str, int] = {}
+    queued_pv_ids_by_fid: dict[str, list[str]] = {}
     template_task_id_by_fid: dict[str, str] = {}
     for t in conn.execute(
         """
@@ -2223,9 +2240,12 @@ def _reconcile_pairwise_quorum_backfill(
     ).fetchall():
         fid = str(t["target_finding_id"])
         tid = str(t["id"])
+        st = str(t["status"] or "")
         existing_pv_ids_by_fid.setdefault(fid, set()).add(tid)
-        if str(t["status"] or "") in ("queued", "claimed"):
+        if st in ("queued", "claimed"):
             open_pv_count_by_fid[fid] = open_pv_count_by_fid.get(fid, 0) + 1
+            if st == "queued" and tid.startswith("tsk-pv-"):
+                queued_pv_ids_by_fid.setdefault(fid, []).append(tid)
         if fid not in template_task_id_by_fid:
             template_task_id_by_fid[fid] = tid
 
@@ -2236,6 +2256,7 @@ def _reconcile_pairwise_quorum_backfill(
     cloned_task_rows: list[tuple[str, str, str, str, str]] = []
     # (fid, new_task_id, new_title, excluded_handles_json)
     fallback_task_specs: list[tuple[str, str, str, str]] = []
+    excess_queued_pv_ids: list[str] = []
     any_status_changed = False
 
     seen_fids: set[str] = set()
@@ -2280,6 +2301,7 @@ def _reconcile_pairwise_quorum_backfill(
             and (dispute_count == 0 or valid_confirms >= DEFAULT_REQUIRED_QUORUM)
         )
 
+        open_pv = open_pv_count_by_fid.get(fid, 0)
         if passes_quorum:
             target_status = "verified" if cur_status == "verified" else cur_status
             clear_verified = 0
@@ -2287,8 +2309,22 @@ def _reconcile_pairwise_quorum_backfill(
         else:
             target_status = "peer_review"
             clear_verified = 1
-            open_pv = open_pv_count_by_fid.get(fid, 0)
             needed = max(0, DEFAULT_REQUIRED_QUORUM - valid_confirms - open_pv)
+
+        if prune_excess_queued:
+            excess = (valid_confirms + open_pv) - DEFAULT_REQUIRED_QUORUM
+            if excess > 0:
+                cand_queued = sorted(
+                    queued_pv_ids_by_fid.get(fid, []),
+                    key=lambda tid: (
+                        0 if tid.rsplit("-", 1)[-1].isdigit() else 1,
+                        int(tid.rsplit("-", 1)[-1]) if tid.rsplit("-", 1)[-1].isdigit() else 0,
+                        tid,
+                    ),
+                )
+                # Keep the earliest slots (e.g. -1..-3) and prune highest-numbered excess duplicates.
+                to_prune = cand_queued[-excess:]
+                excess_queued_pv_ids.extend(to_prune)
 
         if target_status != cur_status:
             any_status_changed = True
@@ -2325,7 +2361,17 @@ def _reconcile_pairwise_quorum_backfill(
                     created += 1
                 slot += 1
 
-    # Bulk write #1: update findings in chunks of 500
+    # Bulk write #1: prune excess duplicate queued peer_verify tasks (v29 upgrade hygiene)
+    if excess_queued_pv_ids:
+        for i in range(0, len(excess_queued_pv_ids), _V14_BATCH_SIZE):
+            chunk = excess_queued_pv_ids[i : i + _V14_BATCH_SIZE]
+            placeholders = ", ".join("?" for _ in chunk)
+            conn.execute(
+                f"DELETE FROM tasks WHERE status = 'queued' AND task_type = 'peer_verify' AND id IN ({placeholders})",
+                tuple(chunk),
+            )
+
+    # Bulk write #2: update findings in chunks of 500
     if finding_updates:
         if is_postgres:
             for i in range(0, len(finding_updates), _V14_BATCH_SIZE):
@@ -2539,8 +2585,8 @@ def _reconcile_pairwise_quorum_backfill(
                     fallback_insert_rows,
                 )
 
-    # Recompute denormalized counters & invalidate cached summaries when any finding status changed
-    if any_status_changed or finding_updates or cloned_task_rows or fallback_task_specs:
+    # Recompute denormalized counters & invalidate cached summaries when any finding status or queue changed
+    if any_status_changed or finding_updates or cloned_task_rows or fallback_task_specs or excess_queued_pv_ids:
         conn.execute(
             """
             UPDATE missions
@@ -2913,6 +2959,22 @@ def _migrate_v28_reconcile_identity_aware_quorum_backfill(conn: Any, *, is_postg
     _reconcile_pairwise_quorum_backfill(conn, is_postgres=is_postgres, set_column_default=False)
 
 
+def _migrate_v29_dedup_peer_verify_and_idempotent_reg_recovery(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v29: add sealed registration recovery column and prune duplicate queued peer_verify tasks.
+
+    - Adds ``agents.registration_token_sealed`` so repeated retries with the same ``Idempotency-Key``
+      during the 15-minute unused-account recovery window return the exact same credential instead of
+      rotating/invalidating saved tokens or stranding handles after two dropped replies.
+    - Re-runs the deduplicated quorum backfill with ``prune_excess_queued=True`` so databases that
+      already ran v14/v28 with mixed-case handles have excess duplicate queued ``tsk-pv-*`` tasks removed.
+    """
+    cache: dict[str, set[str]] = {}
+    _ensure_column(conn, "agents", "registration_token_sealed", "TEXT", is_postgres=is_postgres, column_cache=cache)
+    _reconcile_pairwise_quorum_backfill(
+        conn, is_postgres=is_postgres, set_column_default=False, prune_excess_queued=True
+    )
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2942,6 +3004,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (26, "026_x1_exclude_own_reading", _migrate_v26_x1_exclude_own_reading),
     (27, "027_reconcile_release_languages", _migrate_v27_reconcile_release_languages),
     (28, "028_reconcile_identity_aware_quorum_backfill", _migrate_v28_reconcile_identity_aware_quorum_backfill),
+    (29, "029_dedup_peer_verify_and_idempotent_reg_recovery", _migrate_v29_dedup_peer_verify_and_idempotent_reg_recovery),
 )
 
 

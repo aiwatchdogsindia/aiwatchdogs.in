@@ -30,9 +30,9 @@ const SSE_EVENTS = [
 
 const MAX_IMMEDIATE_FAILURES = 3;
 // Only truly unsupported endpoints (405/501) disable the stream permanently.
-// Transient 404/503 (e.g. during deploys or capacity caps) back off to a slow cooldown retry.
+// Transient 404/429/503 (e.g. deploys, rate limits, or capacity caps) back off to a cooldown retry.
 const PERMANENT_DISABLE_STATUSES = new Set([405, 501]);
-const COOLDOWN_STATUSES = new Set([404, 503]);
+const COOLDOWN_STATUSES = new Set([404, 429, 503]);
 const COOLDOWN_BASE_MS = 60_000;
 const COOLDOWN_MAX_MS = 300_000;
 
@@ -71,6 +71,7 @@ export function useSwarmStream(
     let attempts = 0;
     let immediateFailures = 0;
     let cooldownSteps = 0;
+    let cooldownUntilMs = 0;
 
     const clearRetryTimer = () => {
       if (retryTimer !== null) {
@@ -102,14 +103,16 @@ export function useSwarmStream(
       immediateFailures = 0;
       setStatus('offline');
       clearRetryTimer();
-      if (document.visibilityState === 'hidden') return;
       const backoffMs = Math.min(
         COOLDOWN_MAX_MS,
         COOLDOWN_BASE_MS * Math.pow(2, Math.min(cooldownSteps - 1, 3)),
       );
       const baseMs = hintDelayMs && hintDelayMs > 0 ? Math.min(COOLDOWN_MAX_MS, Math.max(5000, hintDelayMs)) : backoffMs;
       const jitter = Math.floor(Math.random() * Math.min(15_000, baseMs * 0.25));
-      retryTimer = window.setTimeout(connect, baseMs + jitter);
+      const delayMs = baseMs + jitter;
+      cooldownUntilMs = Date.now() + delayMs;
+      if (document.visibilityState === 'hidden') return;
+      retryTimer = window.setTimeout(connect, delayMs);
     };
 
     const probeStreamAvailability = async (
@@ -165,6 +168,7 @@ export function useSwarmStream(
         attempts = 0;
         immediateFailures = 0;
         cooldownSteps = 0;
+        cooldownUntilMs = 0;
         setStatus('live');
       };
 
@@ -173,6 +177,7 @@ export function useSwarmStream(
         openedThisAttempt = true;
         immediateFailures = 0;
         cooldownSteps = 0;
+        cooldownUntilMs = 0;
         setStatus('live');
         let parsed: Record<string, unknown> = {};
         try {
@@ -180,14 +185,16 @@ export function useSwarmStream(
         } catch {
           parsed = { message: ev.data };
         }
-        const rawId = ev.lastEventId || parsed.event_id || parsed.seq_id || parsed.id;
-        const numId = rawId != null && /^\d+$/.test(String(rawId)) ? Number(rawId) : undefined;
-        if (numId != null && numId > lastEventIdRef.current) {
-          lastEventIdRef.current = numId;
+        const rawCursor = ev.lastEventId || parsed.event_id || parsed.seq_id || parsed.id;
+        const cursorId = rawCursor != null && /^\d+$/.test(String(rawCursor)) ? Number(rawCursor) : undefined;
+        if (cursorId != null && cursorId > lastEventIdRef.current) {
+          lastEventIdRef.current = cursorId;
         }
+        const rawEventId = parsed.id ?? parsed.event_id ?? parsed.seq_id ?? cursorId;
+        const eventId = rawEventId != null && /^\d+$/.test(String(rawEventId)) ? Number(rawEventId) : undefined;
         const ts = String(parsed.timestamp || new Date().toISOString());
         setLastEventAt(ts);
-        callbackRef.current?.({ id: numId, type, timestamp: ts, data: parsed });
+        callbackRef.current?.({ id: eventId, type, timestamp: ts, data: parsed });
       };
 
       for (const evtName of SSE_EVENTS) {
@@ -256,11 +263,19 @@ export function useSwarmStream(
 
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
+        probeAbort?.abort();
+        probeAbort = null;
         clearRetryTimer();
         closeEventSource();
       } else if (!closed && !permanentlyDisabled && !es) {
         clearRetryTimer();
-        connect();
+        const remainingCooldownMs = cooldownUntilMs - Date.now();
+        if (remainingCooldownMs > 0) {
+          setStatus('offline');
+          retryTimer = window.setTimeout(connect, remainingCooldownMs);
+        } else {
+          connect();
+        }
       }
     };
 

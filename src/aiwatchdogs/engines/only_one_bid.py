@@ -1102,6 +1102,15 @@ def run_p7_only_one_bid(
     severity = "medium"
     triggered_rules: list[str] = []
 
+    # When qualified_bid_count is 0, fall back to bids_received for the P7-PROCESS-GAP participation
+    # check so a 3-bid tender is not flagged as low-participation while a 1-bid short-window tender still is.
+    process_gap_bids = (
+        target.effective_bids
+        if (target.effective_bids is not None and target.effective_bids > 0)
+        else target.bids_received
+    )
+    low_competition_for_process_gap = process_gap_bids is None or process_gap_bids <= 2
+
     if (
         check_single_bidder
         and check_repeat_winner
@@ -1256,13 +1265,13 @@ def run_p7_only_one_bid(
                     target_value >= PROCESS_GAP_MIN_VALUE_INR
                     and target.bid_window_days is not None
                     and target.bid_window_days < CRITICAL_SHORT_WINDOW_DAYS
-                    and (target.effective_bids is None or 1 <= target.effective_bids <= 2)
+                    and low_competition_for_process_gap
                 )
                 or (
                     target_value >= PROCESS_GAP_14D_MIN_VALUE_INR
                     and target.bid_window_days is not None
                     and target.bid_window_days < SHORT_WINDOW_DAYS
-                    and (target.effective_bids is None or 1 <= target.effective_bids <= 2)
+                    and low_competition_for_process_gap
                 )
             )
         )
