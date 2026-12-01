@@ -182,20 +182,27 @@ NON_ENGLISH_STATUS = "non_english"
 def is_english_title(title: str) -> bool:
     """True when a title is written mainly in Latin script.
 
-    Counts Latin letters against letters and combining marks from every other script (Devanagari, Tamil,
-    Bengali, Gurmukhi, ...). A mostly English title that quotes a scheme name in Hindi, such as
-    "Launch of the PM-KISAN (पीएम-किसान) portal for farmers", stays; a Hindi or Tamil headline with an
-    English acronym in it does not.
+    Counts words, not letters: each run of letters/combining marks is one word, attributed to the script
+    of its first letter. A title is kept when its Latin words are at least as many as its words in every
+    other script (Devanagari, Tamil, Bengali, Gurmukhi, ...). Counting letters let Indic vowel signs
+    outweigh English, so a mostly English title that quotes a scheme name in Hindi, such as
+    "Launch of the PM-KISAN (पीएम-किसान) portal for farmers", was wrongly hidden; a Hindi or Tamil
+    headline with an English acronym in it is still dropped.
     """
-    latin = other = 0
+    latin_words = other_words = 0
+    in_word = False
     for ch in title or "":
-        code = ord(ch)
-        if code < 0x0250:
-            if ch.isalpha():
-                latin += 1
-        elif unicodedata.category(ch)[0] in ("L", "M"):
-            other += 1
-    return other * 4 < latin or other == 0
+        cat = unicodedata.category(ch)[0]
+        if cat == "L" or (cat == "M" and in_word):
+            if not in_word:
+                in_word = True
+                if ord(ch) < 0x0250:
+                    latin_words += 1
+                else:
+                    other_words += 1
+        else:
+            in_word = False
+    return other_words == 0 or latin_words >= other_words
 
 
 def hide_non_english_releases(conn: Any) -> dict[str, int]:

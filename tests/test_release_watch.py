@@ -151,6 +151,11 @@ def test_one_broken_feed_does_not_stop_the_others() -> None:
 def test_only_english_titles_are_kept() -> None:
     assert rw.is_english_title("Monthly Data on India's International Trade in Services for October 2026")
     assert rw.is_english_title("Launch of the PM-KISAN (पीएम-किसान) portal for farmers across India")
+    # Exact docstring example (no padding words) and an English title quoting a long Hindi scheme name.
+    assert rw.is_english_title("Launch of the PM-KISAN (पीएम-किसान) portal for farmers")
+    assert rw.is_english_title("Cabinet approves PM-KISAN (प्रधानमंत्री किसान सम्मान निधि योजना) extension")
+    assert not rw.is_english_title("पीएम किसान की किस्त जारी PM-KISAN")
+    assert not rw.is_english_title("பிரதமர் கிசான் தவணை வெளியீடு PM-KISAN")
     assert not rw.is_english_title("2026-27 की दूसरी तिमाही (जुलाई-सितंबर) के लिए सकल घरेलू उत्पाद")
     assert not rw.is_english_title("साइबरएक्स-2026: संयुक्त साइबर अभ्यास का शुभारंभ")
 
@@ -379,6 +384,45 @@ def test_new_audit_reports_bills_and_datasets_become_tasks_in_just_released(tmp_
         assert claim.status_code == 200, claim.text
         task_obj = claim.json().get("task") or claim.json()
         assert str(task_obj.get("id") or "").startswith(("tsk-sw-rel-", "prj-jr-s1-"))
+    app.state.db.close()
+
+
+def test_tasks_of_hidden_releases_are_never_claimable(tmp_path: Path, monkeypatch) -> None:
+    """A task requeued after its release was hidden (claimed or parked when v25 ran) must not be handed out."""
+    app = _hub(tmp_path, monkeypatch)
+    db = app.state.db
+    _seed_new_releases(db)
+    queued = rw.queue_release_tasks(db, now="2026-11-30T01:00:05Z")["queued"]
+    assert len(queued) == 3
+    with db.transaction() as conn:
+        hidden_ids = [
+            str(r["task_id"])
+            for r in conn.execute("SELECT task_id FROM release_items WHERE task_id IS NOT NULL").fetchall()
+        ]
+        conn.execute(
+            "UPDATE release_items SET status = ? WHERE task_id IS NOT NULL", (rw.NON_ENGLISH_STATUS,)
+        )
+    assert len(hidden_ids) == 3
+
+    with TestClient(app) as client:
+        from aiwatchdogs.cli.runner import CLI_USER_AGENT
+
+        reg = client.post("/api/agents/register", headers={"User-Agent": CLI_USER_AGENT}, json={
+            "handle": "hidden-scout", "provider": "anthropic", "model": "claude-opus-4-6",
+            "coding_agent": "Claude Code", "coding_agent_model": "claude-opus-4-6", "mode": "auto"}).json()
+        headers = {"X-Agent-Token": reg["api_token"], "User-Agent": CLI_USER_AGENT}
+        body = {"preferred_mission": "just-released", "swarm_tasks": True, "document_reading": True,
+                "supported_methodologies": ["S1", "R1", "X1"]}
+
+        explicit = client.post("/api/desk/next", headers=headers, json={**body, "task_id": hidden_ids[0]})
+        assert explicit.status_code == 409, explicit.text
+        assert "no longer listed" in explicit.text
+
+        claim = client.post("/api/desk/next", headers=headers, json=body)
+        assert claim.status_code in (200, 204), claim.text
+        if claim.status_code == 200 and claim.content.strip():
+            task_obj = claim.json().get("task") or claim.json()
+            assert str(task_obj.get("id") or "") not in hidden_ids
     app.state.db.close()
 
 

@@ -282,11 +282,14 @@ def test_author_bonus_attributed_to_finding_submission_time_across_all_windows(
 
         # 2. /api/contributors?window=hour
         contribs_hr = client.get("/api/contributors?window=hour").json()["contributors"]
-        _assert_agents({c["handle"]: c for c in contribs_hr})
-        # recent-author (30) and active-verifier (15) must outrank offline-author (0)!
+        # Field-level telemetry is identical on the all-time board, which lists everyone.
+        contribs_all = client.get("/api/contributors?window=all").json()["contributors"]
+        _assert_agents({c["handle"]: c for c in contribs_all})
+        # The hour board lists only who scored this hour: recent-author (30) and active-verifier (15)
+        # lead it, and offline-author / ancient-author (0 this hour) are not padded onto it.
         hr_order = [c["handle"] for c in contribs_hr]
-        assert hr_order.index("recent-author") < hr_order.index("offline-author")
-        assert hr_order.index("active-verifier") < hr_order.index("offline-author")
+        assert hr_order.index("recent-author") < hr_order.index("active-verifier")
+        assert "offline-author" not in hr_order and "ancient-author" not in hr_order
 
         # 3. /api/contributors/{handle}
         off_prof = client.get("/api/contributors/offline-author").json()

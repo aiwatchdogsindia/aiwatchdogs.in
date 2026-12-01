@@ -366,6 +366,14 @@ def finding_voter_key(voter_id: str) -> str:
     return hmac.new(salt.encode("utf-8"), voter_id.encode("utf-8"), hashlib.sha256).hexdigest()
 # Release reasons meaning "this worker cannot do this task": the task goes back to the queue with the usual
 # retry budget, but is never offered to the releasing handle again.
+# A release hidden from /releases (non-English, see releases.NON_ENGLISH_STATUS) must never have its audit
+# task handed out. Migration v25 only deleted tasks that were queued at that moment; a task that was claimed
+# or parked then is requeued later (lease expiry, _requeue_parked_tasks), so the claim itself must check.
+_HIDDEN_RELEASE_TASK_SQL = (
+    "(COALESCE(t.mission_slug, '') != 'just-released' OR NOT EXISTS ("
+    "SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id = t.id))"
+)
+
 TASK_SKIP_REASONS_EXCLUDE_RELEASER = frozenset(
     {
         "content_not_found",
@@ -374,6 +382,10 @@ TASK_SKIP_REASONS_EXCLUDE_RELEASER = frozenset(
         "digest_mismatch",
         "source_http_forbidden",
         "source_403",  # older CLIs (read-claim / swarm-claim before this change)
+        # Deterministic for this worker: its local security policy blocks the source, or its model's
+        # reading failed verification. Re-offering the task to the same handle only burns retries.
+        "policy_blocked",
+        "reading_verification_failed",
     }
 )
 _IST = timezone(timedelta(hours=5, minutes=30))
@@ -10677,6 +10689,18 @@ class DeskService:
                 if window_norm == "week":
                     entry["score_week"] = week_points.get(handle, 0)
                     entry["checks_week"] = week_checks.get(handle, 0)
+                if window_norm != "all":
+                    # A windowed board lists only who did something in that window; padding it with up to
+                    # 200 zero-point all-time contributors buried (or, client-side, hid) the real leaders.
+                    tel_map = tel or {}
+                    if window_norm == "hour":
+                        window_checks = int(tel_map.get("checks_1h", 0) or 0)
+                    elif window_norm == "today":
+                        window_checks = int(tel_map.get("checks_today", 0) or 0)
+                    else:
+                        window_checks = week_checks.get(handle, 0)
+                    if score <= 0 and window_checks <= 0:
+                        continue
                 contributors.append(entry)
 
         contributors.sort(
@@ -12429,6 +12453,15 @@ class DeskService:
                         status_code=status.HTTP_409_CONFLICT,
                         detail=f"Agent '{agent_handle}' is excluded from claiming task '{resolved_tid}'.",
                     )
+                hidden_release = conn.execute(
+                    "SELECT 1 FROM tasks t WHERE t.id = ? AND NOT " + _HIDDEN_RELEASE_TASK_SQL,
+                    (resolved_tid,),
+                ).fetchone()
+                if hidden_release is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Task '{resolved_tid}' belongs to a release no longer listed on /releases.",
+                    )
 
                 if str(cand["methodology_code"] or "").strip().upper() == "R1":
                     cand_payload = loads_json(cand["payload_json"], {})
@@ -12570,6 +12603,7 @@ class DeskService:
                     "t.status = 'queued'",
                     "(t.available_at IS NULL OR t.available_at <= ?)",
                     "t.excluded_handles_json NOT LIKE ? ESCAPE '\\'",
+                    _HIDDEN_RELEASE_TASK_SQL,
                 ]
                 common_params: list[Any] = [
                     now,

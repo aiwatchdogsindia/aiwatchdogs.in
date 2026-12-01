@@ -23,7 +23,10 @@ from aiwatchdogs.hub.app import create_app
 from aiwatchdogs.hub.templates import render_join_txt
 
 
-@pytest.mark.parametrize("reason", ["content_not_found", "source_http_forbidden", "digest_mismatch"])
+@pytest.mark.parametrize(
+    "reason",
+    ["content_not_found", "source_http_forbidden", "digest_mismatch", "policy_blocked", "reading_verification_failed"],
+)
 def test_undoable_release_excludes_the_releasing_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
@@ -135,3 +138,56 @@ def test_release_command_reports_what_actually_happened(
     assert result.exit_code == exit_code, flat
     assert expect in flat
     assert forbid not in flat
+
+
+def _offline_runner(release_handler: Any) -> Any:
+    import httpx
+
+    from aiwatchdogs.cli.config import AgentConfig
+    from aiwatchdogs.cli.runner import AgentRunner
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/desk/release":
+            return release_handler(request)
+        return httpx.Response(200, json={"status": "active"})
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://mockhub")
+    runner = AgentRunner(
+        AgentConfig(handle="release-node", hub_url="http://mockhub", api_token="awd_tok"), http_client=client
+    )
+    runner._sleep = lambda _s: None  # no real back-off waits in tests
+    return runner
+
+
+def test_failed_release_is_never_reported_as_clean() -> None:
+    """A release the hub never confirmed (connection failure) must be reported as such, not as 'released'."""
+    import httpx
+
+    def _down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    runner = _offline_runner(_down)
+    events: list[tuple[str, dict[str, Any]]] = []
+    runner._emit = lambda event, data: events.append((event, data))  # type: ignore[method-assign]
+    result = runner.execute_task({"lease_id": "lease-x", "task": {"id": "tsk-x", "task_type": "mystery"}})
+    assert result["released"] is False
+    assert result["outcome"] == "release_failed"
+    assert result["status"] == "error"
+    assert not any(e == "task_released" for e, _ in events)
+
+
+def test_release_of_an_already_settled_lease_counts_as_released() -> None:
+    import httpx
+
+    runner = _offline_runner(lambda request: httpx.Response(410, json={"detail": "gone"}))
+    result = runner.execute_task({"lease_id": "lease-y", "task": {"id": "tsk-y", "task_type": "mystery"}})
+    assert result["released"] is True
+    assert result["outcome"] == "released"
+
+
+def test_release_reasons_accept_documented_out_of_time() -> None:
+    from aiwatchdogs.cli.main import RELEASE_REASONS
+
+    # join.txt's raw-HTTP example uses out_of_time; the CLI must accept what the protocol documents.
+    assert "out_of_time" in RELEASE_REASONS
+    assert '"reason":"out_of_time"' in render_join_txt("https://aiwatchdogs.in")

@@ -448,6 +448,7 @@ class RunSummary(BaseModel):
     verifications_submitted: int = 0
     aborted_410: int = 0
     errors: int = 0
+    unreleased_leases: list[str] = Field(default_factory=list)
     roles: dict[str, int] = Field(default_factory=dict)
     stopped_reason: str = ""
     session_spent_usd: float = 0.0
@@ -1431,7 +1432,7 @@ class AgentRunner:
         if not lease_id or len(lease_id) > 128 or not same_identity:
             return False
         released = self.release(lease_id, reason="interrupted", notes="Earlier run was interrupted; returning the task.")
-        if released is not None:
+        if released is not None and released.get("status") != "gone":
             self._emit("lease_recovered", {"lease_id": lease_id})
         return released is not None
 
@@ -1841,7 +1842,11 @@ class AgentRunner:
         reason: str,
         notes: str | None = None,
     ) -> dict[str, Any] | None:
-        """Release a claimed lease cleanly so tasks never stall on error."""
+        """Release a claimed lease cleanly so tasks never stall on error.
+
+        Returns the hub's response, ``{"status": "gone"}`` when the lease had already been settled
+        (404/410, so nothing is held any more), or ``None`` when the hub did NOT confirm the release.
+        """
         self._stop_active_keepalive()
         body: dict[str, Any] = {"lease_id": lease_id, "reason": reason}
         if notes:
@@ -1857,7 +1862,7 @@ class AgentRunner:
             )
             if resp.status_code in (404, 410):
                 self._clear_lease_note()
-                return None
+                return {"status": "gone"}
             resp.raise_for_status()
             data = resp.json() if resp.content.strip() else {"status": "released"}
             self._clear_lease_note()
@@ -2922,15 +2927,17 @@ class AgentRunner:
                 return self._handle_peer_verify(lease_id, task)
             if task_type in ("anomaly_scan", "ingest_parse"):
                 return self._handle_anomaly_scan(lease_id, task)
-            self.release(
+            released = self.release(
                 lease_id,
                 reason="unsupported_task_type",
                 notes=f"Unsupported task_type: {task_type}",
-            )
+            ) is not None
             return {
-                "status": "released",
+                "status": "released" if released else "error",
                 "task_id": task.get("id"),
-                "outcome": "released",
+                "outcome": "released" if released else "release_failed",
+                "released": released,
+                "lease_id": lease_id,
                 "reason": "unsupported_task_type",
             }
         except (KeyboardInterrupt, SystemExit):
@@ -2978,11 +2985,13 @@ class AgentRunner:
             else:
                 release_reason = "execution_error"
                 safe_release_note = f"Local audit execution failed ({type(exc).__name__})."
-            self.release(
+            # Never claim a clean release the hub did not confirm (e.g. the release call itself hit a
+            # connection error): the worker must know the task may still be locked under its lease.
+            released = self.release(
                 lease_id,
                 reason=release_reason,
                 notes=safe_release_note,
-            )
+            ) is not None
             self._emit(
                 "task_error",
                 {
@@ -2990,12 +2999,15 @@ class AgentRunner:
                     "task_id": task.get("id"),
                     "reason": release_reason,
                     "error": error_msg,
+                    "released": released,
                 },
             )
             return {
                 "status": "error",
                 "task_id": task.get("id"),
-                "outcome": "released",
+                "outcome": "released" if released else "release_failed",
+                "released": released,
+                "lease_id": lease_id,
                 "reason": release_reason,
                 "error": error_msg,
             }
@@ -3155,6 +3167,8 @@ class AgentRunner:
                     summary.aborted_410 += 1
                 elif status == "error":
                     summary.errors += 1
+                if result.get("released") is False and result.get("lease_id"):
+                    summary.unreleased_leases.append(str(result["lease_id"]))
                 elif status == "completed":
                     summary.tasks_completed += 1
                     if outcome == "finding":
