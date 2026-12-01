@@ -56,6 +56,7 @@ from aiwatchdogs.hub.database import (
     is_transient_db_lock_error,
     loads_json,
     utc_now_iso,
+    x1_excluded_handles,
 )
 from aiwatchdogs.hub.quorum import (
     CANONICAL_CHECKS,
@@ -4960,6 +4961,11 @@ class DeskService:
                 }
             },
         }
+        # A cross-check must be independent of the reading it audits: the Stage 2 reader and its
+        # second-model corroborator can never claim the X1 task spawned from their own reading.
+        x1_excluded = x1_excluded_handles(
+            trigger_r.get("contributor_handle"), trigger_r.get("corroborated_by_handle")
+        )
         cur_x1 = conn.execute(
             """
             INSERT INTO tasks (
@@ -4967,7 +4973,7 @@ class DeskService:
                 title, instructions, payload_json, target_finding_id,
                 excluded_handles_json, status, dataset_key, financial_quantity_type,
                 work_type, estimated_tokens, estimate_basis, created_at, updated_at
-            ) VALUES (?, ?, ?, 'X1', 'anomaly_scan', ?, ?, ?, NULL, '[]', 'queued', ?, ?, 'cross_check', ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, 'X1', 'anomaly_scan', ?, ?, ?, NULL, ?, 'queued', ?, ?, 'cross_check', ?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
             """,
             (
@@ -4982,6 +4988,7 @@ class DeskService:
                     "and page-matched verbatim evidence_quotes from the verified Stage 2 readings."
                 ),
                 dumps_json(x1_payload),
+                dumps_json(x1_excluded),
                 f"x1-{x1_hash}",
                 str(task_payload.get("financial_quantity_type") or "not_applicable"),
                 250_000,

@@ -2831,3 +2831,83 @@ def test_p22_subsidies_ranked_manifest_validates_syncs_and_claims(tmp_path: Path
         task_obj = claim.json().get("task") or claim.json()
         assert str(task_obj.get("id") or "").startswith("prj-subr-s1-")
     app.state.db.close()
+
+
+
+
+
+
+def test_x1_cross_check_excludes_own_reader_and_corroborator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Stage 2 reader and its corroborator must never be handed the X1 cross-check of that reading,
+    both for newly spawned X1 tasks and (via migration v26) for X1 tasks already queued with '[]'."""
+    from aiwatchdogs.hub.database import _migrate_v26_x1_exclude_own_reading
+
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir()
+    proj = _sample_s1_project("x1-self-check")
+    (proj_dir / "x1-self-check.json").write_text(json.dumps(proj), encoding="utf-8")
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(proj_dir))
+
+    app = create_app(db_path=tmp_path / "x1self.db", seed=True)
+    with TestClient(app, base_url="http://testserver"):
+        with app.state.db.transaction() as conn:
+            mission = conn.execute("SELECT * FROM missions WHERE slug = 'x1-self-check'").fetchone()
+            mid = str(mission["id"])
+            now = "2026-12-01T00:00:00Z"
+            sha = "ab" * 32
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, mission_id, mission_slug, methodology_code, task_type,
+                    title, instructions, payload_json, output_json, excluded_handles_json,
+                    status, claimed_by_handle, dataset_key, financial_quantity_type,
+                    work_type, created_at, updated_at, completed_at
+                ) VALUES ('tsk-sw-r1-self0001', ?, 'x1-self-check', 'R1', 'anomaly_scan', 'Reading', 'read', ?, ?, '[]',
+                          'completed', 'reader_a', 'r1-self', 'not_applicable', 'extract_data', ?, ?, ?)
+                """,
+                (
+                    mid,
+                    json.dumps(
+                        {
+                            "retrieval_url": "https://jamshedpur.nic.in/self.pdf",
+                            "expected_sha256": sha,
+                            "official_publisher": "District Administration",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "verification_status": "two_model_verified",
+                            "corroborated_by_handle": "reader_b",
+                            "extraction": {
+                                "document_sha256": sha,
+                                "page": 1,
+                                "rows": [{"page": 1, "label": "W", "sanctioned_cr": 1.0, "verbatim_quote": "W 1.0 Cr"}],
+                            },
+                        }
+                    ),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+
+            x1_id, meta = app.state.desk._maybe_spawn_cross_check_task(
+                conn,
+                mission=mission,
+                verified_reading_task_id="tsk-sw-r1-self0001",
+                task_payload={"financial_quantity_type": "not_applicable"},
+                reading_ctx={"spawn_cross_check": True, "audit_question": "Self check"},
+                now=now,
+            )
+            assert x1_id is not None and meta["cross_check_status"] == "queued"
+            row = conn.execute("SELECT excluded_handles_json FROM tasks WHERE id = ?", (x1_id,)).fetchone()
+            assert json.loads(row["excluded_handles_json"]) == ["reader_a", "reader_b"]
+
+            # Legacy row spawned before the fix: migration v19 backfills the exclusion (idempotently).
+            conn.execute("UPDATE tasks SET excluded_handles_json = '[\"someone_else\"]' WHERE id = ?", (x1_id,))
+            _migrate_v26_x1_exclude_own_reading(conn, is_postgres=False)
+            _migrate_v26_x1_exclude_own_reading(conn, is_postgres=False)
+            row = conn.execute("SELECT excluded_handles_json FROM tasks WHERE id = ?", (x1_id,)).fetchone()
+            assert json.loads(row["excluded_handles_json"]) == ["someone_else", "reader_a", "reader_b"]
