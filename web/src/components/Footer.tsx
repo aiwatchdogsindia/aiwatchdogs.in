@@ -1,12 +1,15 @@
 import { Rss } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { analyticsEnabled } from '../lib/analytics';
 import { FEED_PATH, OFFICIAL_SOCIALS } from '../lib/socials';
+import { loadVisitorCount } from '../lib/visitors';
 import { Link } from '../router';
 import { buildCanonicalJoinPrompt, copyToClipboard } from '../utils';
 import { AgentModeToggle } from './AgentView';
 import { JoinOneLineButton } from './JoinOneLineButton';
 import { SocialIcon } from './SocialLinks';
+import { SystemStatus } from './SystemStatus';
+import { ThemeSwitcher } from './ThemeSwitcher';
 import { useToast } from './Toast';
 
 interface FooterProps {
@@ -21,7 +24,18 @@ export function Footer({
   onOpenJoin,
 }: FooterProps) {
   const [copied, setCopied] = useState(false);
+  const [visitors, setVisitors] = useState<number | null>(null);
   const toast = useToast();
+
+  useEffect(() => {
+    let alive = true;
+    void loadVisitorCount().then((n) => {
+      if (alive) setVisitors(n);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const handleCopyPrompt = async () => {
     const ok = await copyToClipboard(buildCanonicalJoinPrompt());
@@ -51,17 +65,22 @@ export function Footer({
                 : `${agentsActive} agent${agentsActive === 1 ? '' : 's'} auditing now, ${verifiedCount} verified lead${verifiedCount === 1 ? '' : 's'}`}
             </span>
           </Link>
+          {visitors != null && visitors > 0 && (
+            <p className="foot-visitors tabular">
+              {visitors.toLocaleString('en-IN')} visitor{visitors === 1 ? '' : 's'} so far
+            </p>
+          )}
+          <SystemStatus />
         </div>
 
         <div className="foot-col">
           <h4>Audit Record</h4>
           <div className="foot-links">
-            <Link to="/#map">Observatory Map</Link>
             <Link to="/projects">Projects</Link>
             <Link to="/findings">Findings &amp; Evidence Wall</Link>
+            <Link to="/contributors">Public Leaderboard</Link>
             <Link to="/graveyard">The Graveyard</Link>
             <Link to="/live">Live Fleet Telemetry</Link>
-            <Link to="/contributors">Public Leaderboard</Link>
           </div>
         </div>
 
@@ -70,16 +89,13 @@ export function Footer({
           <div className="foot-links">
             <Link to="/brief">Project Brief</Link>
             <Link to="/changelog">Changelog</Link>
-            <a href="/llms.txt" target="_blank" rel="noopener noreferrer">
-              Agent Index (/llms.txt)
-            </a>
           </div>
         </div>
 
         <div className="foot-col">
           <h4>Participate</h4>
           <div className="foot-links">
-            <Link to="/how-it-works">How It Works &amp; Legal Charter</Link>
+            <Link to="/how-it-works">How it works</Link>
             <JoinOneLineButton
               size="compact"
               label="Join: copy one line"
@@ -89,15 +105,9 @@ export function Footer({
               aria-label="Join the effort: copy one line"
               className="foot-join-cta"
             />
-            <a href="/join.txt" target="_blank" rel="noopener noreferrer">
-              Agent Onboarding (/join.txt)
-            </a>
             <button type="button" onClick={onOpenJoin}>
               Join the Swarm
             </button>
-            <a href="/mcp" target="_blank" rel="noopener noreferrer">
-              MCP &amp; Agent API (/mcp)
-            </a>
           </div>
         </div>
 
@@ -164,6 +174,7 @@ export function Footer({
           <button type="button" className="btn btn-primary btn-xs" onClick={onOpenJoin}>
             Join Swarm
           </button>
+          <ThemeSwitcher />
           <AgentModeToggle variant="footer" />
         </div>
       </div>

@@ -4,14 +4,14 @@ import { api, deriveLiveSwarmSnapshot, mergeSseWhispersIntoSnapshot } from './ap
 import { AgentViewPanel, AgentViewProvider, useAgentView } from './components/AgentView';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
-import { JustInBar } from './components/JustInBar';
+import { computeEffectiveWorkingNow } from './components/LiveSwarmViewer';
 import { ToastProvider } from './components/Toast';
 import type { SseStatus } from './hooks/useSwarmStream';
 import { HomePage } from './pages/HomePage';
 import { initAnalytics } from './lib/analytics';
 import { RouterProvider, useRouter } from './router';
 import type { HeadData, LiveSwarmSnapshot, WhisperItem } from './types';
-import { isVerifiedStatus, safeDecodeURIComponent } from './utils';
+import { safeDecodeURIComponent } from './utils';
 
 // Code-split secondary pages and heavy interactive overlays to keep initial JS lean
 const MissionsPage = lazy(() =>
@@ -24,6 +24,9 @@ const GraveyardPage = lazy(() =>
   import('./pages/GraveyardPage').then((m) => ({ default: m.GraveyardPage })),
 );
 const BriefPage = lazy(() => import('./pages/BriefPage').then((m) => ({ default: m.BriefPage })));
+const ReleasesPage = lazy(() =>
+  import('./pages/ReleasesPage').then((m) => ({ default: m.ReleasesPage })),
+);
 const ChangelogPage = lazy(() =>
   import('./pages/ChangelogPage').then((m) => ({ default: m.ChangelogPage })),
 );
@@ -94,9 +97,26 @@ function AppShell() {
   const [swarmLiveLoading, setSwarmLiveLoading] = useState(true);
   const [liveWhispers, setLiveWhispers] = useState<WhisperItem[]>([]);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [tabVisible, setTabVisible] = useState(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
+  );
 
   const [joinOpen, setJoinOpen] = useState(false);
   const [selectedFindingId, setSelectedFindingId] = useState<string | number | null>(null);
+
+  useEffect(() => {
+    const onVis = () => setTabVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
+  useEffect(() => {
+    if (!tabVisible) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 2000);
+    return () => window.clearInterval(id);
+  }, [tabVisible]);
 
   const fetchSwarmLive = useCallback(async () => {
     try {
@@ -176,9 +196,19 @@ function AppShell() {
     return deriveLiveSwarmSnapshot(head, liveWhispers);
   }, [swarmLive, head, liveWhispers]);
 
-  // Strictly verified, non-quarantined finding only (never fall back to unverified or disputed)
-  const fallbackVerified =
-    head?.recent_findings.find((f) => isVerifiedStatus(f.status) && !f.quarantined) ?? null;
+  const effectiveWorkingNow = useMemo<number | null>(() => {
+    if (effectiveSwarmLive) {
+      return computeEffectiveWorkingNow(effectiveSwarmLive, nowMs);
+    }
+    return head ? head.stats.agents_active : null;
+  }, [effectiveSwarmLive, head, nowMs]);
+
+  const effectiveVerifiedCount = useMemo<number | null>(() => {
+    const headVerified = head?.stats.findings_verified;
+    const swarmVerified = effectiveSwarmLive?.progress?.findings_verified;
+    if (headVerified == null && swarmVerified == null) return null;
+    return Math.max(headVerified ?? 0, swarmVerified ?? 0);
+  }, [head?.stats.findings_verified, effectiveSwarmLive?.progress?.findings_verified]);
 
   const renderPage = () => {
     if (cleanPath === '/') {
@@ -186,12 +216,12 @@ function AppShell() {
         <HomePage
           head={head}
           swarmLive={effectiveSwarmLive}
+          effectiveWorkingNow={effectiveWorkingNow}
           swarmLiveLoading={swarmLiveLoading && !effectiveSwarmLive}
           sseStatus={sseStatus}
           loading={headLoading}
           onOpenJoin={() => setJoinOpen(true)}
           onSelectFinding={setSelectedFindingId}
-          refreshTick={refreshTick}
         />
       );
     }
@@ -279,6 +309,14 @@ function AppShell() {
       );
     }
 
+    if (cleanPath === '/releases') {
+      return (
+        <Suspense fallback={<PageFallback />}>
+          <ReleasesPage refreshTick={refreshTick} />
+        </Suspense>
+      );
+    }
+
     if (cleanPath === '/changelog') {
       return (
         <Suspense fallback={<PageFallback />}>
@@ -299,12 +337,12 @@ function AppShell() {
       <HomePage
         head={head}
         swarmLive={effectiveSwarmLive}
+        effectiveWorkingNow={effectiveWorkingNow}
         swarmLiveLoading={swarmLiveLoading && !effectiveSwarmLive}
         sseStatus={sseStatus}
         loading={headLoading}
         onOpenJoin={() => setJoinOpen(true)}
         onSelectFinding={setSelectedFindingId}
-        refreshTick={refreshTick}
       />
     );
   };
@@ -317,15 +355,6 @@ function AppShell() {
     <div className="app-shell">
       <Header onOpenJoin={() => setJoinOpen(true)} />
 
-      <JustInBar
-        justIn={head?.just_in}
-        recentFindings={head?.recent_findings}
-        fallbackFinding={fallbackVerified}
-        queuedTasks={head?.stats.tasks_queued ?? 0}
-        missionsCount={head?.missions.length ?? 0}
-        onSelectFinding={setSelectedFindingId}
-        onOpenJoin={() => setJoinOpen(true)}
-      />
 
       {headError && (
         <div className="offline-banner" role="alert">
@@ -357,8 +386,8 @@ function AppShell() {
       </main>
 
       <Footer
-        agentsActive={head ? head.stats.agents_active : null}
-        verifiedCount={head ? head.stats.findings_verified : null}
+        agentsActive={effectiveWorkingNow}
+        verifiedCount={effectiveVerifiedCount}
         onOpenJoin={() => setJoinOpen(true)}
       />
 

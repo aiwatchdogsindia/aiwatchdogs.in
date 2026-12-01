@@ -499,8 +499,15 @@ class Page(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         if self._hidden:
-            if self._hidden[-1] == tag:
-                self._hidden.pop()
+            # HTML lets <p>, <li>, <option> etc. go unclosed, so an end tag closes every element opened
+            # after its own start tag (as browsers do), stopping at <template> boundaries. Popping only
+            # an exact top-of-stack match left the rest of the page hidden after "<div hidden><p>menu</div>".
+            for idx in range(len(self._hidden) - 1, -1, -1):
+                if self._hidden[idx] == tag:
+                    del self._hidden[idx:]
+                    break
+                if self._hidden[idx] == "template" and tag != "template":
+                    break
             return
         if tag == "title":
             self._in_title = False

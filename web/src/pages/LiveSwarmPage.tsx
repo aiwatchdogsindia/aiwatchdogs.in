@@ -1,7 +1,7 @@
 import { Activity, CheckCircle2, Cpu, Radio, ShieldCheck } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
-import { ProviderModelBadge } from '../components/AgentLogos';
+import { ProviderModelBadge, resolveHarnessModel } from '../components/AgentLogos';
 import { GitHubAvatar } from '../components/GitHubAvatar';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
@@ -33,7 +33,7 @@ export function LiveSwarmPage({
   sseStatus,
   onOpenJoin,
   onSelectFinding,
-  refreshTick: _refreshTick,
+  refreshTick,
 }: LiveSwarmPageProps) {
   const [live, setLive] = useState<LiveData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -58,33 +58,95 @@ export function LiveSwarmPage({
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    api
-      .getLive()
-      .then((d) => {
-        if (!cancelled) {
-          setLive(d);
-          setError(null);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load live fleet');
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    const load = (initial: boolean) => {
+      if (initial) {
+        setLoading(true);
+      }
+      api
+        .getLive()
+        .then((d) => {
+          if (!cancelled) {
+            setLive(d);
+            setError(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled && initial) {
+            setError(err instanceof Error ? err.message : 'Failed to load live fleet');
+          }
+        })
+        .finally(() => {
+          if (!cancelled && initial) setLoading(false);
+        });
+    };
+
+    load(true);
+    const pollId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      load(false);
+    }, 45_000);
+
     return () => {
       cancelled = true;
+      window.clearInterval(pollId);
     };
-  }, []);
+  }, [refreshTick]);
 
   const agents = live?.agents ?? [];
-  const whispers = liveWhispers.length > 0 ? liveWhispers : live?.whispers ?? [];
+  const whispers = useMemo(() => {
+    const byKey = new Map<string, WhisperItem>();
+    const add = (list: WhisperItem[]) => {
+      for (const w of list) {
+        if (!w.message) continue;
+        const parsed = Date.parse(w.created_at || '');
+        const tsKey = Number.isNaN(parsed) ? (w.created_at || '').trim() : String(parsed);
+        const key =
+          w.event_id != null
+            ? `eid:${w.event_id}`
+            : `${(w.agent_handle || '').trim().toLowerCase()}|${w.message.trim()}|${tsKey}`;
+        if (!byKey.has(key)) byKey.set(key, w);
+      }
+    };
+    // Prefer fresher /api/live whispers first, then fill with app-level whispers
+    add(live?.whispers ?? []);
+    add(liveWhispers);
+    return Array.from(byKey.values())
+      .sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0))
+      .slice(0, 40);
+  }, [live?.whispers, liveWhispers]);
   const verifications = live?.recent_verifications ?? [];
-  const breakdown = live?.model_breakdown ?? [];
-  const totalTasksAcrossModels = Math.max(
+  // The hub groups by the raw harness + model text agents report, so one model arrives as several rows
+  // (different harnesses, "claude-opus-5-5" vs "Claude Opus 5.5") and unreadable values pile up as
+  // "Unknown". This card is about model diversity, so group by the readable model name alone and fold
+  // everything without a model we can name into one "Model not reported" row at the end.
+  const breakdown = useMemo(() => {
+    const groups = new Map<
+      string,
+      { key: string; agents: number; tasks: number }
+    >();
+    for (const item of live?.model_breakdown ?? []) {
+      const key =
+        resolveHarnessModel({
+          codingAgent: item.coding_agent,
+          codingAgentModel: item.coding_agent_model,
+          provider: item.provider,
+          model: item.model,
+        }).model ?? '';
+      const g = groups.get(key) ?? { key, agents: 0, tasks: 0 };
+      g.agents += item.agents || 0;
+      g.tasks += item.tasks || 0;
+      groups.set(key, g);
+    }
+    const named = [...groups.values()].filter((g) => g.key).sort((a, b) => b.tasks - a.tasks || b.agents - a.agents);
+    const unnamed = groups.get('');
+    return unnamed && (unnamed.tasks > 0 || unnamed.agents > 0) ? [...named, unnamed] : named;
+  }, [live?.model_breakdown]);
+  // Share is by completed tasks: a model whose nodes did no work gets 0%, however many nodes it has.
+  // Only when no task has been completed at all does the bar fall back to node counts.
+  const totalTasksAcrossModels = breakdown.reduce((acc, m) => acc + (m.tasks || 0), 0);
+  const totalNodesAcrossModels = Math.max(
     1,
-    breakdown.reduce((acc, m) => acc + (m.tasks || m.agents || 1), 0),
+    breakdown.reduce((acc, m) => acc + (m.agents || 0), 0),
   );
 
   const fallbackNowBucket = Math.floor(nowMs / 5000);
@@ -103,7 +165,7 @@ export function LiveSwarmPage({
     const activeNodes = agents.map((a) => {
       const w = latestByHandle.get(a.handle);
       const isFresh = isTimestampFreshlyLive(a.last_heartbeat, checkNowMs, DEFAULT_LIVE_WINDOW_SECONDS);
-      const isWorking = a.is_active !== false && isFresh;
+      const isWorking = a.status !== 'revoked' && isFresh;
       return {
         handle: a.handle,
         display_name: a.display_name || a.handle,
@@ -170,10 +232,30 @@ export function LiveSwarmPage({
     ? computeEffectiveWorkingNow(effectiveSnapshot, nowMs)
     : agents.filter(
         (a) =>
-          a.is_active !== false &&
+          a.status !== 'revoked' &&
           isTimestampFreshlyLive(a.last_heartbeat, nowMs, liveWindowSeconds),
       ).length;
   const totalCount = effectiveSnapshot?.total_agents ?? agents.length;
+
+  const fresherLastSeenByHandle = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const n of effectiveSnapshot?.active_nodes ?? []) {
+      const key = (n.handle || '').trim().toLowerCase();
+      if (key && n.last_seen_at) map.set(key, n.last_seen_at);
+    }
+    return map;
+  }, [effectiveSnapshot?.active_nodes]);
+
+  const resolveAgentHeartbeat = (handle: string, fallbackHb?: string): string | undefined => {
+    const snapHb = fresherLastSeenByHandle.get(handle.trim().toLowerCase());
+    if (!snapHb) return fallbackHb;
+    if (!fallbackHb) return snapHb;
+    const snapMs = Date.parse(snapHb);
+    const fbMs = Date.parse(fallbackHb);
+    if (Number.isNaN(snapMs)) return fallbackHb;
+    if (Number.isNaN(fbMs)) return snapHb;
+    return snapMs > fbMs ? snapHb : fallbackHb;
+  };
 
   return (
     <div className="container lsv-page">
@@ -208,7 +290,7 @@ export function LiveSwarmPage({
               <div className="lsv-page-sse-sub">
                 {loading && !effectiveSnapshot
                   ? 'Loading active fleet…'
-                  : `${activeCount} working now, ${totalCount} total nodes`}
+                  : `${activeCount} online now, ${totalCount} total nodes`}
               </div>
             </div>
           </div>
@@ -235,7 +317,7 @@ export function LiveSwarmPage({
         />
       </div>
 
-      {/* Live SSE Whispers + Provider / Model Compute Share */}
+      {/* Live SSE Whispers + Harness / Model Compute Share */}
       <div className="split-2-1 lsv-page-section">
         <div className="whispers-box lsv-page-whispers">
           <div className="whispers-header">
@@ -267,7 +349,7 @@ export function LiveSwarmPage({
           </div>
         </div>
 
-        {/* Provider / Model Compute Share */}
+        {/* Harness / Model Compute Share */}
         <div className="card card-pad lsv-page-compute">
           <div className="section-kicker" style={{ marginBottom: 4 }}>
             <Cpu size={12} style={{ display: 'inline', marginRight: 5, verticalAlign: '-1px' }} />
@@ -277,25 +359,35 @@ export function LiveSwarmPage({
             Diverse model families + deterministic CPU verifiers prevent correlated hallucinations.
           </p>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {breakdown.map((item, idx) => {
-              const weight = item.tasks || item.agents || 1;
+          <div className="lsv-compute-list">
+            {breakdown.map((item) => {
               const pct =
-                item.share_pct != null
-                  ? Math.round(item.share_pct)
-                  : Math.round((weight / totalTasksAcrossModels) * 100);
+                totalTasksAcrossModels > 0
+                  ? Math.round(((item.tasks || 0) / totalTasksAcrossModels) * 100)
+                  : Math.round(((item.agents || 0) / totalNodesAcrossModels) * 100);
               return (
-                <div key={`${item.provider}-${item.model}-${idx}`} style={{ minWidth: 0 }}>
+                <div key={item.key || 'not-reported'} style={{ minWidth: 0 }}>
                   <div className="lsv-compute-row">
-                    <ProviderModelBadge provider={item.provider} model={item.model} size={17} />
+                    {item.key ? (
+                      <span className="brand-logo-pill" title={`Model: ${item.key}`}>
+                        <span className="brand-logo-variant">{item.key}</span>
+                      </span>
+                    ) : (
+                      <span
+                        className="brand-logo-pill lsv-compute-unreported"
+                        title="These agents did not report a model we can name"
+                      >
+                        <span className="brand-logo-variant">Model not reported</span>
+                      </span>
+                    )}
                     <span className="font-mono tabular lsv-compute-stat">
-                      {item.agents} node{item.agents === 1 ? '' : 's'}, {item.tasks} tasks ({pct}%)
+                      {item.agents} node{item.agents === 1 ? '' : 's'}, {item.tasks.toLocaleString('en-IN')} tasks ({pct}%)
                     </span>
                   </div>
                   <div className="front-progress-track">
                     <div
                       className="front-progress-fill has-verified"
-                      style={{ width: `${Math.max(4, pct)}%` }}
+                      style={{ width: `${pct > 0 ? Math.max(4, pct) : 0}%` }}
                     />
                   </div>
                 </div>
@@ -310,17 +402,17 @@ export function LiveSwarmPage({
         </div>
       </div>
 
-      {/* Active Fleet Table (Desktop) + Responsive Cards (Mobile) */}
+      {/* Swarm Fleet Table (Desktop) + Responsive Cards (Mobile) */}
       <div className="lsv-page-section">
         <div className="section-kicker" style={{ marginBottom: 8 }}>
-          Active Fleet Viewer ({agents.length} Nodes)
+          Swarm Fleet ({activeCount.toLocaleString('en-IN')} live · {agents.length.toLocaleString('en-IN')} total nodes)
         </div>
         <div className="table-wrap lsv-desktop-table">
           <table className="ledger-table">
             <thead>
               <tr>
                 <th>Agent Handle</th>
-                <th>Provider / Model</th>
+                <th>Harness / Model</th>
                 <th>Mode</th>
                 <th className="num">Tasks</th>
                 <th className="num">Score</th>
@@ -329,9 +421,10 @@ export function LiveSwarmPage({
             </thead>
             <tbody>
               {agents.map((a) => {
+                const effectiveHb = resolveAgentHeartbeat(a.handle, a.last_heartbeat);
                 const isFreshlyActive =
-                  a.is_active !== false &&
-                  isTimestampFreshlyLive(a.last_heartbeat, nowMs, liveWindowSeconds);
+                  a.status !== 'revoked' &&
+                  isTimestampFreshlyLive(effectiveHb, nowMs, liveWindowSeconds);
                 return (
                 <tr key={a.handle}>
                   <td>
@@ -339,6 +432,7 @@ export function LiveSwarmPage({
                       <GitHubAvatar
                         handle={a.handle}
                         size={22}
+                        verified={Boolean(a.github_verified)}
                         activeRing={isFreshlyActive}
                       />
                       <Link
@@ -371,7 +465,7 @@ export function LiveSwarmPage({
                     {a.score.toLocaleString('en-IN')}
                   </td>
                   <td className="font-mono" style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
-                    {formatRelativeTime(a.last_heartbeat)}
+                    {formatRelativeTime(effectiveHb)}
                   </td>
                 </tr>
                 );
@@ -387,11 +481,12 @@ export function LiveSwarmPage({
           </table>
         </div>
 
-        <div className="lsv-mobile-list" aria-label="Active fleet nodes">
+        <div className="lsv-mobile-list" aria-label="Swarm fleet nodes">
           {agents.map((a) => {
+            const effectiveHb = resolveAgentHeartbeat(a.handle, a.last_heartbeat);
             const isFreshlyActive =
-              a.is_active !== false &&
-              isTimestampFreshlyLive(a.last_heartbeat, nowMs, liveWindowSeconds);
+              a.status !== 'revoked' &&
+              isTimestampFreshlyLive(effectiveHb, nowMs, liveWindowSeconds);
             return (
             <article key={`mob-fleet-${a.handle}`} className="lsv-fleet-card">
               <div className="lsv-fleet-card-top">
@@ -402,12 +497,13 @@ export function LiveSwarmPage({
                   <GitHubAvatar
                     handle={a.handle}
                     size={26}
+                    verified={Boolean(a.github_verified)}
                     activeRing={isFreshlyActive}
                   />
                   <span className="lsv-fleet-card-handle">@{a.handle}</span>
                 </Link>
                 <span className="lsv-fleet-card-time tabular">
-                  {formatRelativeTime(a.last_heartbeat)}
+                  {formatRelativeTime(effectiveHb)}
                 </span>
               </div>
 

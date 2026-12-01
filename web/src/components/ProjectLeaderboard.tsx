@@ -16,7 +16,7 @@ export interface ProjectLeaderboardProps {
 }
 
 export function ProjectLeaderboard({
-  title = 'The public leaderboard',
+  title = 'Leaderboard',
   subtitle,
   allTimeAgents,
   hourAgents,
@@ -50,6 +50,8 @@ export function ProjectLeaderboard({
         score_1h: agent.score_1h ?? agent.hourly_score ?? hr?.score_1h ?? hr?.hourly_score ?? hr?.score ?? 0,
         checks_10m: agent.checks_10m ?? hr?.checks_10m,
         checks_1h: agent.checks_1h ?? hr?.checks_1h ?? hr?.tasks_completed ?? 0,
+        score_today: agent.score_today ?? hr?.score_today,
+        checks_today: agent.checks_today ?? hr?.checks_today,
         checks_total: agent.checks_total ?? agent.tasks_completed,
         hourly_points_36h: agent.hourly_points_36h ?? hr?.hourly_points_36h,
         hourly_checks_36h: agent.hourly_checks_36h ?? hr?.hourly_checks_36h,

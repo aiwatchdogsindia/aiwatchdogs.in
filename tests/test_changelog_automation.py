@@ -126,7 +126,8 @@ def test_merge_github_prs_preserves_curated_updates_timestamps_and_avoids_loops(
 
     merged = mod.merge_github_prs(base_doc, prs)
     entries = merged["entries"]
-    assert [e.get("pr") or e.get("commit") for e in entries] == [32, 31, "8303cf6"]
+    # Bare commits are not pull requests, so they never appear in the changelog.
+    assert [e.get("pr") or e.get("commit") for e in entries] == [32, 31]
     # PR #31 preserved curated copy + refreshed exact mergedAt
     assert entries[1]["title"] == "Curated PR 31 heading"
     assert entries[1]["items"] == ["Curated human-reviewed bullet one."]
@@ -199,3 +200,90 @@ def test_changelog_workflow_handles_org_pr_restriction_gracefully() -> None:
     assert "secrets.CHANGELOG_BOT_TOKEN || secrets.GITHUB_TOKEN" in wf
     assert "not permitted to create or approve pull requests" in wf
     assert "::warning" in wf
+    assert "--min-new-prs 10" in wf
+    assert "--min-new-prs 1" in wf
+
+
+def test_min_new_prs_batches_updates_every_10_merged_prs(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_script()
+    backend = tmp_path / "backend_changelog.json"
+    web = tmp_path / "web_changelog.json"
+    base_doc = {
+        "schemaVersion": 1,
+        "repository": "aiwatchdogsindia/aiwatchdogs.in",
+        "entries": [
+            {
+                "pr": 1,
+                "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/1",
+                "mergedAt": "2026-11-20T10:00:00Z",
+                "title": "Initial release",
+                "items": ["Shipped initial version."],
+            }
+        ],
+    }
+    raw = mod.serialize_changelog(base_doc)
+    backend.write_text(raw, encoding="utf-8")
+    web.write_text(raw, encoding="utf-8")
+
+    def _fake_prs(count: int) -> list[dict[str, Any]]:
+        return [
+            {
+                "number": 10 + i,
+                "title": f"feat: batch change {i}",
+                "body": f"- Implemented batch change number {i} cleanly.",
+                "merged_at": f"2026-11-28T10:{i:02d}:00Z",
+                "html_url": f"https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/{10 + i}",
+                "base": {"ref": "main"},
+                "head": {"ref": f"feat/change-{i}"},
+            }
+            for i in range(1, count + 1)
+        ]
+
+    # 9 new merged PRs -> below threshold of 10, files stay untouched
+    monkeypatch.setattr(mod, "fetch_merged_prs_from_github", lambda repo, token=None: _fake_prs(9))
+    rc_9 = mod.main(
+        ["--from-github", "--min-new-prs", "10", "--backend-path", str(backend), "--web-path", str(web)]
+    )
+    assert rc_9 == 0
+    assert len(json.loads(backend.read_text(encoding="utf-8"))["entries"]) == 1
+    assert backend.read_text(encoding="utf-8") == raw
+
+    # 10 new merged PRs -> hits threshold of 10, both files updated in parity
+    monkeypatch.setattr(mod, "fetch_merged_prs_from_github", lambda repo, token=None: _fake_prs(10))
+    rc_10 = mod.main(
+        ["--from-github", "--min-new-prs", "10", "--backend-path", str(backend), "--web-path", str(web)]
+    )
+    assert rc_10 == 0
+    updated_doc = json.loads(backend.read_text(encoding="utf-8"))
+    assert len(updated_doc["entries"]) == 11
+    assert backend.read_text(encoding="utf-8") == web.read_text(encoding="utf-8")
+
+
+def test_reverted_prs_and_their_reverts_are_left_out(tmp_path: Path) -> None:
+    mod = _load_script()
+    merge_github_prs, normalize_document, reverted_pr_numbers = (
+        mod.merge_github_prs, mod.normalize_document, mod.reverted_pr_numbers
+    )
+
+    def pr(num: int, title: str, merged: str = "2026-11-28T10:00:00Z") -> dict[str, Any]:
+        return {"number": num, "title": title, "merged_at": merged, "base": {"ref": "main"}, "body": "- change"}
+
+    assert reverted_pr_numbers(pr(86, "revert: take down the Karnataka listing (#75)")) == {75, 86}
+    assert reverted_pr_numbers(pr(72, "revert: roll back Chhattisgarh project PRs (#65, #66, #67, #68)")) == {65, 66, 67, 68, 72}
+    assert reverted_pr_numbers(pr(9, 'Revert "feat: x (#7-#8)"')) == {7, 8, 9}
+    assert reverted_pr_numbers(pr(10, "fix: mention #3 in passing")) == set()
+
+    doc = {"schemaVersion": 1, "repository": "o/r", "entries": [
+        {"commit": "8303cf6", "mergedAt": "2026-11-23T00:00:00Z", "title": "Launch", "items": ["x"]},
+        {"pr": 75, "mergedAt": "2026-11-28T09:00:00Z", "title": "Karnataka listing", "items": ["x"]},
+    ]}
+    merged = merge_github_prs(doc, [
+        pr(75, "Add Karnataka listing"),
+        pr(86, "revert: take down the Karnataka listing (#75)", "2026-11-28T11:00:00Z"),
+        pr(89, "docs: listings need tasks", "2026-11-28T12:00:00Z"),
+    ], repository="o/r")
+    assert [e["pr"] for e in merged["entries"]] == [89]
+    assert {75, 86} <= set(merged["excludedPrs"])
+    # The exclusions are stored, so an offline --sync-only keeps them out even if someone re-adds an entry.
+    readded = {**merged, "entries": [*merged["entries"], {"pr": 86, "mergedAt": "2026-11-28T11:00:00Z", "title": "Revert", "items": ["x"]}]}
+    assert [e["pr"] for e in normalize_document(readded)["entries"]] == [89]
