@@ -378,7 +378,9 @@ def test_or1_runner_releases_partial_audit_with_held_attribution(monkeypatch: py
     with AgentRunner(AgentConfig(handle="or1-test", hub_url="http://127.0.0.1:8000", provider="rule-engine")) as runner:
         monkeypatch.setattr(runner, "_load_task_dataset", lambda *args, **kwargs: dataset)
         monkeypatch.setattr(runner, "heartbeat", lambda *args, **kwargs: True)
-        monkeypatch.setattr(runner, "release", lambda lease_id, **kwargs: releases.append(kwargs["reason"]))
+        monkeypatch.setattr(
+            runner, "release", lambda lease_id, **kwargs: releases.append(kwargs["reason"]) or {"status": "released"}
+        )
         monkeypatch.setattr(runner, "submit", lambda *args, **kwargs: pytest.fail("OR1 published a partial clearance"))
         result = runner.execute_task({"lease_id": "or1-test-lease", "task": {
             "id": "partial-or1", "methodology_code": "OR1", "payload": {**context, "context": context},
