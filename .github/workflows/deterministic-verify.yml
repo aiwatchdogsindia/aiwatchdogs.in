@@ -60,13 +60,17 @@ jobs:
         run: uv run aiwatchdogs project validate
 
       - name: Execute deterministic engine suite & verify repeatable outputs
+        env:
+          INPUT_PROJECT: ${{ inputs.project }}
+          INPUT_EXECUTE_LIVE: ${{ inputs.execute_live }}
+          INPUT_LIVE_LIMIT: ${{ inputs.live_limit }}
         run: |
           ARGS=()
-          if [ -n "${{ inputs.project }}" ]; then
-            ARGS+=(--project "${{ inputs.project }}")
+          if [ -n "$INPUT_PROJECT" ]; then
+            ARGS+=(--project "$INPUT_PROJECT")
           fi
-          if [ "${{ inputs.execute_live }}" = "true" ]; then
-            ARGS+=(--execute-live --live-limit "${{ inputs.live_limit || '2' }}")
+          if [ "$INPUT_EXECUTE_LIVE" = "true" ]; then
+            ARGS+=(--execute-live --live-limit "${INPUT_LIVE_LIMIT:-2}")
           fi
           uv run aiwatchdogs reproduce "${ARGS[@]}" --json-out release-verification-hash-1.json
           uv run aiwatchdogs reproduce "${ARGS[@]}" --json-out release-verification-hash-2.json

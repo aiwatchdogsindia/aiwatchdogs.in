@@ -94,9 +94,7 @@ PROJECT_TITLE = "Auditing Government Exams: Did India's public exams run flawles
 USER_AGENT = "AIWatchdogs-India-OpenAudit/0.1 (aiwatchdogs.in; lawful-public-audit)"
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "aiwatchdogs" / PROJECT_SLUG
-DEFAULT_SCRATCH_DIR = Path(
-    "/home/piyushbodaa/.gemini/antigravity-cli/brain/a6793235-839d-40f7-a5a1-33881c05903c/scratch"
-)
+DEFAULT_SCRATCH_DIR: Path | None = None
 DEFAULT_CATALOG_NAMES: tuple[str, ...] = (
     "anchors_catalog.json",
     "upsc_catalog.json",
@@ -1412,8 +1410,10 @@ def main() -> None:
 
     if args.catalogs:
         catalog_paths = [p for p in args.catalogs if p.exists()]
-    else:
+    elif DEFAULT_SCRATCH_DIR is not None:
         catalog_paths = [DEFAULT_SCRATCH_DIR / nm for nm in DEFAULT_CATALOG_NAMES if (DEFAULT_SCRATCH_DIR / nm).exists()]
+    else:
+        catalog_paths = []
 
     use_existing = args.from_existing or not catalog_paths
     if use_existing:

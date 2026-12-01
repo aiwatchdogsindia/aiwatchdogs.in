@@ -58,10 +58,12 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from aiwatchdogs.core.safety import (  # noqa: E402
     contains_pii,
+    sanitize_csv_cell,
     scan_forbidden_terms,
     scrub_pii,
     validate_safe_http_url,
 )
+from aiwatchdogs.projects import validate_project  # noqa: E402
 
 PROJECT_SLUG = "only-one-bid"
 PROJECT_CODE = "P7"
@@ -2348,6 +2350,12 @@ def main() -> None:
     if pii_header:
         raise RuntimeError(f"Header contains PII: {tags}")
 
+    val_errors = validate_project({**project_header, "tasks": tasks}, filename_stem=PROJECT_SLUG)
+    if val_errors:
+        for err in val_errors[:25]:
+            print("VALIDATION ERROR:", err, file=sys.stderr)
+        raise RuntimeError(f"Generated project failed validate_project ({len(val_errors)} errors): {val_errors[:10]}")
+
     PROJECT_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     header_bytes, total_bytes = write_project_json_compact(PROJECT_JSON_PATH, project_header, tasks)
 
@@ -2376,7 +2384,8 @@ def main() -> None:
     with (PROJECT_ASSETS_DIR / "documents.csv").open("w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(doc_rows[0].keys()))
         w.writeheader()
-        w.writerows(doc_rows)
+        for row in doc_rows:
+            w.writerow({k: sanitize_csv_cell(v) for k, v in row.items()})
 
     # Build coverage.json strictly aligned with Track A `_only_one_bid_summary()` (#4 Section D)
     anchor_c = selected[0]

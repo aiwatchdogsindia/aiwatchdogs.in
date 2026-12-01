@@ -36,6 +36,8 @@ WORKDIR /app
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    AIWATCHDOGS_ENV=production \
+    AIWATCHDOGS_CACHE_DIR=/tmp/aiwatchdogs-cache \
     AIWATCHDOGS_DB_PATH=/app/data/aiwatchdogs.db \
     AIWATCHDOGS_WEB_DIST=/app/web/dist \
     AIWATCHDOGS_HOST=0.0.0.0 \
@@ -57,7 +59,7 @@ USER aiwatchdogs
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python3 -c "import json, sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); d = json.loads(r.read().decode()); sys.exit(0 if r.status == 200 and d.get('db_ok') is True and d.get('status') == 'ok' else 1)"
 
 CMD ["/app/.venv/bin/aiwatchdogs-hub"]

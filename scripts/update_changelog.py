@@ -47,6 +47,19 @@ _AUTO_CHANGELOG_BRANCHES = frozenset({"chore/auto-changelog-sync", "auto/changel
 SUPPRESSED_PR_NUMBERS: frozenset[int] = frozenset({65, 66, 67, 68})
 _REVERT_TITLE_RE = re.compile(r"^\s*(?:revert\b|Revert\s+\")", re.IGNORECASE)
 _PR_REF_RE = re.compile(r"#(\d+)(?:\s*[\u2013\u2014-]\s*#?(\d+))?")
+_TRAILING_PR_PAREN_RE = re.compile(
+    r"\(\s*(#\d+(?:\s*(?:,|and|&|[\u2013\u2014-])\s*#?\d+)*)\s*\)\s*[\"']?\s*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_REVERT_REF_RE = re.compile(
+    r"^\s*reverts?:?\s+(?:(?:pr|prs|pull\s+requests?)\s+)?"
+    r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?(#\d+(?:\s*(?:,|and|&|[\u2013\u2014-])\s*#?\d+)*)\b",
+    re.IGNORECASE,
+)
+_BODY_REVERTS_RE = re.compile(
+    r"^\s*reverts\s+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(\d+)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _SKIP_SECTION_RE = re.compile(
     r"^\s*#{1,6}\s*(?:test(?:ing|s|\s+plan)?|verification|qa|screenshots?|checklist|how\s+to\s+test|ci|notes?\s+for\s+reviewers?)\b",
@@ -133,16 +146,40 @@ def extract_pr_bullets(body: str | None, fallback_title: str, *, max_items: int 
     return items
 
 
+def _extract_pr_number_list(text: str) -> set[int]:
+    numbers: set[int] = set()
+    for match in _PR_REF_RE.finditer(text):
+        first = int(match.group(1))
+        last = int(match.group(2)) if match.group(2) else first
+        numbers.update(range(first, last + 1) if first <= last <= first + 50 else (first,))
+    return numbers
+
+
 def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
-    """For a revert PR, the PRs named in its title (``#75``, ``#65, #66``, ``#65-#68``) plus the revert itself."""
+    """For a revert PR, extract the reverted PR number(s) plus the revert PR itself.
+
+    Narrows extraction to trailing ``(#N)`` / ``(#N, #M)`` / ``(#N-#M)`` suffixes, explicit
+    unquoted ``Revert #N`` / ``Reverts owner/repo#N`` targets, and GitHub's
+    ``Reverts owner/repo#N`` body lines so arbitrary issue references inside quoted titles
+    (e.g. ``Revert "Fix #50" (#160)``) are never misclassified as reverted PRs.
+    """
     title = str(pr_obj.get("title") or "")
     if not _REVERT_TITLE_RE.match(title):
         return set()
     numbers: set[int] = set()
-    for match in _PR_REF_RE.finditer(title):
-        first = int(match.group(1))
-        last = int(match.group(2)) if match.group(2) else first
-        numbers.update(range(first, last + 1) if first <= last <= first + 50 else (first,))
+
+    explicit_match = _EXPLICIT_REVERT_REF_RE.match(title)
+    if explicit_match:
+        numbers.update(_extract_pr_number_list(explicit_match.group(1)))
+
+    trailing_match = _TRAILING_PR_PAREN_RE.search(title)
+    if trailing_match:
+        numbers.update(_extract_pr_number_list(trailing_match.group(1)))
+
+    body = str(pr_obj.get("body") or "")
+    for body_match in _BODY_REVERTS_RE.finditer(body):
+        numbers.add(int(body_match.group(1)))
+
     revert_number = pr_obj.get("number")
     if numbers and isinstance(revert_number, int) and not isinstance(revert_number, bool):
         numbers.add(revert_number)
@@ -324,6 +361,21 @@ def count_new_pr_entries(existing_doc: dict[str, Any], updated_doc: dict[str, An
     return len(new_prs - old_prs)
 
 
+def removed_pr_entries(existing_doc: dict[str, Any], updated_doc: dict[str, Any]) -> set[int]:
+    """Return PR numbers present in *existing_doc* that were removed in *updated_doc* (e.g. reverted)."""
+    old_prs = {
+        int(e["pr"])
+        for e in (existing_doc.get("entries") or [])
+        if isinstance(e, dict) and isinstance(e.get("pr"), int) and not isinstance(e.get("pr"), bool)
+    }
+    new_prs = {
+        int(e["pr"])
+        for e in (updated_doc.get("entries") or [])
+        if isinstance(e, dict) and isinstance(e.get("pr"), int) and not isinstance(e.get("pr"), bool)
+    }
+    return old_prs - new_prs
+
+
 def serialize_changelog(doc: dict[str, Any]) -> str:
     return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
 
@@ -432,8 +484,9 @@ def main(argv: list[str] | None = None) -> int:
         prs = fetch_merged_prs_from_github(args.repo, token=token)
         updated = merge_github_prs(existing, prs, repository=args.repo)
         new_pr_count = count_new_pr_entries(existing, updated)
+        removed = removed_pr_entries(existing, updated)
         min_new = max(1, int(args.min_new_prs))
-        if min_new > 1 and new_pr_count < min_new:
+        if min_new > 1 and new_pr_count < min_new and len(removed) == 0:
             print(
                 f"Holding changelog sync: {new_pr_count} new merged PR(s) since last update "
                 f"(waiting for batch of {min_new})."

@@ -81,12 +81,8 @@ PROJECT_TITLE = "Sovereign Lies: Did Indian governments keep their scheme promis
 USER_AGENT = "AIWatchdogs-India-OpenAudit/0.1 (aiwatchdogs.in; lawful-public-audit)"
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "aiwatchdogs" / PROJECT_SLUG
-DEFAULT_UNION_CATALOG = Path(
-    "/home/piyushbodaa/.gemini/antigravity-cli/brain/6c913b9a-f39f-4014-bdfc-59b770e67f83/scratch/union_sources.json"
-)
-DEFAULT_STATE_CATALOG = Path(
-    "/home/piyushbodaa/.gemini/antigravity-cli/brain/6c913b9a-f39f-4014-bdfc-59b770e67f83/scratch/state_sources.json"
-)
+DEFAULT_UNION_CATALOG: Path | None = None
+DEFAULT_STATE_CATALOG: Path | None = None
 PROJECTS_DIR = REPO_ROOT / "projects"
 PROJECT_JSON_PATH = PROJECTS_DIR / f"{PROJECT_SLUG}.json"
 PROJECT_ASSETS_DIR = PROJECTS_DIR / PROJECT_SLUG
@@ -2180,7 +2176,13 @@ def main() -> None:
     from aiwatchdogs.projects import validate_project
 
     t_start = time.time()
-    use_existing = args.from_existing or not (args.union_catalog.exists() and args.state_catalog.exists())
+    has_catalogs = (
+        args.union_catalog is not None
+        and args.state_catalog is not None
+        and args.union_catalog.exists()
+        and args.state_catalog.exists()
+    )
+    use_existing = args.from_existing or not has_catalogs
     if use_existing:
         if not PROJECT_JSON_PATH.exists():
             raise SystemExit(f"Neither researcher catalogs nor {PROJECT_JSON_PATH} exist.")

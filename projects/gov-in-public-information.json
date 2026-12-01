@@ -16,7 +16,7 @@
     "All 12,537 web hostnames from Data Libertarian’s 13 November 2026 .gov.in snapshot, divided into 1,000 verifiable batches of 12–13 domains each (537 batches of 13 + 463 batches of 12).",
     "Unified 159-checkpoint conformity matrix combining GIGW 3.0 Annexure II & Full Guidelines (88: Quality 25, Lifecycle 10, Accessibility WCAG 2.1 AA 50, Security 3), RTI Act 2005 & DoPT Suo Motu Guidelines (42), and other GoI statutory/policy norms (29).",
     "Automated P2 checks run 46 read-only, robots.txt-compliant HTTP/HTML/TLS checks across up to 3 public pages per domain (landing, Contact/Directory, and RTI/Proactive Disclosure), emitting only boolean/categorical states and generic public paths.",
-    "Honest verification separation: 57 checkpoints have automated HTTP/HTML indicators, 87 require qualitative frontier-agent inspection (e.g. substantive 17-point RTI Sec 4(1)(b) content and WCAG 2.1 AA semantics), and 15 are internal-governance controls.",
+    "Honest verification separation: 48 checkpoints have automated HTTP/HTML indicators (46 W1 checks), 96 require qualitative frontier-agent inspection (e.g. substantive 17-point RTI Sec 4(1)(b) content and WCAG 2.1 AA semantics), and 15 are internal-governance controls.",
     "Legal & jurisdictional accuracy: RTI Act Sec 24 / Second Schedule intelligence & security agencies mark unobserved RTI items as not_applicable; Official Languages Act 1963 bilingual norms apply to Union portals only.",
     "“Not observed” means the automated reader did not detect an indicator on sampled public pages (language, images, or deep navigation may explain gaps). Inaccessible sites are reported separately."
   ],

@@ -50,8 +50,18 @@ sys.path.insert(0, str(REPO / "src"))
 
 from aiwatchdogs.cli.runner import _build_task_context  # noqa: E402
 from aiwatchdogs.connectors.loader import load_dataset  # noqa: E402
+from aiwatchdogs.core.safety import sanitize_csv_cell  # noqa: E402
 from aiwatchdogs.engines import union_budget as ub  # noqa: E402
 from aiwatchdogs.engines.registry import run_engine  # noqa: E402
+from aiwatchdogs.projects import validate_project  # noqa: E402
+
+
+def _get_mp_context() -> multiprocessing.context.BaseContext:
+    """Return 'fork' on Linux where supported, else the platform default multiprocessing context."""
+    methods = multiprocessing.get_all_start_methods()
+    if sys.platform.startswith("linux") and "fork" in methods:
+        return multiprocessing.get_context("fork")
+    return multiprocessing.get_context()
 
 SLUG = "union-budget-unspent-funds"
 TARGET_TASKS = 10_000
@@ -247,7 +257,7 @@ def is_closed(doc: ub.SbeDocument, lines: list[ub.LineReading]) -> bool:
 
 
 def load_statements(statements: list[Statement], workers: int) -> None:
-    ctx = multiprocessing.get_context("fork")
+    ctx = _get_mp_context()
     with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
         for st, res in zip(statements, pool.map(_load_one, [str(s.path) for s in statements], chunksize=8), strict=True):
             st.sha256, st.size, st.error, st.pages = res["sha256"], res["size"], res["error"], res["pages"]
@@ -741,11 +751,21 @@ def _dry_run(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def dry_run(tasks: list[dict[str, Any]], statements: list[Statement], workers: int) -> list[dict[str, Any]]:
+def _init_dry_run_pages(pages_map: dict[str, dict[int, str]]) -> None:
     _PAGES.clear()
-    _PAGES.update({st.url: st.pages for st in statements if st.pages})
-    ctx = multiprocessing.get_context("fork")
-    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+    _PAGES.update(pages_map)
+
+
+def dry_run(tasks: list[dict[str, Any]], statements: list[Statement], workers: int) -> list[dict[str, Any]]:
+    pages_map = {st.url: st.pages for st in statements if st.pages}
+    _PAGES.clear()
+    _PAGES.update(pages_map)
+    ctx = _get_mp_context()
+    pool_kwargs: dict[str, Any] = {"max_workers": workers, "mp_context": ctx}
+    if ctx.get_start_method() != "fork":
+        pool_kwargs["initializer"] = _init_dry_run_pages
+        pool_kwargs["initargs"] = (pages_map,)
+    with ProcessPoolExecutor(**pool_kwargs) as pool:
         return list(pool.map(_dry_run, tasks, chunksize=50))
 
 
@@ -877,6 +897,45 @@ def project_document(tasks: list[dict[str, Any]], coverage: dict[str, Any]) -> d
     }
 
 
+def preserve_existing_non_ub1_tasks_and_planned(
+    project: dict[str, Any],
+    existing_path: Path,
+) -> dict[str, Any]:
+    """Preserve non-UB1 tasks (such as live R1 reading tasks) and curated planned_tasks from an existing manifest."""
+    if not existing_path.is_file():
+        return project
+    try:
+        existing_doc = json.loads(existing_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return project
+    if not isinstance(existing_doc, dict):
+        return project
+
+    existing_tasks = existing_doc.get("tasks")
+    merged_tasks = list(project.get("tasks") or [])
+    seen_ids = {str(t.get("id") or "") for t in merged_tasks if isinstance(t, dict)}
+    if isinstance(existing_tasks, list):
+        for task in existing_tasks:
+            if not isinstance(task, dict):
+                continue
+            method = str(task.get("methodology_code") or "UB1").strip().upper()
+            tid = str(task.get("id") or "")
+            if method != "UB1" and tid and tid not in seen_ids:
+                merged_tasks.append(task)
+                seen_ids.add(tid)
+
+    merged_planned = project.get("planned_tasks")
+    existing_planned = existing_doc.get("planned_tasks")
+    if isinstance(existing_planned, list) and existing_planned:
+        merged_planned = list(existing_planned)
+
+    return {
+        **project,
+        "tasks": merged_tasks,
+        "planned_tasks": merged_planned,
+    }
+
+
 def dump_project(project: dict[str, Any]) -> str:
     """The project file: indented at the top, one task per line (ten thousand tasks, small diffs)."""
     marker = "@@TASKS@@"
@@ -971,8 +1030,14 @@ def main() -> None:
 
     out_dir = args.out / SLUG
     out_dir.mkdir(parents=True, exist_ok=True)
-    project = project_document(tasks, coverage)
-    (args.out / f"{SLUG}.json").write_text(dump_project(project), encoding="utf-8")
+    project_path = args.out / f"{SLUG}.json"
+    project = preserve_existing_non_ub1_tasks_and_planned(project_document(tasks, coverage), project_path)
+    val_errors = validate_project(project, filename_stem=SLUG)
+    if val_errors:
+        for err in val_errors[:25]:
+            print("VALIDATION ERROR:", err, file=sys.stderr)
+        raise SystemExit(f"Project validation failed with {len(val_errors)} error(s).")
+    project_path.write_text(dump_project(project), encoding="utf-8")
     (out_dir / "coverage.json").write_text(json.dumps(coverage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     with (out_dir / "documents.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle, lineterminator="\n")
@@ -989,17 +1054,20 @@ def main() -> None:
             doc = st.doc
             writer.writerow(
                 [
-                    st.budget,
-                    st.number,
-                    ("appropriation" if doc.appropriation else "demand") if doc else "",
-                    ub.display_ministry(doc.ministry) if doc else "",
-                    doc.department if doc else "",
-                    st.url,
-                    st.sha256,
-                    st.size,
-                    len(st.pages),
-                    len(st.lines),
-                    status,
+                    sanitize_csv_cell(v)
+                    for v in (
+                        st.budget,
+                        st.number,
+                        ("appropriation" if doc.appropriation else "demand") if doc else "",
+                        ub.display_ministry(doc.ministry) if doc else "",
+                        doc.department if doc else "",
+                        st.url,
+                        st.sha256,
+                        st.size,
+                        len(st.pages),
+                        len(st.lines),
+                        status,
+                    )
                 ]
             )
     print(json.dumps({k: v for k, v in coverage.items() if k != "by_year"}, indent=2))

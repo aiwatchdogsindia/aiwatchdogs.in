@@ -45,9 +45,20 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
 from aiwatchdogs.connectors.loader import DEFAULT_MAX_DOWNLOAD_BYTES, load_dataset  # noqa: E402
+from aiwatchdogs.core.safety import sanitize_csv_cell  # noqa: E402
 from aiwatchdogs.engines import one_road_two_bills as or1  # noqa: E402
 from aiwatchdogs.engines.registry import run_engine  # noqa: E402
 from aiwatchdogs.projects import validate_project  # noqa: E402
+
+_COFUNDING_EXCLUDED_RE = re.compile(r"\((\d+)\s+legitimate co-funding excluded\)")
+
+
+def _get_mp_context() -> multiprocessing.context.BaseContext:
+    """Return 'fork' on Linux where supported, else the platform default multiprocessing context."""
+    methods = multiprocessing.get_all_start_methods()
+    if sys.platform.startswith("linux") and "fork" in methods:
+        return multiprocessing.get_context("fork")
+    return multiprocessing.get_context()
 
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 
@@ -375,7 +386,7 @@ def _load_one_pdf(path_str: str) -> dict[str, Any]:
 
 def load_all_pdfs(docs: list[ReportDoc], workers: int) -> list[ReportDoc]:
     readable_candidates = [d for d in docs if not d.error]
-    ctx = multiprocessing.get_context("fork")
+    ctx = _get_mp_context()
     with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
         results = list(pool.map(_load_one_pdf, [str(d.cache_path) for d in readable_candidates], chunksize=2))
 
@@ -445,14 +456,7 @@ def pack_tasks(blocks: list[BlockItem], target_tasks: int) -> list[dict[str, Any
         while lo <= hi:
             mid = (lo + hi) // 2
             singleton_idx = set(ranked_indices[:mid])
-            # Simulate grouping non-singletons per report in reading order
-            rem_groups = 0
-            for cid, r_blocks in by_report.items():
-                run_len = 0
-                for b in r_blocks:
-                    # We track membership by object id
-                    pass
-            # Faster: map id(b) -> is_singleton
+            # Map id(b) -> is_singleton and simulate grouping non-singletons per report in reading order
             is_sing = {id(blocks[i]) for i in singleton_idx}
             total_groups = mid
             for r_blocks in by_report.values():
@@ -606,9 +610,10 @@ def dry_run_all(tasks: list[dict[str, Any]], docs_by_id: dict[str, ReportDoc]) -
         }
         records = records_by_id[cid]
         res = run_engine(METHODOLOGY, records, context=ctx)
-        # The registry lints leads. OR1 metadata supplies per-window reasons and co-funding counts.
-        _, _, _, _, meta = or1.run_or1_duplicate_billing(records, ctx)
+        meta: dict[str, Any] | None = None
         if res.unevaluable_count:
+            # Only re-run OR1 directly when unevaluable windows require per-window attribution-hold reasons.
+            _, _, _, _, meta = or1.run_or1_duplicate_billing(records, ctx)
             reasons = collections.Counter(
                 window.get("reason") or "unknown reason"
                 for window in meta.get("windows", [])
@@ -646,7 +651,12 @@ def dry_run_all(tasks: list[dict[str, Any]], docs_by_id: dict[str, ReportDoc]) -
                     )
         elif not res.unevaluable_count:
             tasks_cleared += 1
-        total_excluded_cofunding += int(meta.get("excluded_legitimate_cofunding") or 0)
+        if meta is not None:
+            total_excluded_cofunding += int(meta.get("excluded_legitimate_cofunding") or 0)
+        else:
+            m_excl = _COFUNDING_EXCLUDED_RE.search(res.summary or "")
+            if m_excl:
+                total_excluded_cofunding += int(m_excl.group(1))
 
     return {
         "tasks_with_leads": tasks_with_leads,
@@ -900,20 +910,23 @@ def main() -> None:
         for d in docs:
             writer.writerow(
                 [
-                    d.cag_id,
-                    d.report_year,
-                    d.report_no,
-                    d.department,
-                    d.sector,
-                    d.tabled_date,
-                    d.title,
-                    d.landing_url,
-                    d.pdf_url,
-                    d.sha256,
-                    d.byte_size,
-                    d.pages_total,
-                    d.pages_used,
-                    d.status,
+                    sanitize_csv_cell(v)
+                    for v in (
+                        d.cag_id,
+                        d.report_year,
+                        d.report_no,
+                        d.department,
+                        d.sector,
+                        d.tabled_date,
+                        d.title,
+                        d.landing_url,
+                        d.pdf_url,
+                        d.sha256,
+                        d.byte_size,
+                        d.pages_total,
+                        d.pages_used,
+                        d.status,
+                    )
                 ]
             )
 

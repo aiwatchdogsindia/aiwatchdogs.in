@@ -17,9 +17,11 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
     pids_limit: 256
-    mem_limit: 512m
+    mem_limit: 1536m
     cpus: "1.0"
     environment:
+      AIWATCHDOGS_ENV: ${AIWATCHDOGS_ENV:-production}
+      AIWATCHDOGS_CACHE_DIR: ${AIWATCHDOGS_CACHE_DIR:-/tmp/aiwatchdogs-cache}
       AIWATCHDOGS_DB_PATH: /app/data/aiwatchdogs.db
       AIWATCHDOGS_WEB_DIST: /app/web/dist
       AIWATCHDOGS_HOST: 0.0.0.0
@@ -27,13 +29,21 @@ services:
       AIWATCHDOGS_PUBLIC_URL: ${AIWATCHDOGS_PUBLIC_URL:-http://localhost:8000}
       DATABASE_URL: ${DATABASE_URL:-}
       AIWATCHDOGS_REQUIRE_POSTGRES: ${AIWATCHDOGS_REQUIRE_POSTGRES:-0}
+      CRON_SECRET: ${CRON_SECRET:-}
+      AIWATCHDOGS_RELEASES_SECRET: ${AIWATCHDOGS_RELEASES_SECRET:-}
+      AIWATCHDOGS_TOKEN_PEPPER: ${AIWATCHDOGS_TOKEN_PEPPER:-}
+      AIWATCHDOGS_IP_HASH_SECRET: ${AIWATCHDOGS_IP_HASH_SECRET:-}
+      AIWATCHDOGS_VOTE_SALT: ${AIWATCHDOGS_VOTE_SALT:-}
+      # Set AIWATCHDOGS_TRUST_PROXY=1 when serving behind the Caddy TLS proxy profile
+      AIWATCHDOGS_TRUST_PROXY: ${AIWATCHDOGS_TRUST_PROXY:-0}
+      AIWATCHDOGS_ADMIN_SECRET: ${AIWATCHDOGS_ADMIN_SECRET:-}
     volumes:
       - aiwatchdogs_data:/app/data
     healthcheck:
       test: ["CMD", "python3", "-c", "import json, sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); d = json.loads(r.read().decode()); sys.exit(0 if r.status == 200 and d.get('db_ok') is True and d.get('status') == 'ok' else 1)"]
       interval: 30s
       timeout: 5s
-      start_period: 15s
+      start_period: 60s
       retries: 3
 
   # Optional automatic HTTPS reverse proxy for production deployment at aiwatchdogs.in

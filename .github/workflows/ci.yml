@@ -67,6 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
+        # Refresh pinned digest via: docker buildx imagetools inspect postgres:16-alpine
         image: postgres:16-alpine
         env:
           POSTGRES_USER: postgres
@@ -148,7 +149,7 @@ jobs:
 
       - name: Audit Python locked dependencies (pip-audit)
         shell: bash
-        run: uvx pip-audit -r <(uv export --format requirements-txt --no-hashes --no-emit-project)
+        run: uvx pip-audit==2.9.0 -r <(uv export --frozen --format requirements-txt --no-hashes --no-emit-project)
 
       - name: Audit web npm dependencies (npm audit)
         working-directory: web
@@ -174,8 +175,13 @@ jobs:
 
       - name: Boot container and verify /health db_ok & /join.sh
         run: |
-          docker run -d --name awd-ci-hub -p 18000:8000 aiwatchdogs-hub:ci
-          trap 'docker logs awd-ci-hub || true; docker rm -f awd-ci-hub || true' EXIT
+          docker run -d --name awd-ci-hub -p 18000:8000 \
+            --read-only \
+            --tmpfs /tmp:noexec,nosuid,size=64m \
+            --memory 1536m \
+            -v /app/data \
+            aiwatchdogs-hub:ci
+          trap 'docker logs awd-ci-hub || true; docker rm -fv awd-ci-hub || true' EXIT
           # A fresh container seeds SQLite and validates every project file (PII-scans ~2.5M strings)
           # before it serves; allow a minute rather than 20 s so slower runners don't fail the smoke test.
           for i in $(seq 1 60); do

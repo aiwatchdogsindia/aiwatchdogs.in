@@ -1,23 +1,29 @@
 name: Announce live PRs on Discord
 
 # When Vercel finishes a production deployment of a commit on main, post the pull request it
-# came from to Discord. Fires on Vercel's commit status, so a PR is announced only once it is
-# actually live on aiwatchdogs.in, not merely merged.
+# came from to Discord. Fires on Vercel's Production deployment_status event, so a PR is
+# announced only once it is actually live on aiwatchdogs.in (and never on spoofed commit
+# statuses, preview deployments, or rollbacks behind main).
 on:
-  status:
+  deployment_status:
 
 permissions:
   contents: read
   pull-requests: read
+  deployments: read
 
 concurrency:
-  group: announce-live-${{ github.event.sha }}
+  group: announce-live-${{ github.event.deployment.sha }}
   cancel-in-progress: false
 
 jobs:
   announce:
     name: Post the live PR to Discord
-    if: github.event.context == 'Vercel' && github.event.state == 'success'
+    if: >-
+      github.event.deployment_status.state == 'success' &&
+      github.event.deployment_status.environment == 'Production' &&
+      github.event.deployment_status.creator.login == 'vercel[bot]' &&
+      github.event.deployment.ref == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -26,17 +32,17 @@ jobs:
           WEBHOOK: ${{ secrets.DISCORD_DEPLOY_WEBHOOK }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.event.sha }}
+          SHA: ${{ github.event.deployment.sha }}
         run: |
           set -euo pipefail
           if [ -z "${WEBHOOK}" ]; then
             echo "DISCORD_DEPLOY_WEBHOOK is not set; nothing to post."
             exit 0
           fi
-          # Production deploys come only from main: skip preview deployments of PR branches.
+          # Only announce the current tip of main (skip preview deploys and historical rollbacks).
           rel=$(gh api "repos/${REPO}/compare/main...${SHA}" --jq '.status')
-          if [ "${rel}" != "identical" ] && [ "${rel}" != "behind" ]; then
-            echo "Commit ${SHA} is not on main (${rel}); preview deployment, skipping."
+          if [ "${rel}" != "identical" ]; then
+            echo "Commit ${SHA} is not the tip of main (${rel}); skipping."
             exit 0
           fi
           pr=$(gh api "repos/${REPO}/commits/${SHA}/pulls" \

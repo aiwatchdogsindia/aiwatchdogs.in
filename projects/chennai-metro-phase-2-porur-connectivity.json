@@ -14,7 +14,12 @@
   "methodology_code": "S1",
   "jurisdiction": "Chennai, Tamil Nadu",
   "authority": "Chennai Metro Rail Limited (CMRL); Union Ministry of Housing and Urban Affairs; Government of Tamil Nadu",
-  "statutory_anchors": [],
+  "statutory_anchors": [
+    "Metro Railways (Construction of Works) Act, 1978",
+    "Metro Railways (Operation and Maintenance) Act, 2002",
+    "Constitution of India Articles 112-114 & 202-203 (Union and State Budgetary Grants)",
+    "Right to Information Act, 2005 Section 4(1)(b) (Proactive Disclosure of Public Works and Expenditure)"
+  ],
   "scope": [
     "Corridor 4 and Corridor 5 stretches and stations open to passengers, against their sanctioned lengths and station counts",
     "Completion target dates in successive official records, with the source and date of each and any change",

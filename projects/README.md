@@ -70,7 +70,7 @@ the tasks are in.
 | `title` | yes | One line, 10–120 characters. |
 | `summary` | yes | 10–600 characters. Plain language. |
 | `posted_by` | yes | `name` (required), `handle`, `url` (https). Shown on the project card and detail page. |
-| `pillar` | yes | `budget`, `procurement`, `audit`, `infra`, `scheme`, `disclosure` or `parliament`. |
+| `pillar` | yes | `budget`, `procurement`, `audit`, `infra`, `scheme`, `disclosure`, `parliament` or `justice`. |
 | `status` | no | `active` (has tasks), `needs_data` (no tasks yet; draft pull requests only, not merged) or `paused`. |
 | `jurisdiction`, `authority` | yes | Whose records are checked. |
 | `scope`, `out_of_scope` | no | Short lists. |
@@ -205,7 +205,7 @@ The script fetches and SHA-256 verifies all 858 unique official URLs (`ssc.gov.i
 uv run python scripts/build_innocent_but_locked_up_project.py
 ```
 
-The script verifies every primary and secondary SHA-256 digest (caching outside git in `/tmp/p10-cache`), parses every PDF via canonical `load_dataset()`, dry-runs all 1,000 tasks through `P10` (`866` leads, `134` cleared compliant/timely-release benchmarks, `0` unevaluable), enforces BNS Sec 356 neutrality, DPDP Act 2023 PII scrubbing, header `< 10 KiB`, and total JSON `<= 20 MiB`, validates via `aiwatchdogs project validate`, and writes `innocent-but-locked-up/documents.csv`, `coverage.json`, and `METHODOLOGY.md`.
+The script verifies every primary and secondary SHA-256 digest (caching outside git in `~/.cache/aiwatchdogs/p10`), parses every PDF via canonical `load_dataset()`, dry-runs all 1,000 tasks through `P10` (`866` leads, `134` cleared compliant/timely-release benchmarks, `0` unevaluable), enforces BNS Sec 356 neutrality, DPDP Act 2023 PII scrubbing, header `< 10 KiB`, and total JSON `<= 20 MiB`, validates via `aiwatchdogs project validate`, and writes `innocent-but-locked-up/documents.csv`, `coverage.json`, and `METHODOLOGY.md`.
 
 ## Renaming a project
 

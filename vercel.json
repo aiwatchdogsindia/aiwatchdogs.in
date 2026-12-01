@@ -149,7 +149,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/index.md"
@@ -160,7 +160,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/projects.md"
@@ -171,7 +171,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/projects.md"
@@ -182,7 +182,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/projects/:slug.md"
@@ -193,7 +193,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/projects/:slug.md"
@@ -204,7 +204,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/findings.md"
@@ -215,7 +215,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/findings/:id.md"
@@ -226,7 +226,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/live.md"
@@ -237,7 +237,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/leaderboard.md"
@@ -248,7 +248,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/leaderboard.md"
@@ -259,7 +259,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/a/:handle.md"
@@ -270,7 +270,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/how-it-works.md"
@@ -281,7 +281,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/brief.md"
@@ -292,7 +292,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/changelog.md"
@@ -303,7 +303,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/graveyard.md"
@@ -314,7 +314,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/back.md"
@@ -325,7 +325,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/back.md"
@@ -336,10 +336,21 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "(.*)text/markdown(.*)"
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
         }
       ],
       "destination": "/back.md"
+    },
+    {
+      "source": "/releases",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "(?:^|.*,\\s*)(?:text/markdown|text/x-markdown)(?=$|\\s*[;,])(?![^,]*;\\s*[qQ]\\s*=\\s*0+(?:\\.0*)?(?:\\s*[;,]|\\s*$)).*"
+        }
+      ],
+      "destination": "/releases.md"
     },
     {
       "source": "/projects/((?!.*\\.md$).*)",

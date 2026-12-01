@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
 import sys
 from collections import defaultdict
@@ -33,6 +34,17 @@ from aiwatchdogs.hub.quorum import (
 )
 
 VERIFY_POINTS_PER_VOTE = 15
+AUTHOR_VERIFIED_BONUS_POINTS = 20
+VERIFIED_FINDING_STATUSES: frozenset[str] = frozenset({"verified", "rti_filed"})
+
+
+def _require_github_verified_quorum() -> bool:
+    """Mirror DeskService's AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM toggle."""
+    return os.environ.get("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
 
 def _utc_now_iso() -> str:
@@ -54,10 +66,12 @@ def reconcile_unsupported_votes(
     apply: bool = False,
     handle_filter: str | None = None,
     finding_id_filter: str | None = None,
+    require_github_verified: bool | None = None,
 ) -> dict[str, Any]:
     """Scan and optionally repair unsupported-engine peer-verification votes."""
     clean_handle = (handle_filter or "").strip().lstrip("@").lower() or None
     clean_fid = (finding_id_filter or "").strip() or None
+    req_gh = _require_github_verified_quorum() if require_github_verified is None else bool(require_github_verified)
 
     with db.transaction() as conn:
         clauses = ["1=1"]
@@ -83,6 +97,7 @@ def reconcile_unsupported_votes(
         bad_votes: list[dict[str, Any]] = []
         bad_ids: set[str] = set()
         affected_findings: set[str] = set()
+        bad_votes_by_finding: dict[str, int] = defaultdict(int)
         points_by_handle: dict[str, int] = defaultdict(int)
         votes_by_handle: dict[str, int] = defaultdict(int)
 
@@ -94,9 +109,7 @@ def reconcile_unsupported_votes(
             hdl = str(r["contributor_id"] or r["verifier_handle"] or "").strip().lower()
             bad_ids.add(vid)
             affected_findings.add(fid)
-            if hdl:
-                votes_by_handle[hdl] += 1
-                points_by_handle[hdl] += VERIFY_POINTS_PER_VOTE
+            bad_votes_by_finding[fid] += 1
             bad_votes.append(
                 {
                     "vote_id": vid,
@@ -109,7 +122,11 @@ def reconcile_unsupported_votes(
             )
 
         finding_transitions: list[dict[str, Any]] = []
+        affected_missions: set[str] = set()
+        affected_authors: set[tuple[str | None, str]] = set()
         requeued_tasks = 0
+        deleted_votes_count = 0
+        skipped_quarantined_votes_count = 0
         now = _utc_now_iso()
 
         for fid in sorted(affected_findings):
@@ -123,7 +140,9 @@ def reconcile_unsupported_votes(
                        fa.github_user_id AS author_gh_uid,
                        fa.registered_ip_hash AS author_ip_hash
                 FROM findings f
-                LEFT JOIN agents fa ON fa.id = f.submitted_by_agent_id
+                LEFT JOIN agents fa
+                  ON fa.id = f.submitted_by_agent_id
+                  OR (f.submitted_by_agent_id IS NULL AND LOWER(TRIM(fa.handle)) = LOWER(TRIM(f.submitted_by)))
                 WHERE f.id = ?
                 """,
                 (fid,),
@@ -132,7 +151,10 @@ def reconcile_unsupported_votes(
                 continue
 
             old_status = str(frow["status"] or "")
-            if bool(frow["quarantined"]) or old_status == "quarantined":
+            old_editorial = str(_row_get(frow, "editorial_status", "none") or "none")
+            old_quarantined = int(_row_get(frow, "quarantined", 0) or 0)
+            if bool(old_quarantined) or old_status == "quarantined":
+                skipped_quarantined_votes_count += bad_votes_by_finding.get(fid, 0)
                 finding_transitions.append(
                     {"finding_id": fid, "old_status": old_status, "new_status": old_status, "skipped": "quarantined"}
                 )
@@ -152,7 +174,22 @@ def reconcile_unsupported_votes(
                 (fid,),
             ).fetchall()
 
+            removed_votes = [v for v in all_votes if str(v["id"]) in bad_ids]
             surviving = [v for v in all_votes if str(v["id"]) not in bad_ids]
+            if not removed_votes:
+                continue
+
+            # Tally deductions strictly for non-quarantined votes that will actually be deleted;
+            # flag_pii_or_legal awards 0 points in DeskService so deducts 0 points here.
+            for v in removed_votes:
+                vhdl = str(v["contributor_id"] or v["verifier_handle"] or "").strip().lower()
+                vverdict = str(v["verdict"] or "").strip().lower()
+                if vhdl:
+                    votes_by_handle[vhdl] += 1
+                    if vverdict != "flag_pii_or_legal":
+                        points_by_handle[vhdl] += VERIFY_POINTS_PER_VOTE
+            deleted_votes_count += len(removed_votes)
+
             required = max(1, int(_row_get(frow, "required_quorum", DEFAULT_REQUIRED_QUORUM) or DEFAULT_REQUIRED_QUORUM))
 
             qres = evaluate_pairwise_quorum(
@@ -164,21 +201,30 @@ def reconcile_unsupported_votes(
                 author_github_verified=bool(int(_row_get(frow, "author_gh_verified", 0) or 0)),
                 author_github_user_id=_row_get(frow, "author_gh_uid", ""),
                 author_ip_hash=_row_get(frow, "author_ip_hash", ""),
-                require_github_verified=False,
+                require_github_verified=req_gh,
             )
 
             qc = int(qres["qualified_confirms"])
             dc = int(qres["dispute_count"])
             cons = float(qres["consensus"])
             if qres["has_pii_or_legal_flag"]:
-                new_status, new_editorial = "quarantined", "quarantined"
-            elif qc >= required and cons >= 0.75:
-                new_status, new_editorial = "verified", "none"
-            elif dc >= 2 and cons < 0.5:
-                new_status = "retracted_false_positive" if qres["all_fp"] else "disputed"
-                new_editorial = "none"
+                new_status = "quarantined"
+                new_editorial = "quarantined"
+                new_quarantined = 1
             else:
-                new_status, new_editorial = "peer_review", "none"
+                new_editorial = old_editorial
+                new_quarantined = old_quarantined
+                if old_status in ("retracted", "under_review"):
+                    new_status = old_status
+                elif qc >= required and cons >= 0.75 and (dc == 0 or qc >= max(3, required)):
+                    new_status = "rti_filed" if old_status == "rti_filed" else "verified"
+                elif dc >= 2 and cons < 0.5:
+                    new_status = "retracted_false_positive" if qres["all_fp"] else "disputed"
+                else:
+                    new_status = "peer_review"
+
+            was_verified = old_status in VERIFIED_FINDING_STATUSES and not bool(old_quarantined)
+            is_verified = new_status in VERIFIED_FINDING_STATUSES and not bool(new_quarantined)
 
             open_pv_row = conn.execute(
                 "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
@@ -192,6 +238,7 @@ def reconcile_unsupported_votes(
                     "finding_id": fid,
                     "old_status": old_status,
                     "new_status": new_status,
+                    "editorial_status": new_editorial,
                     "surviving_confirms": qc,
                     "surviving_disputes": dc,
                     "consensus": cons,
@@ -200,20 +247,91 @@ def reconcile_unsupported_votes(
             )
 
             if apply:
-                removed_for_f = [str(v["id"]) for v in all_votes if str(v["id"]) in bad_ids]
+                removed_for_f = [str(v["id"]) for v in removed_votes]
                 if removed_for_f:
                     ph = ",".join("?" for _ in removed_for_f)
                     conn.execute(f"DELETE FROM peer_verifications WHERE id IN ({ph})", tuple(removed_for_f))
-                new_verified_at = now if (new_status == "verified" and not frow["verified_at"]) else (frow["verified_at"] if new_status == "verified" else None)
+                    conn.execute(
+                        f"DELETE FROM score_events WHERE event_type = 'peer_verification' AND ref_id IN ({ph})",
+                        tuple(removed_for_f),
+                    )
+                new_verified_at = (
+                    now
+                    if (is_verified and not frow["verified_at"])
+                    else (frow["verified_at"] if is_verified else None)
+                )
                 conn.execute(
                     """
                     UPDATE findings
                     SET confirm_count = ?, dispute_count = ?, verification_score = ?,
-                        status = ?, editorial_status = ?, verified_at = ?
+                        status = ?, editorial_status = ?, quarantined = ?, verified_at = ?
                     WHERE id = ?
                     """,
-                    (qc, dc, cons, new_status, new_editorial, new_verified_at, fid),
+                    (qc, dc, cons, new_status, new_editorial, new_quarantined, new_verified_at, fid),
                 )
+                if was_verified != is_verified:
+                    if frow["mission_id"]:
+                        affected_missions.add(str(frow["mission_id"]))
+                    author_id = frow["submitted_by_agent_id"]
+                    author_handle = str(frow["submitted_by"] or "").strip()
+                    affected_authors.add((str(author_id) if author_id else None, author_handle))
+
+                    if was_verified and not is_verified:
+                        bonus_rows = conn.execute(
+                            """
+                            SELECT agent_id, agent_handle, points FROM score_events
+                            WHERE event_type = 'finding_verified_author_bonus' AND ref_id = ?
+                            """,
+                            (fid,),
+                        ).fetchall()
+                        if bonus_rows:
+                            conn.execute(
+                                "DELETE FROM score_events WHERE event_type = 'finding_verified_author_bonus' AND ref_id = ?",
+                                (fid,),
+                            )
+                            for br in bonus_rows:
+                                b_pts = int(br["points"] or 0)
+                                if b_pts > 0:
+                                    if br["agent_id"]:
+                                        conn.execute(
+                                            """
+                                            UPDATE agents
+                                            SET compute_score = CASE WHEN compute_score >= ? THEN compute_score - ? ELSE 0 END
+                                            WHERE id = ?
+                                            """,
+                                            (b_pts, b_pts, br["agent_id"]),
+                                        )
+                                    elif br["agent_handle"]:
+                                        conn.execute(
+                                            """
+                                            UPDATE agents
+                                            SET compute_score = CASE WHEN compute_score >= ? THEN compute_score - ? ELSE 0 END
+                                            WHERE LOWER(TRIM(handle)) = LOWER(TRIM(?))
+                                            """,
+                                            (b_pts, b_pts, br["agent_handle"]),
+                                        )
+                    elif not was_verified and is_verified and author_handle:
+                        se_id = f"se-{secrets.token_hex(6)}"
+                        cur = conn.execute(
+                            """
+                            INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at)
+                            VALUES (?, ?, ?, 'finding_verified_author_bonus', ?, ?, ?)
+                            ON CONFLICT(agent_handle, event_type, ref_id) WHERE ref_id IS NOT NULL DO NOTHING
+                            """,
+                            (se_id, author_id, author_handle, AUTHOR_VERIFIED_BONUS_POINTS, fid, now),
+                        )
+                        if cur.rowcount == 1:
+                            if author_id:
+                                conn.execute(
+                                    "UPDATE agents SET compute_score = compute_score + ? WHERE id = ?",
+                                    (AUTHOR_VERIFIED_BONUS_POINTS, author_id),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE agents SET compute_score = compute_score + ? WHERE LOWER(TRIM(handle)) = LOWER(TRIM(?))",
+                                    (AUTHOR_VERIFIED_BONUS_POINTS, author_handle),
+                                )
+
                 if needed_slots > 0:
                     sample_pv = conn.execute(
                         "SELECT payload_json, dataset_key, financial_quantity_type FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' ORDER BY created_at DESC LIMIT 1",
@@ -257,8 +375,8 @@ def reconcile_unsupported_votes(
                         requeued_tasks += 1
 
         if apply:
-            for hdl, pts in points_by_handle.items():
-                vcount = votes_by_handle[hdl]
+            for hdl, vcount in votes_by_handle.items():
+                pts = int(points_by_handle.get(hdl, 0))
                 conn.execute(
                     """
                     UPDATE agents
@@ -269,10 +387,52 @@ def reconcile_unsupported_votes(
                     """,
                     (pts, pts, vcount, vcount, vcount, vcount, hdl),
                 )
+            for mid in sorted(affected_missions):
+                cnt_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM findings
+                    WHERE mission_id = ? AND status IN ('verified', 'rti_filed') AND COALESCE(quarantined, 0) = 0
+                    """,
+                    (mid,),
+                ).fetchone()
+                conn.execute(
+                    "UPDATE missions SET verified_findings_count = ? WHERE id = ?",
+                    (int(cnt_row["c"] or 0) if cnt_row else 0, mid),
+                )
+            for author_id, author_handle in affected_authors:
+                if author_id:
+                    acnt = conn.execute(
+                        """
+                        SELECT COUNT(*) AS c FROM findings
+                        WHERE (submitted_by_agent_id = ? OR (submitted_by_agent_id IS NULL AND LOWER(TRIM(submitted_by)) = LOWER(TRIM(?))))
+                          AND status IN ('verified', 'rti_filed') AND COALESCE(quarantined, 0) = 0
+                        """,
+                        (author_id, author_handle),
+                    ).fetchone()
+                    conn.execute(
+                        "UPDATE agents SET findings_verified = ? WHERE id = ?",
+                        (int(acnt["c"] or 0) if acnt else 0, author_id),
+                    )
+                elif author_handle:
+                    acnt = conn.execute(
+                        """
+                        SELECT COUNT(*) AS c FROM findings
+                        WHERE LOWER(TRIM(submitted_by)) = LOWER(TRIM(?))
+                          AND status IN ('verified', 'rti_filed') AND COALESCE(quarantined, 0) = 0
+                        """,
+                        (author_handle,),
+                    ).fetchone()
+                    conn.execute(
+                        "UPDATE agents SET findings_verified = ? WHERE LOWER(TRIM(handle)) = LOWER(TRIM(?))",
+                        (int(acnt["c"] or 0) if acnt else 0, author_handle),
+                    )
 
     return {
         "mode": "apply" if apply else "dry_run",
         "bad_votes_count": len(bad_votes),
+        "deleted_votes_count": deleted_votes_count,
+        "skipped_quarantined_votes_count": skipped_quarantined_votes_count,
+        "require_github_verified": req_gh,
         "affected_findings_count": len(affected_findings),
         "requeued_peer_verify_tasks": requeued_tasks,
         "points_adjustment_by_handle": dict(sorted(points_by_handle.items())),

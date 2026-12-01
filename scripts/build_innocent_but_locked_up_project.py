@@ -84,13 +84,11 @@ HOOK_TEXT = (
 PROJECT_TITLE = "Innocent But Locked Up"
 USER_AGENT = "AIWatchdogs-India-OpenAudit/0.1 (aiwatchdogs.in; lawful-public-audit)"
 
-DEFAULT_CACHE_DIR = Path("/tmp/p10-cache")
-DEFAULT_RESEARCH_DIR = Path(
-    "/home/piyushbodaa/.gemini/antigravity-cli/worktrees/30a3f59c-8eba-4a0f-bffd-5cb0314fcfc6/p10-research"
-)
-DEFAULT_COURTS_MANIFEST = DEFAULT_RESEARCH_DIR / "courts" / "court_cases_manifest.jsonl"
-DEFAULT_ANCHORS_JSON = DEFAULT_RESEARCH_DIR / "courts" / "anchor_cases.json"
-DEFAULT_PRISONS_MANIFEST = DEFAULT_RESEARCH_DIR / "prisons_govt" / "prisons_govt_manifest.jsonl"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "aiwatchdogs" / "p10"
+DEFAULT_RESEARCH_DIR: Path | None = None
+DEFAULT_COURTS_MANIFEST: Path | None = None
+DEFAULT_ANCHORS_JSON: Path | None = None
+DEFAULT_PRISONS_MANIFEST: Path | None = None
 
 PROJECTS_DIR = REPO_ROOT / "projects"
 PROJECT_JSON_PATH = PROJECTS_DIR / f"{PROJECT_SLUG}.json"
@@ -1644,7 +1642,13 @@ def main() -> None:
     from aiwatchdogs.projects import validate_project
 
     t_start = time.time()
-    use_existing = args.from_existing or not (args.courts_manifest.exists() and args.prisons_manifest.exists())
+    has_manifests = (
+        args.courts_manifest is not None
+        and args.prisons_manifest is not None
+        and args.courts_manifest.exists()
+        and args.prisons_manifest.exists()
+    )
+    use_existing = args.from_existing or not has_manifests
 
     if use_existing:
         if not PROJECT_JSON_PATH.exists():
@@ -1654,7 +1658,7 @@ def main() -> None:
     else:
         print(f"Manifest build mode: loading {args.courts_manifest} & {args.prisons_manifest}...", flush=True)
         preferred_flagship: str | None = None
-        if args.anchors_json.exists():
+        if args.anchors_json is not None and args.anchors_json.exists():
             adata = json.loads(args.anchors_json.read_text(encoding="utf-8"))
             frec = adata.get("flagship_recommendation") or {}
             if isinstance(frec, dict):

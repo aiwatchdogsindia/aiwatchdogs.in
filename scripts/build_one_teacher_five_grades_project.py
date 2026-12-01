@@ -26,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiwatchdogs.connectors.loader import load_dataset  # noqa: E402
+from aiwatchdogs.core.safety import sanitize_csv_cell  # noqa: E402
 from aiwatchdogs.engines.one_teacher_five_grades import (  # noqa: E402
     ONE_TEACHER_FIVE_GRADES_METHODOLOGY,
     ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG,
@@ -447,7 +448,8 @@ def main() -> None:
         fieldnames = list(doc_rows[0].keys())
         w = csv.DictWriter(f, fieldnames=fieldnames)
         w.writeheader()
-        w.writerows(doc_rows)
+        for row in doc_rows:
+            w.writerow({k: sanitize_csv_cell(v) for k, v in row.items()})
     _write_methodology_md()
 
     print(f"Built {PROJECT_JSON_PATH} with {len(tasks)} tasks.")

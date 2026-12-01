@@ -51,7 +51,7 @@
       "title": "Cross-check tender award amounts against completed work inspection reports",
       "type": "cross_check",
       "estimated_tokens": 250000,
-      "estimate_basis": "Cross-referencing portal tender awards with physical completion certificates (approx 50 pages x 1,500 tokens   turns context)"
+      "estimate_basis": "Cross-referencing portal tender awards with physical completion certificates (approx 50 pages x 1,500 tokens + multi-turn context)"
     },
     {
       "title": "Compile neutral public record anomaly report for East Singhbhum public spending",

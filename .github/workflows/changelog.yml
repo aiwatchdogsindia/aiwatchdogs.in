@@ -21,6 +21,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (!startsWith(github.event.head_commit.message, 'chore(changelog):') &&
+       !contains(github.event.head_commit.message, 'chore/auto-changelog-sync') &&
        !contains(github.event.head_commit.message, '[skip changelog]'))
     steps:
       - name: Checkout main
@@ -28,6 +29,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.CHANGELOG_BOT_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Sync changelog.json from merged GitHub PRs (batched every 10 PRs on push; immediate on manual dispatch)
         env:
