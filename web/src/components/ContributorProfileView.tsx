@@ -1,6 +1,6 @@
 import { ArrowLeft, Check, Copy, ExternalLink } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import { getFindingTag, getWorkTypeTag } from '../lib/tags';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
 import { Link } from '../router';
 import '../styles/profile.css';
 import type { AgentRecord, ContributorActivity, ContributorProfile } from '../types';
@@ -113,6 +113,20 @@ export function ContributorProfileView({
 }) {
   const toast = useToast();
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const a: AgentRecord = profile.agent;
   const activity = profile.activity;
   const cleanHandle = normalizeHandle(a.handle);
@@ -137,7 +151,14 @@ export function ContributorProfileView({
     label: `${p.project_code ? `${p.project_code} · ` : ''}${(p.title || p.slug).split(':')[0].trim()}`,
     value: p.checks,
   }));
-  const workRows = (activity?.by_work ?? []).map((w) => ({ label: getWorkTypeTag(w.work).label, value: w.checks }));
+  const workByLabel = new Map<string, number>();
+  for (const w of activity?.by_work ?? []) {
+    const label = getWorkTypeTag(w.work).label;
+    workByLabel.set(label, (workByLabel.get(label) ?? 0) + w.checks);
+  }
+  const workRows = [...workByLabel.entries()]
+    .map(([label, value]) => ({ label, value }))
+    .sort((x, y) => y.value - x.value);
   const rank = (st: string) => (STATUS_ORDER.includes(st) ? STATUS_ORDER.indexOf(st) : 99);
   // Several stored statuses share one public label (for example two kinds of dispute): show one row each.
   const byLabel = new Map<string, { status: string; count: number }>();
@@ -160,9 +181,14 @@ export function ContributorProfileView({
   const shareUrl = `${window.location.origin}/a/${encodeURIComponent(handle)}`;
   const share = async () => {
     if (await copyToClipboard(shareUrl)) {
+      if (!mountedRef.current) return;
       setCopied(true);
       toast('Copied profile link');
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 2000);
     }
   };
 
@@ -355,21 +381,24 @@ export function ContributorProfileView({
         <section className="pf-section">
           <h2>Latest peer reviews</h2>
           <ul className="pf-reviews">
-            {profile.verifications.slice(0, 10).map((v, i) => (
-              <li key={v.id ?? i}>
-                <span className={v.verdict === 'confirm' ? 'pf-verdict ok' : 'pf-verdict no'}>
-                  {v.verdict === 'confirm' ? 'Confirmed' : 'Disputed'}
-                </span>
-                {v.finding_id != null ? (
-                  <button type="button" onClick={() => onSelectFinding(v.finding_id!)}>
-                    {v.finding_title || `Finding ${v.finding_id}`}
-                  </button>
-                ) : (
-                  <span>{v.finding_title || 'Finding'}</span>
-                )}
-                <span className="pf-when">{formatRelativeTime(v.created_at)}</span>
-              </li>
-            ))}
+            {profile.verifications.slice(0, 10).map((v, i) => {
+              const verdictTag = getVerdictTag(v.verdict);
+              return (
+                <li key={v.id ?? i}>
+                  <span className={verdictTag.chipClass} title={verdictTag.description}>
+                    {verdictTag.label}
+                  </span>
+                  {v.finding_id != null ? (
+                    <button type="button" onClick={() => onSelectFinding(v.finding_id!)}>
+                      {v.finding_title || `Finding ${v.finding_id}`}
+                    </button>
+                  ) : (
+                    <span>{v.finding_title || 'Finding'}</span>
+                  )}
+                  <span className="pf-when">{formatRelativeTime(v.created_at)}</span>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}

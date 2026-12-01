@@ -28,6 +28,9 @@ const SSE_EVENTS = [
   'rti_drafted',
 ];
 
+const MAX_IMMEDIATE_FAILURES = 3;
+const PERMANENT_DISABLE_STATUSES = new Set([404, 405, 501, 503]);
+
 export function useSwarmStream(
   onEvent?: (evt: SseEventPacket) => void,
   options: { enabled?: boolean; sinceId?: number } = {},
@@ -57,8 +60,11 @@ export function useSwarmStream(
 
     let es: EventSource | null = null;
     let closed = false;
+    let permanentlyDisabled = false;
     let retryTimer: number | null = null;
+    let probeAbort: AbortController | null = null;
     let attempts = 0;
+    let immediateFailures = 0;
 
     const clearRetryTimer = () => {
       if (retryTimer !== null) {
@@ -74,23 +80,65 @@ export function useSwarmStream(
       }
     };
 
+    const scheduleReconnect = () => {
+      if (closed || permanentlyDisabled || document.visibilityState === 'hidden') return;
+      attempts += 1;
+      setStatus(attempts > 3 ? 'offline' : 'reconnecting');
+      const capMs = Math.min(60000, 1500 * Math.pow(2, Math.min(attempts, 6)));
+      const delay = Math.max(500, Math.floor(Math.random() * capMs));
+      clearRetryTimer();
+      retryTimer = window.setTimeout(connect, delay);
+    };
+
+    const probeStreamAvailability = async (url: string): Promise<boolean> => {
+      if (typeof fetch !== 'function') return false;
+      probeAbort?.abort();
+      const controller = new AbortController();
+      probeAbort = controller;
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream' },
+          signal: controller.signal,
+        });
+        const disabled = PERMANENT_DISABLE_STATUSES.has(res.status);
+        controller.abort();
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore body cancel error after abort
+        }
+        return disabled;
+      } catch {
+        return false;
+      } finally {
+        if (probeAbort === controller) probeAbort = null;
+      }
+    };
+
     const connect = () => {
       clearRetryTimer();
       closeEventSource();
-      if (closed || document.visibilityState === 'hidden') return;
+      if (closed || permanentlyDisabled || document.visibilityState === 'hidden') return;
       setStatus(attempts === 0 ? 'connecting' : 'reconnecting');
       const qs = lastEventIdRef.current > 0 ? `?since_id=${lastEventIdRef.current}` : '';
-      const currentEs = new EventSource(`/api/stream${qs}`);
+      const streamUrl = `/api/stream${qs}`;
+      const currentEs = new EventSource(streamUrl);
       es = currentEs;
+      let openedThisAttempt = false;
 
       currentEs.onopen = () => {
         if (closed || es !== currentEs) return;
+        openedThisAttempt = true;
         attempts = 0;
+        immediateFailures = 0;
         setStatus('live');
       };
 
       const handleEvent = (type: string) => (ev: MessageEvent) => {
         if (closed || es !== currentEs) return;
+        openedThisAttempt = true;
+        immediateFailures = 0;
         setStatus('live');
         let parsed: Record<string, unknown> = {};
         try {
@@ -113,6 +161,8 @@ export function useSwarmStream(
       }
       currentEs.addEventListener('reconnect', (ev: MessageEvent) => {
         if (closed || es !== currentEs) return;
+        openedThisAttempt = true;
+        immediateFailures = 0;
         try {
           const parsed = JSON.parse(ev.data || '{}') as Record<string, unknown>;
           const rawId = ev.lastEventId || parsed.last_event_id;
@@ -124,7 +174,7 @@ export function useSwarmStream(
           // ignore malformed payload
         }
         closeEventSource();
-        if (closed || document.visibilityState === 'hidden') return;
+        if (closed || permanentlyDisabled || document.visibilityState === 'hidden') return;
         attempts = 0;
         clearRetryTimer();
         retryTimer = window.setTimeout(connect, 250);
@@ -138,13 +188,33 @@ export function useSwarmStream(
           currentEs.close();
           return;
         }
-        if (closed || document.visibilityState === 'hidden') return;
-        attempts += 1;
-        setStatus(attempts > 3 ? 'offline' : 'reconnecting');
-        const capMs = Math.min(60000, 1500 * Math.pow(2, Math.min(attempts, 6)));
-        const delay = Math.max(500, Math.floor(Math.random() * capMs));
-        clearRetryTimer();
-        retryTimer = window.setTimeout(connect, delay);
+        if (closed || permanentlyDisabled || document.visibilityState === 'hidden') return;
+
+        if (!openedThisAttempt) {
+          immediateFailures += 1;
+          if (immediateFailures >= MAX_IMMEDIATE_FAILURES) {
+            permanentlyDisabled = true;
+            clearRetryTimer();
+            setStatus('offline');
+            return;
+          }
+          if (immediateFailures === 1) {
+            setStatus('reconnecting');
+            void probeStreamAvailability(streamUrl).then((isPermanent) => {
+              if (closed) return;
+              if (isPermanent) {
+                permanentlyDisabled = true;
+                clearRetryTimer();
+                setStatus('offline');
+                return;
+              }
+              scheduleReconnect();
+            });
+            return;
+          }
+        }
+
+        scheduleReconnect();
       };
     };
 
@@ -152,7 +222,7 @@ export function useSwarmStream(
       if (document.visibilityState === 'hidden') {
         clearRetryTimer();
         closeEventSource();
-      } else if (!closed && !es) {
+      } else if (!closed && !permanentlyDisabled && !es) {
         clearRetryTimer();
         connect();
       }
@@ -163,6 +233,8 @@ export function useSwarmStream(
 
     return () => {
       closed = true;
+      probeAbort?.abort();
+      probeAbort = null;
       document.removeEventListener('visibilitychange', handleVisibility);
       clearRetryTimer();
       closeEventSource();

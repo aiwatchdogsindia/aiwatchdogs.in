@@ -107,12 +107,22 @@ export function AgentViewProvider({ children }: { children: ReactNode }) {
     const cleanup = registerWatchdogsWebMcp({
       navigate: (path) => {
         const currentAgent = isAgentViewRef.current;
-        if (currentAgent && !path.includes('view=')) {
-          const sep = path.includes('?') ? '&' : '?';
-          navigate(`${path}${sep}view=agent`);
-        } else {
-          navigate(path);
+        if (currentAgent) {
+          try {
+            const origin = window.location.origin;
+            const parsed = new URL(path, origin);
+            if (parsed.origin === origin) {
+              if (!parsed.searchParams.has('view')) {
+                parsed.searchParams.set('view', 'agent');
+              }
+              navigate(`${parsed.pathname}${parsed.search}${parsed.hash}`);
+              return;
+            }
+          } catch {
+            // fall through to navigate(path)
+          }
         }
+        navigate(path);
       },
       setAgentView,
       toggleAgentView,

@@ -441,6 +441,33 @@ export function safeExternalUrl(raw?: string | null): string | null {
   }
 }
 
+export function safeInternalPath(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    CONTROL_CHAR_RE.test(trimmed) ||
+    trimmed.includes('\\') ||
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//')
+  ) {
+    return null;
+  }
+  const baseOrigin =
+    typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+      ? window.location.origin
+      : 'https://aiwatchdogs.in';
+  try {
+    const parsed = new URL(trimmed, baseOrigin);
+    if (parsed.origin !== baseOrigin) return null;
+    if (parsed.username || parsed.password) return null;
+    if (!parsed.pathname.startsWith('/') || parsed.pathname.startsWith('//')) return null;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return null;
+  }
+}
+
 export function safeDecodeURIComponent(raw: string): string {
   try {
     return decodeURIComponent(raw);

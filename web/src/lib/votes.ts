@@ -7,6 +7,7 @@
 const VOTER_ID_KEY = 'aw.voter_id';
 const MY_VOTES_KEY = 'aw.votes';
 export const VOTE_EVENT = 'aw:finding-vote';
+export const VOTE_BUSY_EVENT = 'aw:finding-vote-busy';
 
 export type VoteValue = -1 | 0 | 1;
 
@@ -19,6 +20,11 @@ export interface VoteTally {
 export interface VoteEventDetail extends VoteTally {
   finding_id: string;
   your_vote: VoteValue;
+}
+
+export interface VoteBusyEventDetail {
+  finding_id: string;
+  busy: boolean;
 }
 
 let memoryVoterId: string | null = null;
@@ -85,4 +91,39 @@ export function rememberTally(findingId: string | number, tally: VoteTally): voi
 
 export function latestTally(findingId: string | number): VoteTally | undefined {
   return sessionTallies.get(String(findingId));
+}
+
+// Per-finding in-flight vote lock so duplicate VoteButtons instances (e.g. card + drawer)
+// cannot fire concurrent conflicting requests for the same finding.
+const inFlightVotes = new Set<string>();
+
+function notifyVoteBusy(findingId: string, busy: boolean): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent<VoteBusyEventDetail>(VOTE_BUSY_EVENT, {
+        detail: { finding_id: findingId, busy },
+      }),
+    );
+  } catch {
+    // Ignore environments without CustomEvent
+  }
+}
+
+export function isVoteInFlight(findingId: string | number): boolean {
+  return inFlightVotes.has(String(findingId));
+}
+
+export function beginVote(findingId: string | number): boolean {
+  const key = String(findingId);
+  if (inFlightVotes.has(key)) return false;
+  inFlightVotes.add(key);
+  notifyVoteBusy(key, true);
+  return true;
+}
+
+export function endVote(findingId: string | number): void {
+  const key = String(findingId);
+  if (!inFlightVotes.delete(key)) return;
+  notifyVoteBusy(key, false);
 }

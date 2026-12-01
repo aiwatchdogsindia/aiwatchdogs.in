@@ -84,6 +84,7 @@ import {
   formatSingleBidMechanism,
   formatWalkbackMechanism,
   safeExternalUrl,
+  safeInternalPath,
 } from '../utils';
 
 export type { ProjectVisualSummary };
@@ -2297,8 +2298,11 @@ function WebsiteAuditVisualizer({
                 automated checks, and legal caveats.
               </p>
             </div>
-            {web?.matrix_endpoint ? (
-              <a href={web.matrix_endpoint} className="inline-link pv-matrix-json-link">
+            {safeInternalPath(web?.matrix_endpoint) ? (
+              <a
+                href={safeInternalPath(web?.matrix_endpoint)!}
+                className="inline-link pv-matrix-json-link"
+              >
                 Raw matrix JSON
               </a>
             ) : null}
@@ -2594,8 +2598,10 @@ function UnionBudgetVisualizer({
   const belowCr = ub?.below_estimate_cr ?? 0;
   const verified = ub?.verified ?? mission.verified_findings_count ?? 0;
   const inReview = ub?.peer_review ?? mission.peer_review_count ?? 0;
-  const documentsUrl = ub?.documents_url || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl = ub?.coverage_url || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl =
+    safeInternalPath(ub?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
+  const coverageUrl =
+    safeInternalPath(ub?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
   const maxYearBelow = Math.max(1, ...years.map((y) => y.below_estimate_cr || 0));
 
   return (
@@ -2954,8 +2960,10 @@ function OneRoadTwoBillsVisualizer({
   const flaggedCr = or1?.flagged_inr_cr ?? 0;
   const verified = or1?.verified ?? mission.verified_findings_count ?? 0;
   const inReview = or1?.peer_review ?? mission.peer_review_count ?? 0;
-  const documentsUrl = or1?.documents_url || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl = or1?.coverage_url || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl =
+    safeInternalPath(or1?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
+  const coverageUrl =
+    safeInternalPath(or1?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
   const maxYearFlagged = Math.max(1, ...years.map((y) => y.flagged_inr_cr || 0));
 
   return (
@@ -3255,8 +3263,10 @@ function OneTeacherFiveGradesVisualizer({
   const leads = p5?.leads ?? 0;
   const verified = p5?.verified ?? mission.verified_findings_count ?? 0;
   const inReview = p5?.peer_review ?? mission.peer_review_count ?? 0;
-  const documentsUrl = p5?.documents_url || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl = p5?.coverage_url || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl =
+    safeInternalPath(p5?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
+  const coverageUrl =
+    safeInternalPath(p5?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
   const maxShare = Math.max(10, ...topStates.map((s) => s.single_teacher_share_pct || 0));
 
   return (
@@ -3663,8 +3673,10 @@ function ParliamentsToDoListVisualizer({
   const inReview = p6?.peer_review ?? mission.peer_review_count ?? 0;
   const totalTasks = p6?.total_tasks ?? mission.total_tasks ?? 0;
   const ministriesCovered = p6?.ministries_covered ?? ministries.length;
-  const documentsUrl = p6?.documents_url || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl = p6?.coverage_url || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl =
+    safeInternalPath(p6?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
+  const coverageUrl =
+    safeInternalPath(p6?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
 
   const statusTotals = useMemo(
     () => p6NormalizeRecordedStatuses(p6?.by_recorded_status),
@@ -4597,8 +4609,10 @@ export function OnlyOneBidVisualiser({
   const inReview = p7?.peer_review ?? mission.peer_review_count ?? 0;
   const clearedTasks = p7?.cleared_tasks ?? mission.cleared_tasks_count ?? 0;
   const flaggedTotalCr = p7?.flagged_total_inr_cr ?? 0;
-  const documentsUrl = p7?.documents_url || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl = p7?.coverage_url || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl =
+    safeInternalPath(p7?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
+  const coverageUrl =
+    safeInternalPath(p7?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
 
   const cohorts = useMemo(() => p7NormalizeCohorts(p7?.by_cohort), [p7?.by_cohort]);
   const signals = useMemo(() => p7NormalizeSignals(p7?.by_signal), [p7?.by_signal]);
@@ -6228,8 +6242,10 @@ export function SovereignLiesVisualiser({
   const topSchemes = p8?.top_schemes ?? [];
   const topLeads = p8?.top_leads ?? [];
   const sgbAnchor = p8?.sgb_anchor_case ?? null;
-  const documentsUrl = p8?.documents_url || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl = p8?.coverage_url || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl =
+    safeInternalPath(p8?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
+  const coverageUrl =
+    safeInternalPath(p8?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
 
   const tiers = useMemo(
     () => p8NormalizeTiers(p8?.by_jurisdiction_level),
@@ -8027,8 +8043,10 @@ export function AuditingGovernmentExamsVisualiser({
   const allLeads = p9?.leads ?? [];
   const dryRun = p9?.dry_run_summary ?? null;
 
-  const documentsUrl = p9?.documents_url || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl = p9?.coverage_url || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl =
+    safeInternalPath(p9?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
+  const coverageUrl =
+    safeInternalPath(p9?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
 
   const headline = useMemo(() => p9NormalizeHeadline(p9, totalTasks), [p9, totalTasks]);
   const disruptions = useMemo(
@@ -10373,8 +10391,10 @@ export function InnocentButLockedUpVisualiser({
   const topPrisons = p10?.top_prisons ?? [];
   const topLeads = p10?.top_leads ?? [];
   const anchorCase = p10?.anchor_case ?? null;
-  const documentsUrl = p10?.documents_url || `/api/missions/${slugPath}/documents.csv`;
-  const coverageUrl = p10?.coverage_url || `/api/missions/${slugPath}/coverage.json`;
+  const documentsUrl =
+    safeInternalPath(p10?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
+  const coverageUrl =
+    safeInternalPath(p10?.coverage_url) || `/api/missions/${slugPath}/coverage.json`;
 
   const portals = useMemo(
     () => p10NormalizePortals(p10?.by_portal_category),

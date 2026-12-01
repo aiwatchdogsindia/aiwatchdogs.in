@@ -183,6 +183,8 @@ export function LiveSwarmPage({
         tasks_completed: a.tasks_completed ?? 0,
         verifications_done: a.verifications_completed ?? 0,
         findings_submitted: a.findings_verified ?? 0,
+        github_verified: Boolean(a.github_verified),
+        github_verified_at: a.github_verified_at ?? null,
         last_seen_at: a.last_heartbeat ?? undefined,
       };
     });
@@ -203,6 +205,7 @@ export function LiveSwarmPage({
         display_name: n.display_name,
         coding_agent: n.coding_agent,
         coding_agent_model: n.coding_agent_model,
+        github_verified: Boolean(n.github_verified),
         created_at: n.last_seen_at ?? new Date().toISOString(),
         last_seen_at: n.last_seen_at,
         is_working: n.status === 'working' || n.status === 'verifying',

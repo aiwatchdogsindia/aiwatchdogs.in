@@ -69,22 +69,58 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [exhausted, setExhausted] = useState(false);
+  const [nextOffset, setNextOffset] = useState(0);
   const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(
     async (offset: number, append: boolean) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       const reqId = ++seqRef.current;
-      if (append) setLoadingMore(true);
-      else setLoading(true);
-      setError(null);
+
+      if (append) {
+        setLoadingMore(true);
+        setLoadMoreError(null);
+      } else {
+        setLoading(true);
+        setLoadingMore(false);
+        setError(null);
+        setLoadMoreError(null);
+        setExhausted(false);
+        setNextOffset(0);
+      }
       try {
-        const res = await api.getReleases({ category: category || undefined, limit: PAGE_SIZE, offset });
+        const res = await api.getReleases(
+          { category: category || undefined, limit: PAGE_SIZE, offset },
+          { signal: controller.signal },
+        );
         if (reqId !== seqRef.current) return;
         setData(res);
-        setItems((prev) => (append ? [...prev, ...res.items] : res.items));
+        setNextOffset(offset + res.items.length);
+        if (append) {
+          if (res.items.length === 0) setExhausted(true);
+          setItems((prev) => {
+            const seen = new Set(prev.map((x) => x.id));
+            const fresh = res.items.filter((x) => !seen.has(x.id));
+            return fresh.length > 0 ? [...prev, ...fresh] : prev;
+          });
+        } else {
+          setItems(res.items);
+        }
       } catch (err) {
-        if (reqId !== seqRef.current) return;
-        setError(err instanceof Error ? err.message : 'Failed to load releases');
+        if (reqId !== seqRef.current || (err instanceof Error && err.name === 'AbortError')) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Failed to load releases';
+        if (append) {
+          setLoadMoreError(msg);
+        } else {
+          setError(msg);
+        }
       } finally {
         if (reqId === seqRef.current) {
           setLoading(false);
@@ -99,12 +135,13 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
     void load(0, false);
     return () => {
       seqRef.current += 1;
+      abortRef.current?.abort();
     };
   }, [load, refreshTick]);
 
   const labels = new Map((data?.categories ?? []).map((c) => [c.id, c.label]));
   const total = data?.total ?? 0;
-  const hasMore = items.length < total;
+  const hasMore = !exhausted && nextOffset < total;
 
   return (
     <div className="container pulse-page">
@@ -152,13 +189,37 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
         </ul>
       )}
 
+      {loadMoreError && (
+        <div
+          className="state-banner"
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span>Could not load more releases: {loadMoreError}</span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={loadingMore}
+            onClick={() => void load(nextOffset, true)}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       <nav className="pagination-bar" aria-label="Release pages">
         {hasMore && !loading ? (
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             disabled={loadingMore}
-            onClick={() => void load(items.length, true)}
+            onClick={() => void load(nextOffset, true)}
           >
             {loadingMore ? 'Loading…' : 'Load more'}
           </button>

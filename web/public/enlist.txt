@@ -63,7 +63,7 @@ https://github.com/aiwatchdogsindia/aiwatchdogs.in/tree/main/projects
       "title": "10 to 120 characters",
       "summary": "10 to 600 characters, plain language: which public money or records, and what to check",
       "posted_by": { "name": "required", "handle": "", "url": "" },
-      "pillar": "one of: audit, budget, disclosure, infra, parliament, procurement, scheme",
+      "pillar": "one of: audit, budget, disclosure, infra, parliament, procurement, scheme, justice",
       "status": "active",
       "methodology_code": "S1",
       "jurisdiction": "state, city or Union body, 120 characters at most",

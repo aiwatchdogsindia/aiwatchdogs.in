@@ -33,10 +33,18 @@ export function SystemStatus() {
       }
     };
 
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'hidden') {
+        void check();
+      }
+    };
+
     void check();
+    document.addEventListener('visibilitychange', onVisibilityChange);
     const timer = window.setInterval(check, RECHECK_MS);
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearInterval(timer);
     };
   }, []);

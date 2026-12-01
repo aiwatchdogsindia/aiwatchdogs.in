@@ -1,14 +1,19 @@
 import { ThumbsDown, ThumbsUp } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { api } from '../api/client';
 import {
+  VOTE_BUSY_EVENT,
   VOTE_EVENT,
+  beginVote,
+  endVote,
   getMyVote,
   getVoterId,
+  isVoteInFlight,
   latestTally,
   rememberTally,
   setMyVote,
+  type VoteBusyEventDetail,
   type VoteEventDetail,
   type VoteTally,
   type VoteValue,
@@ -36,8 +41,18 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
   const id = String(findingId);
   const [tally, setTally] = useState<VoteTally>(() => latestTally(id) ?? tallyFrom(upvotes, downvotes));
   const [mine, setMine] = useState<VoteValue>(() => getMyVote(id));
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(() => isVoteInFlight(id));
   const [error, setError] = useState<string | null>(null);
+  const activeIdRef = useRef(id);
+  activeIdRef.current = id;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setTally(latestTally(id) ?? tallyFrom(upvotes, downvotes));
@@ -45,21 +60,35 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
 
   useEffect(() => {
     setMine(getMyVote(id));
+    setBusy(isVoteInFlight(id));
+    setError(null);
     const onVote = (e: Event) => {
       const detail = (e as CustomEvent<VoteEventDetail>).detail;
       if (!detail || detail.finding_id !== id) return;
       setTally({ upvotes: detail.upvotes, downvotes: detail.downvotes, vote_score: detail.vote_score });
       setMine(detail.your_vote);
+      setError(null);
+    };
+    const onBusy = (e: Event) => {
+      const detail = (e as CustomEvent<VoteBusyEventDetail>).detail;
+      if (!detail || detail.finding_id !== id) return;
+      setBusy(detail.busy);
     };
     window.addEventListener(VOTE_EVENT, onVote);
-    return () => window.removeEventListener(VOTE_EVENT, onVote);
+    window.addEventListener(VOTE_BUSY_EVENT, onBusy);
+    return () => {
+      window.removeEventListener(VOTE_EVENT, onVote);
+      window.removeEventListener(VOTE_BUSY_EVENT, onBusy);
+    };
   }, [id]);
 
   const cast = async (e: MouseEvent<HTMLButtonElement>, pressed: 1 | -1) => {
     // The buttons sit inside clickable cards: do not open the dossier.
     e.preventDefault();
     e.stopPropagation();
-    if (busy || disabled) return;
+    const targetId = id;
+    if (busy || disabled || isVoteInFlight(targetId)) return;
+    if (!beginVote(targetId)) return;
     const next: VoteValue = mine === pressed ? 0 : pressed;
     const before = { tally, mine };
     // Show the change at once, then settle on the hub's totals.
@@ -70,17 +99,22 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
     setBusy(true);
     setError(null);
     try {
-      const res = await api.voteOnFinding(id, next, getVoterId());
-      setMyVote(id, res.your_vote);
-      rememberTally(id, { upvotes: res.upvotes, downvotes: res.downvotes, vote_score: res.vote_score });
-      const detail: VoteEventDetail = { finding_id: id, ...res };
+      const res = await api.voteOnFinding(targetId, next, getVoterId());
+      setMyVote(targetId, res.your_vote);
+      rememberTally(targetId, { upvotes: res.upvotes, downvotes: res.downvotes, vote_score: res.vote_score });
+      const detail: VoteEventDetail = { finding_id: targetId, ...res };
       window.dispatchEvent(new CustomEvent<VoteEventDetail>(VOTE_EVENT, { detail }));
     } catch (err) {
-      setTally(before.tally);
-      setMine(before.mine);
-      setError(err instanceof Error ? err.message : 'Vote not saved');
+      if (mountedRef.current && activeIdRef.current === targetId) {
+        setTally(before.tally);
+        setMine(before.mine);
+        setError(err instanceof Error ? err.message : 'Vote not saved');
+      }
     } finally {
-      setBusy(false);
+      endVote(targetId);
+      if (mountedRef.current && activeIdRef.current === targetId) {
+        setBusy(false);
+      }
     }
   };
 

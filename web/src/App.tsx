@@ -79,7 +79,7 @@ function PageFallback() {
 }
 
 function AppShell() {
-  const { pathname, search, navigate } = useRouter();
+  const { pathname, search, hash, navigate } = useRouter();
   const { isAgentView } = useAgentView();
   const cleanPath = pathname.replace(/\/+$/, '') || '/';
 
@@ -112,11 +112,11 @@ function AppShell() {
   }, []);
 
   useEffect(() => {
-    if (!tabVisible) return;
+    if (!tabVisible || !needsLiveUpdates) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 2000);
     return () => window.clearInterval(id);
-  }, [tabVisible]);
+  }, [tabVisible, needsLiveUpdates]);
 
   const fetchSwarmLive = useCallback(async () => {
     try {
@@ -148,7 +148,8 @@ function AppShell() {
     fetchSwarmLive();
   }, [fetchHead, fetchSwarmLive]);
 
-  // Allow opening finding drawer via ?finding=... query parameter or direct /findings/:id URL
+  // Sync finding drawer with ?finding=... query parameter or direct /findings/:id URL,
+  // and clear it when route/search changes without a finding param (e.g. browser Back).
   useEffect(() => {
     const sp = new URLSearchParams(search);
     const fid = sp.get('finding');
@@ -158,8 +159,12 @@ function AppShell() {
     }
     if (cleanPath.startsWith('/findings/')) {
       const pathFid = safeDecodeURIComponent(cleanPath.slice('/findings/'.length));
-      if (pathFid) setSelectedFindingId(pathFid);
+      if (pathFid) {
+        setSelectedFindingId(pathFid);
+        return;
+      }
     }
+    setSelectedFindingId(null);
   }, [search, cleanPath]);
 
   // CDN-cached periodic refresh while visible on live routes (zero open SSE DB pollers)
@@ -397,10 +402,19 @@ function AppShell() {
             findingId={selectedFindingId}
             onClose={() => {
               setSelectedFindingId(null);
+              const sp = new URLSearchParams(search);
+              const hadFindingParam = sp.has('finding');
+              if (hadFindingParam) {
+                sp.delete('finding');
+              }
+              const qs = sp.toString();
               if (cleanPath.startsWith('/findings/')) {
-                navigate('/findings');
+                navigate(`/findings${qs ? `?${qs}` : ''}${hash || ''}`);
+              } else if (hadFindingParam) {
+                navigate(`${pathname}${qs ? `?${qs}` : ''}${hash || ''}`, { replace: true });
               }
             }}
+            onDismiss={() => setSelectedFindingId(null)}
             onRtiCreated={triggerFullRefresh}
           />
         </Suspense>

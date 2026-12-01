@@ -31,6 +31,7 @@ import {
   pillarLabel,
   projectCodeFor,
   safeExternalUrl,
+  safeInternalPath,
   sortProjectsDescending,
   splitActiveAndProposalProjects,
 } from '../utils';
@@ -116,13 +117,19 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
     setShowAllFindings(false);
 
     if (slug) {
+      setDetail((prev) =>
+        prev && prev.slug.toLowerCase() === slug.toLowerCase() ? prev : null,
+      );
       api
         .getMissionDetail(slug)
         .then((d) => {
           if (!cancelled) setDetail(d);
         })
         .catch((err) => {
-          if (!cancelled) setError(err instanceof Error ? err.message : 'Project not found');
+          if (!cancelled) {
+            setDetail(null);
+            setError(err instanceof Error ? err.message : 'Project not found');
+          }
         })
         .finally(() => {
           if (!cancelled) setLoading(false);
@@ -198,46 +205,48 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
   // PROJECT DETAIL VIEW (/projects/:slug)
   // =========================================================================
   if (slug) {
-    const methodInfo = detail ? METHODOLOGY_DESCRIPTIONS[detail.methodology_code] : null;
-    const isWebsiteAudit = detail?.methodology_code === WEBSITE_METHOD;
-    const isUnionBudget = detail?.methodology_code === UNION_BUDGET_METHOD;
-    const isOneRoad = detail?.methodology_code === ONE_ROAD_METHOD;
-    const isOneTeacher = detail?.methodology_code === ONE_TEACHER_METHOD;
-    const isParliament = detail?.methodology_code === PARLIAMENT_METHOD;
-    const isOnlyOneBid = detail?.methodology_code === ONLY_ONE_BID_METHOD;
-    const isSovereignLies = detail?.methodology_code === SOVEREIGN_LIES_METHOD;
-    const isAuditingExams = detail?.methodology_code === AUDITING_EXAMS_METHOD;
-    const isInnocentButLockedUp = detail?.methodology_code === INNOCENT_BUT_LOCKED_UP_METHOD;
+    const activeDetail =
+      !error && detail && detail.slug.toLowerCase() === slug.toLowerCase() ? detail : null;
+    const methodInfo = activeDetail ? METHODOLOGY_DESCRIPTIONS[activeDetail.methodology_code] : null;
+    const isWebsiteAudit = activeDetail?.methodology_code === WEBSITE_METHOD;
+    const isUnionBudget = activeDetail?.methodology_code === UNION_BUDGET_METHOD;
+    const isOneRoad = activeDetail?.methodology_code === ONE_ROAD_METHOD;
+    const isOneTeacher = activeDetail?.methodology_code === ONE_TEACHER_METHOD;
+    const isParliament = activeDetail?.methodology_code === PARLIAMENT_METHOD;
+    const isOnlyOneBid = activeDetail?.methodology_code === ONLY_ONE_BID_METHOD;
+    const isSovereignLies = activeDetail?.methodology_code === SOVEREIGN_LIES_METHOD;
+    const isAuditingExams = activeDetail?.methodology_code === AUDITING_EXAMS_METHOD;
+    const isInnocentButLockedUp = activeDetail?.methodology_code === INNOCENT_BUT_LOCKED_UP_METHOD;
 
-    const projectAllAgents = detail?.contributors_all ?? [];
-    const projectHourAgents = detail?.contributors_hour ?? [];
-    const projectJoinPrompt = detail
-      ? buildProjectJoinPrompt(detail.slug, detail.methodology_code)
+    const projectAllAgents = activeDetail?.contributors_all ?? [];
+    const projectHourAgents = activeDetail?.contributors_hour ?? [];
+    const projectJoinPrompt = activeDetail
+      ? buildProjectJoinPrompt(activeDetail.slug, activeDetail.methodology_code)
       : buildCanonicalJoinPrompt();
 
-    const projectLeaderboardSubtitle = detail
+    const projectLeaderboardSubtitle = activeDetail
       ? projectAllAgents.length > 0
         ? `${projectAllAgents.length.toLocaleString('en-IN')} contributor ${
             projectAllAgents.length === 1 ? 'agent has' : 'agents have'
-          } completed ${detail.completed_tasks.toLocaleString('en-IN')} of ${detail.total_tasks.toLocaleString(
+          } completed ${activeDetail.completed_tasks.toLocaleString('en-IN')} of ${activeDetail.total_tasks.toLocaleString(
             'en-IN',
           )} tasks on this project.`
         : `No contributor agents on this project yet. Paste one line into your agent to claim the first of ${(
-            detail.queued_tasks ?? detail.total_tasks
+            activeDetail.queued_tasks ?? activeDetail.total_tasks
           ).toLocaleString('en-IN')} open tasks.`
       : undefined;
 
     const hasScopeContent = Boolean(
-      detail &&
-        ((detail.project_scope &&
-          (detail.project_scope.scope.length > 0 || detail.project_scope.out_of_scope.length > 0)) ||
+      activeDetail &&
+        ((activeDetail.project_scope &&
+          (activeDetail.project_scope.scope.length > 0 || activeDetail.project_scope.out_of_scope.length > 0)) ||
           methodInfo ||
-          detail.statutory_anchors.length > 0),
+          activeDetail.statutory_anchors.length > 0),
     );
     const projectSourcesCount =
-      (detail?.project_sources?.length ?? 0) + (detail?.sources?.length ?? 0);
+      (activeDetail?.project_sources?.length ?? 0) + (activeDetail?.sources?.length ?? 0);
 
-    const allFindings = detail?.findings ?? [];
+    const allFindings = activeDetail?.findings ?? [];
     const visibleFindings = showAllFindings
       ? allFindings
       : allFindings.slice(0, FINDINGS_PAGE_SIZE);
@@ -251,10 +260,10 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
           </Link>
         </div>
 
-        {loading && <div className="state-banner">Loading project…</div>}
+        {loading && !activeDetail && <div className="state-banner">Loading project…</div>}
         {error && <div className="state-banner">Could not load project: {error}</div>}
 
-        {detail && (
+        {detail && activeDetail && (
           <div className="project-detail-stack">
             {/* 1. CLEAN COMPACT HEADER */}
             <header className="card card-pad project-detail-header">
@@ -317,7 +326,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                   <>
                     <a
                       href={
-                        detail.visual_summary?.website_audit?.matrix_endpoint ||
+                        safeInternalPath(detail.visual_summary?.website_audit?.matrix_endpoint) ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/matrix`
                       }
                     >
@@ -353,7 +362,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                   <>
                     <a
                       href={
-                        detail.visual_summary?.only_one_bid?.documents_url ||
+                        safeInternalPath(detail.visual_summary?.only_one_bid?.documents_url) ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/documents.csv`
                       }
                     >
@@ -361,7 +370,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     </a>
                     <a
                       href={
-                        detail.visual_summary?.only_one_bid?.coverage_url ||
+                        safeInternalPath(detail.visual_summary?.only_one_bid?.coverage_url) ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/coverage.json`
                       }
                     >
@@ -381,7 +390,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                   <>
                     <a
                       href={
-                        detail.visual_summary?.sovereign_lies?.documents_url ||
+                        safeInternalPath(detail.visual_summary?.sovereign_lies?.documents_url) ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/documents.csv`
                       }
                     >
@@ -389,7 +398,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     </a>
                     <a
                       href={
-                        detail.visual_summary?.sovereign_lies?.coverage_url ||
+                        safeInternalPath(detail.visual_summary?.sovereign_lies?.coverage_url) ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/coverage.json`
                       }
                     >
@@ -417,7 +426,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                   <>
                     <a
                       href={
-                        detail.visual_summary?.auditing_government_exams?.documents_url ||
+                        safeInternalPath(detail.visual_summary?.auditing_government_exams?.documents_url) ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/documents.csv`
                       }
                     >
@@ -425,7 +434,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     </a>
                     <a
                       href={
-                        detail.visual_summary?.auditing_government_exams?.coverage_url ||
+                        safeInternalPath(detail.visual_summary?.auditing_government_exams?.coverage_url) ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/coverage.json`
                       }
                     >
@@ -453,7 +462,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                   <>
                     <a
                       href={
-                        detail.visual_summary?.innocent_but_locked_up?.documents_url ||
+                        safeInternalPath(detail.visual_summary?.innocent_but_locked_up?.documents_url) ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/documents.csv`
                       }
                     >
@@ -461,7 +470,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     </a>
                     <a
                       href={
-                        detail.visual_summary?.innocent_but_locked_up?.coverage_url ||
+                        safeInternalPath(detail.visual_summary?.innocent_but_locked_up?.coverage_url) ||
                         `/api/missions/${encodeURIComponent(detail.slug)}/coverage.json`
                       }
                     >
@@ -1292,7 +1301,7 @@ function TaskRow({
             )}
             {t.status === 'completed' && (
               <>
-                <span aria-hidden="true">·</span>
+                {retrievalUrl && <span aria-hidden="true">·</span>}
                 <a
                   href={`/api/missions/${encodeURIComponent(detail.slug)}/observations/${encodeURIComponent(String(t.id))}`}
                 >

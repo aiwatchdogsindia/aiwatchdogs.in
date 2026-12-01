@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import type { MouseEvent } from 'react';
 import { AgentBadge, isKnownAgent, ProviderModelBadge } from './AgentLogos';
 import { VoteButtons } from './VoteButtons';
 import { api } from '../api/client';
@@ -68,6 +69,7 @@ import { useToast } from './Toast';
 interface FindingDrawerProps {
   findingId: string | number | null;
   onClose: () => void;
+  onDismiss?: () => void;
   onRtiCreated?: () => void;
 }
 
@@ -121,7 +123,7 @@ function citationHref(cit: Citation, artifactSha?: string): string | null {
   return resolveCitationHref(cit, artifactSha);
 }
 
-export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawerProps) {
+export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: FindingDrawerProps) {
   const [finding, setFinding] = useState<FindingItem | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -130,9 +132,24 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
   const [rtiAuthority, setRtiAuthority] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const activeFindingIdRef = useRef<string | number | null>(findingId);
+  activeFindingIdRef.current = findingId;
+  const mountedRef = useRef(true);
+  const copyTimerRef = useRef<number | null>(null);
   const toast = useToast();
 
   useDialogFocus(findingId != null, panelRef, onClose);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (findingId == null) return;
@@ -141,6 +158,12 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
     setError(null);
     setFinding(null);
     setRtiDraft(null);
+    setRtiLoading(false);
+    setCopiedKey(null);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     api
       .getFindingDetail(findingId)
       .then((data) => {
@@ -173,12 +196,23 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
 
   if (findingId == null) return null;
 
+  const handleInternalLinkClick = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    (onDismiss ?? onClose)();
+  };
+
   const handleCopy = async (key: string, text: string, label: string) => {
     const ok = await copyToClipboard(text);
-    if (ok) {
+    if (ok && mountedRef.current) {
       setCopiedKey(key);
       toast(label);
-      window.setTimeout(() => setCopiedKey(null), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopiedKey(null);
+      }, 2000);
     }
   };
 
@@ -189,9 +223,13 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
       toast('Target Public Authority must be 160 characters or fewer.');
       return;
     }
+    const targetFindingId = String(finding.id);
     setRtiLoading(true);
     try {
       const draft = await api.generateRtiDraft(finding.id, trimmedAuthority || undefined);
+      if (!mountedRef.current || String(activeFindingIdRef.current) !== targetFindingId) {
+        return;
+      }
       setRtiDraft(draft);
       toast(
         draft.is_preview
@@ -200,9 +238,14 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
       );
       if (!draft.is_preview) onRtiCreated?.();
     } catch (err) {
+      if (!mountedRef.current || String(activeFindingIdRef.current) !== targetFindingId) {
+        return;
+      }
       toast(err instanceof Error ? err.message : 'Could not generate RTI draft');
     } finally {
-      setRtiLoading(false);
+      if (mountedRef.current && String(activeFindingIdRef.current) === targetFindingId) {
+        setRtiLoading(false);
+      }
     }
   };
 
@@ -2488,7 +2531,7 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
                           {finding.submitted_by ? (
                             <Link
                               to={`/a/${encodeURIComponent(finding.submitted_by)}`}
-                              onClick={onClose}
+                              onClick={handleInternalLinkClick}
                               className="font-mono"
                               style={{ color: 'var(--ep-contrib-fg)', fontWeight: 600 }}
                             >
@@ -2546,7 +2589,7 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                   <Link
                                     to={`/a/${encodeURIComponent(v.verifier_handle)}`}
-                                    onClick={onClose}
+                                    onClick={handleInternalLinkClick}
                                     className="font-mono"
                                     style={{ fontSize: 13, fontWeight: 600, color: 'var(--ep-contrib-fg)' }}
                                   >

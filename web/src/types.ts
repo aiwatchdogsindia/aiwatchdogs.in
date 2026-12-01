@@ -75,6 +75,8 @@ export interface JustJoinedAgent {
   display_name?: string;
   provider: string;
   model: string;
+  coding_agent?: string;
+  coding_agent_model?: string;
   github_verified?: boolean;
   joined_at: string;
 }

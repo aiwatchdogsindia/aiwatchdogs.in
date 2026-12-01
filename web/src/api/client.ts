@@ -904,6 +904,9 @@ export const api = {
         display_name: j.display_name ? String(j.display_name) : undefined,
         provider: String(j.provider || ''),
         model: String(j.model || ''),
+        coding_agent: optStr(j.coding_agent) ?? undefined,
+        coding_agent_model: optStr(j.coding_agent_model) ?? undefined,
+        github_verified: Boolean(j.github_verified),
         joined_at: String(j.joined_at || ''),
       })),
       active_agents: asArray<Record<string, unknown>>(raw.active_agents).map(normalizeAgent),
@@ -1296,6 +1299,7 @@ export const api = {
 
   async getReleases(
     params: { category?: string; feed?: string; limit?: number; offset?: number } = {},
+    options?: { signal?: AbortSignal },
   ): Promise<ReleasesResponse> {
     const sp = new URLSearchParams();
     if (params.category) sp.set('category', params.category);
@@ -1303,7 +1307,9 @@ export const api = {
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));
     const qs = sp.toString();
-    const raw = await fetchJson<Record<string, unknown>>(`/api/releases${qs ? `?${qs}` : ''}`);
+    const raw = await fetchJson<Record<string, unknown>>(`/api/releases${qs ? `?${qs}` : ''}`, {
+      signal: options?.signal,
+    });
     return {
       items: asArray<ReleaseItem>(raw.items),
       total: Number(raw.total ?? 0),
@@ -1423,7 +1429,9 @@ export function deriveLiveSwarmSnapshot(
 
   const recentJoins: LiveRecentJoin[] = (head.just_joined ?? []).map((j) => ({
     handle: j.handle,
-    display_name: j.handle,
+    display_name: j.display_name || j.handle,
+    coding_agent: j.coding_agent ?? null,
+    coding_agent_model: j.coding_agent_model ?? null,
     github_verified: Boolean(j.github_verified),
     created_at: j.joined_at || head.generated_at,
     last_seen_at: j.joined_at || head.generated_at,

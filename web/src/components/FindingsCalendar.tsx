@@ -9,8 +9,18 @@ export function todayIst(): string {
   return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
+/** True iff day is a valid Gregorian YYYY-MM-DD calendar date (rejects e.g. 2026-02-30, 2026-99-99). */
+export function isValidCalendarDate(day: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const [y, m, d] = day.split('-').map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 /** "30 Nov 2026" for a YYYY-MM-DD date. */
 export function formatDay(day: string): string {
+  if (!isValidCalendarDate(day)) return day;
   const [y, m, d] = day.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-IN', {
     day: 'numeric',
@@ -59,21 +69,35 @@ export function FindingsCalendar({
   mission?: string;
   onSelect: (day: string) => void;
 }) {
-  const [month, setMonth] = useState(() => (selected || todayIst()).slice(0, 7));
-  const [data, setData] = useState<CalendarData | null>(null);
+  const [month, setMonth] = useState(() =>
+    (isValidCalendarDate(selected) ? selected : todayIst()).slice(0, 7),
+  );
+  const [loaded, setLoaded] = useState<{ mission: string; data: CalendarData } | null>(null);
+  const [firstMonth, setFirstMonth] = useState<string | null>(null);
   const [error, setError] = useState(false);
+  const missionKey = mission ?? '';
 
   useEffect(() => {
-    if (selected) setMonth(selected.slice(0, 7));
+    if (isValidCalendarDate(selected)) setMonth(selected.slice(0, 7));
   }, [selected]);
+
+  useEffect(() => {
+    setFirstMonth(null);
+  }, [missionKey]);
 
   useEffect(() => {
     let cancelled = false;
     setError(false);
+    setLoaded((prev) =>
+      prev && prev.mission === missionKey && prev.data.month === month ? prev : null,
+    );
     api
       .getFindingsCalendar(month, mission)
       .then((res) => {
-        if (!cancelled) setData(res);
+        if (!cancelled) {
+          setLoaded({ mission: missionKey, data: res });
+          if (res.first_date) setFirstMonth(res.first_date.slice(0, 7));
+        }
       })
       .catch(() => {
         if (!cancelled) setError(true);
@@ -81,14 +105,16 @@ export function FindingsCalendar({
     return () => {
       cancelled = true;
     };
-  }, [month, mission]);
+  }, [month, mission, missionKey]);
 
+  const data =
+    loaded && loaded.mission === missionKey && loaded.data.month === month ? loaded.data : null;
   const counts = useMemo(() => new Map((data?.days ?? []).map((d) => [d.date, d.count])), [data]);
   const max = Math.max(1, ...counts.values());
   const today = todayIst();
   const thisMonth = today.slice(0, 7);
-  const firstMonth = data?.first_date?.slice(0, 7) ?? null;
-  const canGoBack = !firstMonth || month > firstMonth;
+  const effectiveFirstMonth = data?.first_date?.slice(0, 7) ?? firstMonth;
+  const canGoBack = !effectiveFirstMonth || month > effectiveFirstMonth;
   const canGoForward = month < thisMonth;
 
   return (

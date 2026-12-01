@@ -1,7 +1,7 @@
 import { CalendarDays, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { FindingsCalendar, formatDay } from '../components/FindingsCalendar';
+import { FindingsCalendar, formatDay, isValidCalendarDate } from '../components/FindingsCalendar';
 import { VoteButtons } from '../components/VoteButtons';
 import { FINDING_FILTER_OPTIONS, getFindingTag } from '../lib/tags';
 import { useRouter } from '../router';
@@ -87,6 +87,19 @@ function projectTrends(missions: MissionItem[]): ProjectTrend[] {
   return out.sort((a, b) => codeNumber(a.code) - codeNumber(b.code) || a.label.localeCompare(b.label));
 }
 
+const ACTIVE_REVIEW_STATUSES = new Set([
+  'peer_review',
+  'raw_lead',
+  'needs_adjudication',
+  'disputed',
+  'under_review',
+]);
+
+function parseValidDateParam(qs: string): string {
+  const d = new URLSearchParams(qs).get('date') || '';
+  return isValidCalendarDate(d) ? d : '';
+}
+
 function PulseItem({
   finding,
   onSelect,
@@ -102,10 +115,10 @@ function PulseItem({
   const verified = finding.status === 'verified';
   const entity = withheld ? '' : shortEntity(finding.entity_name || '');
   const source = withheld ? undefined : safeExternalUrl(finding.source_url || '');
-  const checks =
-    !verified && finding.required_quorum
-      ? ` ${finding.confirm_count ?? 0}/${finding.required_quorum}`
-      : '';
+  const showQuorum =
+    ACTIVE_REVIEW_STATUSES.has((finding.status || '').toLowerCase()) &&
+    Boolean(finding.required_quorum);
+  const checks = showQuorum ? ` ${finding.confirm_count ?? 0}/${finding.required_quorum}` : '';
 
   return (
     <li className="pulse-item">
@@ -161,20 +174,42 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
   const [error, setError] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectTrend[]>([]);
   const [featured, setFeatured] = useState<FindingItem[]>([]);
-  const { search: urlSearch } = useRouter();
+  const { pathname, search: urlSearch, hash, navigate } = useRouter();
   // A chosen day (YYYY-MM-DD, India Standard Time) lives in the URL (?date=) so a day can be shared.
-  const [day, setDay] = useState<string>(() => {
-    const d = new URLSearchParams(urlSearch).get('date') || '';
-    return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : '';
-  });
+  const [day, setDay] = useState<string>(() => parseValidDateParam(urlSearch));
   const [calendarOpen, setCalendarOpen] = useState(() => Boolean(day));
 
   useEffect(() => {
-    const url = new URL(window.location.href);
-    if (day) url.searchParams.set('date', day);
-    else url.searchParams.delete('date');
-    if (url.href !== window.location.href) window.history.replaceState(window.history.state, '', url.href);
-  }, [day]);
+    const sp = new URLSearchParams(urlSearch);
+    const rawDate = sp.get('date');
+    if (rawDate !== null && !isValidCalendarDate(rawDate)) {
+      sp.delete('date');
+      const nextQs = sp.toString();
+      navigate(`${pathname}${nextQs ? `?${nextQs}` : ''}${hash || ''}`, { replace: true });
+      setDay('');
+      return;
+    }
+    const urlDay = rawDate && isValidCalendarDate(rawDate) ? rawDate : '';
+    setDay((prev) => (prev === urlDay ? prev : urlDay));
+    if (urlDay) setCalendarOpen(true);
+  }, [pathname, urlSearch, hash, navigate]);
+
+  const selectDay = useCallback(
+    (nextDay: string) => {
+      const valid = isValidCalendarDate(nextDay) ? nextDay : '';
+      setDay(valid);
+      const sp = new URLSearchParams(urlSearch);
+      if (valid) sp.set('date', valid);
+      else sp.delete('date');
+      const nextQs = sp.toString();
+      const nextUrl = `${pathname}${nextQs ? `?${nextQs}` : ''}${hash || ''}`;
+      const currentUrl = `${pathname}${urlSearch}${hash || ''}`;
+      if (nextUrl !== currentUrl) {
+        navigate(nextUrl, { replace: true });
+      }
+    },
+    [pathname, urlSearch, hash, navigate],
+  );
 
   // The default view (no filter, search, day or chosen order) leads with the most upvoted findings.
   const defaultView = !status && !topic && !search.trim() && !day && sort === 'latest';
@@ -327,7 +362,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
             <button
               type="button"
               className="pulse-day-chip"
-              onClick={() => setDay('')}
+              onClick={() => selectDay('')}
               aria-label={`Showing findings from ${formatDay(day)}. Show all days`}
             >
               {formatDay(day)}
@@ -338,7 +373,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       </header>
 
       {calendarOpen && (
-        <FindingsCalendar selected={day} mission={topic || undefined} onSelect={(d) => setDay(d)} />
+        <FindingsCalendar selected={day} mission={topic || undefined} onSelect={selectDay} />
       )}
 
       {defaultView && page === 0 && featured.length > 0 && (

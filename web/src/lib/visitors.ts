@@ -29,6 +29,7 @@ export function loadVisitorCount(): Promise<number | null> {
       }
       return total;
     } catch {
+      pending = null;
       return null;
     }
   })();

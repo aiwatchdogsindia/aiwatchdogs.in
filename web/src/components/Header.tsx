@@ -36,8 +36,22 @@ export function Header({ onOpenJoin }: HeaderProps) {
   }, [mobileOpen]);
 
   const isActive = (item: (typeof NAV_ITEMS)[number]) => {
+    if (item.key === 'projects') {
+      return (
+        pathname === '/projects' ||
+        pathname.startsWith('/projects/') ||
+        pathname === '/missions' ||
+        pathname.startsWith('/missions/')
+      );
+    }
     if (item.key === 'contributors') {
-      return pathname.startsWith('/contributors') || pathname.startsWith('/a/');
+      return (
+        pathname === '/contributors' ||
+        pathname.startsWith('/contributors/') ||
+        pathname === '/leaderboard' ||
+        pathname.startsWith('/leaderboard/') ||
+        pathname.startsWith('/a/')
+      );
     }
     return pathname === item.to || pathname.startsWith(`${item.to}/`);
   };

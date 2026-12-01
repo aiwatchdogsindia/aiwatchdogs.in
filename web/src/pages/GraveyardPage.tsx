@@ -101,9 +101,11 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   const [projects, setProjects] = useState<Array<{ slug: string; title: string }>>([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
+  const [nextOffset, setNextOffset] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -116,26 +118,40 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
 
       if (append) {
         setLoadingMore(true);
+        setLoadMoreError(null);
       } else {
         setLoading(true);
         setLoadingMore(false);
+        setError(null);
+        setLoadMoreError(null);
+        setNextOffset(0);
       }
-      setError(null);
       try {
         const res = await api.getGraveyard(
           { cause: cause || undefined, project: project || undefined, limit: PAGE_SIZE, offset },
           { signal: controller.signal },
         );
         if (reqId !== requestSeqRef.current) return;
-        setEntries((prev) => (append ? [...prev, ...res.entries] : res.entries));
+        setNextOffset(offset + res.entries.length);
+        setEntries((prev) => {
+          if (!append) return res.entries;
+          const seen = new Set(prev.map((x) => x.id));
+          const fresh = res.entries.filter((x) => !seen.has(x.id));
+          return fresh.length > 0 ? [...prev, ...fresh] : prev;
+        });
         setTotal(res.total);
-        setHasMore(res.has_more);
+        setHasMore(Boolean(res.has_more) && (!append || res.entries.length > 0));
         if (res.projects.length > 0) setProjects(res.projects);
       } catch (err) {
         if (reqId !== requestSeqRef.current || (err instanceof Error && err.name === 'AbortError')) {
           return;
         }
-        setError(err instanceof Error ? err.message : 'Failed to load the graveyard');
+        const msg = err instanceof Error ? err.message : 'Failed to load the graveyard';
+        if (append) {
+          setLoadMoreError(msg);
+        } else {
+          setError(msg);
+        }
       } finally {
         if (reqId === requestSeqRef.current) {
           setLoading(false);
@@ -215,13 +231,37 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
         </ul>
       )}
 
+      {loadMoreError && (
+        <div
+          className="state-banner"
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span>Could not load more retired leads: {loadMoreError}</span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={loadingMore}
+            onClick={() => void loadPage(nextOffset, true)}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       <nav className="pagination-bar" aria-label="Graveyard pages">
         {hasMore && !loading ? (
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             disabled={loadingMore}
-            onClick={() => void loadPage(entries.length, true)}
+            onClick={() => void loadPage(nextOffset, true)}
           >
             {loadingMore ? 'Loading…' : 'Load more'}
           </button>

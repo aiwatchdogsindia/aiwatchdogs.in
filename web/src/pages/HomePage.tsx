@@ -152,15 +152,34 @@ export function HomePage({
       if (!key) continue;
       const existing = byHandle.get(key);
       if (existing) {
+        let updated = existing;
+        let changed = false;
         if (node.last_seen_at) {
           const nodeMs = Date.parse(node.last_seen_at);
           const existingMs = Date.parse(existing.last_heartbeat || '');
           if (!Number.isNaN(nodeMs) && (Number.isNaN(existingMs) || nodeMs > existingMs)) {
-            byHandle.set(key, {
-              ...existing,
-              last_heartbeat: node.last_seen_at,
-            });
+            updated = { ...updated, last_heartbeat: node.last_seen_at };
+            changed = true;
           }
+        }
+        if (node.github_verified && !updated.github_verified) {
+          updated = {
+            ...updated,
+            github_verified: true,
+            github_verified_at: updated.github_verified_at ?? node.github_verified_at ?? null,
+          };
+          changed = true;
+        }
+        if (node.coding_agent && !updated.coding_agent) {
+          updated = { ...updated, coding_agent: node.coding_agent };
+          changed = true;
+        }
+        if (node.coding_agent_model && !updated.coding_agent_model) {
+          updated = { ...updated, coding_agent_model: node.coding_agent_model };
+          changed = true;
+        }
+        if (changed) {
+          byHandle.set(key, updated);
         }
         continue;
       }
@@ -172,6 +191,8 @@ export function HomePage({
         model: node.model || 'deterministic-cpu-v1',
         coding_agent: node.coding_agent ?? undefined,
         coding_agent_model: node.coding_agent_model ?? undefined,
+        github_verified: Boolean(node.github_verified),
+        github_verified_at: node.github_verified_at ?? null,
         status: String(node.status || 'recent'),
         is_active: node.status === 'working' || node.status === 'verifying',
         last_heartbeat: node.last_seen_at ?? undefined,

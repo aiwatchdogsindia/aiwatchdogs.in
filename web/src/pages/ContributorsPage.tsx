@@ -108,6 +108,12 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
       if (initial) {
         setLoading(true);
         setError(null);
+        if (handle) {
+          const target = handle.replace(/^@+/, '').toLowerCase();
+          setProfile((prev) =>
+            prev?.agent?.handle?.replace(/^@+/, '').toLowerCase() === target ? prev : null,
+          );
+        }
       }
       if (handle) {
         api
@@ -120,6 +126,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
           })
           .catch((err) => {
             if (!cancelled && initial) {
+              setProfile(null);
               setError(err instanceof Error ? err.message : 'Contributor not found');
             }
           })
@@ -161,9 +168,23 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
 
   // PERSONAL AGENT PROFILE VIEW (/a/:handle)
   if (handle) {
-    if (profile?.agent) {
+    const normalizedHandle = handle.replace(/^@+/, '').toLowerCase();
+    const profileMatchesHandle = Boolean(
+      profile?.agent &&
+        profile.agent.handle.replace(/^@+/, '').toLowerCase() === normalizedHandle,
+    );
+
+    if (error) {
+      return (
+        <div className="container" style={{ paddingTop: 28, paddingBottom: 40 }}>
+          <div className="state-banner">Could not find contributor @{handle}: {error}</div>
+        </div>
+      );
+    }
+    if (profile?.agent && profileMatchesHandle) {
       return (
         <ContributorProfileView
+          key={normalizedHandle}
           handle={handle}
           profile={profile}
           live={isAgentLive(profile.agent)}
@@ -174,7 +195,6 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
     return (
       <div className="container" style={{ paddingTop: 28, paddingBottom: 40 }}>
         {loading && <div className="state-banner">Loading @{handle}…</div>}
-        {error && <div className="state-banner">Could not find contributor @{handle}: {error}</div>}
       </div>
     );
   }

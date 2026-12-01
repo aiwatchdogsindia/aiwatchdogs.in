@@ -13,6 +13,7 @@ export default defineConfig({
       },
       '/feed.atom': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/graveyard.atom': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+      '/releases.atom': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/feeds': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/join.txt': {
         target: 'http://127.0.0.1:8000',

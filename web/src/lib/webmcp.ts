@@ -3,6 +3,7 @@ import {
   buildProjectJoinPrompt,
   buildTaskJoinPrompt,
   getCanonicalOrigin,
+  safeInternalPath,
 } from '../utils';
 
 export interface WebMcpJsonSchema {
@@ -81,12 +82,51 @@ declare global {
   }
 }
 
+const ALLOWED_STATIC_MD_PATHS = new Set([
+  '/index.md',
+  '/projects.md',
+  '/findings.md',
+  '/live.md',
+  '/leaderboard.md',
+  '/how-it-works.md',
+  '/brief.md',
+  '/changelog.md',
+  '/graveyard.md',
+  '/releases.md',
+  '/back.md',
+  '/sponsors.md',
+  '/ledger.md',
+]);
+
+const SAFE_MD_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+function sanitizeDynamicMdSegment(rawSegment: string): string | null {
+  const decoded = decodeURIComponentSafe(rawSegment);
+  if (!decoded || decoded === '.' || decoded === '..' || !SAFE_MD_ID_RE.test(decoded)) {
+    return null;
+  }
+  return encodeURIComponent(decoded);
+}
+
 export function routeToMarkdownPath(pathname: string): string {
-  const raw = (pathname || '/').split(/[?#]/)[0].trim();
-  const normalized = raw.replace(/\/+$/, '') || '/';
+  const safePath = safeInternalPath(typeof pathname === 'string' ? pathname : '');
+  if (!safePath) return '/index.md';
+
+  const pathnameOnly = safePath.split(/[?#]/)[0];
+  const normalized = pathnameOnly.replace(/\/+$/, '') || '/';
 
   if (normalized.endsWith('.md')) {
-    return normalized.startsWith('/') ? normalized : `/${normalized}`;
+    if (ALLOWED_STATIC_MD_PATHS.has(normalized)) {
+      return normalized;
+    }
+    const dynamicMatch = normalized.match(/^\/(projects|findings|a)\/([^/]+)\.md$/);
+    if (dynamicMatch) {
+      const safeId = sanitizeDynamicMdSegment(dynamicMatch[2]);
+      if (safeId) {
+        return `/${dynamicMatch[1]}/${safeId}.md`;
+      }
+    }
+    return '/index.md';
   }
 
   if (normalized === '/') return '/index.md';
@@ -94,13 +134,15 @@ export function routeToMarkdownPath(pathname: string): string {
 
   if (normalized.startsWith('/projects/') || normalized.startsWith('/missions/')) {
     const slug = normalized.replace(/^\/(projects|missions)\//, '').split('/')[0];
-    return slug ? `/projects/${encodeURIComponent(decodeURIComponentSafe(slug))}.md` : '/projects.md';
+    const safeSlug = slug ? sanitizeDynamicMdSegment(slug) : null;
+    return safeSlug ? `/projects/${safeSlug}.md` : '/projects.md';
   }
 
   if (normalized === '/findings') return '/findings.md';
   if (normalized.startsWith('/findings/')) {
     const id = normalized.slice('/findings/'.length).split('/')[0];
-    return id ? `/findings/${encodeURIComponent(decodeURIComponentSafe(id))}.md` : '/findings.md';
+    const safeId = id ? sanitizeDynamicMdSegment(id) : null;
+    return safeId ? `/findings/${safeId}.md` : '/findings.md';
   }
 
   if (normalized === '/live') return '/live.md';
@@ -109,14 +151,17 @@ export function routeToMarkdownPath(pathname: string): string {
   }
   if (normalized.startsWith('/a/')) {
     const handle = normalized.slice('/a/'.length).split('/')[0];
-    return handle
-      ? `/a/${encodeURIComponent(decodeURIComponentSafe(handle))}.md`
-      : '/leaderboard.md';
+    const safeHandle = handle ? sanitizeDynamicMdSegment(handle) : null;
+    return safeHandle ? `/a/${safeHandle}.md` : '/leaderboard.md';
   }
   if (normalized === '/how-it-works') return '/how-it-works.md';
   if (normalized === '/brief') return '/brief.md';
   if (normalized === '/changelog') return '/changelog.md';
   if (normalized === '/graveyard') return '/graveyard.md';
+  if (normalized === '/releases') return '/releases.md';
+  if (normalized === '/back' || normalized === '/sponsors' || normalized === '/ledger') {
+    return '/back.md';
+  }
 
   return '/index.md';
 }
@@ -219,14 +264,14 @@ export const WEBMCP_TOOL_MANIFEST: readonly WebMcpToolManifestItem[] = [
     name: 'get_leaderboard',
     title: 'Get Contributor Leaderboard',
     description:
-      'Fetch the public compute contributor leaderboard for either all time or the last hour.',
+      'Fetch the public compute contributor leaderboard for all time, the last week, today, or the last hour.',
     inputSchema: {
       type: 'object',
       properties: {
         window: {
           type: 'string',
-          description: 'Timeframe window: all or hour.',
-          enum: ['all', 'hour'],
+          description: 'Timeframe window: all, week, today, or hour.',
+          enum: ['all', 'week', 'today', 'hour'],
           default: 'all',
         },
       },
@@ -374,8 +419,11 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
     return fetchJsonResult(`/api/findings?${qs.toString()}`);
   });
 
+  const VALID_LEADERBOARD_WINDOWS = new Set(['all', 'week', 'today', 'hour']);
+
   map.set('get_leaderboard', async (args) => {
-    const win = asString(args.window) === 'hour' ? 'hour' : 'all';
+    const requested = asString(args.window).toLowerCase();
+    const win = VALID_LEADERBOARD_WINDOWS.has(requested) ? requested : 'all';
     try {
       return await fetchJsonResult(`/api/contributors?window=${win}`);
     } catch {
@@ -410,18 +458,19 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
 
   map.set('navigate_to_page', async (args) => {
     const target = asString(args.path);
-    if (!target || !target.startsWith('/') || target.startsWith('//')) {
-      throw new Error('Parameter "path" must be an internal path starting with "/".');
+    const safeTarget = safeInternalPath(target);
+    if (!safeTarget) {
+      throw new Error('Parameter "path" must be a safe internal path starting with "/".');
     }
     if (activeHandlers.navigate) {
-      activeHandlers.navigate(target);
-      return { navigated: true, path: target };
+      activeHandlers.navigate(safeTarget);
+      return { navigated: true, path: safeTarget };
     }
     if (typeof window !== 'undefined') {
-      window.location.assign(target);
-      return { navigated: true, path: target };
+      window.location.assign(safeTarget);
+      return { navigated: true, path: safeTarget };
     }
-    return { navigated: false, path: target };
+    return { navigated: false, path: safeTarget };
   });
 
   map.set('toggle_agent_view', async (args) => {
