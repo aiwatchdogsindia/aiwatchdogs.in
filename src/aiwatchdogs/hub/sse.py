@@ -320,9 +320,10 @@ class SSEBroker:
         if self._db is None:
             return
         with self._state_lock:
-            if start_id > self._poller_last_id:
-                self._poller_last_id = start_id
-            if self._poller_task is None or self._poller_task.done():
+            poller_inactive = self._poller_task is None or self._poller_task.done()
+            if poller_inactive:
+                if self._poller_last_id == 0 and start_id > 0:
+                    self._poller_last_id = start_id
                 self._poller_task = loop.create_task(self._shared_cross_instance_poller())
 
     async def _shared_cross_instance_poller(self) -> None:
@@ -421,9 +422,6 @@ class SSEBroker:
                     )
                     if last_raw_id > replay_cursor:
                         replay_cursor = last_raw_id
-                        with self._state_lock:
-                            if last_raw_id > self._poller_last_id:
-                                self._poller_last_id = last_raw_id
                     for ev in replayed:
                         ev_id = int(ev.get("id") or 0)
                         if ev_id <= last_sent_id:

@@ -734,10 +734,10 @@ def test_h20_admin_editorial_correction_endpoint_auth_and_unquarantine(
         conn.execute(
             "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, methodology_code, "
             "entity_name, jurisdiction, fiscal_year, severity, rule_triggered, submitted_by, status, "
-            "quarantined, quarantine_reason, created_at) "
+            "benign_explanations_json, quarantined, quarantine_reason, created_at) "
             "VALUES ('fnd-q1', 'm-adm', 'm-adm', 'budget', 'Flagged Lead', 'Factual public record summary', "
-            "'P1', 'Ent', 'Union', '2025-26', 'high', 'R1', 'auditor', 'quarantined', 1, 'false flag', ?)",
-            (now,),
+            "'P1', 'Ent', 'Union', '2025-26', 'high', 'R1', 'auditor', 'quarantined', ?, 1, 'false flag', ?)",
+            (dumps_json(["Timing or phasing variance across financial years."]), now),
         )
 
     payload = {
@@ -1537,3 +1537,315 @@ def test_l10_finding_view_per_ip_finding_rate_limit(
         # First view of a DIFFERENT finding from the same IP still succeeds.
         first_b = client.post("/api/findings/fnd-view-b/view")
         assert first_b.status_code == 200 and first_b.json()["view_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# PR #160 Review Follow-ups (Proxy CIDRs, Explicit Un-quarantine, v28, PG15, SSE Cursor)
+# ---------------------------------------------------------------------------
+
+
+def test_pr160_trusted_proxy_ips_and_peer_gating(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("VERCEL", "AIWATCHDOGS_TRUST_CLOUDFLARE", "AIWATCHDOGS_TRUSTED_PROXY_IPS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AIWATCHDOGS_TRUST_PROXY", "1")
+
+    # 1. Without AIWATCHDOGS_TRUSTED_PROXY_IPS: loopback, RFC1918/ULA, link-local, and testclient trust X-Real-IP.
+    for trusted_peer in (
+        "127.0.0.1",
+        "::1",
+        "10.0.0.1",
+        "172.18.0.2",
+        "192.168.1.10",
+        "169.254.1.2",
+        "fd00::1",
+        "fe80::1",
+        "::ffff:172.18.0.2",
+        "testclient",
+    ):
+        req = _make_request({"X-Real-IP": "198.51.100.42"}, client_host=trusted_peer)
+        assert _extract_client_ip(req) == "198.51.100.42", f"Expected trusted peer {trusted_peer}"
+
+    # Public internet IPs (including TEST-NET and IPv4-mapped public) NEVER trust X-Real-IP.
+    for untrusted_peer in ("8.8.8.8", "203.0.113.99", "::ffff:203.0.113.99", "2001:4860:4860::8888"):
+        req = _make_request({"X-Real-IP": "198.51.100.42"}, client_host=untrusted_peer)
+        assert _extract_client_ip(req) == untrusted_peer, f"Public peer {untrusted_peer} must not trust X-Real-IP"
+
+    # 2. With AIWATCHDOGS_TRUSTED_PROXY_IPS: trust X-Real-IP ONLY when peer matches configured IPs/CIDRs.
+    monkeypatch.setenv("AIWATCHDOGS_TRUSTED_PROXY_IPS", "172.16.0.0/12, 10.0.0.5")
+    for allowed_peer in ("172.18.0.3", "::ffff:172.18.0.3", "10.0.0.5"):
+        req = _make_request({"X-Real-IP": "198.51.100.77"}, client_host=allowed_peer)
+        assert _extract_client_ip(req) == "198.51.100.77"
+    for blocked_peer in ("192.168.1.10", "10.0.0.6", "127.0.0.1", "testclient", "8.8.8.8"):
+        req = _make_request({"X-Real-IP": "198.51.100.77"}, client_host=blocked_peer)
+        assert _extract_client_ip(req) == blocked_peer
+
+
+def test_pr160_admin_correction_clear_quarantine_is_explicit_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiwatchdogs.hub.app import EditorialCorrectionRequest
+
+    req_default = EditorialCorrectionRequest(
+        correction_type="clarification",
+        new_status="peer_review",
+        editorial_status="corrected",
+        summary="Clarified note.",
+    )
+    assert req_default.clear_quarantine is False
+
+    secret = "admin-opt-in-secret-key-2026"
+    monkeypatch.setenv("AIWATCHDOGS_ADMIN_SECRET", secret)
+    app = create_app(db_path=tmp_path / "optin.db", seed=False)
+    now = utc_now_iso()
+    with app.state.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, "
+            "ministry_or_authority, status, priority, total_tasks, completed_tasks, created_at) "
+            "VALUES ('m-opt', 'm-opt', 'M', 'D', 'budget', 'P1', 'Union', 'MoF', 'active', 1, 1, 1, ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, methodology_code, "
+            "entity_name, jurisdiction, fiscal_year, severity, rule_triggered, submitted_by, status, "
+            "quarantined, quarantine_reason, created_at) "
+            "VALUES ('fnd-opt1', 'm-opt', 'm-opt', 'budget', 'Quarantined Lead', 'Factual public record summary', "
+            "'P1', 'Ent', 'Union', '2025-26', 'high', 'R1', 'auditor', 'quarantined', 1, 'review', ?)",
+            (now,),
+        )
+
+    headers = {"Authorization": f"Bearer {secret}"}
+    with TestClient(app) as client:
+        # Null clear_quarantine is rejected (422) rather than silently coerced.
+        r_null = client.post(
+            "/api/admin/findings/fnd-opt1/correction",
+            json={
+                "correction_type": "clarification",
+                "new_status": "peer_review",
+                "editorial_status": "corrected",
+                "summary": "Clarification without un-quarantine.",
+                "clear_quarantine": None,
+            },
+            headers=headers,
+        )
+        assert r_null.status_code == 422
+
+        # Omitting clear_quarantine defaults to False and must NOT un-quarantine the finding.
+        r_omit = client.post(
+            "/api/admin/findings/fnd-opt1/correction",
+            json={
+                "correction_type": "clarification",
+                "new_status": "quarantined",
+                "editorial_status": "under_review",
+                "summary": "Logged note while keeping quarantine active.",
+            },
+            headers=headers,
+        )
+        assert r_omit.status_code == 200, r_omit.text
+        with app.state.db.read() as conn:
+            q_row = conn.execute("SELECT quarantined FROM findings WHERE id = 'fnd-opt1'").fetchone()
+        assert int(q_row["quarantined"]) == 1
+
+        # Requesting clear_quarantine=True while stored content still triggers server PII/neutrality checks returns 409.
+        r_conflict = client.post(
+            "/api/admin/findings/fnd-opt1/correction",
+            json={
+                "correction_type": "restoration",
+                "new_status": "peer_review",
+                "editorial_status": "corrected",
+                "summary": "Attempted un-quarantine while neutrality check still fails.",
+                "clear_quarantine": True,
+            },
+            headers=headers,
+        )
+        assert r_conflict.status_code == 409, r_conflict.text
+        with app.state.db.read() as conn:
+            q_row2 = conn.execute("SELECT quarantined FROM findings WHERE id = 'fnd-opt1'").fetchone()
+        assert int(q_row2["quarantined"]) == 1
+
+
+def test_pr160_forward_migration_v28_reconciles_existing_v27_database(tmp_path: Path) -> None:
+    db_path = tmp_path / "v27_upgrade.db"
+    db = Database(db_path=db_path)
+    assert db.schema_version() == LATEST_SCHEMA_VERSION
+    assert LATEST_SCHEMA_VERSION >= 28
+
+    now = utc_now_iso()
+    good_checks = dumps_json(
+        {
+            "bytes_digest": "pass",
+            "deterministic_reproduction": "pass",
+            "metric_tolerance": "pass",
+            "neutrality_privacy": "pass",
+        }
+    )
+    good_metrics = dumps_json({"variance_inr": 250})
+
+    # Simulate an existing production DB at schema v27 (already ran v14 before v16 existed)
+    # with a verified finding whose confirms include same-IP Sybil + unsupported-engine votes.
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 28")
+        conn.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, "
+            "ministry_or_authority, status, priority, total_tasks, completed_tasks, created_at) "
+            "VALUES ('m-v28', 'm-v28', 'M', 'D', 'budget', 'P1', 'Union', 'MoF', 'active', 1, 1, 1, ?)",
+            (now,),
+        )
+        for aid, handle, tok, iph in (
+            ("agt-a", "author28", "tok-a", "ip-a"),
+            ("agt-1", "rev28-1", "tok-1", "ip-same"),
+            ("agt-2", "rev28-2", "tok-2", "ip-same"),
+            ("agt-3", "rev28-3", "tok-3", "ip-unique"),
+        ):
+            conn.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, "
+                "registered_ip_hash, github_verified, joined_at, last_heartbeat_at) "
+                "VALUES (?, ?, ?, 'rule-engine', 'v1', ?, ?, 0, ?, ?)",
+                (aid, handle, handle, tok, iph, now, now),
+            )
+        conn.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, methodology_code, "
+            "entity_name, jurisdiction, fiscal_year, severity, rule_triggered, submitted_by, submitted_by_agent_id, "
+            "submitted_coding_agent, submitted_coding_agent_model, status, confirm_count, required_quorum, "
+            "verification_score, created_at, verified_at) "
+            "VALUES ('fnd-v28', 'm-v28', 'm-v28', 'budget', 'Lead', 'Sum', 'P1', 'Ent', 'Union', '2025-26', "
+            "'high', 'R1', 'author28', 'agt-a', 'Claude Code', 'claude-sonnet', 'verified', 3, 3, 1.0, ?, ?)",
+            (now, now),
+        )
+        for pvid, aid, handle, harness, model, notes in (
+            ("pv28-1", "agt-1", "rev28-1", "Codex", "gpt-5", "ok"),
+            ("pv28-2", "agt-2", "rev28-2", "Gemini", "gemini-2.5", "ok"),
+            ("pv28-3", "agt-3", "rev28-3", "Cursor", "cursor-small", "Unsupported methodology P1"),
+        ):
+            conn.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, verifier_handle, contributor_id, "
+                "verdict, checks_json, reproduced_metrics_json, coding_agent, coding_agent_model, notes, created_at) "
+                "VALUES (?, 'fnd-v28', ?, ?, ?, 'confirm', ?, ?, ?, ?, ?, ?)",
+                (pvid, aid, handle, handle, good_checks, good_metrics, harness, model, notes, now),
+            )
+    db.close()
+
+    # Re-opening runs migration v28 automatically and demotes the Sybil/unsupported-vote finding.
+    upgraded = Database(db_path=db_path)
+    assert upgraded.schema_version() == LATEST_SCHEMA_VERSION
+    with upgraded.read() as conn:
+        row = conn.execute("SELECT status, confirm_count, verified_at FROM findings WHERE id = 'fnd-v28'").fetchone()
+    assert row["status"] == "peer_review"
+    assert int(row["confirm_count"]) == 1
+    assert row["verified_at"] is None
+    upgraded.close()
+
+
+def test_pr160_database_detects_pg_input_is_valid_capability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiwatchdogs.hub import database as db_mod
+
+    # SQLite always reports False.
+    sqlite_db = Database(db_path=tmp_path / "cap_sqlite.db")
+    assert sqlite_db.supports_pg_input_is_valid is False
+    sqlite_db.close()
+
+    class _CapCursor:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+
+        def fetchone(self) -> dict[str, Any] | None:
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    def _run_pg_version_case(version_num: str | None, *, raise_on_show: bool = False) -> tuple[bool, int]:
+        rollbacks = 0
+
+        class _CapConn:
+            closed = False
+            broken = False
+            read_only = False
+
+            def execute(self, sql: str, params: Any = None) -> _CapCursor:
+                _ = params
+                if "SHOW server_version_num" in sql:
+                    if raise_on_show:
+                        raise RuntimeError("permission denied")
+                    return _CapCursor([{"server_version_num": version_num}] if version_num is not None else [])
+                if "SELECT version FROM schema_migrations" in sql:
+                    return _CapCursor([{"version": v} for v in range(1, LATEST_SCHEMA_VERSION + 1)])
+                return _CapCursor([])
+
+            def commit(self) -> None:
+                pass
+
+            def rollback(self) -> None:
+                nonlocal rollbacks
+                rollbacks += 1
+
+            def close(self) -> None:
+                self.closed = True
+
+        monkeypatch.setattr(db_mod.psycopg, "connect", lambda *_a, **_k: _CapConn())
+        pg_db = Database(database_url="postgresql://u:p@127.0.0.1:5432/testdb")
+        supported = pg_db.supports_pg_input_is_valid
+        pg_db.close()
+        return supported, rollbacks
+
+    ok16, rb16 = _run_pg_version_case("160004")
+    assert ok16 is True and rb16 >= 1
+
+    ok17, _ = _run_pg_version_case("170000")
+    assert ok17 is True
+
+    ok15, rb15 = _run_pg_version_case("150008")
+    assert ok15 is False and rb15 >= 1
+
+    ok_err, _ = _run_pg_version_case(None, raise_on_show=True)
+    assert ok_err is False
+
+
+def test_pr160_sse_replay_does_not_advance_shared_poller_cursor(tmp_path: Path) -> None:
+    db = Database(db_path=tmp_path / "sse_cursor.db")
+    broker = SSEBroker(db=db)
+    broker._poll_interval = 0.05
+
+    with db.transaction() as conn:
+        for i in range(1, 11):
+            broker.persist_event(conn, "tick", {"seq": i}, created_at=utc_now_iso())
+
+    async def _run() -> None:
+        # 1. Subscriber A connects at tail (id=10) -> starts poller at _poller_last_id == 10.
+        sub_a = broker.subscribe(since_id=None, max_events=6, max_duration_seconds=3.0)
+        first_frame = await sub_a.__anext__()
+        assert "event: connected" in first_frame
+        assert broker._poller_last_id == 10
+
+        # 2. Simulate cross-instance writes (events 11..15) committed directly to DB.
+        with db.transaction() as conn:
+            for i in range(11, 16):
+                broker.persist_event(conn, "tick", {"seq": i}, created_at=utc_now_iso())
+
+        # 3. Subscriber B connects with since_id=5 and replays events 6..15.
+        #    Its replay MUST NOT advance broker._poller_last_id past 10!
+        sub_b = broker.subscribe(since_id=5, max_events=11, max_duration_seconds=2.0)
+        replayed_b: list[int] = []
+        async for frame in sub_b:
+            for line in frame.splitlines():
+                if line.startswith("id: "):
+                    replayed_b.append(int(line.split(": ", 1)[1]))
+        assert replayed_b == list(range(6, 16))
+
+        # 4. Also verify calling _ensure_poller_running while poller is already active does not jump cursor.
+        loop = asyncio.get_running_loop()
+        before_cursor = broker._poller_last_id
+        broker._ensure_poller_running(loop, 999)
+        assert broker._poller_last_id == before_cursor
+
+        # 5. Subscriber A receives all cross-instance events 11..15 via the shared poller!
+        received_a: list[int] = []
+        async for frame in sub_a:
+            for line in frame.splitlines():
+                if line.startswith("id: "):
+                    received_a.append(int(line.split(": ", 1)[1]))
+        assert received_a == [11, 12, 13, 14, 15]
+
+    asyncio.run(_run())
+    db.close()

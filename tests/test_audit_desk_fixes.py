@@ -15,11 +15,15 @@ from fastapi.testclient import TestClient
 
 from aiwatchdogs.hub.app import create_app
 from aiwatchdogs.hub.desk import (
+    MAX_ADJUDICATION_ROUNDS,
     _BUDGET_STAGE_RE,
+    _TASK_LIST_COLUMNS,
+    _TASK_LIST_COLUMNS_PG,
     _TASK_LIST_COLUMNS_PG_COMPACT,
     _budget_stage_of,
     _env_int,
     _parse_iso,
+    _task_list_columns,
 )
 from aiwatchdogs.hub.database import utc_now_iso
 
@@ -1645,5 +1649,472 @@ def test_l4_minor_reliability_and_consistency_fixes(
 
         # 5. Postgres compact task list SQL guards ::jsonb with pg_input_is_valid()
         assert "pg_input_is_valid(" in _TASK_LIST_COLUMNS_PG_COMPACT
+    finally:
+        app.state.db.close()
+
+
+# ---------------------------------------------------------------------------
+# PR #160 Review Follow-ups: Safe admin un-quarantine, canonical PG lock order,
+# terminal/admin-editorial peer-verify guard + under_review settle, PG 15 compat
+# ---------------------------------------------------------------------------
+
+
+def test_pr160_safe_admin_unquarantine_opt_in_and_content_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "pr160_unquar.db", seed=True)
+    try:
+        with TestClient(app) as client:
+            author = _register(client, "pr160-author", coding_agent="Claude Code", coding_agent_model="claude-opus-4")
+            _make_m1_task(app, task_id="tsk-pr160-u1", methodology_code="M1")
+            c = client.post(
+                "/api/desk/next",
+                headers={"X-Agent-Token": author["api_token"]},
+                json={"handle": author["handle"], "task_id": "tsk-pr160-u1"},
+            )
+            sub = client.post(
+                "/api/desk/submit",
+                headers={"X-Agent-Token": author["api_token"]},
+                json={
+                    "lease_id": c.json()["lease_id"],
+                    "outcome": "finding",
+                    "finding": _clean_finding_payload(methodology_code="M1"),
+                },
+            )
+            assert sub.status_code == 200
+            fid = sub.json()["finding_id"]
+
+            # Quarantine the finding and inject residual raw PII into stored summary
+            app.state.desk.record_editorial_correction(
+                fid,
+                correction_type="quarantine",
+                new_status="quarantined",
+                editorial_status="quarantined",
+                summary="Original quarantine reason.",
+            )
+            with app.state.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE findings SET summary = summary || ' Contact PAN ABCDE1234F.' WHERE id = ?",
+                    (fid,),
+                )
+
+            # 1. Omitting clear_quarantine (default False) MUST NOT implicitly clear quarantined=1
+            app.state.desk.record_editorial_correction(
+                fid,
+                correction_type="editorial_note",
+                new_status="verified",
+                editorial_status="corrected",
+                summary="Recorded editorial note while still quarantined.",
+            )
+            with app.state.db.read() as conn:
+                frow = conn.execute(
+                    "SELECT status, editorial_status, quarantined, quarantine_reason FROM findings WHERE id = ?",
+                    (fid,),
+                ).fetchone()
+                cor_before = conn.execute(
+                    "SELECT COUNT(*) AS c FROM finding_corrections WHERE finding_id = ?",
+                    (fid,),
+                ).fetchone()["c"]
+            assert int(frow["quarantined"]) == 1
+            assert frow["quarantine_reason"] == "Original quarantine reason."
+
+            # 2. Explicit clear_quarantine=True MUST reject with HTTP 409 while raw PII remains
+            #    and write ZERO finding_corrections rows!
+            with pytest.raises(HTTPException) as exc_info:
+                app.state.desk.record_editorial_correction(
+                    fid,
+                    correction_type="restoration",
+                    new_status="verified",
+                    editorial_status="restored",
+                    summary="Attempted unsafe un-quarantine.",
+                    clear_quarantine=True,
+                )
+            assert exc_info.value.status_code == 409
+            with app.state.db.read() as conn:
+                frow2 = conn.execute("SELECT quarantined FROM findings WHERE id = ?", (fid,)).fetchone()
+                cor_after = conn.execute(
+                    "SELECT COUNT(*) AS c FROM finding_corrections WHERE finding_id = ?",
+                    (fid,),
+                ).fetchone()["c"]
+            assert int(frow2["quarantined"]) == 1
+            assert cor_after == cor_before
+
+            # 3. Once stored content is scrubbed clean, clear_quarantine=True succeeds cleanly
+            with app.state.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE findings SET summary = 'Deterministic audit observed elevated single-bidder awards.' WHERE id = ?",
+                    (fid,),
+                )
+            app.state.desk.record_editorial_correction(
+                fid,
+                correction_type="restoration",
+                new_status="verified",
+                editorial_status="restored",
+                summary="Scrubbed residual PII and restored.",
+                clear_quarantine=True,
+            )
+            with app.state.db.read() as conn:
+                frow3 = conn.execute("SELECT status, quarantined FROM findings WHERE id = ?", (fid,)).fetchone()
+                arow = conn.execute(
+                    "SELECT findings_verified FROM agents WHERE handle = ?", (author["handle"],)
+                ).fetchone()
+            assert frow3["status"] == "verified"
+            assert int(frow3["quarantined"]) == 0
+            assert int(arow["findings_verified"]) == 1
+    finally:
+        app.state.db.close()
+
+
+def test_pr160_lock_and_verify_lease_canonical_pg_lock_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "pr160_locks.db", seed=True)
+    try:
+        with TestClient(app) as client:
+            author = _register(client, "pgord-author", coding_agent="Claude Code", coding_agent_model="claude-opus-4")
+            verifier = _register(client, "pgord-verif", coding_agent="Codex", coding_agent_model="gpt-5")
+            _make_m1_task(app, task_id="tsk-pgord-m1", methodology_code="M1")
+            c = client.post(
+                "/api/desk/next",
+                headers={"X-Agent-Token": author["api_token"]},
+                json={"handle": author["handle"], "task_id": "tsk-pgord-m1"},
+            )
+            sub = client.post(
+                "/api/desk/submit",
+                headers={"X-Agent-Token": author["api_token"]},
+                json={
+                    "lease_id": c.json()["lease_id"],
+                    "outcome": "finding",
+                    "finding": _clean_finding_payload(methodology_code="M1"),
+                },
+            )
+            assert sub.status_code == 200
+            fid = sub.json()["finding_id"]
+            pv_claim = client.post(
+                "/api/desk/next",
+                headers={"X-Agent-Token": verifier["api_token"]},
+                json={"handle": verifier["handle"], "mode": "verify"},
+            )
+            assert pv_claim.status_code == 200
+            lease_id = pv_claim.json()["lease_id"]
+
+            lock_events: list[str] = []
+
+            class _LockOrderProxy:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def execute(self, sql: str, params: Any = ()) -> Any:
+                    if "FOR UPDATE" in sql:
+                        if "FROM tasks WHERE target_finding_id = ? ORDER BY id FOR UPDATE" in sql:
+                            lock_events.append("tasks:target_finding_id")
+                        elif "FROM tasks WHERE lease_id" in sql:
+                            lock_events.append("tasks:lease_id")
+                        elif "FROM findings" in sql:
+                            lock_events.append("findings")
+                        elif "FROM missions" in sql:
+                            lock_events.append("missions")
+                    cleaned = sql.replace("FOR NO KEY UPDATE SKIP LOCKED", "").replace(" FOR UPDATE", "")
+                    return self._inner.execute(cleaned, params)
+
+            orig_tx = app.state.db.transaction
+
+            @contextmanager
+            def _fake_pg_tx(*args: Any, **kwargs: Any) -> Any:
+                monkeypatch.setattr(app.state.db, "is_postgres", False)
+                with orig_tx(*args, **kwargs) as real_conn:
+                    monkeypatch.setattr(app.state.db, "is_postgres", True)
+                    try:
+                        yield _LockOrderProxy(real_conn)
+                    finally:
+                        monkeypatch.setattr(app.state.db, "is_postgres", False)
+
+            monkeypatch.setattr(app.state.desk, "_lock_agents_ordered", lambda _c, _ids: lock_events.append("agents"))
+            monkeypatch.setattr(app.state.db, "transaction", _fake_pg_tx)
+            try:
+                res = app.state.desk.submit_task(
+                    {
+                        "lease_id": lease_id,
+                        "outcome": "verification",
+                        "verification": {
+                            "finding_id": fid,
+                            "verdict": "confirm",
+                            "checks": {
+                                "bytes_digest": "pass",
+                                "deterministic_reproduction": "pass",
+                                "metric_tolerance": "pass",
+                                "neutrality_privacy": "pass",
+                            },
+                            "reproduced_metrics": {"numerator": 12, "denominator": 15},
+                            "notes": "Independently reproduced and confirmed.",
+                        },
+                    },
+                    token=verifier["api_token"],
+                )
+            finally:
+                monkeypatch.setattr(app.state.db, "is_postgres", False)
+                monkeypatch.setattr(app.state.db, "transaction", orig_tx)
+
+            assert res["status"] == "accepted"
+            assert lock_events[:4] == ["agents", "tasks:target_finding_id", "tasks:lease_id", "findings"]
+    finally:
+        app.state.db.close()
+
+
+def test_pr160_peer_verify_terminal_and_admin_editorial_protection_and_under_review_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "pr160_pvguard.db", seed=True)
+    try:
+        with TestClient(app) as client:
+            author = _register(client, "pvg-author", coding_agent="Claude Code", coding_agent_model="claude-opus-4")
+            p1 = _register(client, "pvg-p1", coding_agent="Codex", coding_agent_model="gpt-5")
+            p2 = _register(client, "pvg-p2", coding_agent="Antigravity", coding_agent_model="gemini-3")
+            p3 = _register(client, "pvg-p3", coding_agent="Cursor", coding_agent_model="sonnet-4")
+            p4 = _register(client, "pvg-p4", coding_agent="Windsurf", coding_agent_model="deepseek-r1")
+
+            # --- Case 1: Late in-flight flag_pii_or_legal on terminal ('verified') finding MUST NOT overwrite ---
+            _make_m1_task(app, task_id="tsk-pvg-1", methodology_code="M1")
+            c1 = client.post(
+                "/api/desk/next",
+                headers={"X-Agent-Token": author["api_token"]},
+                json={"handle": author["handle"], "task_id": "tsk-pvg-1"},
+            )
+            sub1 = client.post(
+                "/api/desk/submit",
+                headers={"X-Agent-Token": author["api_token"]},
+                json={
+                    "lease_id": c1.json()["lease_id"],
+                    "outcome": "finding",
+                    "finding": _clean_finding_payload(methodology_code="M1"),
+                },
+            )
+            fid1 = sub1.json()["finding_id"]
+            pv1_ids = sub1.json()["peer_verify_task_ids"]
+
+            # Put two active leases in flight, then admin transitions finding to terminal 'verified' + inject PAN
+            with app.state.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE findings SET status = 'verified', editorial_status = 'none', quarantined = 0, "
+                    "summary = summary || ' PAN ABCDE1234F' WHERE id = ?",
+                    (fid1,),
+                )
+                for idx, peer in enumerate((p1, p2)):
+                    conn.execute(
+                        "UPDATE tasks SET status = 'claimed', claimed_by_agent_id = ?, claimed_by_handle = ?, "
+                        "lease_id = ?, lease_expires_at = '2099-01-01T00:00:00Z' WHERE id = ?",
+                        (peer["agent_id"], peer["handle"], f"lease-pvg-term-{idx}", pv1_ids[idx]),
+                    )
+
+            r_term = client.post(
+                "/api/desk/submit",
+                headers={"X-Agent-Token": p1["api_token"]},
+                json={
+                    "lease_id": "lease-pvg-term-0",
+                    "outcome": "verification",
+                    "verification": {
+                        "finding_id": fid1,
+                        "verdict": "flag_pii_or_legal",
+                        "notes": "Late in-flight flag after terminal verification.",
+                    },
+                },
+            )
+            assert r_term.status_code == 200
+            assert r_term.json()["finding_status"] == "verified"
+            assert r_term.json()["editorial_status"] == "none"
+            assert r_term.json()["quarantined"] is False
+            assert r_term.json()["review_queued"] is False
+
+            # --- Case 2: Late in-flight flag_pii_or_legal on admin-adjudicated ('corrected') finding MUST NOT overwrite ---
+            with app.state.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE findings SET status = 'peer_review', editorial_status = 'corrected', quarantined = 0 "
+                    "WHERE id = ?",
+                    (fid1,),
+                )
+            r_adm = client.post(
+                "/api/desk/submit",
+                headers={"X-Agent-Token": p2["api_token"]},
+                json={
+                    "lease_id": "lease-pvg-term-1",
+                    "outcome": "verification",
+                    "verification": {
+                        "finding_id": fid1,
+                        "verdict": "flag_pii_or_legal",
+                        "notes": "Late in-flight flag on admin-corrected finding.",
+                    },
+                },
+            )
+            assert r_adm.status_code == 200
+            assert r_adm.json()["finding_status"] == "peer_review"
+            assert r_adm.json()["editorial_status"] == "corrected"
+            assert r_adm.json()["quarantined"] is False
+            assert r_adm.json()["review_queued"] is False
+
+            # --- Case 3: Split-vote exhausting MAX_ADJUDICATION_ROUNDS escalates to 'under_review' AND settles sibling tasks ---
+            _make_m1_task(app, task_id="tsk-pvg-2", methodology_code="M1")
+            c2 = client.post(
+                "/api/desk/next",
+                headers={"X-Agent-Token": author["api_token"]},
+                json={"handle": author["handle"], "task_id": "tsk-pvg-2"},
+            )
+            sub2 = client.post(
+                "/api/desk/submit",
+                headers={"X-Agent-Token": author["api_token"]},
+                json={
+                    "lease_id": c2.json()["lease_id"],
+                    "outcome": "finding",
+                    "finding": _clean_finding_payload(title="Split Vote Escalation Finding", methodology_code="M1"),
+                },
+            )
+            fid2 = sub2.json()["finding_id"]
+            pv2_ids = sub2.json()["peer_verify_task_ids"]
+            now = utc_now_iso()
+            with app.state.db.transaction() as conn:
+                m_row = conn.execute("SELECT mission_id, mission_slug FROM findings WHERE id = ?", (fid2,)).fetchone()
+                # Seed MAX_ADJUDICATION_ROUNDS completed adjudication tasks
+                for r_idx in range(MAX_ADJUDICATION_ROUNDS):
+                    conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            id, mission_id, mission_slug, methodology_code, task_type, title, instructions,
+                            payload_json, target_finding_id, excluded_handles_json, status, created_at, updated_at
+                        ) VALUES (?, ?, ?, 'M1', 'peer_verify', 'Adj', 'I', '{}', ?, '[]', 'completed', ?, ?)
+                        """,
+                        (f"tsk-adj-{fid2}-{r_idx}", m_row["mission_id"], m_row["mission_slug"], fid2, now, now),
+                    )
+                # Leave pv2_ids[2] parked in 'needs_adjudication' (open sibling peer_verify task),
+                # and claim pv2_ids[0] (p3 confirms) & pv2_ids[1] (p4 disputes -> triggers escalation)
+                conn.execute("UPDATE tasks SET status = 'needs_adjudication' WHERE id = ?", (pv2_ids[2],))
+                conn.execute(
+                    "UPDATE tasks SET status = 'claimed', claimed_by_agent_id = ?, claimed_by_handle = ?, "
+                    "lease_id = 'lease-pvg-s0', lease_expires_at = '2099-01-01T00:00:00Z' WHERE id = ?",
+                    (p3["agent_id"], p3["handle"], pv2_ids[0]),
+                )
+                conn.execute(
+                    "UPDATE tasks SET status = 'claimed', claimed_by_agent_id = ?, claimed_by_handle = ?, "
+                    "lease_id = 'lease-pvg-s1', lease_expires_at = '2099-01-01T00:00:00Z' WHERE id = ?",
+                    (p4["agent_id"], p4["handle"], pv2_ids[1]),
+                )
+
+            r_c = client.post(
+                "/api/desk/submit",
+                headers={"X-Agent-Token": p3["api_token"]},
+                json={
+                    "lease_id": "lease-pvg-s0",
+                    "outcome": "verification",
+                    "verification": {
+                        "finding_id": fid2,
+                        "verdict": "confirm",
+                        "checks": {
+                            "bytes_digest": "pass",
+                            "deterministic_reproduction": "pass",
+                            "metric_tolerance": "pass",
+                            "neutrality_privacy": "pass",
+                        },
+                        "reproduced_metrics": {"numerator": 12, "denominator": 15},
+                        "notes": "Confirmed anomaly.",
+                    },
+                },
+            )
+            assert r_c.status_code == 200, r_c.text
+            r_d = client.post(
+                "/api/desk/submit",
+                headers={"X-Agent-Token": p4["api_token"]},
+                json={
+                    "lease_id": "lease-pvg-s1",
+                    "outcome": "verification",
+                    "verification": {
+                        "finding_id": fid2,
+                        "verdict": "dispute",
+                        "checks": {
+                            "bytes_digest": "pass",
+                            "deterministic_reproduction": "fail",
+                            "metric_tolerance": "fail",
+                            "neutrality_privacy": "pass",
+                        },
+                        "reproduced_metrics": {"single_bid_ratio": 0.12},
+                        "notes": "Independently recomputed ratio did not exceed threshold.",
+                    },
+                },
+            )
+            assert r_d.status_code == 200, r_d.text
+            assert r_d.json()["finding_status"] == "under_review"
+            assert r_d.json()["editorial_status"] == "under_review"
+            with app.state.db.read() as conn:
+                sib_status = conn.execute("SELECT status FROM tasks WHERE id = ?", (pv2_ids[2],)).fetchone()["status"]
+            assert sib_status == "settled"
+    finally:
+        app.state.db.close()
+
+
+def test_pr160_pg15_task_list_columns_compatibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    # 1. Pure helper checks for SQLite, PG 15 (supports_pg_input_is_valid=False), PG 16+ (True)
+    assert _task_list_columns(is_postgres=False, compact_payload=True, supports_pg_input_is_valid=True) == _TASK_LIST_COLUMNS
+    pg15_cols = _task_list_columns(is_postgres=True, compact_payload=True, supports_pg_input_is_valid=False)
+    assert pg15_cols == _TASK_LIST_COLUMNS_PG
+    assert "pg_input_is_valid(" not in pg15_cols
+    assert "::jsonb" not in pg15_cols
+    pg16_cols = _task_list_columns(is_postgres=True, compact_payload=True, supports_pg_input_is_valid=True)
+    assert pg16_cols == _TASK_LIST_COLUMNS_PG_COMPACT
+    assert "pg_input_is_valid(" in pg16_cols
+
+    # 2. Verify list_mission_tasks honors self.db.supports_pg_input_is_valid on Postgres
+    app = create_app(db_path=tmp_path / "pr160_pg15.db", seed=True)
+    try:
+        with app.state.db.read() as conn:
+            slug = str(conn.execute("SELECT slug FROM missions WHERE status = 'active' LIMIT 1").fetchone()["slug"])
+
+        captured_sql: list[str] = []
+        orig_read = app.state.db.read
+
+        class _SqlSpyConn:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def execute(self, sql: str, params: Any = ()) -> Any:
+                captured_sql.append(sql)
+                # Translate PG JSONB/regexp expressions back to SQLite columns just to let the query run
+                sqlite_sql = sql.replace(_TASK_LIST_COLUMNS_PG_COMPACT, _TASK_LIST_COLUMNS).replace(
+                    _TASK_LIST_COLUMNS_PG, _TASK_LIST_COLUMNS
+                )
+                return self._inner.execute(sqlite_sql, params)
+
+        @contextmanager
+        def _fake_read() -> Any:
+            monkeypatch.setattr(app.state.db, "is_postgres", False)
+            with orig_read() as real_conn:
+                monkeypatch.setattr(app.state.db, "is_postgres", True)
+                try:
+                    yield _SqlSpyConn(real_conn)
+                finally:
+                    monkeypatch.setattr(app.state.db, "is_postgres", False)
+
+        monkeypatch.setattr(app.state.db, "read", _fake_read)
+        try:
+            # PG 15 (supports_pg_input_is_valid = False) -> must NOT emit pg_input_is_valid()
+            monkeypatch.setattr(app.state.db, "supports_pg_input_is_valid", False, raising=False)
+            captured_sql.clear()
+            app.state.desk.list_mission_tasks(slug)
+            assert any(_TASK_LIST_COLUMNS_PG in s for s in captured_sql)
+            assert not any("pg_input_is_valid(" in s for s in captured_sql)
+
+            # PG 16+ (supports_pg_input_is_valid = True) -> emits pg_input_is_valid() compact SQL
+            monkeypatch.setattr(app.state.db, "supports_pg_input_is_valid", True, raising=False)
+            captured_sql.clear()
+            app.state.desk.list_mission_tasks(slug)
+            assert any("pg_input_is_valid(" in s for s in captured_sql)
+        finally:
+            monkeypatch.setattr(app.state.db, "is_postgres", False)
+            monkeypatch.setattr(app.state.db, "read", orig_read)
     finally:
         app.state.db.close()

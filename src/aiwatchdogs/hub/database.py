@@ -75,7 +75,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 27
+LATEST_SCHEMA_VERSION = 28
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -2090,13 +2090,18 @@ _V14_DEFAULT_PV_INSTRUCTIONS = (
 )
 
 
-def _migrate_v14_quorum3_cross_harness_backfill(conn: Any, *, is_postgres: bool) -> None:
-    """Migration v14: raise default required_quorum to 3 and retroactively re-audit live findings.
+def _reconcile_pairwise_quorum_backfill(
+    conn: Any,
+    *,
+    is_postgres: bool,
+    set_column_default: bool = True,
+) -> None:
+    """Batched & idempotent pairwise-independent quorum backfill shared by migrations v14 and v28.
 
-    Batched & idempotent (<2s for 10k findings over Neon Postgres):
-    - Sets Postgres column default ``findings.required_quorum`` to 3.
+    - Optionally sets Postgres column default ``findings.required_quorum`` to 3 (v14).
     - Re-evaluates all live non-quarantined findings in ``('verified', 'peer_review', 'raw_lead')``
-      using the shared pairwise-independent ``(handle, coding_agent, coding_agent_model)`` rule.
+      using the shared pairwise-independent ``(handle, coding_agent, coding_agent_model, identity)``
+      rule (joining author/verifier GitHub & IP-hash identity columns once v16 columns exist).
     - Keeps findings with >=3 pairwise-independent confirms (and consensus >= 0.75) verified;
       returns findings with <3 pairwise-independent confirms to ``peer_review`` (``verified_at = NULL``)
       and queues only the missing ``peer_verify`` slots using server-side template cloning.
@@ -2105,7 +2110,7 @@ def _migrate_v14_quorum3_cross_harness_backfill(conn: Any, *, is_postgres: bool)
     """
     from aiwatchdogs.hub.quorum import DEFAULT_REQUIRED_QUORUM, evaluate_pairwise_quorum
 
-    if is_postgres:
+    if is_postgres and set_column_default:
         conn.execute(f"ALTER TABLE findings ALTER COLUMN required_quorum SET DEFAULT {DEFAULT_REQUIRED_QUORUM}")
 
     # Check whether migration v16 identity columns exist on agents (handles both pre-v16 upgrades and v16+ re-runs).
@@ -2543,6 +2548,11 @@ def _migrate_v14_quorum3_cross_harness_backfill(conn: Any, *, is_postgres: bool)
         conn.execute("DELETE FROM summary_cache")
 
 
+def _migrate_v14_quorum3_cross_harness_backfill(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v14: raise default required_quorum to 3 and retroactively re-audit live findings."""
+    _reconcile_pairwise_quorum_backfill(conn, is_postgres=is_postgres, set_column_default=True)
+
+
 _V15_PEER_VERIFY_CLAIM_INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_tasks_claimed_target_finding ON tasks(target_finding_id) WHERE status = 'claimed' AND target_finding_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_findings_peer_review_mission ON findings(mission_id, id) WHERE status = 'peer_review' AND quarantined = 0",
@@ -2874,6 +2884,17 @@ def _migrate_v27_reconcile_release_languages(conn: Any, *, is_postgres: bool) ->
     )
 
 
+def _migrate_v28_reconcile_identity_aware_quorum_backfill(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v28: re-run batched, idempotent pairwise quorum backfill with v16 identity columns & pv.notes.
+
+    Existing databases ran migration v14 before v16 added ``github_verified``, ``github_user_id``,
+    and ``registered_ip_hash`` (and fresh databases also run v14 before v16). Running this forward
+    migration after v16 ensures same-network/same-GitHub-ID Sybil votes and unsupported-engine votes
+    are consistently demoted across both upgraded and fresh databases.
+    """
+    _reconcile_pairwise_quorum_backfill(conn, is_postgres=is_postgres, set_column_default=False)
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2902,6 +2923,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (25, "025_hide_non_english_releases", _migrate_v25_hide_non_english_releases),
     (26, "026_x1_exclude_own_reading", _migrate_v26_x1_exclude_own_reading),
     (27, "027_reconcile_release_languages", _migrate_v27_reconcile_release_languages),
+    (28, "028_reconcile_identity_aware_quorum_backfill", _migrate_v28_reconcile_identity_aware_quorum_backfill),
 )
 
 
@@ -2944,6 +2966,7 @@ class Database:
         read_only: bool = False,
     ) -> None:
         self.read_only = read_only
+        self.supports_pg_input_is_valid: bool = False
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._read_depth = 0
@@ -2983,6 +3006,11 @@ class Database:
             self.db_path: Path | None = None
             # Eagerly verify connectivity with one warm pooled connection on startup
             first_conn = self._open_pg_connection()
+            try:
+                self._detect_pg_capabilities(first_conn)
+            except BaseException:
+                self._discard_pg_connection(first_conn)
+                raise
             self._pg_pool.put_nowait(first_conn)
         else:
             if db_path is None and (require_postgres or is_postgres_required()):
@@ -3058,6 +3086,33 @@ class Database:
         with self._pg_pool_lock:
             self._pg_all_conns.add(conn)
         return conn
+
+    def _detect_pg_capabilities(self, conn: Any) -> None:
+        """Detect PostgreSQL server version capabilities once on startup (PG 16+ pg_input_is_valid)."""
+        self.supports_pg_input_is_valid = False
+        if not self.is_postgres or conn is None:
+            return
+        try:
+            row = conn.execute("SHOW server_version_num").fetchone()
+            raw_ver: Any = None
+            if isinstance(row, dict):
+                raw_ver = row.get("server_version_num")
+            elif row is not None:
+                try:
+                    raw_ver = row["server_version_num"]
+                except (KeyError, IndexError, TypeError):
+                    raw_ver = row[0] if len(row) > 0 else None
+            if raw_ver is not None:
+                self.supports_pg_input_is_valid = int(str(raw_ver).strip()) >= 160000
+        except Exception:
+            self.supports_pg_input_is_valid = False
+        finally:
+            # Ensure SHOW does not leave the connection IDLE IN TRANSACTION before pooling.
+            try:
+                if not getattr(conn, "closed", True):
+                    conn.rollback()
+            except Exception:
+                pass
 
     def _discard_pg_connection(self, conn: Any) -> None:
         if conn is None:

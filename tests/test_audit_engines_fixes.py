@@ -573,6 +573,149 @@ def test_h14_2_document_extraction_grounds_unit_scale_against_page() -> None:
     assert valid.accepted, valid.errors
 
 
+def test_h14_2_cross_page_unit_scale_inheritance_blocks_casual_prose_allows_table_headers() -> None:
+    # 1. Casual prose mentioning "crore" on page 1 + unitless "5" on page 2 MUST NOT inherit crore!
+    prose_pages = {
+        1: "Executive Overview: The state spent Rs. 50 crore on rural roads and 12 lakh on repairs in FY 2024-25.",
+        2: "Table 2: Minor District Works Register\nBlock A Culvert Repair | Amount: 5 | Status: Pending\n",
+    }
+    res_prose = rv.verify_document_extraction(
+        {
+            "document_sha256": SHA_A,
+            "page": 2,
+            "rows": [
+                {
+                    "page": 2,
+                    "label": "Block A Culvert Repair",
+                    "amount_printed": 5.0,
+                    "unit": "crore",
+                    "amount_inr": 50_000_000.0,
+                    "verbatim_quote": "Block A Culvert Repair | Amount: 5 | Status: Pending",
+                }
+            ],
+        },
+        document_type="public_record",
+        expected_sha256=SHA_A,
+        page_texts=prose_pages,
+        required_fields=["label", "amount_printed"],
+        numeric_fields=["amount_printed", "amount_inr"],
+    )
+    assert not res_prose.accepted
+    assert any("unit" in e.lower() or "scale" in e.lower() for e in res_prose.errors), res_prose.errors
+
+    # 2. Legitimate multi-page table continuation from "(₹ in crore)" header on page 1 -> unitless page 2 ACCEPTED
+    cont_pages = {
+        1: "Table 1: State Capital Works (₹ in crore)\nWork Alpha | Sanctioned: 12.50 | Spent: 3.10\n",
+        2: "Work Beta Highway Link | Sanctioned: 5.00 | Spent: 1.25\n",
+    }
+    res_cont = rv.verify_document_extraction(
+        {
+            "document_sha256": SHA_A,
+            "page": 2,
+            "rows": [
+                {
+                    "page": 2,
+                    "label": "Work Beta Highway Link",
+                    "amount_printed": 5.0,
+                    "unit": "crore",
+                    "amount_inr": 50_000_000.0,
+                    "verbatim_quote": "Work Beta Highway Link | Sanctioned: 5.00 | Spent: 1.25",
+                }
+            ],
+        },
+        document_type="public_record",
+        expected_sha256=SHA_A,
+        page_texts=cont_pages,
+        required_fields=["label", "amount_printed"],
+        numeric_fields=["amount_printed", "amount_inr"],
+    )
+    assert res_cont.accepted, res_cont.errors
+
+    # 3. Single unambiguous document-wide explicit table header on page 1 carries over to unitless page 3
+    three_pages = {
+        1: "Annexure A: District Grants (Rs. in lakhs)\nDistrict 1 | Grant: 10.00 | Utilized: 8.00\n",
+        2: "District 2 | Grant: 15.00 | Utilized: 12.00\n",
+        3: "District 3 | Grant: 20.00 | Utilized: 5.00\n",
+    }
+    res_p3 = rv.verify_document_extraction(
+        {
+            "document_sha256": SHA_A,
+            "page": 3,
+            "rows": [
+                {
+                    "page": 3,
+                    "label": "District 3",
+                    "amount_printed": 20.0,
+                    "unit": "lakh",
+                    "amount_inr": 2_000_000.0,
+                    "verbatim_quote": "District 3 | Grant: 20.00 | Utilized: 5.00",
+                }
+            ],
+        },
+        document_type="public_record",
+        expected_sha256=SHA_A,
+        page_texts=three_pages,
+        required_fields=["label", "amount_printed"],
+        numeric_fields=["amount_printed", "amount_inr"],
+    )
+    assert res_p3.accepted, res_p3.errors
+
+    # 4. Multi-scale document: page 1 "(₹ in crore)", page 3 "(Rs. in lakhs)", unitless page 4
+    #    inherits ONLY lakh from immediately preceding page 3 (never crore from page 1!)
+    multi_scale_pages = {
+        1: "Table 1: State Summary (₹ in crore)\nState Total | 100.00 | 80.00\n",
+        2: "Narrative commentary on implementation progress across districts without table headers.\n",
+        3: "Table 2: Block Grants (Rs. in lakhs)\nBlock One | 25.00 | 10.00\n",
+        4: "Block Two Rural Clinic | 12.00 | 4.00\n",
+    }
+    res_ms_ok = rv.verify_document_extraction(
+        {
+            "document_sha256": SHA_A,
+            "page": 4,
+            "rows": [
+                {
+                    "page": 4,
+                    "label": "Block Two Rural Clinic",
+                    "amount_printed": 12.0,
+                    "unit": "lakh",
+                    "amount_inr": 1_200_000.0,
+                    "verbatim_quote": "Block Two Rural Clinic | 12.00 | 4.00",
+                }
+            ],
+        },
+        document_type="public_record",
+        expected_sha256=SHA_A,
+        page_texts=multi_scale_pages,
+        required_fields=["label", "amount_printed"],
+        numeric_fields=["amount_printed", "amount_inr"],
+    )
+    assert res_ms_ok.accepted, res_ms_ok.errors
+
+    res_ms_bad = rv.verify_document_extraction(
+        {
+            "document_sha256": SHA_A,
+            "page": 4,
+            "rows": [
+                {
+                    "page": 4,
+                    "label": "Block Two Rural Clinic",
+                    "amount_printed": 12.0,
+                    "unit": "crore",
+                    "amount_inr": 120_000_000.0,
+                    "verbatim_quote": "Block Two Rural Clinic | 12.00 | 4.00",
+                }
+            ],
+        },
+        document_type="public_record",
+        expected_sha256=SHA_A,
+        page_texts=multi_scale_pages,
+        required_fields=["label", "amount_printed"],
+        numeric_fields=["amount_printed", "amount_inr"],
+    )
+    assert not res_ms_bad.accepted
+    assert any("unit" in e.lower() or "scale" in e.lower() for e in res_ms_bad.errors), res_ms_bad.errors
+
+
 def test_h14_3_budget_extraction_page_boundary_short_quote_all_nums_and_label() -> None:
     p1 = (
         "Statement of Budget Estimates (In Rs. Crore)\n"

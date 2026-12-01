@@ -317,9 +317,10 @@ _TASK_LIST_COLUMNS_PG = (
     "t.created_at, t.completed_at, t.work_type, t.estimated_tokens, t.estimate_basis, "
     f"t.usage_json, t.lease_started_at, t.attempt_count, {_PG_READING_VERIFICATION_STATUS_COL}"
 )
-# On Postgres, strip the bulky payload.context object in SQL when listing tasks for UI pages
+# On Postgres 16+, strip the bulky payload.context object in SQL when listing tasks for UI pages
 # (_public_task only reads top-level payload metadata keys). Guard the ::jsonb cast with
-# pg_input_is_valid() so one malformed/truncated payload_json blob never crashes a list query.
+# pg_input_is_valid() so one malformed/truncated payload_json blob never crashes a list query;
+# on Postgres < 16 fall back cleanly to _TASK_LIST_COLUMNS_PG without pg_input_is_valid().
 _PG_PAYLOAD_NO_NUL = r"regexp_replace(t.payload_json, '(^|[^\\])((\\\\)*)(\\u0000)+', '\1\2', 'g')"
 _TASK_LIST_COLUMNS_PG_COMPACT = (
     "t.id, t.task_type, t.methodology_code, t.title, t.status, t.claimed_by_handle, "
@@ -332,9 +333,16 @@ _TASK_LIST_COLUMNS_PG_COMPACT = (
 )
 
 
-def _task_list_columns(*, is_postgres: bool, compact_payload: bool = False) -> str:
+def _task_list_columns(
+    *,
+    is_postgres: bool,
+    compact_payload: bool = False,
+    supports_pg_input_is_valid: bool = True,
+) -> str:
     if is_postgres:
-        return _TASK_LIST_COLUMNS_PG_COMPACT if compact_payload else _TASK_LIST_COLUMNS_PG
+        if compact_payload and supports_pg_input_is_valid:
+            return _TASK_LIST_COLUMNS_PG_COMPACT
+        return _TASK_LIST_COLUMNS_PG
     return _TASK_LIST_COLUMNS
 # Lightweight columns for finding list endpoints (/api/findings, /api/head, /api/missions/{slug}).
 # Heavy dossier blobs (citations_json, agent_trace_json, benign_explanations_json, source_locator_json,
@@ -4641,6 +4649,7 @@ class DeskService:
             task_cols = _task_list_columns(
                 is_postgres=self.db.is_postgres,
                 compact_payload=compact_payload,
+                supports_pg_input_is_valid=bool(getattr(self.db, "supports_pg_input_is_valid", False)),
             )
             t_rows = conn.execute(
                 f"""
@@ -5430,7 +5439,11 @@ class DeskService:
             elif wanted[status_filter] is not None:
                 page_clauses.append("t.status = ?")
                 page_params.append(wanted[status_filter])
-            task_cols = _task_list_columns(is_postgres=self.db.is_postgres, compact_payload=True)
+            task_cols = _task_list_columns(
+                is_postgres=self.db.is_postgres,
+                compact_payload=True,
+                supports_pg_input_is_valid=bool(getattr(self.db, "supports_pg_input_is_valid", False)),
+            )
             rows = conn.execute(
                 f"""
                 SELECT {task_cols}
@@ -9666,7 +9679,7 @@ class DeskService:
         source_evidence_url: str | None = None,
         reviewed_by: str = "editorial-review",
         rti_editorial_notice: str | None = None,
-        clear_quarantine: bool | None = None,
+        clear_quarantine: bool = False,
     ) -> dict[str, Any]:
         """Record a transparent editorial correction notice and update finding/RTI disposition."""
         allowed_statuses = {
@@ -9741,6 +9754,27 @@ class DeskService:
             if row is None:
                 raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found")
             prev_status = str(row["status"] or "")
+            prev_quarantined = int(_row_get(row, "quarantined", 0) or 0)
+            if norm_new_status == "quarantined" or norm_editorial == "quarantined":
+                is_quarantine = 1
+            elif prev_quarantined == 1:
+                if clear_quarantine is True:
+                    still_unsafe, unsafe_reasons = self._server_confirms_pii_or_legal_violation(row)
+                    if still_unsafe:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "Cannot un-quarantine finding while stored content still fails server "
+                                "privacy/neutrality checks: " + "; ".join(unsafe_reasons[:3])
+                            ),
+                        )
+                    is_quarantine = 0
+                else:
+                    # Explicit opt-in required: never implicitly clear quarantine on status/editorial edits.
+                    is_quarantine = 1
+            else:
+                is_quarantine = 0
+
             clean_summary, _ = scrub_pii(summary.strip())
             clean_details, _ = scrub_pii(details.strip())
             safe_evidence_url = _validate_optional_url_422(
@@ -9767,19 +9801,13 @@ class DeskService:
                     now,
                 ),
             )
-            prev_quarantined = int(_row_get(row, "quarantined", 0) or 0)
-            if norm_new_status == "quarantined" or norm_editorial == "quarantined":
-                is_quarantine = 1
-            elif clear_quarantine is True:
-                is_quarantine = 0
-            elif clear_quarantine is False:
-                is_quarantine = prev_quarantined
-            else:
-                # Moving to any non-quarantined status clears the quarantine flag.
-                is_quarantine = 0
 
             if is_quarantine:
-                new_q_reason = clean_summary or str(_row_get(row, "quarantine_reason", "") or "") or "Editorial quarantine."
+                existing_q_reason = str(_row_get(row, "quarantine_reason", "") or "").strip()
+                if norm_new_status == "quarantined" or norm_editorial == "quarantined":
+                    new_q_reason = clean_summary or existing_q_reason or "Editorial quarantine."
+                else:
+                    new_q_reason = existing_q_reason or clean_summary or "Editorial quarantine."
             else:
                 new_q_reason = ""
             new_verified_at = (
@@ -13988,6 +14016,7 @@ class DeskService:
 
         if self.db.is_postgres:
             agent_ids_to_lock: list[str | None] = [str(authed["id"])]
+            target_fid = ""
             peek = conn.execute(
                 "SELECT target_finding_id, methodology_code, payload_json FROM tasks WHERE lease_id = ?",
                 (lease_id,),
@@ -14040,6 +14069,15 @@ class DeskService:
                                 if rrow is not None:
                                     agent_ids_to_lock.append(str(rrow["id"]))
             self._lock_agents_ordered(conn, agent_ids_to_lock)
+            if target_fid:
+                # Pre-lock all sibling tasks for this finding in deterministic ascending ID order
+                # BEFORE locking the lease task or finding row, preserving the global canonical
+                # Postgres lock order (agents -> tasks -> findings -> missions) and preventing
+                # AB-BA deadlocks against concurrent peer verifiers or record_editorial_correction().
+                conn.execute(
+                    "SELECT id FROM tasks WHERE target_finding_id = ? ORDER BY id FOR UPDATE",
+                    (target_fid,),
+                ).fetchall()
 
         lock_clause = " FOR UPDATE" if self.db.is_postgres else ""
         task = conn.execute(
@@ -17193,23 +17231,37 @@ class DeskService:
         adjudication_task_id: str | None = None
         rti_draft_id: str | None = None
 
-        # H20: Auto-quarantine immediately ONLY when the server independently confirms a PII or BNS
-        # legal violation on the finding. Unconfirmed single-peer flags are recorded for human
-        # editorial review (editorial_status='under_review') WITHOUT censoring, redacting artifacts,
+        # H12: Peer-verification state transitions apply ONLY while the finding is actively in review,
+        # unquarantined, and not already admin-adjudicated — terminal/editorial statuses (verified,
+        # rti_filed, retracted, retracted_false_positive, under_review, quarantined, or editorial_status
+        # in corrected/retracted/restored/quarantined) are never overwritten or re-promoted.
+        admin_adjudicated = new_editorial in ("corrected", "retracted", "restored", "quarantined")
+        can_transition_from_peer_votes = (
+            new_quarantined == 0
+            and prev_status in IN_REVIEW_FINDING_STATUSES
+            and not admin_adjudicated
+        )
+
+        # H20: Auto-quarantine immediately ONLY when the finding is eligible for peer-vote transitions
+        # AND the server independently confirms a PII or BNS legal violation on the finding. Unconfirmed
+        # single-peer flags are recorded for human editorial review (editorial_status='under_review')
+        # ONLY when eligible and editorial_status == 'none', WITHOUT censoring, redacting artifacts,
         # or killing sibling peer-verify leases.
         server_confirmed_pii_legal = False
         server_violation_reasons: list[str] = []
-        if verdict == "flag_pii_or_legal" or has_pii_or_legal_flag:
+        if can_transition_from_peer_votes and (verdict == "flag_pii_or_legal" or has_pii_or_legal_flag):
             server_confirmed_pii_legal, server_violation_reasons = self._server_confirms_pii_or_legal_violation(
                 finding_row
             )
-        should_auto_quarantine = bool(has_pii_or_legal_flag and server_confirmed_pii_legal)
-        is_unconfirmed_pii_flag = bool(verdict == "flag_pii_or_legal" and not server_confirmed_pii_legal)
-
-        # H12: Peer-verification state transitions apply ONLY while the finding is actively in review
-        # and unquarantined — terminal/editorial statuses (verified, rti_filed, retracted,
-        # retracted_false_positive, under_review, quarantined) are never overwritten or re-promoted.
-        can_transition_from_peer_votes = new_quarantined == 0 and prev_status in IN_REVIEW_FINDING_STATUSES
+        should_auto_quarantine = bool(
+            can_transition_from_peer_votes and has_pii_or_legal_flag and server_confirmed_pii_legal
+        )
+        is_unconfirmed_pii_flag = bool(
+            can_transition_from_peer_votes
+            and new_editorial == "none"
+            and verdict == "flag_pii_or_legal"
+            and not server_confirmed_pii_legal
+        )
 
         if should_auto_quarantine:
             new_status = "quarantined"
@@ -17220,8 +17272,7 @@ class DeskService:
                 + "; ".join(server_violation_reasons[:3])
             )[:400]
         elif is_unconfirmed_pii_flag:
-            if new_editorial not in ("quarantined", "retracted"):
-                new_editorial = "under_review"
+            new_editorial = "under_review"
         elif (
             can_transition_from_peer_votes
             and qualified_confirms >= required_q
@@ -17240,7 +17291,7 @@ class DeskService:
         )
 
         # Check for split vote (confirm + non-confirm) with bounded adjudication tie-breaker rounds
-        if new_status == "peer_review" and qualified_confirms >= 1 and dispute_count >= 1:
+        if can_transition_from_peer_votes and new_status == "peer_review" and qualified_confirms >= 1 and dispute_count >= 1:
             prior_adj_row = conn.execute(
                 "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND id LIKE 'tsk-adj-%'",
                 (finding_id,),
@@ -17413,7 +17464,8 @@ class DeskService:
                 """
                 UPDATE tasks
                 SET status = 'settled', updated_at = ?, completed_at = ?
-                WHERE target_finding_id = ? AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')
+                WHERE target_finding_id = ? AND task_type = 'peer_verify'
+                  AND status IN ('queued', 'claimed', 'needs_adjudication')
                 """,
                 (now, now, finding_id),
             )
@@ -17523,7 +17575,10 @@ class DeskService:
             )
 
         elif is_unconfirmed_pii_flag:
-            # Record an editorial review notice without censoring, redacting, or cancelling peer checks.
+            # Record an editorial review notice without censoring, redacting, or cancelling peer checks
+            # (unless split-vote escalation already moved the finding itself to 'under_review').
+            if can_transition_from_peer_votes and new_status == "under_review":
+                _settle_open_peer_checks()
             self._emit_durable_event(
                 conn,
                 envelopes,
@@ -17538,7 +17593,7 @@ class DeskService:
                 finding_id=finding_id,
             )
 
-        elif can_transition_from_peer_votes and new_status in ("disputed", "retracted_false_positive"):
+        elif can_transition_from_peer_votes and new_status in ("disputed", "retracted_false_positive", "under_review"):
             _settle_open_peer_checks()
 
         elif promoted:

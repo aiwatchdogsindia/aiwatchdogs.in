@@ -685,19 +685,70 @@ _TEXT_SCALE_TOKEN_RE = re.compile(
     r"(?<![a-z])(crores?|crs?|lakhs?|lacs?|thousands?)(?![a-z0-9])",
     re.IGNORECASE,
 )
+_SCALE_WORD_RE_PART = r"(crores?|crs?\.?|lakhs?|lacs?|thousands?)"
+_TABLE_HEADER_SCALE_RE = re.compile(
+    r"(?i)(?:"
+    # Explicit parenthetical 'in' header, e.g. '(in crores)', '(₹ in crore)', '(Rs. in lakhs)'
+    r"\(\s*(?:(?:₹|\b(?:rs\.?|inr|rupees?|amounts?|figures?|values?|expenditure|outlay|allocation|cost))\s+)?in\s+(?:(?:₹|\b(?:rs\.?|inr|rupees?))\s+)?"
+    + _SCALE_WORD_RE_PART
+    + r"(?![a-z0-9])"
+    r"|"
+    # Explicit currency/table-header cue + 'in' + scale, e.g. '₹ in crore', 'Rs. in Lakhs',
+    # 'rupees in lakhs', 'amount in crores', 'figures in thousands'
+    r"(?:₹|\b(?:rs\.?|inr|rupees?|amounts?|figures?|values?|expenditure|outlay|allocation|cost|unit|units|all\s+(?:amounts?|figures?|values?)))\s*[:\-]?\s*in\s+(?:(?:₹|\b(?:rs\.?|inr|rupees?))\s+)?"
+    + _SCALE_WORD_RE_PART
+    + r"(?![a-z0-9])"
+    r"|"
+    # Explicit 'in <currency> <scale>', e.g. 'in ₹ crore', 'In Rs. Crore', 'in INR lakh'
+    r"\bin\s+(?:₹|\b(?:rs\.?|inr|rupees?))\s+"
+    + _SCALE_WORD_RE_PART
+    + r"(?![a-z0-9])"
+    r"|"
+    # Parenthetical currency + scale without a figure, e.g. '(₹ crore)', '(Rs. lakhs)', '(INR cr.)'
+    r"\(\s*(?:₹|\b(?:rs\.?|inr|rupees?))\s+"
+    + _SCALE_WORD_RE_PART
+    + r"\s*\)"
+    r"|"
+    # Explicit 'Unit: crore' / 'Unit - Rs. in lakhs'
+    r"\bunit\s*[:=\-]\s*(?:(?:₹|\b(?:rs\.?|inr|rupees?))\s*(?:in\s+)?)?"
+    + _SCALE_WORD_RE_PART
+    + r"(?![a-z0-9])"
+    r")"
+)
+
+
+def _scale_token_to_multiplier(tok: str) -> float | None:
+    low = tok.strip().lower().rstrip(".")
+    if low.startswith(("crore", "cr")):
+        return 10_000_000.0
+    if low.startswith(("lakh", "lac")):
+        return 100_000.0
+    if low.startswith("thousand"):
+        return 1_000.0
+    return None
 
 
 def _extract_scale_multipliers_in_text(text: str) -> set[float]:
     """Extract Indian currency scale multipliers explicitly printed in document/page text."""
     found: set[float] = set()
     for match in _TEXT_SCALE_TOKEN_RE.finditer(str(text or "")):
-        tok = match.group(1).lower()
-        if tok.startswith(("crore", "cr")):
-            found.add(10_000_000.0)
-        elif tok.startswith(("lakh", "lac")):
-            found.add(100_000.0)
-        elif tok.startswith("thousand"):
-            found.add(1_000.0)
+        mult = _scale_token_to_multiplier(match.group(1))
+        if mult is not None:
+            found.add(mult)
+    return found
+
+
+def _extract_table_header_scale_multipliers_in_text(text: str) -> set[float]:
+    """Extract explicit table/header scale declarations (e.g. '(₹ in crore)', 'Rs. in lakhs',
+    'in ₹ crore', 'amount in crores') while ignoring casual prose mentions like 'spent Rs. 50 crore'.
+    """
+    found: set[float] = set()
+    for match in _TABLE_HEADER_SCALE_RE.finditer(str(text or "")):
+        for grp in match.groups():
+            if grp:
+                mult = _scale_token_to_multiplier(grp)
+                if mult is not None:
+                    found.add(mult)
     return found
 
 
@@ -878,6 +929,7 @@ def verify_document_extraction(
     norm_page_texts: dict[int, str] = {}
     page_num_tokens: dict[int, set[float]] = {}
     page_scale_mults: dict[int, set[float]] = {}
+    page_header_scale_mults: dict[int, set[float]] = {}
     text_backed_pages: set[int] = set()
     sparse_pages: set[int] = set()
     if page_texts:
@@ -892,9 +944,12 @@ def verify_document_extraction(
             if len(nt) >= 20:
                 text_backed_pages.add(p_int)
                 page_scale_mults[p_int] = _extract_scale_multipliers_in_text(raw or "")
+                page_header_scale_mults[p_int] = _extract_table_header_scale_multipliers_in_text(raw or "")
             else:
                 sparse_pages.add(p_int)
-    doc_scale_mults: set[float] = set().union(*page_scale_mults.values()) if page_scale_mults else set()
+    doc_header_scales: set[float] = (
+        set().union(*page_header_scale_mults.values()) if page_header_scale_mults else set()
+    )
     has_text_layer = bool(text_backed_pages)
     if require_text_verification and not has_text_layer:
         errors.append("No extractable text layer available to verify verbatim quotes.")
@@ -1036,7 +1091,13 @@ def verify_document_extraction(
                 unit_scale_grounded = True
                 if u_mult > 1.0 and has_text_layer and r_page in text_backed_pages:
                     p_scales = page_scale_mults.get(r_page, set())
-                    unit_scale_grounded = (u_mult in p_scales) or (not p_scales and u_mult in doc_scale_mults)
+                    if p_scales:
+                        unit_scale_grounded = u_mult in p_scales
+                    else:
+                        prev_header_scales = page_header_scale_mults.get(r_page - 1, set())
+                        unit_scale_grounded = (u_mult in prev_header_scales) or (
+                            len(doc_header_scales) == 1 and u_mult in doc_header_scales
+                        )
                     if not unit_scale_grounded:
                         grounded_failed += 1
                         errors.append(

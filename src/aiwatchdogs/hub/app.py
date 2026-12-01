@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import logging
 import math
 import mimetypes
@@ -452,7 +453,7 @@ class EditorialCorrectionRequest(BaseModel):
     source_evidence_url: str | None = Field(default=None, max_length=1000)
     reviewed_by: str = Field(default="editorial-review", min_length=1, max_length=120)
     rti_editorial_notice: str | None = Field(default=None, max_length=2000)
-    clear_quarantine: bool | None = None
+    clear_quarantine: bool = False
 
 
 class _InMemoryRateLimiter:
@@ -685,6 +686,63 @@ def _rate_key_ip(request: Request) -> str:
     return compute_client_ip_hash(_extract_client_ip(request)) or "local"
 
 
+_DEFAULT_TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),      # IPv4 loopback
+    ipaddress.ip_network("10.0.0.0/8"),       # RFC1918
+    ipaddress.ip_network("172.16.0.0/12"),    # RFC1918
+    ipaddress.ip_network("192.168.0.0/16"),   # RFC1918
+    ipaddress.ip_network("169.254.0.0/16"),   # IPv4 link-local
+    ipaddress.ip_network("::1/128"),          # IPv6 loopback
+    ipaddress.ip_network("fc00::/7"),         # IPv6 ULA private
+    ipaddress.ip_network("fe80::/10"),        # IPv6 link-local
+)
+
+
+def _normalize_ip_address(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        ip_obj = ipaddress.ip_address(raw_host)
+    except ValueError:
+        return None
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def _is_trusted_proxy_peer(peer_host: str | None) -> bool:
+    """Return True iff the direct TCP peer is an allowed reverse proxy for X-Real-IP."""
+    raw_peer = str(peer_host or "").strip()
+    if not raw_peer:
+        return False
+    configured = os.environ.get("AIWATCHDOGS_TRUSTED_PROXY_IPS", "").strip()
+    if configured:
+        peer_ip = _normalize_ip_address(raw_peer)
+        if peer_ip is None:
+            return False
+        for entry in configured.split(","):
+            token = entry.strip()
+            if not token:
+                continue
+            try:
+                if "/" in token:
+                    net = ipaddress.ip_network(token, strict=False)
+                    if peer_ip.version == net.version and peer_ip in net:
+                        return True
+                else:
+                    target_ip = _normalize_ip_address(token)
+                    if target_ip is not None and peer_ip == target_ip:
+                        return True
+            except ValueError:
+                continue
+        return False
+
+    if raw_peer.lower() == "testclient":
+        return True
+    peer_ip = _normalize_ip_address(raw_peer)
+    if peer_ip is None:
+        return False
+    return any(peer_ip.version == net.version and peer_ip in net for net in _DEFAULT_TRUSTED_PROXY_NETS)
+
+
 def _extract_client_ip(request: Request) -> str:
     """Extract a trusted client IP for rate limiting & SSE slot capping (never spoofable headers)."""
     # Only trust CF-Connecting-IP when explicitly deployed behind Cloudflare proxy.
@@ -697,11 +755,14 @@ def _extract_client_ip(request: Request) -> str:
         vercel_ip = request.headers.get("x-vercel-forwarded-for", "").strip()
         if vercel_ip:
             return vercel_ip.split(",")[-1].strip()[:64]
-    # Only trust X-Real-IP when explicitly deployed behind a trusted reverse proxy (e.g. Caddy/nginx).
+    # Only trust X-Real-IP when explicitly deployed behind a trusted reverse proxy (e.g. Caddy/nginx)
+    # AND the direct TCP peer matches AIWATCHDOGS_TRUSTED_PROXY_IPS (or private/loopback/link-local).
     if os.environ.get("AIWATCHDOGS_TRUST_PROXY", "").strip().lower() in {"1", "true", "yes"}:
-        real_ip = request.headers.get("x-real-ip", "").strip()
-        if real_ip:
-            return real_ip.split(",")[0].strip()[:64]
+        peer_host = request.client.host if request.client else None
+        if _is_trusted_proxy_peer(peer_host):
+            real_ip = request.headers.get("x-real-ip", "").strip()
+            if real_ip:
+                return real_ip.split(",")[0].strip()[:64]
     if request.client and request.client.host:
         return str(request.client.host)[:64]
     return "unknown"

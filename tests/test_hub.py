@@ -934,6 +934,7 @@ def test_extract_client_ip_cloudflare_trust_boundary(monkeypatch: pytest.MonkeyP
 
     monkeypatch.delenv("AIWATCHDOGS_TRUST_CLOUDFLARE", raising=False)
     monkeypatch.delenv("AIWATCHDOGS_TRUST_PROXY", raising=False)
+    monkeypatch.delenv("AIWATCHDOGS_TRUSTED_PROXY_IPS", raising=False)
     monkeypatch.delenv("VERCEL", raising=False)
     r = _req({"CF-Connecting-IP": "203.0.113.5", "x-vercel-forwarded-for": "198.51.100.9", "X-Real-IP": "192.0.2.55"})
     # Without VERCEL / AIWATCHDOGS_TRUST_PROXY / AIWATCHDOGS_TRUST_CLOUDFLARE, spoofable proxy headers are ignored.
@@ -945,6 +946,18 @@ def test_extract_client_ip_cloudflare_trust_boundary(monkeypatch: pytest.MonkeyP
     monkeypatch.delenv("VERCEL", raising=False)
     monkeypatch.setenv("AIWATCHDOGS_TRUST_PROXY", "1")
     assert _extract_client_ip(r) == "192.0.2.55"
+
+    # Public internet peer never trusts X-Real-IP even when AIWATCHDOGS_TRUST_PROXY=1.
+    r_public = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/head",
+            "headers": [(b"x-real-ip", b"192.0.2.55")],
+            "client": ("8.8.8.8", 12345),
+        }
+    )
+    assert _extract_client_ip(r_public) == "8.8.8.8"
 
     monkeypatch.setenv("AIWATCHDOGS_TRUST_CLOUDFLARE", "1")
     assert _extract_client_ip(r) == "203.0.113.5"
