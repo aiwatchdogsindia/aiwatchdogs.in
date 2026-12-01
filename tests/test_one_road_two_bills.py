@@ -1156,3 +1156,82 @@ def test_p4_hub_endpoints_and_two_agent_peer_verification(tmp_path: Path, monkey
         assert len(findings) == 1
         assert findings[0]["status"] == "verified"
         assert findings[0]["methodology_code"] == "OR1"
+
+
+@pytest.mark.parametrize(
+    "negated",
+    [
+        "Audit did not find any duplicate payment in road works costing Rs 50.00 crore.",
+        "Audit did not observe any cases of double payment or duplicate billing in works costing Rs 12.50 crore.",
+        "No duplicate payment was noticed in the road works costing Rs 8.00 crore.",
+        "The same invoice was not paid twice for the road work costing Rs 5.00 crore.",
+        "NTPC did not pay Rs 4.00 crore twice for the road work.",
+        "No invoice was paid twice under the road contract worth Rs 3.00 crore.",
+    ],
+)
+def test_or1_skips_negated_duplicate_payment_sentences(negated: str) -> None:
+    records, ctx = _or1_ctx(negated)
+    res = run_engine(ONE_ROAD_TWO_BILLS_METHODOLOGY, records, context=ctx)
+    assert res.leads == []
+    assert res.cleared_count == 1
+
+
+def test_or1_ministry_preposition_boundary_and_paid_amount_twice() -> None:
+    # Trailing preposition "for" must not be captured as part of the Ministry name.
+    records, ctx = _or1_ctx("The bill was paid twice by the Ministry of Rural Development for the same road.")
+    res = run_engine(ONE_ROAD_TWO_BILLS_METHODOLOGY, records, context=ctx)
+    lead, = res.leads
+    assert lead.suggested_authority == "Ministry of Rural Development"
+    assert lead.entity_name.startswith("Ministry of Rural Development")
+    assert not lead.entity_name.startswith("Ministry of Rural Development for")
+
+    # "NTPC paid Rs 4.00 crore twice ..." must produce a lead with NTPC and Rs 4.00 crore.
+    records2, ctx2 = _or1_ctx("NTPC paid Rs 4.00 crore twice for the same road stretch.")
+    res2 = run_engine(ONE_ROAD_TWO_BILLS_METHODOLOGY, records2, context=ctx2)
+    lead2, = res2.leads
+    assert lead2.suggested_authority == "NTPC"
+    assert lead2.monetary_exposure_inr == pytest.approx(40_000_000.0)
+    assert lead2.anomaly_metrics["amount_disclosed"] is True
+
+
+def test_or1_parked_unevaluable_source_tasks_are_not_auto_requeued(tmp_path: Path) -> None:
+    """Deterministic unevaluable_source attribution holds must stay parked instead of looping every 2h."""
+    from aiwatchdogs.hub.desk import DeskService
+
+    app = create_app(db_path=tmp_path / "or1_parked.db", seed=False)
+    with app.state.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, "
+            "jurisdiction, ministry_or_authority, created_at) "
+            "VALUES ('m-or1', ?, 'One Road, Two Bills', '', 'procurement', 'OR1', '', '', '2026-11-01T00:00:00Z')",
+            (ONE_ROAD_TWO_BILLS_PROJECT_SLUG,),
+        )
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                id, mission_id, mission_slug, methodology_code, task_type, title, instructions,
+                payload_json, excluded_handles_json, status, retry_count, output_json, created_at, updated_at
+            ) VALUES (
+                'tsk-or1-held-table', 'm-or1', ?, 'OR1', 'anomaly_scan', 'Held table', 'Run OR1',
+                '{}', '["a","b","c"]', 'needs_adjudication', 3,
+                '{"released_reason":"unevaluable_source","notes":"ambiguous table"}',
+                '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'
+            ), (
+                'tsk-or1-transient', 'm-or1', ?, 'OR1', 'anomaly_scan', 'Transient net err', 'Run OR1',
+                '{}', '[]', 'needs_adjudication', 3,
+                '{"released_reason":"network_error","notes":"timeout"}',
+                '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'
+            )
+            """,
+            (ONE_ROAD_TWO_BILLS_PROJECT_SLUG, ONE_ROAD_TWO_BILLS_PROJECT_SLUG),
+        )
+        DeskService._requeue_parked_tasks(conn, "2026-12-01T00:00:00Z", is_postgres=False)
+        rows = {
+            r["id"]: r["status"]
+            for r in conn.execute(
+                "SELECT id, status FROM tasks WHERE id IN ('tsk-or1-held-table', 'tsk-or1-transient')"
+            ).fetchall()
+        }
+        assert rows["tsk-or1-held-table"] == "needs_adjudication"
+        assert rows["tsk-or1-transient"] == "queued"
+    app.state.db.close()

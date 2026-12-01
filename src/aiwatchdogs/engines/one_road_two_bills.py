@@ -132,6 +132,7 @@ _STRONG_DUPLICATE_BILLING_RE = re.compile(
     r"(?i)(?<!-)\b(?:"
     r"double\s+payments?|duplicate\s+payments?|"
     r"paid\s+twice|billed\s+twice|"
+    r"(?:paid|billed|reimbursed|claimed|drawn)\s+(?:[^\n.;,]{1,45}\s+)?twice(?!\s+(?:a|per)\s+(?:year|month|week|day)\b|-)|"
     r"double\s+billing|duplicate\s+billing|"
     r"duplicate\s+bills?|double\s+bills?|"
     r"double\s+booking|booked\s+twice|"
@@ -145,6 +146,31 @@ _STRONG_DUPLICATE_BILLING_RE = re.compile(
     r"paid\s+again|re[\s-]?billed|"
     r"already\s+paid\b[^\n.]{0,60}\bagain"
     r")\b"
+)
+
+# Negations governing a duplicate-payment / overlap phrase within the same clause.
+# Kept narrow so unrelated negations elsewhere in a sentence ("without ensuring completion of work,
+# and double payment", "had not completed the work and was paid twice") still match.
+_NEGATED_SIGNAL_PREFIX_RE = re.compile(
+    r"\b(?:"
+    r"(?:did|does|do|could|would|should)\s+not\s+"
+    r"(?:find|notice|observe|detect|reveal|indicate|report|show|come\s+across|make|pay|bill|reimburse|claim|draw|book)\b"
+    r"(?:\s+(?:any|such|cases?\s+of|instances?\s+of|evidence\s+of|a|an|the|further|apparent|alleged|duplicate|double|billing|payment|payments|or|nor)){0,6}"
+    r"|(?:was|were|is|are|had\s+been|has\s+been|have\s+been|had|has|have)\s+not\b"
+    r"(?:\s+(?:been|any|such|made|found|noticed|observed|detected|reported|the|a|an)){0,4}"
+    r"|(?:no|neither|never|without)\b"
+    r"(?:\s+(?:any|such|further|apparent|alleged|cases?\s+of|instances?\s+of|evidence\s+of|duplicate|double|billing|payment|payments|or|nor)){0,6}"
+    r"|not\b"
+    r"(?:\s+(?:been|any|such|the|a|an|made|found|noticed|observed|detected|reported)){0,4}"
+    r")\s*$",
+    re.IGNORECASE,
+)
+_NEGATED_PAYMENT_VERB_RE = re.compile(
+    r"\b(?:(?:was|were|is|are|had\s+been|has\s+been|have\s+been|did|does|do)\s+not|"
+    r"never)\s+(?:been\s+)?(?:paid|pay|billed|bill|reimbursed|reimburse|claimed|claim|drawn|draw|booked|book|funded|fund|sanctioned|sanction)\b|"
+    r"\bno\s+(?:invoice|bill|voucher|work|works|contractor|claim|amount|payment)\s+(?:was|were|had\s+been|has\s+been)\s+"
+    r"(?:paid|billed|reimbursed|claimed|drawn|booked|funded|sanctioned)\b",
+    re.IGNORECASE,
 )
 
 # Dual-agency / dual-department / overlapping-work signals (require irregularity + spending context).
@@ -186,8 +212,8 @@ _PROJECT_SPENDING_CONTEXT_RE = re.compile(
 )
 
 _AGENCY_MENTION_RE = re.compile(
-    r"\b(?:Ministry\s+of\s+[A-Z][A-Za-z&\-]+(?:\s+(?:and|of|for|[A-Z][A-Za-z&\-]+)){0,6}|"
-    r"Department\s+of\s+[A-Z][A-Za-z&\-]+(?:\s+(?:and|of|for|[A-Z][A-Za-z&\-]+)){0,6}|"
+    r"\b(?:Ministry\s+of\s+[A-Z][A-Za-z&\-]+(?:\s+(?:(?:and|of|for)\s+)?[A-Z][A-Za-z&\-]+){0,6}|"
+    r"Department\s+of\s+[A-Z][A-Za-z&\-]+(?:\s+(?:(?:and|of|for)\s+)?[A-Z][A-Za-z&\-]+){0,6}|"
     r"NHAI|CPWD|MoRTH|MoRD|NRIDA|MES|BRO|Railways|IRCON|RVNL|NHIDCL|"
     r"BSNL|MTNL|NTPC|NHPC|ONGC|IOCL|BPCL|HPCL|GAIL|SAIL|BHEL|CIL|NLC|"
     r"AAI|NBCC|HUDCO|NPCC|WAPCOS|PFC|REC|PGCIL|ESIC|EPFO)\b"
@@ -452,6 +478,17 @@ def _payment_clauses(sentence: str) -> Iterable[tuple[int, str]]:
         yield start, sentence[start:marker.start()]
         start = next_start
     yield start, sentence[start:]
+
+
+def _has_affirmative_signal(sentence: str, signal: re.Pattern[str]) -> bool:
+    """Return True when ``sentence`` contains at least one non-negated match of ``signal``."""
+    for _, clause in _payment_clauses(sentence):
+        if _NEGATED_PAYMENT_VERB_RE.search(clause):
+            continue
+        for match in signal.finditer(clause):
+            if not _NEGATED_SIGNAL_PREFIX_RE.search(clause[:match.start()]):
+                return True
+    return False
 
 
 def _exposure_amount(sentence: str, signal: re.Pattern[str]) -> float | None:
@@ -950,7 +987,7 @@ def _evaluate_window(
 
     substantive_text = " ".join(sentence.text for sentence in substantive_sentences)
     has_cofunding = bool(_LEGITIMATE_COFUNDING_RE.search(substantive_text))
-    strong_matches = [sentence for sentence in substantive_sentences if _STRONG_DUPLICATE_BILLING_RE.search(sentence.text)]
+    strong_matches = [sentence for sentence in substantive_sentences if _has_affirmative_signal(sentence.text, _STRONG_DUPLICATE_BILLING_RE)]
 
     # Exclude legitimate co-funding / cost-sharing unless explicit double-billing is documented.
     if has_cofunding and not strong_matches:
@@ -971,7 +1008,7 @@ def _evaluate_window(
         signal_pattern = _DUAL_AGENCY_OVERLAP_RE
         matching_sents = [
             sentence for sentence in substantive_sentences
-            if signal_pattern.search(sentence.text) and _PROJECT_SPENDING_CONTEXT_RE.search(sentence.text)
+            if _has_affirmative_signal(sentence.text, signal_pattern) and _PROJECT_SPENDING_CONTEXT_RE.search(sentence.text)
         ]
     else:
         matching_sents = []

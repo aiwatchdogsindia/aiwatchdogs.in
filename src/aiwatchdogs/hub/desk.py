@@ -2296,6 +2296,8 @@ class DeskService:
             f"""
             SELECT id FROM tasks
             WHERE status = 'needs_adjudication'
+              AND COALESCE(output_json, '') NOT LIKE '%"released_reason": "unevaluable_source"%'
+              AND COALESCE(output_json, '') NOT LIKE '%"released_reason":"unevaluable_source"%'
               AND (
                   updated_at < ?
                   OR (updated_at < ? AND COALESCE(output_json, '') LIKE '%"released_reason": "interrupted"%')
