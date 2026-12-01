@@ -24,9 +24,10 @@ import html
 import json
 import os
 import re
+import time
 import unicodedata
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -48,8 +49,13 @@ RELEASE_CATEGORIES: dict[str, str] = {
 MAX_FEED_BYTES = 3 * 1024 * 1024
 MAX_REDIRECTS = 3
 FETCH_TIMEOUT_SECONDS = 12.0
+PER_FEED_DEADLINE_SECONDS = 20.0
+SCAN_TOTAL_DEADLINE_SECONDS = 45.0
 MAX_ITEMS_PER_FEED = 200
 MAX_TITLE_CHARS = 300
+PG_RELEASE_SCAN_ADVISORY_LOCK_KEY = 84729107
+RELEASE_LANGUAGE_RULE_KEY = "release_language_rule"
+RELEASE_LANGUAGE_RULE_VERSION = 1
 # Identifies the watcher honestly. (PIB answers 403 when the User-Agent carries a URL, so none is included.)
 USER_AGENT = "AIWatchdogsIndia-ReleaseWatcher/1.0"
 
@@ -253,7 +259,13 @@ def hide_non_english_releases(conn: Any) -> dict[str, int]:
             cur = conn.execute(
                 "DELETE FROM tasks WHERE id = ? AND status = 'queued' AND claimed_by_handle IS NULL", (task_id,)
             )
-            withdrawn += max(0, int(getattr(cur, "rowcount", 0) or 0))
+            deleted = max(0, int(getattr(cur, "rowcount", 0) or 0))
+            if deleted:
+                conn.execute(
+                    "UPDATE release_items SET task_id = NULL, queued_at = NULL WHERE id = ?",
+                    (row["id"],),
+                )
+                withdrawn += deleted
     if withdrawn:
         mission = conn.execute("SELECT id FROM missions WHERE slug = ?", (RELEASES_PROJECT_SLUG,)).fetchone()
         if mission is not None:
@@ -396,10 +408,13 @@ def _feed_url(feed: ReleaseFeed) -> str:
     return feed.url
 
 
-def fetch_feed(feed: ReleaseFeed, client: Any) -> bytes:
+def fetch_feed(feed: ReleaseFeed, client: Any, *, deadline: float | None = None) -> bytes:
     """GET a feed over HTTPS, following at most 3 redirects that stay on the feed's own hosts."""
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + PER_FEED_DEADLINE_SECONDS)
     url = _feed_url(feed)
     for _ in range(MAX_REDIRECTS + 1):
+        if time.monotonic() > eff_deadline:
+            raise TimeoutError("feed fetch exceeded wall-clock deadline")
         url = validate_safe_http_url(url, require_https=True, allow_private=False)
         if not _host_ok(url, feed.hosts):
             raise ValueError(f"refusing to fetch off-list host {urlsplit(url).hostname!r}")
@@ -415,6 +430,8 @@ def fetch_feed(feed: ReleaseFeed, client: Any) -> bytes:
             chunks: list[bytes] = []
             total = 0
             for chunk in resp.iter_bytes():
+                if time.monotonic() > eff_deadline:
+                    raise TimeoutError("feed body stream exceeded wall-clock deadline")
                 total += len(chunk)
                 if total > MAX_FEED_BYTES:
                     raise ValueError("feed larger than 3 MB")
@@ -428,28 +445,67 @@ def _redact(message: str) -> str:
     return re.sub(r"api-key=[^&\s]+", "api-key=***", message)[:300]
 
 
-def scan_feed(feed: ReleaseFeed, client: Any) -> FeedResult:
+def _sanitize_public_feed_error(raw_error: str | None) -> str | None:
+    """Strip internal env-var names, host details, and raw exception strings for public endpoints."""
+    if not raw_error:
+        return None
+    text = str(raw_error).strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    if "not configured" in lowered:
+        return "Feed not configured"
+    http_match = re.search(r"\bHTTP\s+(\d{3})\b", text)
+    if http_match:
+        return f"Upstream HTTP {http_match.group(1)}"
+    if "timeout" in lowered or "timed out" in lowered or "deadline" in lowered:
+        return "Feed request timed out"
+    return "Feed temporarily unavailable"
+
+
+def scan_feed(feed: ReleaseFeed, client: Any, *, deadline: float | None = None) -> FeedResult:
     if feed.requires_env and not os.environ.get(feed.requires_env, "").strip():
         return FeedResult(feed.id, skipped=True, error=f"not configured (set {feed.requires_env})")
     try:
-        body = fetch_feed(feed, client)
+        body = fetch_feed(feed, client, deadline=deadline)
         items = [i for i in PARSERS[feed.kind](body, feed) if is_english_title(i.title)]
         return FeedResult(feed.id, items=items)
     except Exception as exc:  # one broken feed must never stop the others
         return FeedResult(feed.id, error=_redact(f"{type(exc).__name__}: {exc}"))
 
 
-def scan_feeds(feeds: tuple[ReleaseFeed, ...] = FEEDS, *, client: Any = None) -> list[FeedResult]:
-    """Fetch every feed in parallel (the whole scan fits well inside one 60 s function run)."""
+def scan_feeds(
+    feeds: tuple[ReleaseFeed, ...] = FEEDS,
+    *,
+    client: Any = None,
+    per_feed_deadline_s: float = PER_FEED_DEADLINE_SECONDS,
+    total_deadline_s: float = SCAN_TOTAL_DEADLINE_SECONDS,
+) -> list[FeedResult]:
+    """Fetch every feed in parallel within a strict per-feed and total wall-clock budget."""
     import httpx
 
     own_client = client is None
     if own_client:
         client = httpx.Client(timeout=httpx.Timeout(FETCH_TIMEOUT_SECONDS), follow_redirects=False)
+    now_mono = time.monotonic()
+    total_deadline = now_mono + max(0.05, float(total_deadline_s))
+    feed_deadline = min(now_mono + max(0.05, float(per_feed_deadline_s)), total_deadline)
+    pool = ThreadPoolExecutor(max_workers=max(1, len(feeds)))
+    any_timed_out = False
     try:
-        with ThreadPoolExecutor(max_workers=max(1, len(feeds))) as pool:
-            return list(pool.map(lambda f: scan_feed(f, client), feeds))
+        futures = [(f, pool.submit(scan_feed, f, client, deadline=feed_deadline)) for f in feeds]
+        results: list[FeedResult] = []
+        for feed, fut in futures:
+            remaining = max(0.0, total_deadline - time.monotonic())
+            try:
+                results.append(fut.result(timeout=remaining))
+            except FutureTimeoutError:
+                any_timed_out = True
+                fut.cancel()
+                results.append(FeedResult(feed.id, error="TimeoutError: feed scan exceeded wall-clock deadline"))
+        return results
     finally:
+        pool.shutdown(wait=not any_timed_out, cancel_futures=True)
         if own_client:
             client.close()
 
@@ -458,7 +514,13 @@ def utc_now() -> str:
     return _iso(datetime.now(UTC)) or ""
 
 
-def store_results(db: Any, results: list[FeedResult], *, now: str | None = None) -> dict[str, Any]:
+def store_results(
+    db: Any,
+    results: list[FeedResult],
+    *,
+    now: str | None = None,
+    force_reconcile: bool = False,
+) -> dict[str, Any]:
     """Insert unseen items and update each feed's status. Returns per-feed counts and new items.
 
     Items from a feed's very first successful scan are stored with status ``baseline`` and are not
@@ -467,6 +529,8 @@ def store_results(db: Any, results: list[FeedResult], *, now: str | None = None)
     stamp = now or utc_now()
     summary: dict[str, Any] = {"scanned_at": stamp, "feeds": {}, "new_items": []}
     with db.transaction() as conn:
+        if getattr(db, "is_postgres", False):
+            conn.execute(f"SELECT pg_advisory_xact_lock({PG_RELEASE_SCAN_ADVISORY_LOCK_KEY})")
         for res in results:
             prev = conn.execute(
                 "SELECT last_ok_at, total_items FROM release_feed_status WHERE feed_id = ?", (res.feed_id,)
@@ -505,6 +569,24 @@ def store_results(db: Any, results: list[FeedResult], *, now: str | None = None)
                 "skipped": res.skipped,
                 "error": res.error,
             }
+        # Gate the full-table language reconciliation behind a versioned marker in seed_state so
+        # routine 15-minute scans do not scan every historical release_items row repeatedly.
+        lang_row = conn.execute(
+            "SELECT version FROM seed_state WHERE key = ?",
+            (RELEASE_LANGUAGE_RULE_KEY,),
+        ).fetchone()
+        applied_lang_ver = int(lang_row["version"]) if lang_row is not None else 0
+        if force_reconcile or applied_lang_ver != RELEASE_LANGUAGE_RULE_VERSION:
+            summary["language"] = reconcile_release_languages(conn)
+            conn.execute(
+                """
+                INSERT INTO seed_state (key, version, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at
+                """,
+                (RELEASE_LANGUAGE_RULE_KEY, RELEASE_LANGUAGE_RULE_VERSION, stamp),
+            )
+        else:
+            summary["language"] = {"hidden": 0, "tasks_withdrawn": 0, "restored": 0, "skipped": True}
     return summary
 
 
@@ -765,6 +847,9 @@ def queue_release_tasks(db: Any, *, now: str | None = None) -> dict[str, Any]:
     day_start = stamp[:10] + "T00:00:00Z"
     window_start = _iso(datetime.fromisoformat(stamp.replace("Z", "+00:00")) - timedelta(days=PENDING_WINDOW_DAYS))
     with db.transaction() as conn:
+        is_pg = bool(getattr(db, "is_postgres", False))
+        if is_pg:
+            conn.execute(f"SELECT pg_advisory_xact_lock({PG_RELEASE_SCAN_ADVISORY_LOCK_KEY})")
         mission = conn.execute(
             "SELECT id, slug, status FROM missions WHERE slug = ?", (RELEASES_PROJECT_SLUG,)
         ).fetchone()
@@ -787,10 +872,11 @@ def queue_release_tasks(db: Any, *, now: str | None = None) -> dict[str, Any]:
             out["skipped_reason"] = "no categories enabled"
             return out
         ph = ",".join("?" for _ in cats)
+        lock_suffix = " FOR UPDATE SKIP LOCKED" if is_pg else ""
         rows = conn.execute(
             "SELECT id, feed_id, category, title, url, publisher, first_seen_at FROM release_items "
             f"WHERE status = 'new' AND task_id IS NULL AND category IN ({ph}) AND first_seen_at >= ? "
-            "ORDER BY first_seen_at DESC, id ASC LIMIT ?",
+            f"ORDER BY first_seen_at DESC, id ASC LIMIT ?{lock_suffix}",
             (*cats, window_start, budget),
         ).fetchall()
         created = 0
@@ -815,11 +901,11 @@ def queue_release_tasks(db: Any, *, now: str | None = None) -> dict[str, Any]:
                     "Stage 1 discovery for a newly published release (about 4 turns x 50k tokens).", stamp, stamp,
                 ),
             )
-            conn.execute(
-                "UPDATE release_items SET status = 'queued', task_id = ?, queued_at = ? WHERE id = ?",
-                (task["id"], stamp, row["id"]),
-            )
             if getattr(cur, "rowcount", 0) == 1:
+                conn.execute(
+                    "UPDATE release_items SET status = 'queued', task_id = ?, queued_at = ? WHERE id = ?",
+                    (task["id"], stamp, row["id"]),
+                )
                 created += 1
                 out["queued"].append({
                     "release_id": row["id"], "task_id": task["id"], "category": row["category"],
@@ -874,12 +960,13 @@ def list_releases(
     }
 
 
-def feed_statuses(db: Any) -> list[dict[str, Any]]:
+def feed_statuses(db: Any, *, sanitize_errors: bool = False) -> list[dict[str, Any]]:
     with db.read() as conn:
         rows = {str(r["feed_id"]): dict(r) for r in conn.execute("SELECT * FROM release_feed_status").fetchall()}
     out = []
     for f in FEEDS:
         st = rows.get(f.id, {})
+        raw_err = st.get("last_error")
         out.append({
             "id": f.id,
             "name": f.name,
@@ -889,7 +976,7 @@ def feed_statuses(db: Any) -> list[dict[str, Any]]:
             "enabled": not f.requires_env or bool(os.environ.get(f.requires_env, "").strip()),
             "last_checked_at": st.get("last_checked_at"),
             "last_ok_at": st.get("last_ok_at"),
-            "last_error": st.get("last_error"),
+            "last_error": _sanitize_public_feed_error(raw_err) if sanitize_errors else raw_err,
             "last_new_count": int(st.get("last_new_count") or 0),
             "total_items": int(st.get("total_items") or 0),
         })

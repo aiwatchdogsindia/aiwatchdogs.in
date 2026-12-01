@@ -7,6 +7,7 @@ live enforcement and retroactive migration follow one exact specification.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Callable, Iterable
 
@@ -77,6 +78,22 @@ def norm_attr(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
+def is_attribution_required() -> bool:
+    """Return True when strict harness/model attribution is enforced for new peer reviews.
+
+    Obeys explicit ``AIWATCHDOGS_REQUIRE_ATTRIBUTION`` (``1``/``0``) when set; otherwise
+    defaults to ``True`` in production (``VERCEL`` or ``AIWATCHDOGS_ENV=production``) and
+    ``False`` in local/legacy test fixtures so existing unattributed rows stay compatible.
+    """
+    explicit = os.environ.get("AIWATCHDOGS_REQUIRE_ATTRIBUTION", "").strip().lower()
+    if explicit in {"1", "true", "yes", "on"}:
+        return True
+    if explicit in {"0", "false", "no", "off"}:
+        return False
+    env_name = os.environ.get("AIWATCHDOGS_ENV", "").strip().lower()
+    return bool(os.environ.get("VERCEL")) or env_name in {"prod", "production"}
+
+
 def normalize_check_state(raw_val: Any, *, field_name: str = "", strict: bool = False) -> str:
     """Normalize a single verification check state; missing values ALWAYS become ``'unrecorded'``."""
     if raw_val is None:
@@ -129,20 +146,30 @@ def all_checks_passed(checks: dict[str, str]) -> bool:
     return all(checks.get(k) == "pass" for k in CANONICAL_CHECKS)
 
 
-def build_attr_conflict_sql(col_expr: str, candidate_norm: str) -> tuple[str, list[Any]]:
+def build_attr_conflict_sql(
+    col_expr: str,
+    candidate_norm: str,
+    *,
+    require_attribution: bool | None = None,
+) -> tuple[str, list[Any]]:
     """Build a SQLite + Postgres portable predicate matching rows that conflict with ``candidate_norm``.
 
     - When ``candidate_norm`` is non-empty: matches rows where ``col_expr`` is non-empty and equals
       ``candidate_norm`` case-insensitively.
-    - When ``candidate_norm`` is empty: matches any row where ``col_expr`` is non-empty (so an
-      unattributed verifier cannot audit a finding whose participants declared attribution, while
-      fully unattributed legacy findings do not deadlock).
+    - When ``candidate_norm`` is empty and attribution is required: unconditionally conflicts
+      (``1 = 1``) so unattributed verifiers cannot claim peer-verification slots.
+    - When ``candidate_norm`` is empty and attribution is not strictly required: matches any row
+      where ``col_expr`` is non-empty (so an unattributed verifier cannot audit a finding whose
+      participants declared attribution, while fully unattributed legacy findings do not deadlock).
     """
     if candidate_norm:
         return (
             f"(TRIM(COALESCE({col_expr}, '')) != '' AND LOWER(TRIM({col_expr})) = ?)",
             [candidate_norm],
         )
+    enforce_attr = is_attribution_required() if require_attribution is None else bool(require_attribution)
+    if enforce_attr:
+        return ("1 = 1", [])
     return (f"TRIM(COALESCE({col_expr}, '')) != ''", [])
 
 
@@ -180,6 +207,7 @@ def check_pairwise_verifier_independence(
     author_github_verified: bool = False,
     author_github_user_id: Any = None,
     author_ip_hash: Any = None,
+    require_attribution: bool | None = None,
 ) -> str | None:
     """Validate pairwise independence of ``(handle, coding_agent, coding_agent_model, identity)`` across all participants.
 
@@ -281,6 +309,19 @@ def check_pairwise_verifier_independence(
         if nm:
             used_models.add(nm)
 
+    enforce_attr = is_attribution_required() if require_attribution is None else bool(require_attribution)
+    if enforce_attr:
+        if not cand_harness:
+            return (
+                f"Attribution required for finding '{finding_id}': "
+                "verifier must declare a non-empty coding_agent harness."
+            )
+        if not cand_model:
+            return (
+                f"Attribution required for finding '{finding_id}': "
+                "verifier must declare a non-empty coding_agent_model."
+            )
+
     if used_harnesses:
         if not cand_harness:
             return (
@@ -323,19 +364,22 @@ def evaluate_pairwise_quorum(
     author_github_user_id: Any = None,
     author_ip_hash: Any = None,
     require_github_verified: bool = False,
+    require_attribution: bool | None = None,
 ) -> dict[str, Any]:
     """Compute pairwise-independent quorum counts over ``peer_verifications`` ordered ``created_at ASC, id ASC``.
 
     A ``confirm`` vote counts toward ``qualified_confirms`` only when:
     1. All 4 canonical checks are ``'pass'`` and ``reproduced_metrics`` is a non-empty dict.
     2. Its handle is distinct from the author and every previously counted confirm.
-    3. Whenever the author or any previously counted confirm declared ``coding_agent``, this
-       vote has a non-empty ``coding_agent`` distinct from all of them.
-    4. Whenever the author or any previously counted confirm declared ``coding_agent_model``, this
-       vote has a non-empty ``coding_agent_model`` distinct from all of them.
-    5. Its verified ``github_user_id`` (if present) is distinct, and it does not share a
-       registration IP hash with the author or an already-counted confirm unless both hold
+    3. When strict attribution is enabled (or whenever the author or any previously counted
+       confirm declared ``coding_agent`` / ``coding_agent_model``), this vote has non-empty
+       ``coding_agent`` and ``coding_agent_model`` distinct from all previously counted ones.
+    4. Its verified ``github_user_id`` (if present) is distinct, and it does not share a
+       registration IP hash with the author or an already-counted participant unless both hold
        distinct verified GitHub accounts.
+
+    ``flag_pii_or_legal`` and dispute votes enforce the same ``require_github_verified``,
+    non-empty non-author handle, and ``seen_identities`` (GitHub UID + same-IP Sybil) guards.
 
     ``consensus`` is computed over ``effective_votes = qualified_confirms + dispute_count`` so that
     legacy non-independent confirms retained in the audit trail never permanently poison consensus
@@ -348,12 +392,28 @@ def evaluate_pairwise_quorum(
     author_gh_verified = bool(author_github_verified)
     author_gh_uid = norm_attr(author_github_user_id)
     author_ip = norm_attr(author_ip_hash)
+    enforce_attr = is_attribution_required() if require_attribution is None else bool(require_attribution)
 
     seen_handles: set[str] = {author_h} if author_h else set()
     seen_dispute_handles: set[str] = {author_h} if author_h else set()
     seen_harnesses: set[str] = {author_har} if author_har else set()
     seen_models: set[str] = {author_mod} if author_mod else set()
     seen_identities: list[tuple[bool, str, str]] = [(author_gh_verified, author_gh_uid, author_ip)]
+
+    def _has_identity_conflict(gh_verified: bool, gh_uid: str, ip_hash: str) -> bool:
+        for o_verified, o_uid, o_ip in seen_identities:
+            if gh_uid and o_uid and gh_uid == o_uid:
+                return True
+            if _same_ip_sybil_conflict(
+                cand_verified=gh_verified,
+                cand_gh_uid=gh_uid,
+                cand_ip_hash=ip_hash,
+                other_verified=o_verified,
+                other_gh_uid=o_uid,
+                other_ip_hash=o_ip,
+            ):
+                return True
+        return False
 
     qualified_confirms = 0
     dispute_count = 0
@@ -377,39 +437,33 @@ def evaluate_pairwise_quorum(
         v_gh_uid = norm_attr(_get(v, "github_user_id"))
         v_ip = norm_attr(_get(v, "registered_ip_hash"))
 
+        if require_github_verified and not v_gh_verified:
+            continue
+
         if v_verdict == "flag_pii_or_legal":
+            if not v_handle or v_handle in seen_dispute_handles:
+                continue
+            if _has_identity_conflict(v_gh_verified, v_gh_uid, v_ip):
+                continue
+            seen_dispute_handles.add(v_handle)
+            seen_identities.append((v_gh_verified, v_gh_uid, v_ip))
             has_pii_or_legal_flag = True
             dispute_count += 1
             counted_verdicts.append(v_verdict)
         elif v_verdict == "confirm":
-            if require_github_verified and not v_gh_verified:
-                continue
             v_checks = normalize_checks(loads_json_fn(_get(v, "checks_json"), {}), strict=False)
             v_metrics = loads_json_fn(_get(v, "reproduced_metrics_json"), {})
             if not (all_checks_passed(v_checks) and isinstance(v_metrics, dict) and len(v_metrics) > 0):
                 continue
             if not v_handle or v_handle in seen_handles:
                 continue
+            if enforce_attr and (not v_harness or not v_model):
+                continue
             if seen_harnesses and (not v_harness or v_harness in seen_harnesses):
                 continue
             if seen_models and (not v_model or v_model in seen_models):
                 continue
-            identity_conflict = False
-            for o_verified, o_uid, o_ip in seen_identities:
-                if v_gh_uid and o_uid and v_gh_uid == o_uid:
-                    identity_conflict = True
-                    break
-                if _same_ip_sybil_conflict(
-                    cand_verified=v_gh_verified,
-                    cand_gh_uid=v_gh_uid,
-                    cand_ip_hash=v_ip,
-                    other_verified=o_verified,
-                    other_gh_uid=o_uid,
-                    other_ip_hash=o_ip,
-                ):
-                    identity_conflict = True
-                    break
-            if identity_conflict:
+            if _has_identity_conflict(v_gh_verified, v_gh_uid, v_ip):
                 continue
             qualified_confirms += 1
             seen_handles.add(v_handle)
@@ -420,10 +474,12 @@ def evaluate_pairwise_quorum(
             seen_identities.append((v_gh_verified, v_gh_uid, v_ip))
             counted_verdicts.append(v_verdict)
         else:
-            if v_handle and v_handle in seen_dispute_handles:
+            if not v_handle or v_handle in seen_dispute_handles:
                 continue
-            if v_handle:
-                seen_dispute_handles.add(v_handle)
+            if _has_identity_conflict(v_gh_verified, v_gh_uid, v_ip):
+                continue
+            seen_dispute_handles.add(v_handle)
+            seen_identities.append((v_gh_verified, v_gh_uid, v_ip))
             dispute_count += 1
             counted_verdicts.append(v_verdict)
 

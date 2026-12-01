@@ -274,7 +274,8 @@ def test_scan_endpoint_requires_the_cron_secret_and_lists_releases(tmp_path: Pat
         ok = client.post("/api/releases/scan", headers={"Authorization": f"Bearer {SECRET}"})
         assert ok.status_code == 200, ok.text
         assert ok.json()["feeds"]["pib"]["new"] == 3 and ok.json()["new_count"] == 0  # baseline
-        assert client.get("/api/releases/scan", headers={"Authorization": f"Bearer {SECRET}"}).status_code == 200
+        # State-mutating GET /api/releases/scan is removed (POST only; SPA catch-all returns 404/405).
+        assert client.get("/api/releases/scan", headers={"Authorization": f"Bearer {SECRET}"}).status_code in (404, 405)
 
         listing = client.get("/api/releases", params={"category": "bill"}).json()
         assert listing["total"] == 1 and listing["items"][0]["url"].endswith("PRID=1001")
@@ -500,6 +501,20 @@ def test_reconcile_restores_english_releases_hidden_by_an_older_rule(tmp_path: P
         ).fetchone()
     assert row["status"] == "baseline"  # listed again, but no retroactive alert or task
     assert row["task_id"] is None and row["queued_at"] is None  # no false "Being audited" badge on /releases
+
+    # Routine rescan under the same language rule version skips the full-table reconciliation scan.
+    with db.transaction() as conn:
+        conn.execute("UPDATE release_items SET status = 'non_english' WHERE id = ?", (items[0].id,))
+        conn.execute("UPDATE release_items SET status = 'new' WHERE id = ?", (items[1].id,))
+    skipped_out = rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T00:30:00Z")
+    assert skipped_out["language"].get("skipped") is True
+
+    # Clearing/bumping the versioned marker in seed_state re-runs reconciliation in both directions.
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM seed_state WHERE key = ?", (rw.RELEASE_LANGUAGE_RULE_KEY,))
+    out = rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T01:00:00Z")
+    assert out["language"]["restored"] == 1 and out["language"]["hidden"] == 1
+    assert [i["title"] for i in rw.list_releases(db)["items"]] == [english]
     db.close()
 
 

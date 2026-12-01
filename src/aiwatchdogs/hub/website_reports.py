@@ -42,9 +42,10 @@ def _validate_evidence(row: dict, domain: str) -> None:
     if (
         not isinstance(checks, dict)
         or set(checks) != set(CHECKS)
-        or any(v not in VALID_CHECK_STATES for v in checks.values())
+        or any(not isinstance(v, str) or v not in VALID_CHECK_STATES for v in checks.values())
         or not isinstance(pages, list)
         or len(pages) > 3
+        or any(not isinstance(p, str) for p in pages)
     ):
         raise HTTPException(422, "Invalid website check or page list")
 

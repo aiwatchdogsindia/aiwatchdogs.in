@@ -18,7 +18,8 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import AsyncIterator
+import threading
+from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
 from aiwatchdogs.hub.database import dumps_json, loads_json, utc_now_iso
@@ -59,8 +60,10 @@ class SSEBroker:
         cross_instance_poll_seconds: float = DEFAULT_POLL_SECONDS,
     ) -> None:
         self._db = db
+        self._state_lock = threading.Lock()
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._client_counts: dict[str, int] = {}
+        self._reserved_slots: int = 0
         self._max_queue_size = max(10, int(max_queue_size))
         self._max_subscribers = max(1, int(max_subscribers))
         self._max_per_client = max(1, int(max_per_client))
@@ -71,30 +74,42 @@ class SSEBroker:
 
     @property
     def subscriber_count(self) -> int:
-        return len(self._subscribers)
+        with self._state_lock:
+            return len(self._subscribers)
+
+    @property
+    def reserved_slot_count(self) -> int:
+        with self._state_lock:
+            return self._reserved_slots
 
     def acquire_client_slot(self, client_key: str) -> None:
         """Reserve an SSE subscriber slot enforcing global and per-client limits."""
-        if len(self._subscribers) >= self._max_subscribers:
-            raise SSESubscriberLimitError(
-                "Live stream is temporarily at capacity; please reconnect shortly.",
-                status_code=503,
-            )
-        current = self._client_counts.get(client_key, 0)
-        if current >= self._max_per_client:
-            raise SSESubscriberLimitError(
-                "Too many concurrent live stream connections from this client.",
-                status_code=429,
-            )
-        self._client_counts[client_key] = current + 1
+        with self._state_lock:
+            if max(self._reserved_slots, len(self._subscribers)) >= self._max_subscribers:
+                raise SSESubscriberLimitError(
+                    "Live stream is temporarily at capacity; please reconnect shortly.",
+                    status_code=503,
+                )
+            current = self._client_counts.get(client_key, 0)
+            if current >= self._max_per_client:
+                raise SSESubscriberLimitError(
+                    "Too many concurrent live stream connections from this client.",
+                    status_code=429,
+                )
+            self._client_counts[client_key] = current + 1
+            self._reserved_slots += 1
 
     def release_client_slot(self, client_key: str) -> None:
         """Release a previously reserved SSE subscriber slot."""
-        current = self._client_counts.get(client_key, 0)
-        if current <= 1:
-            self._client_counts.pop(client_key, None)
-        else:
-            self._client_counts[client_key] = current - 1
+        with self._state_lock:
+            current = self._client_counts.get(client_key, 0)
+            if current <= 0:
+                return
+            if current == 1:
+                self._client_counts.pop(client_key, None)
+            else:
+                self._client_counts[client_key] = current - 1
+            self._reserved_slots = max(0, self._reserved_slots - 1)
 
     def _enqueue(self, queue: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> None:
         if queue.full():
@@ -175,23 +190,29 @@ class SSEBroker:
             "type": safe_type,
             "timestamp": ts,
         }
-        if assigned_id is not None:
-            envelope["id"] = assigned_id
-            if assigned_id > self._poller_last_id:
-                self._poller_last_id = assigned_id
+        with self._state_lock:
+            if assigned_id is not None:
+                envelope["id"] = assigned_id
+                if assigned_id > self._poller_last_id:
+                    self._poller_last_id = assigned_id
+            subscribers_snapshot = list(self._subscribers)
+            target_loop = self._loop
 
-        if self._subscribers:
+        if subscribers_snapshot:
             try:
                 running_loop = asyncio.get_running_loop()
             except RuntimeError:
                 running_loop = None
 
-            if running_loop is not None:
-                for queue in list(self._subscribers):
+            if running_loop is not None and (target_loop is None or running_loop is target_loop):
+                for queue in subscribers_snapshot:
                     self._enqueue(queue, envelope)
-            elif self._loop is not None and self._loop.is_running():
-                for queue in list(self._subscribers):
-                    self._loop.call_soon_threadsafe(self._enqueue, queue, envelope)
+            elif target_loop is not None and target_loop.is_running():
+                for queue in subscribers_snapshot:
+                    try:
+                        target_loop.call_soon_threadsafe(self._enqueue, queue, envelope)
+                    except RuntimeError:
+                        break
 
         return envelope
 
@@ -214,16 +235,16 @@ class SSEBroker:
             persist=False,
         )
 
-    def fetch_events_since(
+    def _fetch_events_page(
         self,
         since_id: int,
         *,
         limit: int = 200,
         event_type: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Fetch persisted non-quarantined events with strictly greater monotonic integer ID."""
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Fetch one page of persisted non-quarantined events, returning (events, last_raw_id, raw_count)."""
         if self._db is None:
-            return []
+            return [], int(since_id), 0
         capped = max(1, min(int(limit), 500))
         quarantine_guard = (
             "(e.finding_id IS NULL OR NOT EXISTS ("
@@ -254,7 +275,11 @@ class SSEBroker:
                     (since_id, capped),
                 ).fetchall()
         results: list[dict[str, Any]] = []
+        last_raw_id = int(since_id)
         for r in rows:
+            ev_id = int(r["id"])
+            if ev_id > last_raw_id:
+                last_raw_id = ev_id
             payload = loads_json(r["payload_json"], {})
             if not isinstance(payload, dict):
                 payload = {}
@@ -265,12 +290,23 @@ class SSEBroker:
             results.append(
                 {
                     **payload,
-                    "id": int(r["id"]),
+                    "id": ev_id,
                     "type": _sanitize_event_type(str(r["event_type"])),
                     "timestamp": str(r["created_at"]),
                 }
             )
-        return results
+        return results, last_raw_id, len(rows)
+
+    def fetch_events_since(
+        self,
+        since_id: int,
+        *,
+        limit: int = 200,
+        event_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch persisted non-quarantined events with strictly greater monotonic integer ID."""
+        events, _, _ = self._fetch_events_page(since_id, limit=limit, event_type=event_type)
+        return events
 
     def latest_event_id(self) -> int:
         """Return highest persisted monotonic event ID (0 if none)."""
@@ -283,32 +319,52 @@ class SSEBroker:
     def _ensure_poller_running(self, loop: asyncio.AbstractEventLoop, start_id: int) -> None:
         if self._db is None:
             return
-        if start_id > self._poller_last_id:
-            self._poller_last_id = start_id
-        if self._poller_task is None or self._poller_task.done():
-            self._poller_task = loop.create_task(self._shared_cross_instance_poller())
+        with self._state_lock:
+            if start_id > self._poller_last_id:
+                self._poller_last_id = start_id
+            if self._poller_task is None or self._poller_task.done():
+                self._poller_task = loop.create_task(self._shared_cross_instance_poller())
 
     async def _shared_cross_instance_poller(self) -> None:
         """Single O(1) background task polling DB via asyncio.to_thread and fanning out to subscribers."""
+        current_task = asyncio.current_task()
         try:
-            while self._subscribers and self._db is not None:
+            while self._db is not None:
+                with self._state_lock:
+                    if not self._subscribers:
+                        break
                 await asyncio.sleep(self._poll_interval)
-                if not self._subscribers:
-                    break
-                try:
-                    missed = await asyncio.to_thread(
-                        self.fetch_events_since, self._poller_last_id, limit=100
-                    )
-                except Exception:
-                    continue
-                for ev in missed:
-                    ev_id = int(ev.get("id") or 0)
-                    if ev_id > self._poller_last_id:
-                        self._poller_last_id = ev_id
-                    for queue in list(self._subscribers):
-                        self._enqueue(queue, ev)
+                with self._state_lock:
+                    if not self._subscribers:
+                        break
+                    cursor = self._poller_last_id
+                batch_limit = 100
+                for _ in range(20):
+                    try:
+                        missed, last_raw_id, raw_count = await asyncio.to_thread(
+                            self._fetch_events_page, cursor, limit=batch_limit
+                        )
+                    except Exception:
+                        break
+                    if last_raw_id > cursor:
+                        cursor = last_raw_id
+                        with self._state_lock:
+                            if last_raw_id > self._poller_last_id:
+                                self._poller_last_id = last_raw_id
+                    if missed:
+                        with self._state_lock:
+                            subscribers_snapshot = list(self._subscribers)
+                        for ev in missed:
+                            for queue in subscribers_snapshot:
+                                self._enqueue(queue, ev)
+                    if raw_count < batch_limit:
+                        break
         except asyncio.CancelledError:
             return
+        finally:
+            with self._state_lock:
+                if self._poller_task is current_task:
+                    self._poller_task = None
 
     async def subscribe(
         self,
@@ -318,13 +374,16 @@ class SSEBroker:
         since_id: int | None = None,
         cross_instance_poll_seconds: float = 2.0,
         client_key: str | None = None,
+        on_close: Callable[[], None] | None = None,
     ) -> AsyncIterator[str]:
         """Yield formatted SSE frames with monotonic IDs, non-blocking DB reads, and bounded slots."""
         _ = cross_instance_poll_seconds  # Coalesced poller manages DB polling independently
         loop = asyncio.get_running_loop()
-        self._loop = loop
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._max_queue_size)
-        self._subscribers.add(queue)
+        with self._state_lock:
+            self._loop = loop
+            self._subscribers.add(queue)
+            sub_count = len(self._subscribers)
         sent = 0
         eff_keepalive = max(5.0, float(keepalive_seconds))
 
@@ -344,7 +403,7 @@ class SSEBroker:
                 "type": "connected",
                 "timestamp": utc_now_iso(),
                 "message": "Connected to AI Watchdogs India live telemetry stream",
-                "subscribers": len(self._subscribers),
+                "subscribers": sub_count,
                 "last_event_id": last_sent_id,
             }
             yield "retry: 5000\n" + self._format_sse("connected", init_payload)
@@ -354,18 +413,28 @@ class SSEBroker:
 
             # Durable replay of missed events when client provides since_id / Last-Event-ID
             if since_id is not None and self._db is not None:
-                replayed = await asyncio.to_thread(self.fetch_events_since, since_id, limit=200)
-                for ev in replayed:
-                    ev_id = int(ev.get("id") or 0)
-                    if ev_id <= last_sent_id:
-                        continue
-                    last_sent_id = ev_id
-                    if ev_id > self._poller_last_id:
-                        self._poller_last_id = ev_id
-                    yield self._format_sse(str(ev.get("type", "whisper")), ev, event_id=ev_id)
-                    sent += 1
-                    if max_events is not None and sent >= max_events:
-                        return
+                replay_cursor = int(since_id)
+                replay_batch_size = 200
+                for _ in range(50):
+                    replayed, last_raw_id, raw_count = await asyncio.to_thread(
+                        self._fetch_events_page, replay_cursor, limit=replay_batch_size
+                    )
+                    if last_raw_id > replay_cursor:
+                        replay_cursor = last_raw_id
+                        with self._state_lock:
+                            if last_raw_id > self._poller_last_id:
+                                self._poller_last_id = last_raw_id
+                    for ev in replayed:
+                        ev_id = int(ev.get("id") or 0)
+                        if ev_id <= last_sent_id:
+                            continue
+                        last_sent_id = ev_id
+                        yield self._format_sse(str(ev.get("type", "whisper")), ev, event_id=ev_id)
+                        sent += 1
+                        if max_events is not None and sent >= max_events:
+                            return
+                    if raw_count < replay_batch_size:
+                        break
 
             while True:
                 wait_timeout = eff_keepalive
@@ -418,11 +487,19 @@ class SSEBroker:
         except (asyncio.CancelledError, GeneratorExit):
             return
         finally:
-            self._subscribers.discard(queue)
-            if client_key is not None:
+            task_to_cancel: asyncio.Task[None] | None = None
+            with self._state_lock:
+                self._subscribers.discard(queue)
+                if not self._subscribers and self._poller_task is not None:
+                    if not self._poller_task.done():
+                        task_to_cancel = self._poller_task
+                    self._poller_task = None
+            if task_to_cancel is not None:
+                task_to_cancel.cancel()
+            if on_close is not None:
+                on_close()
+            elif client_key is not None:
                 self.release_client_slot(client_key)
-            if not self._subscribers and self._poller_task is not None and not self._poller_task.done():
-                self._poller_task.cancel()
 
     @staticmethod
     def _format_sse(event_type: str, data: dict[str, Any], *, event_id: int | None = None) -> str:

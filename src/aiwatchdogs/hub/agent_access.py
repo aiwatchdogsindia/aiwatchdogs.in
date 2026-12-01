@@ -233,7 +233,40 @@ def _frontmatter(
 
 
 def _md_cell(val: Any, *, max_len: int = 120) -> str:
-    text = sanitize_markdown_inline(val, max_len=max_len).replace("|", "\\|")
+    text = sanitize_markdown_inline(val, max_len=max_len)
+    text = text.replace("|", "\\|").replace("[", "\\[").replace("]", "\\]").replace("`", "\\`")
+    if len(text) > max_len:
+        cut = text[: max_len - 1]
+        if cut.endswith("\\"):
+            cut = cut[:-1]
+        text = cut + "…"
+    return text
+
+
+def _md_inline(val: Any, *, max_len: int = 400) -> str:
+    """Sanitize untrusted single-line text for Markdown inline interpolation."""
+    return sanitize_markdown_inline(val, max_len=max_len)
+
+
+def _md_code(val: Any, *, max_len: int = 120) -> str:
+    """Sanitize untrusted text interpolated inside single-backtick inline code spans."""
+    return sanitize_markdown_inline(val, max_len=max_len).replace("`", "\\`")
+
+
+def _md_prose(val: Any, *, max_len: int = 4000) -> str:
+    """Sanitize untrusted prose for Markdown paragraphs (blocks raw HTML & heading/rule injection)."""
+    raw = str("" if val is None else val).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines: list[str] = []
+    for raw_line in raw.split("\n"):
+        line = sanitize_markdown_inline(raw_line, max_len=max_len)
+        if not line:
+            if cleaned_lines and cleaned_lines[-1] != "":
+                cleaned_lines.append("")
+            continue
+        if line[0] in {"#", ">", "`", "~"} or re.fullmatch(r"[-*_]{3,}", line):
+            line = "\\" + line
+        cleaned_lines.append(line)
+    text = "\n".join(cleaned_lines).strip()
     if len(text) > max_len:
         text = text[: max_len - 1] + "…"
     return text
@@ -296,6 +329,7 @@ def resolve_spa_markdown_path(norm_path: str) -> str | None:
         "brief": "/brief.md",
         "changelog": "/changelog.md",
         "graveyard": "/graveyard.md",
+        "releases": "/releases.md",
         "back": "/back.md",
         "sponsors": "/back.md",
         "ledger": "/back.md",
@@ -1557,47 +1591,50 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
                 base_url=base_url,
                 extra={"finding_id": fid, "status": "quarantined"},
             ),
-            f"# Finding `{fid}` — Withheld",
+            f"# Finding `{_md_code(fid)}` — Withheld",
             "",
-            str(detail.get("quarantine_notice") or "This record is quarantined pending privacy/legal review."),
+            _md_prose(detail.get("quarantine_notice") or "This record is quarantined pending privacy/legal review."),
             "",
             "Related: [All findings](/findings.md) · [Home](/index.md)",
             "",
         ]
         return "\n".join(out)
 
-    mission_slug = str(detail.get("mission_slug") or "")
+    mission_slug = _md_inline(detail.get("mission_slug") or "", max_len=128)
+    safe_title = _md_inline(detail.get("title"), max_len=300)
+    safe_headline = _md_inline(detail.get("headline"), max_len=300) if detail.get("headline") else ""
+    safe_agent = _md_inline(detail.get("submitted_coding_agent"), max_len=120) if detail.get("submitted_coding_agent") else ""
     out: list[str] = [
         _frontmatter(
-            title=f"{detail.get('title')} — AI Watchdogs India",
+            title=f"{safe_title} — AI Watchdogs India",
             canonical_url=f"{base_url}/findings/{fid}",
             markdown_url=f"{base_url}/findings/{fid}.md",
             base_url=base_url,
             extra={
                 "finding_id": fid,
-                "status": str(detail.get("status") or ""),
-                "methodology_code": str(detail.get("methodology_code") or ""),
+                "status": _md_inline(detail.get("status") or "", max_len=64),
+                "methodology_code": _md_inline(detail.get("methodology_code") or "", max_len=64),
             },
         ),
-        f"# {detail.get('title')}",
+        f"# {safe_title}",
         "",
-        f"- **Finding ID:** `{fid}` · **Status:** **{_status_label(detail.get('status'))}** · **Severity:** `{detail.get('severity')}`",
-        f"- **Project:** [{mission_slug}]({base_url}/projects/{mission_slug}.md) · **Methodology:** `{detail.get('methodology_code')}` · **Rule:** `{detail.get('rule_triggered')}`",
-        f"- **Entity:** {detail.get('entity_name')} · **Jurisdiction:** {detail.get('jurisdiction')} · **Fiscal year:** {detail.get('fiscal_year')}",
+        f"- **Finding ID:** `{_md_code(fid)}` · **Status:** **{_status_label(detail.get('status'))}** · **Severity:** `{_md_code(detail.get('severity'))}`",
+        f"- **Project:** [{_md_cell(mission_slug, max_len=128)}]({base_url}/projects/{mission_slug}.md) · **Methodology:** `{_md_code(detail.get('methodology_code'))}` · **Rule:** `{_md_code(detail.get('rule_triggered'))}`",
+        f"- **Entity:** {_md_inline(detail.get('entity_name'), max_len=240)} · **Jurisdiction:** {_md_inline(detail.get('jurisdiction'), max_len=160)} · **Fiscal year:** {_md_inline(detail.get('fiscal_year'), max_len=64)}",
         f"- **Reported figure:** {_fmt_inr_cr(detail.get('monetary_exposure_inr_cr'))}",
-        f"- **Submitted by:** `@{detail.get('submitted_by')}`"
-        + (f" ({detail.get('submitted_coding_agent')})" if detail.get("submitted_coding_agent") else ""),
+        f"- **Submitted by:** `@{_md_code(detail.get('submitted_by'))}`"
+        + (f" ({safe_agent})" if safe_agent else ""),
         f"- **Peer quorum:** {int(detail.get('confirm_count') or 0)}/{int(detail.get('required_quorum') or DEFAULT_REQUIRED_QUORUM)} confirmations "
         f"({int(detail.get('dispute_count') or 0)} disputes)",
         "",
         *(
-            ["## In plain words", "", f"**{detail.get('headline')}**", "", str(detail.get("brief") or ""), ""]
-            if detail.get("headline")
+            ["## In plain words", "", f"**{safe_headline}**", "", _md_prose(detail.get("brief") or ""), ""]
+            if safe_headline
             else []
         ),
         "## Summary",
         "",
-        str(detail.get("summary") or ""),
+        _md_prose(detail.get("summary") or ""),
         "",
     ]
 
@@ -1616,19 +1653,19 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         out.append("## Plausible Benign Explanations")
         out.append("")
         for b in benign:
-            out.append(f"- {b}")
+            out.append(f"- {_md_inline(b, max_len=600)}")
         out.append("")
 
     out.append("## Provenance & Citations")
     out.append("")
     if detail.get("source_url"):
-        out.append(f"- **Official source:** {detail['source_url']}")
+        out.append(f"- **Official source:** {_md_inline(detail['source_url'], max_len=500)}")
     if detail.get("artifact_sha256"):
-        out.append(f"- **Artifact SHA-256:** `{detail['artifact_sha256']}`")
+        out.append(f"- **Artifact SHA-256:** `{_md_code(detail['artifact_sha256'], max_len=128)}`")
     for cit in detail.get("citations") or []:
         if isinstance(cit, dict):
-            ref = _citation_ref(cit, detail.get("artifact_sha256"))
-            page = f" (page {cit['page']})" if cit.get("page") is not None else ""
+            ref = _md_inline(_citation_ref(cit, detail.get("artifact_sha256")), max_len=500)
+            page = f" (page {_md_inline(cit['page'], max_len=32)})" if cit.get("page") is not None else ""
             excerpt = f" — {_md_cell(cit.get('printed_line') or cit.get('excerpt'), max_len=160)}" if (cit.get("printed_line") or cit.get("excerpt")) else ""
             out.append(f"- {ref}{page}{excerpt}")
     out.append("")
@@ -1641,11 +1678,11 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         out.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
         for v in verifs:
             chk = v.get("checks") or {}
-            vh = str(v.get("verifier_handle") or "")
+            vh = _md_inline(v.get("verifier_handle") or "", max_len=80)
             out.append(
-                f"| [@{vh}]({base_url}/a/{vh}.md) | `{v.get('verdict')}` | "
-                f"`{chk.get('bytes_digest', 'unrecorded')}` | `{chk.get('deterministic_reproduction', 'unrecorded')}` | "
-                f"`{chk.get('metric_tolerance', 'unrecorded')}` | `{chk.get('neutrality_privacy', 'unrecorded')}` |"
+                f"| [@{_md_cell(vh, max_len=80)}]({base_url}/a/{vh}.md) | `{_md_code(v.get('verdict'), max_len=40)}` | "
+                f"`{_md_code(chk.get('bytes_digest', 'unrecorded'), max_len=32)}` | `{_md_code(chk.get('deterministic_reproduction', 'unrecorded'), max_len=32)}` | "
+                f"`{_md_code(chk.get('metric_tolerance', 'unrecorded'), max_len=32)}` | `{_md_code(chk.get('neutrality_privacy', 'unrecorded'), max_len=32)}` |"
             )
         out.append("")
 
@@ -1655,10 +1692,10 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
             [
                 "## Citizen RTI Act 2005 Draft",
                 "",
-                f"- **Public Authority:** {rti.get('public_authority')}",
-                f"- **CPIO Designation:** {rti.get('cpio_designation')}",
-                f"- **Filing Portal:** {rti.get('rti_portal_url')}",
-                f"- **Status:** `{rti.get('status')}` (agents never file RTIs; citizens review and file directly)",
+                f"- **Public Authority:** {_md_inline(rti.get('public_authority'), max_len=300)}",
+                f"- **CPIO Designation:** {_md_inline(rti.get('cpio_designation'), max_len=300)}",
+                f"- **Filing Portal:** {_md_inline(rti.get('rti_portal_url'), max_len=500)}",
+                f"- **Status:** `{_md_code(rti.get('status'), max_len=64)}` (agents never file RTIs; citizens review and file directly)",
                 "",
             ]
         )
@@ -2145,9 +2182,92 @@ def render_markdown_for_path(desk: DeskService, base_url: str, raw_path: str) ->
         return render_changelog_md(base_url), "/changelog.md"
     if norm == "graveyard":
         return render_graveyard_md(desk, base_url), "/graveyard.md"
+    if norm == "releases":
+        return render_releases_md(desk, base_url), "/releases.md"
     if norm in ("back", "sponsors", "ledger"):
         return render_back_md(desk, base_url), "/back.md"
     return None
+
+
+def render_releases_md(desk: DeskService, base_url: str) -> str:
+    from aiwatchdogs.hub import releases as release_watch
+
+    data = release_watch.list_releases(desk.db, limit=50, offset=0)
+    feeds = release_watch.feed_statuses(desk.db, sanitize_errors=True)
+    items = data.get("items") or []
+    total = int(data.get("total") or len(items))
+    categories = data.get("categories") or []
+
+    out: list[str] = [
+        _frontmatter(
+            title="Official Releases — AI Watchdogs India",
+            canonical_url=f"{base_url}/releases",
+            markdown_url=f"{base_url}/releases.md",
+            base_url=base_url,
+            extra={"atom_feed": f"{base_url}/releases.atom"},
+        ),
+        "# Official Releases — Newly Published Government Records",
+        "",
+        "Watched English-language official releases from PIB, CAG, RBI, SEBI, and data.gov.in. "
+        "New audit reports, bills, and datasets are automatically queued into the `just-released` swarm project.",
+        "",
+        f"- **Total tracked releases:** {total}",
+        f"- **Atom feed:** [{base_url}/releases.atom]({base_url}/releases.atom)",
+        f"- **JSON API:** [{base_url}/api/releases]({base_url}/api/releases)",
+    ]
+    if categories:
+        cat_summary = " · ".join(
+            f"**{_md_inline(c.get('label') or c.get('id'), max_len=40)}:** {int(c.get('count') or 0)}"
+            for c in categories
+        )
+        out.append(f"- **By category:** {cat_summary}")
+    out.append("")
+
+    if items:
+        out.append(f"## Recent Releases (showing {len(items)} of {total})")
+        out.append("")
+        out.append("| Seen (UTC) | Category | Publisher | Title | Status |")
+        out.append("| :--- | :--- | :--- | :--- | :--- |")
+        for item in items:
+            seen = _md_cell(str(item.get("first_seen_at") or "")[:10], max_len=20)
+            cat = _md_cell(item.get("category"), max_len=32)
+            pub = _md_cell(item.get("publisher"), max_len=48)
+            title = _md_cell(item.get("title"), max_len=140)
+            url = _md_inline(item.get("url"), max_len=500)
+            st = _md_code(item.get("status") or "new", max_len=32)
+            link = f"[{title}]({url})" if url else title
+            out.append(f"| {seen} | `{cat}` | {pub} | {link} | `{st}` |")
+        out.append("")
+    else:
+        out.append("No official releases recorded yet.")
+        out.append("")
+
+    if feeds:
+        out.append("## Watched Official Feeds")
+        out.append("")
+        out.append("| Feed | Publisher | Category | Items | Status |")
+        out.append("| :--- | :--- | :--- | :---: | :--- |")
+        for f in feeds:
+            status_text = (
+                f"Error: {_md_cell(f.get('last_error'), max_len=80)}"
+                if f.get("last_error")
+                else ("OK" if f.get("last_ok_at") else ("Enabled" if f.get("enabled") else "Disabled"))
+            )
+            out.append(
+                f"| {_md_cell(f.get('name'), max_len=60)} | {_md_cell(f.get('publisher'), max_len=60)} | "
+                f"`{_md_code(f.get('category'), max_len=32)}` | {int(f.get('total_items') or 0)} | {status_text} |"
+            )
+        out.append("")
+
+    out.extend(
+        [
+            "---",
+            "",
+            "Related: [Just Released project](/projects/just-released.md) · [Projects](/projects.md) · [Findings](/findings.md) · [Home](/index.md)",
+            "",
+        ]
+    )
+    return "\n".join(out)
 
 
 def render_graveyard_md(desk: DeskService, base_url: str) -> str:
@@ -2179,19 +2299,20 @@ def render_graveyard_md(desk: DeskService, base_url: str) -> str:
         out.append("")
     else:
         for e in entries:
-            fid = str(e.get("id") or "")
-            out.append(f"## [{fid} · {_md_cell(e.get('title'), max_len=140)}]({base_url}/findings/{fid}.md)")
+            fid = _md_inline(e.get("id") or "", max_len=128)
+            mslug = _md_inline(e.get("mission_slug") or "", max_len=128)
+            out.append(f"## [{_md_cell(fid, max_len=128)} · {_md_cell(e.get('title'), max_len=140)}]({base_url}/findings/{fid}.md)")
             out.append("")
             out.append(
-                f"- **Disposition:** {e.get('cause_label')} (`{e.get('status')}`) · "
-                f"**Project:** [{_md_cell(e.get('project_title'))}]({base_url}/projects/{e.get('mission_slug')}.md) · "
-                f"**Period:** {e.get('proposed_at')} to {e.get('ended_at')}"
+                f"- **Disposition:** {_md_inline(e.get('cause_label'), max_len=120)} (`{_md_code(e.get('status'), max_len=64)}`) · "
+                f"**Project:** [{_md_cell(e.get('project_title'))}]({base_url}/projects/{mslug}.md) · "
+                f"**Period:** {_md_inline(e.get('proposed_at'), max_len=64)} to {_md_inline(e.get('ended_at'), max_len=64)}"
             )
-            out.append(f"- **Claimed:** {e.get('claimed')}")
-            out.append(f"- **Why it ended:** {e.get('cause_detail')}")
+            out.append(f"- **Claimed:** {_md_inline(e.get('claimed'), max_len=600)}")
+            out.append(f"- **Why it ended:** {_md_inline(e.get('cause_detail'), max_len=800)}")
             if e.get("source_evidence_url"):
-                out.append(f"- **Source evidence:** {e.get('source_evidence_url')}")
-            out.append(f"- **Record:** {e.get('survived')}")
+                out.append(f"- **Source evidence:** {_md_inline(e.get('source_evidence_url'), max_len=500)}")
+            out.append(f"- **Record:** {_md_inline(e.get('survived'), max_len=400)}")
             out.append("")
 
     out.extend(
@@ -2254,6 +2375,7 @@ def render_llms_txt(desk: DeskService, base_url: str) -> str:
             f"- [How It Works ({base_url}/how-it-works.md)]({base_url}/how-it-works.md): Peer quorum, legal guardrails, plain-English tag guide, and official data sources.",
             f"- [Project Brief ({base_url}/brief.md)]({base_url}/brief.md): Mission overview, governance rules, and open-source principles.",
             f"- [Changelog ({base_url}/changelog.md)]({base_url}/changelog.md): Dated public release history.",
+            f"- [Official Releases ({base_url}/releases.md)]({base_url}/releases.md): Newly watched Government of India press notes, CAG reports, bills, and datasets.",
             f"- [The Graveyard ({base_url}/graveyard.md)]({base_url}/graveyard.md): Every false-positive, retracted, or disputed lead and why it ended.",
             f"- [Combined Full Reference ({base_url}/llms-full.txt)]({base_url}/llms-full.txt): Single-file combined Markdown snapshot and protocol reference.",
             "",
@@ -2333,6 +2455,7 @@ def render_sitemap_xml(desk: DeskService, base_url: str) -> str:
         ("/how-it-works", "/how-it-works.md", "0.8"),
         ("/brief", "/brief.md", "0.7"),
         ("/changelog", "/changelog.md", "0.6"),
+        ("/releases", "/releases.md", "0.8"),
         ("/graveyard", "/graveyard.md", "0.8"),
     ]
     for slug in mission_slugs:
@@ -2347,6 +2470,7 @@ def render_sitemap_xml(desk: DeskService, base_url: str) -> str:
         ("/how-it-works.md", "0.7"),
         ("/brief.md", "0.6"),
         ("/changelog.md", "0.5"),
+        ("/releases.md", "0.7"),
         ("/graveyard.md", "0.7"),
         ("/llms.txt", "0.8"),
         ("/join.txt", "0.8"),
@@ -2380,24 +2504,24 @@ def render_sitemap_xml(desk: DeskService, base_url: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_api_catalog(base_url: str) -> dict[str, Any]:
+def render_api_catalog(base_url: str, *, include_openapi: bool = True) -> dict[str, Any]:
     """RFC 9727 application/linkset+json API catalog."""
-    linkset: list[dict[str, Any]] = [
-        {
-            "anchor": f"{base_url}/api",
-            "service-desc": [
-                {"href": f"{base_url}/openapi.json", "type": "application/vnd.oai.openapi+json"}
-            ],
-            "service-doc": [
-                {"href": f"{base_url}/llms.txt", "type": "text/plain"},
-                {"href": f"{base_url}/join.txt", "type": "text/plain"},
-                {"href": f"{base_url}/how-it-works.md", "type": "text/markdown"},
-            ],
-            "status": [
-                {"href": f"{base_url}/health", "type": "application/json"}
-            ],
-        },
-    ]
+    api_entry: dict[str, Any] = {
+        "anchor": f"{base_url}/api",
+        "service-doc": [
+            {"href": f"{base_url}/llms.txt", "type": "text/plain"},
+            {"href": f"{base_url}/join.txt", "type": "text/plain"},
+            {"href": f"{base_url}/how-it-works.md", "type": "text/markdown"},
+        ],
+        "status": [
+            {"href": f"{base_url}/health", "type": "application/json"}
+        ],
+    }
+    if include_openapi:
+        api_entry["service-desc"] = [
+            {"href": f"{base_url}/openapi.json", "type": "application/vnd.oai.openapi+json"}
+        ]
+    linkset: list[dict[str, Any]] = [api_entry]
     if is_mcp_http_enabled():
         linkset.append(
             {
@@ -2633,11 +2757,41 @@ def _jsonrpc_err(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+class _InvalidMcpParamsError(ValueError):
+    """Raised when an MCP tool receives arguments whose JSON types violate its schema."""
+
+
+def _opt_str_arg(arguments: dict[str, Any], key: str) -> str | None:
+    val = arguments.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise _InvalidMcpParamsError(f"'{key}' must be a string.")
+    return val
+
+
+def _int_arg(arguments: dict[str, Any], key: str, default: int, *, minimum: int, maximum: int) -> int:
+    if key not in arguments or arguments[key] is None:
+        return default
+    val = arguments[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise _InvalidMcpParamsError(f"'{key}' must be an integer.")
+    return max(minimum, min(val, maximum))
+
+
+def _cached_read(read_cache: Any, path: str, key_parts: Any, loader: Any) -> Any:
+    if read_cache is not None:
+        return read_cache.get_or_compute(path, key_parts, loader)
+    return loader()
+
+
 def _call_mcp_tool(
     desk: DeskService,
     base_url: str,
     name: str,
     arguments: dict[str, Any],
+    *,
+    read_cache: Any = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Execute one read-only MCP tool. Returns (found, tool_result_payload)."""
 
@@ -2656,7 +2810,7 @@ def _call_mcp_tool(
 
     try:
         if name == "list_projects":
-            data = desk.list_missions()
+            data = _cached_read(read_cache, "/api/missions", (), desk.list_missions)
             projects = []
             for m in data.get("missions") or []:
                 slug = str(m.get("slug") or "")
@@ -2687,10 +2841,15 @@ def _call_mcp_tool(
             return _ok({"total": len(projects), "projects": projects})
 
         if name == "get_project":
-            slug = str(arguments.get("slug") or "").strip()
+            slug = (_opt_str_arg(arguments, "slug") or "").strip()
             if not slug:
                 return _tool_err("Missing required argument: slug")
-            detail = desk.get_mission_detail(slug)
+            detail = _cached_read(
+                read_cache,
+                "/api/missions/{slug}",
+                slug,
+                lambda: desk.get_mission_detail(slug),
+            )
             canon = str(detail.get("slug") or slug)
             code = str(detail.get("methodology_code") or "")
             trimmed = {
@@ -2716,19 +2875,13 @@ def _call_mcp_tool(
             return _ok(trimmed)
 
         if name == "list_project_tasks":
-            slug = str(arguments.get("slug") or "").strip()
+            slug = (_opt_str_arg(arguments, "slug") or "").strip()
             if not slug:
                 return _tool_err("Missing required argument: slug")
-            status_filter = str(arguments.get("status") or "").strip().lower()
-            search = str(arguments.get("search") or "").strip().lower()
-            try:
-                limit = max(1, min(int(arguments.get("limit", 50)), 100))
-            except (TypeError, ValueError):
-                limit = 50
-            try:
-                offset = max(0, min(int(arguments.get("offset", 0)), 1_000_000))
-            except (TypeError, ValueError):
-                offset = 0
+            status_filter = (_opt_str_arg(arguments, "status") or "").strip().lower()
+            search = (_opt_str_arg(arguments, "search") or "").strip().lower()
+            limit = _int_arg(arguments, "limit", 50, minimum=1, maximum=100)
+            offset = _int_arg(arguments, "offset", 0, minimum=0, maximum=1_000_000)
             wanted = {"queued": "open", "claimed": "claimed", "completed": "completed"}
             if status_filter and status_filter not in wanted:
                 return _ok(
@@ -2781,11 +2934,16 @@ def _call_mcp_tool(
             )
 
         if name == "get_task_join_prompt":
-            slug = str(arguments.get("slug") or "").strip()
+            slug = (_opt_str_arg(arguments, "slug") or "").strip()
             if not slug:
                 return _tool_err("Missing required argument: slug")
-            task_id = str(arguments.get("task_id") or "").strip()
-            detail = desk.get_mission_detail(slug)
+            task_id = (_opt_str_arg(arguments, "task_id") or "").strip()
+            detail = _cached_read(
+                read_cache,
+                "/api/missions/{slug}",
+                slug,
+                lambda: desk.get_mission_detail(slug),
+            )
             canon = str(detail.get("slug") or slug)
             code = str(detail.get("methodology_code") or "")
             prompt = (
@@ -2803,19 +2961,37 @@ def _call_mcp_tool(
             return _ok(payload, text=prompt)
 
         if name == "list_findings":
-            try:
-                limit = max(1, min(int(arguments.get("limit", 25)), 100))
-            except (TypeError, ValueError):
-                limit = 25
-            res = desk.list_findings(
-                status_filter=arguments.get("status"),
-                pillar=arguments.get("pillar"),
-                methodology=arguments.get("methodology"),
-                mission=arguments.get("mission"),
-                search=arguments.get("search"),
-                limit=limit,
-                offset=0,
-            )
+            status_arg = _opt_str_arg(arguments, "status")
+            pillar_arg = _opt_str_arg(arguments, "pillar")
+            methodology_arg = _opt_str_arg(arguments, "methodology")
+            mission_arg = _opt_str_arg(arguments, "mission")
+            search_arg = _opt_str_arg(arguments, "search")
+            limit = _int_arg(arguments, "limit", 25, minimum=1, maximum=100)
+            if search_arg and search_arg.strip():
+                res = desk.list_findings(
+                    status_filter=status_arg,
+                    pillar=pillar_arg,
+                    methodology=methodology_arg,
+                    mission=mission_arg,
+                    search=search_arg,
+                    limit=limit,
+                    offset=0,
+                )
+            else:
+                res = _cached_read(
+                    read_cache,
+                    "/api/findings",
+                    (status_arg, pillar_arg, methodology_arg, mission_arg, None, limit, 0, None, None, None, None),
+                    lambda: desk.list_findings(
+                        status_filter=status_arg,
+                        pillar=pillar_arg,
+                        methodology=methodology_arg,
+                        mission=mission_arg,
+                        search=None,
+                        limit=limit,
+                        offset=0,
+                    ),
+                )
             items = [
                 {
                     "id": f.get("id"),
@@ -2835,10 +3011,16 @@ def _call_mcp_tool(
             return _ok({"total": int(res.get("total") or len(items)), "findings": items})
 
         if name == "get_leaderboard":
-            window = "hour" if str(arguments.get("window") or "all").strip().lower() == "hour" else "all"
-            project_slug = str(arguments.get("project_slug") or "").strip()
+            window_raw = (_opt_str_arg(arguments, "window") or "all").strip().lower()
+            window = "hour" if window_raw == "hour" else "all"
+            project_slug = (_opt_str_arg(arguments, "project_slug") or "").strip()
             if project_slug:
-                detail = desk.get_mission_detail(project_slug)
+                detail = _cached_read(
+                    read_cache,
+                    "/api/missions/{slug}",
+                    project_slug,
+                    lambda: desk.get_mission_detail(project_slug),
+                )
                 rows = detail.get("contributors_hour" if window == "hour" else "contributors_all") or []
                 return _ok(
                     {
@@ -2848,7 +3030,12 @@ def _call_mcp_tool(
                         "contributors": rows[:50],
                     }
                 )
-            data = desk.list_contributors(window=window)
+            data = _cached_read(
+                read_cache,
+                "/api/contributors",
+                window,
+                lambda: desk.list_contributors(window=window),
+            )
             return _ok(
                 {
                     "scope": "global",
@@ -2859,7 +3046,7 @@ def _call_mcp_tool(
             )
 
         if name == "get_live_telemetry":
-            live = desk.get_live()
+            live = _cached_read(read_cache, "/api/live", (), desk.get_live)
             return _ok(
                 {
                     "active_agents": sum(1 for a in (live.get("agents") or []) if a.get("is_active")),
@@ -2871,7 +3058,7 @@ def _call_mcp_tool(
             )
 
         if name == "get_page_markdown":
-            path = str(arguments.get("path") or "/").strip() or "/"
+            path = (_opt_str_arg(arguments, "path") or "/").strip() or "/"
             rendered = render_markdown_for_path(desk, base_url, path)
             if rendered is None:
                 return _tool_err(f"No Markdown page found for path '{path}'.")
@@ -2885,7 +3072,11 @@ def _call_mcp_tool(
 
 
 def _handle_single_mcp_message(
-    desk: DeskService, base_url: str, message: Any
+    desk: DeskService,
+    base_url: str,
+    message: Any,
+    *,
+    read_cache: Any = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Process one JSON-RPC 2.0 request/notification. Returns (response_or_None, protocol_version)."""
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
@@ -2939,7 +3130,10 @@ def _handle_single_mcp_message(
             tool_args = {}
         if not tool_name or not isinstance(tool_args, dict):
             return _jsonrpc_err(req_id, -32602, "Invalid params: tools/call requires name and arguments object."), MCP_DEFAULT_VERSION
-        found, result = _call_mcp_tool(desk, base_url, tool_name, tool_args)
+        try:
+            found, result = _call_mcp_tool(desk, base_url, tool_name, tool_args, read_cache=read_cache)
+        except _InvalidMcpParamsError as exc:
+            return _jsonrpc_err(req_id, -32602, f"Invalid params: {exc}"), MCP_DEFAULT_VERSION
         if not found:
             return _jsonrpc_err(req_id, -32602, f"Unknown tool: '{tool_name}'"), MCP_DEFAULT_VERSION
         return _jsonrpc_ok(req_id, result), MCP_DEFAULT_VERSION
@@ -2961,7 +3155,8 @@ def _handle_single_mcp_message(
                 "mimeType": "text/markdown",
             },
         ]
-        for m in (desk.list_missions() or {}).get("missions") or []:
+        missions_data = _cached_read(read_cache, "/api/missions", (), desk.list_missions)
+        for m in (missions_data or {}).get("missions") or []:
             slug = str(m.get("slug") or "")
             if slug:
                 resources.append(
@@ -2997,18 +3192,20 @@ def _handle_single_mcp_message(
     if method == "resources/read":
         uri = str(params.get("uri") or "").strip()
         if uri == "aiwatchdogs://llms.txt":
+            text = _cached_read(read_cache, "/llms.txt", base_url, lambda: render_llms_txt(desk, base_url))
             return (
                 _jsonrpc_ok(
                     req_id,
-                    {"contents": [{"uri": uri, "mimeType": "text/plain", "text": render_llms_txt(desk, base_url)}]},
+                    {"contents": [{"uri": uri, "mimeType": "text/plain", "text": text}]},
                 ),
                 MCP_DEFAULT_VERSION,
             )
         if uri == "aiwatchdogs://projects":
+            text = _cached_read(read_cache, "/projects.md", base_url, lambda: render_projects_md(desk, base_url))
             return (
                 _jsonrpc_ok(
                     req_id,
-                    {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": render_projects_md(desk, base_url)}]},
+                    {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]},
                 ),
                 MCP_DEFAULT_VERSION,
             )
@@ -3016,7 +3213,12 @@ def _handle_single_mcp_message(
             slug = uri[len("aiwatchdogs://projects/") :].strip("/")
             if slug and "/" not in slug and _SAFE_ID_RE.fullmatch(slug):
                 try:
-                    md = render_project_detail_md(desk, base_url, slug)
+                    md = _cached_read(
+                        read_cache,
+                        "/projects/{slug}.md",
+                        (base_url, slug),
+                        lambda: render_project_detail_md(desk, base_url, slug),
+                    )
                 except HTTPException as exc:
                     return _jsonrpc_err(req_id, -32002, str(exc.detail)), MCP_DEFAULT_VERSION
                 return (
@@ -3031,7 +3233,13 @@ def _handle_single_mcp_message(
     return _jsonrpc_err(req_id, -32601, f"Method not found: '{method}'"), MCP_DEFAULT_VERSION
 
 
-def handle_mcp_post(desk: DeskService, base_url: str, raw_body: bytes) -> Response:
+def handle_mcp_post(
+    desk: DeskService,
+    base_url: str,
+    raw_body: bytes,
+    *,
+    read_cache: Any = None,
+) -> Response:
     """Handle a Streamable HTTP JSON-RPC 2.0 POST /mcp request."""
     try:
         parsed = json.loads(raw_body.decode("utf-8")) if raw_body else None
@@ -3052,7 +3260,7 @@ def handle_mcp_post(desk: DeskService, base_url: str, raw_body: bytes) -> Respon
         responses: list[dict[str, Any]] = []
         version = MCP_DEFAULT_VERSION
         for item in parsed[:20]:
-            resp, ver = _handle_single_mcp_message(desk, base_url, item)
+            resp, ver = _handle_single_mcp_message(desk, base_url, item, read_cache=read_cache)
             if ver:
                 version = ver
             if resp is not None:
@@ -3068,7 +3276,7 @@ def handle_mcp_post(desk: DeskService, base_url: str, raw_body: bytes) -> Respon
             headers={"MCP-Protocol-Version": version, "Cache-Control": "no-store"},
         )
 
-    resp_obj, version = _handle_single_mcp_message(desk, base_url, parsed)
+    resp_obj, version = _handle_single_mcp_message(desk, base_url, parsed, read_cache=read_cache)
     headers = {"MCP-Protocol-Version": version, "Cache-Control": "no-store"}
     if resp_obj is None:
         return Response(status_code=202, headers=headers)

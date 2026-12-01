@@ -56,6 +56,7 @@ from aiwatchdogs.hub.agent_access import (
     render_mcp_markdown,
     render_project_detail_md,
     render_projects_md,
+    render_releases_md,
     render_robots_txt,
     render_sitemap_xml,
     resolve_spa_markdown_path,
@@ -102,6 +103,7 @@ logger = logging.getLogger("aiwatchdogs.hub")
 # ---------------------------------------------------------------------------
 
 MAX_REQUEST_BODY_BYTES = int(os.environ.get("AIWATCHDOGS_MAX_BODY_BYTES", str(256 * 1024)))
+READING_VERIFY_MAX_BODY_BYTES = 1024 * 1024  # 1 MiB for 200k-char UTF-8 page_text payloads
 
 SECURITY_CSP = (
     "default-src 'self'; "
@@ -120,7 +122,7 @@ SECURITY_CSP = (
     "upgrade-insecure-requests"
 )
 
-_ALLOWED_VERCEL_HOST_RE = re.compile(r"^aiwatchdogs(?:-[a-z0-9-]+)?\.vercel\.app$")
+_SAFE_VERCEL_TEAM_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _SAFE_HOST_PORT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?$")
 _CANONICAL_HOSTS = frozenset({"aiwatchdogs.in", "www.aiwatchdogs.in"})
 # The official CLI names itself in its User-Agent. Builds older than this lack newer engines
@@ -174,6 +176,13 @@ class MaxBodySizeMiddleware:
             await self.app(scope, receive, send)
             return
 
+        req_path = str(scope.get("path") or "")
+        limit_bytes = (
+            max(self.max_bytes, READING_VERIFY_MAX_BODY_BYTES)
+            if req_path == "/api/reading/verify"
+            else self.max_bytes
+        )
+
         for raw_key, raw_val in scope.get("headers") or ():
             if raw_key.lower() == b"content-length":
                 try:
@@ -185,10 +194,10 @@ class MaxBodySizeMiddleware:
                     )
                     await response(scope, receive, send)
                     return
-                if declared < 0 or declared > self.max_bytes:
+                if declared < 0 or declared > limit_bytes:
                     response = JSONResponse(
                         status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                        content={"detail": f"Request body exceeds maximum allowed size ({self.max_bytes} bytes)."},
+                        content={"detail": f"Request body exceeds maximum allowed size ({limit_bytes} bytes)."},
                     )
                     await response(scope, receive, send)
                     return
@@ -202,7 +211,7 @@ class MaxBodySizeMiddleware:
             if message.get("type") == "http.request":
                 chunk = message.get("body") or b""
                 received_total += len(chunk)
-                if received_total > self.max_bytes:
+                if received_total > limit_bytes:
                     raise _RequestBodyTooLargeError()
             return message
 
@@ -218,7 +227,7 @@ class MaxBodySizeMiddleware:
             if not response_started:
                 response = JSONResponse(
                     status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                    content={"detail": f"Request body exceeds maximum allowed size ({self.max_bytes} bytes)."},
+                    content={"detail": f"Request body exceeds maximum allowed size ({limit_bytes} bytes)."},
                 )
                 await response(scope, receive, send)
 
@@ -434,6 +443,78 @@ class SponsorPledgeRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class EditorialCorrectionRequest(BaseModel):
+    correction_type: str = Field(..., min_length=1, max_length=64)
+    new_status: str = Field(..., min_length=1, max_length=64)
+    editorial_status: str = Field(..., min_length=1, max_length=64)
+    summary: str = Field(..., min_length=1, max_length=2000)
+    details: str = Field(default="", max_length=8000)
+    source_evidence_url: str | None = Field(default=None, max_length=1000)
+    reviewed_by: str = Field(default="editorial-review", min_length=1, max_length=120)
+    rti_editorial_notice: str | None = Field(default=None, max_length=2000)
+    clear_quarantine: bool | None = None
+
+
+class _InMemoryRateLimiter:
+    """Thread-safe fixed-window fallback limiter used when the database is read-only."""
+
+    _MAX_BUCKETS = 4096
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, tuple[int, int]] = {}
+
+    def check(self, bucket_key: str, *, limit: int, window_seconds: int = 60, cost: int = 1) -> None:
+        if os.environ.get("AIWATCHDOGS_DISABLE_RATE_LIMIT", "").strip().lower() in {"1", "true", "yes"}:
+            return
+        now_sec = int(time.time())
+        win = max(1, int(window_seconds))
+        win_start = (now_sec // win) * win
+        retry_after = max(1, (win_start + win) - now_sec)
+        charge = max(1, int(cost))
+        key = bucket_key[:160]
+        with self._lock:
+            if len(self._buckets) >= self._MAX_BUCKETS and key not in self._buckets:
+                cutoff = now_sec - max(win, 300)
+                expired = [k for k, (ws, _) in self._buckets.items() if ws < cutoff]
+                for k in expired:
+                    self._buckets.pop(k, None)
+                if len(self._buckets) >= self._MAX_BUCKETS:
+                    self._buckets.pop(next(iter(self._buckets)), None)
+            prev = self._buckets.get(key)
+            if prev is not None and prev[0] == win_start:
+                new_count = prev[1] + charge
+            else:
+                new_count = charge
+            self._buckets[key] = (win_start, new_count)
+        if new_count > limit:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded; please retry shortly.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
+class _SlotGuardedStreamingResponse(StreamingResponse):
+    """StreamingResponse guaranteeing SSE slot release even if iteration never starts."""
+
+    def __init__(self, *args: Any, release_fn: Callable[[], None], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._release_fn = release_fn
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release_fn()
+
+    def __del__(self) -> None:
+        try:
+            self._release_fn()
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Environment & Host / Client-IP Helpers
 # ---------------------------------------------------------------------------
@@ -463,9 +544,52 @@ def _resolve_web_dist(web_dist: str | Path | None = None) -> Path:
     return candidates[0]
 
 
+def _extract_hostname(raw_value: str) -> str | None:
+    cleaned = str(raw_value or "").strip().lower()
+    if not cleaned:
+        return None
+    if "://" in cleaned:
+        host = (urlsplit(cleaned).hostname or "").strip().lower()
+    else:
+        host = cleaned.split("/", 1)[0].split(":", 1)[0].strip().lower()
+    if not host or len(host) > 255 or not _SAFE_HOST_PORT_RE.fullmatch(host):
+        return None
+    return host
+
+
 def _extra_allowed_hosts() -> set[str]:
     raw = os.environ.get("AIWATCHDOGS_ALLOWED_HOSTS", "")
-    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+    out: set[str] = set()
+    for item in raw.split(","):
+        host = _extract_hostname(item)
+        if host:
+            out.add(host)
+    return out
+
+
+def _configured_vercel_hosts() -> set[str]:
+    """Return exact Vercel deployment/branch hosts injected by the runtime environment."""
+    out: set[str] = set()
+    for env_key in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        host = _extract_hostname(os.environ.get(env_key, ""))
+        if host:
+            out.add(host)
+    return out
+
+
+def _vercel_team_host_re() -> re.Pattern[str] | None:
+    """Return a team-scoped Vercel preview hostname regex ONLY when AIWATCHDOGS_VERCEL_TEAM_SLUG is set."""
+    team_slug = os.environ.get("AIWATCHDOGS_VERCEL_TEAM_SLUG", "").strip().lower()
+    if not team_slug or not _SAFE_VERCEL_TEAM_SLUG_RE.fullmatch(team_slug):
+        return None
+    return re.compile(rf"^aiwatchdogs-[a-z0-9-]+-{re.escape(team_slug)}\.vercel\.app$")
+
+
+def _vercel_team_origin_regex() -> str | None:
+    team_slug = os.environ.get("AIWATCHDOGS_VERCEL_TEAM_SLUG", "").strip().lower()
+    if not team_slug or not _SAFE_VERCEL_TEAM_SLUG_RE.fullmatch(team_slug):
+        return None
+    return rf"^https://aiwatchdogs-[a-z0-9-]+-{re.escape(team_slug)}\.vercel\.app$"
 
 
 def _is_trusted_host(host_header: str) -> bool:
@@ -473,9 +597,14 @@ def _is_trusted_host(host_header: str) -> bool:
     if not cleaned or len(cleaned) > 255 or not _SAFE_HOST_PORT_RE.fullmatch(cleaned):
         return False
     hostname = cleaned.split(":", 1)[0]
-    if hostname in _CANONICAL_HOSTS or _ALLOWED_VERCEL_HOST_RE.fullmatch(hostname):
+    if hostname in _CANONICAL_HOSTS:
+        return True
+    if hostname in _configured_vercel_hosts():
         return True
     if hostname in _extra_allowed_hosts():
+        return True
+    team_re = _vercel_team_host_re()
+    if team_re is not None and team_re.fullmatch(hostname):
         return True
     if not os.environ.get("VERCEL") and hostname in _LOCAL_DEV_HOSTS:
         return True
@@ -517,7 +646,13 @@ def _public_base_url(request: Request) -> str:
         return DEFAULT_PUBLIC_HUB_URL
 
     hostname = chosen_host.split(":", 1)[0]
-    if is_vercel or hostname in _CANONICAL_HOSTS or _ALLOWED_VERCEL_HOST_RE.fullmatch(hostname):
+    team_re = _vercel_team_host_re()
+    if (
+        is_vercel
+        or hostname in _CANONICAL_HOSTS
+        or hostname in _configured_vercel_hosts()
+        or (team_re is not None and team_re.fullmatch(hostname))
+    ):
         scheme = "https"
     else:
         fwd_proto = request.headers.get("x-forwarded-proto", "").split(",")[-1].strip().lower()
@@ -551,20 +686,22 @@ def _rate_key_ip(request: Request) -> str:
 
 
 def _extract_client_ip(request: Request) -> str:
-    """Extract a trusted client IP for rate limiting & SSE slot capping (never spoofable leftmost XFF)."""
+    """Extract a trusted client IP for rate limiting & SSE slot capping (never spoofable headers)."""
     # Only trust CF-Connecting-IP when explicitly deployed behind Cloudflare proxy.
     if os.environ.get("AIWATCHDOGS_TRUST_CLOUDFLARE", "").strip().lower() in {"1", "true", "yes"}:
         cf_ip = request.headers.get("cf-connecting-ip", "").strip()
         if cf_ip:
             return cf_ip.split(",")[0].strip()[:64]
-    # Vercel sets x-vercel-forwarded-for at the edge (cannot be forged by external clients).
-    vercel_ip = request.headers.get("x-vercel-forwarded-for", "").strip()
-    if vercel_ip:
-        return vercel_ip.split(",")[-1].strip()[:64]
-    # Caddy / nginx reverse proxies set X-Real-IP to remote_host.
-    real_ip = request.headers.get("x-real-ip", "").strip()
-    if real_ip:
-        return real_ip.split(",")[0].strip()[:64]
+    # Only trust x-vercel-forwarded-for when actually running on Vercel edge.
+    if os.environ.get("VERCEL"):
+        vercel_ip = request.headers.get("x-vercel-forwarded-for", "").strip()
+        if vercel_ip:
+            return vercel_ip.split(",")[-1].strip()[:64]
+    # Only trust X-Real-IP when explicitly deployed behind a trusted reverse proxy (e.g. Caddy/nginx).
+    if os.environ.get("AIWATCHDOGS_TRUST_PROXY", "").strip().lower() in {"1", "true", "yes"}:
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip.split(",")[0].strip()[:64]
     if request.client and request.client.host:
         return str(request.client.host)[:64]
     return "unknown"
@@ -587,6 +724,11 @@ def _build_cors_origins() -> list[str]:
         "https://aiwatchdogs.in",
         "https://www.aiwatchdogs.in",
     ]
+    for host in sorted(_configured_vercel_hosts() | _extra_allowed_hosts()):
+        if host not in _LOCAL_DEV_HOSTS:
+            origin = f"https://{host}"
+            if origin not in origins:
+                origins.append(origin)
     if not _is_production_env():
         origins.extend(
             [
@@ -725,8 +867,8 @@ def create_degraded_app(
             },
         )
 
-    @degraded.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
-    def degraded_api(path: str) -> JSONResponse:
+    @degraded.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
+    def degraded_catchall(path: str) -> JSONResponse:
         _ = path
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -765,6 +907,7 @@ def create_app(
     broker = SSEBroker(db=db)
     desk = DeskService(db=db, broker=broker)
     read_cache = ReadCache(generation=lambda: db.write_generation)
+    ro_mcp_limiter = _InMemoryRateLimiter()
     # Renamed projects keep answering at their earlier slug (page, API and feed links).
     try:
         # Project files the sync has already accepted are read here without being validated again.
@@ -829,7 +972,7 @@ def create_app(
     application.add_middleware(
         CORSMiddleware,
         allow_origins=_build_cors_origins(),
-        allow_origin_regex=r"^https://aiwatchdogs(?:-[a-z0-9-]+)?\.vercel\.app$",
+        allow_origin_regex=_vercel_team_origin_regex(),
         allow_credentials=False,
         allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
         allow_headers=[
@@ -954,10 +1097,6 @@ def create_app(
         """
         return _run_release_scan(response, authorization)
 
-    @application.get("/api/releases/scan", include_in_schema=False)
-    def api_releases_scan_get(response: Response, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        return _run_release_scan(response, authorization)
-
     @application.get("/api/releases")
     def api_releases(
         response: Response,
@@ -969,7 +1108,7 @@ def create_app(
         """Official releases the watcher has noticed, newest first."""
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE
         data = release_watch.list_releases(db, category=category, feed_id=feed, limit=limit, offset=offset)
-        data["feeds"] = release_watch.feed_statuses(db)
+        data["feeds"] = release_watch.feed_statuses(db, sanitize_errors=True)
         return data
 
     @application.get("/releases.atom")
@@ -984,7 +1123,12 @@ def create_app(
     @application.head("/join.txt", response_class=PlainTextResponse, include_in_schema=False)
     def join_txt(request: Request) -> PlainTextResponse:
         try:
-            live_missions = desk.list_missions()
+            live_missions_resp = read_cache.get_or_compute("/api/missions", (), desk.list_missions)
+            live_missions = (
+                live_missions_resp.get("missions")
+                if isinstance(live_missions_resp, dict)
+                else live_missions_resp
+            )
         except Exception:
             live_missions = None
         content = render_join_txt(_public_base_url(request), active_projects=live_missions)
@@ -1041,7 +1185,13 @@ def create_app(
     @application.post("/api/findings/{finding_id}/view")
     def api_record_finding_view(finding_id: str, request: Request, response: Response) -> dict[str, Any]:
         """Count one read of a finding's dossier (the page sends it once per browser session)."""
-        desk.check_rate_limit(bucket_key=f"finding_view:{_rate_key_ip(request)}", limit=60, window_seconds=60)
+        ip_key = _rate_key_ip(request)
+        desk.check_rate_limit(bucket_key=f"finding_view:{ip_key}", limit=60, window_seconds=60)
+        desk.check_rate_limit(
+            bucket_key=f"finding_view:{ip_key}:{finding_id[:80]}",
+            limit=1,
+            window_seconds=3600,
+        )
         response.headers["Cache-Control"] = "no-store"
         return {"finding_id": finding_id, "view_count": desk.record_finding_view(finding_id)}
 
@@ -1113,15 +1263,28 @@ def create_app(
             min(float(max_duration), max_allowed_dur) if max_duration is not None else default_dur
         )
         resolved_since = _parse_last_event_id(since_id, last_event_id)
+        slot_released = False
+        slot_lock = threading.Lock()
+
+        def _release_slot_once() -> None:
+            nonlocal slot_released
+            with slot_lock:
+                if slot_released:
+                    return
+                slot_released = True
+            broker.release_client_slot(client_ip)
+
         try:
-            return StreamingResponse(
+            return _SlotGuardedStreamingResponse(
                 broker.subscribe(
                     keepalive_seconds=effective_keepalive,
                     max_events=max_events,
                     max_duration_seconds=effective_max_duration,
                     since_id=resolved_since,
-                    client_key=client_ip,
+                    client_key=None,
+                    on_close=_release_slot_once,
                 ),
+                release_fn=_release_slot_once,
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache, no-store",
@@ -1129,8 +1292,8 @@ def create_app(
                     "X-Accel-Buffering": "no",
                 },
             )
-        except Exception:
-            broker.release_client_slot(client_ip)
+        except BaseException:
+            _release_slot_once()
             raise
 
     @application.get("/api/missions")
@@ -1401,15 +1564,30 @@ def create_app(
         # Vote-ordered lists change with every vote, so shared caches keep them only briefly.
         voted = sort == "top" or min_score is not None
         response.headers["Cache-Control"] = _PUBLIC_READ_CACHE if voted else _DETAIL_READ_CACHE
-        return read_cache.get_or_compute(
-            "/api/findings",
-            (status_filter, pillar, methodology, mission, search, limit, offset, mix, sort, min_score, day),
-            lambda: desk.list_findings(
+        if search and search.strip():
+            # Free-text search has unbounded cardinality; bypass in-process read_cache to prevent thrashing.
+            return desk.list_findings(
                 status_filter=status_filter,
                 pillar=pillar,
                 methodology=methodology,
                 mission=mission,
                 search=search,
+                limit=limit,
+                offset=offset,
+                mix=mix,
+                sort=sort,
+                min_score=min_score,
+                day=day,
+            )
+        return read_cache.get_or_compute(
+            "/api/findings",
+            (status_filter, pillar, methodology, mission, None, limit, offset, mix, sort, min_score, day),
+            lambda: desk.list_findings(
+                status_filter=status_filter,
+                pillar=pillar,
+                methodology=methodology,
+                mission=mission,
+                search=None,
                 limit=limit,
                 offset=offset,
                 mix=mix,
@@ -1596,6 +1774,20 @@ def create_app(
         _require_current_cli(request)
         client_ip = _extract_client_ip(request)
         rate_ip = _rate_key_ip(request)
+        try:
+            burst_limit = max(1, int(os.environ.get("AIWATCHDOGS_REGISTER_RATE_LIMIT", "5")))
+        except ValueError:
+            burst_limit = 5
+        try:
+            hourly_limit = max(burst_limit, int(os.environ.get("AIWATCHDOGS_REGISTER_HOURLY_LIMIT", "12")))
+        except ValueError:
+            hourly_limit = 12
+        # Apply a coarse IP rate limit before any DB token-lookup oracle check.
+        desk.check_rate_limit(
+            bucket_key=f"agent_register_probe:{rate_ip}",
+            limit=max(60, burst_limit, hourly_limit),
+            window_seconds=60,
+        )
         if x_agent_token and desk.is_valid_reconnect_token(body.handle, x_agent_token):
             desk.check_rate_limit(
                 bucket_key=f"agent_reconnect:{rate_ip}",
@@ -1603,14 +1795,6 @@ def create_app(
                 window_seconds=60,
             )
         else:
-            try:
-                burst_limit = max(1, int(os.environ.get("AIWATCHDOGS_REGISTER_RATE_LIMIT", "5")))
-            except ValueError:
-                burst_limit = 5
-            try:
-                hourly_limit = max(burst_limit, int(os.environ.get("AIWATCHDOGS_REGISTER_HOURLY_LIMIT", "12")))
-            except ValueError:
-                hourly_limit = 12
             desk.check_rate_limit(
                 bucket_key=f"agent_register_burst:{rate_ip}",
                 limit=burst_limit,
@@ -1811,6 +1995,42 @@ def create_app(
             idempotency_key=idempotency_key or body.idempotency_key,
         )
 
+    def _require_admin_auth(authorization: str | None) -> None:
+        secret = os.environ.get("AIWATCHDOGS_ADMIN_SECRET", "").strip()
+        if len(secret) < 16:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin editorial endpoint is not configured on this hub.",
+            )
+        presented = (authorization or "").strip()
+        if not hmac.compare_digest(presented, f"Bearer {secret}"):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+
+    @application.post("/api/admin/findings/{finding_id}/correction", include_in_schema=False)
+    def api_admin_finding_correction(
+        finding_id: str,
+        body: EditorialCorrectionRequest,
+        response: Response,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Authenticated admin editorial correction & un-quarantine endpoint (Bearer AIWATCHDOGS_ADMIN_SECRET)."""
+        _require_admin_auth(authorization)
+        if read_only:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="This deployment is read-only.")
+        response.headers["Cache-Control"] = "no-store"
+        return desk.record_editorial_correction(
+            finding_id,
+            correction_type=body.correction_type,
+            new_status=body.new_status,
+            editorial_status=body.editorial_status,
+            summary=body.summary,
+            details=body.details,
+            source_evidence_url=body.source_evidence_url,
+            reviewed_by=body.reviewed_by,
+            rti_editorial_notice=body.rti_editorial_notice,
+            clear_quarantine=body.clear_quarantine,
+        )
+
     # ------------------------------------------------------------------
     # Agent Discovery, Crawlability, Markdown Pages & Streamable HTTP MCP
     # ------------------------------------------------------------------
@@ -1870,7 +2090,7 @@ def create_app(
     def well_known_api_catalog(request: Request) -> Response:
         import json as _json
 
-        catalog = render_api_catalog(_public_base_url(request))
+        catalog = render_api_catalog(_public_base_url(request), include_openapi=enable_docs)
         return Response(
             content=_json.dumps(catalog, ensure_ascii=False, indent=2),
             media_type="application/linkset+json; charset=utf-8",
@@ -1927,19 +2147,44 @@ def create_app(
 
     @application.post("/mcp", response_model=None)
     async def mcp_post(request: Request) -> Response:
+        import json as _json
+
         if not is_mcp_http_enabled():
             return JSONResponse(
                 status_code=status.HTTP_410_GONE,
                 content={"detail": _MCP_DISABLED_DETAIL},
                 headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
             )
-        desk.check_rate_limit(
-            bucket_key=f"mcp:{_rate_key_ip(request)}",
-            limit=120,
-            window_seconds=60,
-        )
         raw_body = await request.body()
-        return handle_mcp_post(desk, _public_base_url(request), raw_body)
+        batch_cost = 1
+        stripped = raw_body.lstrip()
+        if stripped.startswith(b"["):
+            try:
+                parsed_preview = _json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed_preview, list) and parsed_preview:
+                    batch_cost = max(1, min(len(parsed_preview), 20))
+            except (UnicodeDecodeError, ValueError):
+                batch_cost = 1
+
+        rate_ip = _rate_key_ip(request)
+        base_url = _public_base_url(request)
+
+        def _run_mcp() -> Response:
+            if db.read_only:
+                ro_mcp_limiter.check(
+                    f"mcp:{rate_ip}",
+                    limit=120,
+                    window_seconds=60,
+                    cost=batch_cost,
+                )
+            else:
+                desk.check_rate_limits(
+                    [(f"mcp:{rate_ip}", 120)] * batch_cost,
+                    window_seconds=60,
+                )
+            return handle_mcp_post(desk, base_url, raw_body, read_cache=read_cache)
+
+        return await anyio.to_thread.run_sync(_run_mcp)
 
     # Explicit .md routes for every site page
     @application.get("/index.md")
@@ -2022,10 +2267,17 @@ def create_app(
     def md_graveyard(request: Request) -> Response:
         return markdown_response(render_graveyard_md(desk, _public_base_url(request)), md_path="/graveyard.md")
 
+    @application.get("/releases.md")
+    @application.head("/releases.md", include_in_schema=False)
+    def md_releases(request: Request) -> Response:
+        return markdown_response(render_releases_md(desk, _public_base_url(request)), md_path="/releases.md")
+
     @application.get("/back.md")
     @application.head("/back.md", include_in_schema=False)
     @application.get("/sponsors.md")
     @application.head("/sponsors.md", include_in_schema=False)
+    @application.get("/ledger.md")
+    @application.head("/ledger.md", include_in_schema=False)
     def md_back(request: Request) -> Response:
         return markdown_response(render_back_md(desk, _public_base_url(request)), md_path="/back.md")
 

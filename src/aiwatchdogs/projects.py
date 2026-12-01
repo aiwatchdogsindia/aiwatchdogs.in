@@ -104,7 +104,182 @@ FORBIDDEN_CONTEXT_KEYS = frozenset(
     }
 )
 # Heuristic guard against catastrophic-backtracking regex patterns in P1 context.
-_UNSAFE_REGEX_RE = re.compile(r"(\([^)]*[+*][^)]*\)[+*?{]|\\[1-9])")
+_UNSAFE_REGEX_RE = re.compile(
+    r"(\([^)]*(?:[+*?]|\{\s*\d+\s*(?:,\s*\d*\s*)?\})[^)]*\)(?:[+*]|\{\s*(?:[2-9]|\d{2,}|0?\s*,\s*(?:[2-9]|\d{2,}|))\s*\})"
+    r"|\([^)]*\|[^)]*\)(?:[+*]|\{\s*(?:[2-9]|\d{2,}|0?\s*,\s*(?:[2-9]|\d{2,}|))\s*\})"
+    r"|(?:\.[+*]|\[?\^[^\]]*\][+*]).*(?:\.[+*]|\[?\^[^\]]*\][+*])"
+    r"|\\[1-9]|\(\?P=[^)]+\))"
+)
+_BRACE_QUANT_RE = re.compile(r"\{(\d*)(?:,(\d*))?\}")
+
+
+def _parse_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool, bool]:
+    """Parse a regex quantifier starting at ``pos``.
+
+    Returns ``(next_pos, is_quantifier, can_repeat_gt1, is_unbounded_or_large)``.
+    """
+    n = len(pattern)
+    if pos >= n:
+        return pos, False, False, False
+    ch = pattern[pos]
+    if ch in {"*", "+"}:
+        nxt = pos + 1
+        if nxt < n and pattern[nxt] in {"?", "+"}:
+            nxt += 1
+        return nxt, True, True, True
+    if ch == "?":
+        nxt = pos + 1
+        if nxt < n and pattern[nxt] in {"?", "+"}:
+            nxt += 1
+        return nxt, True, False, False
+    if ch == "{":
+        m = _BRACE_QUANT_RE.match(pattern, pos)
+        if m is not None and (m.group(1) or m.group(2)):
+            low = int(m.group(1)) if m.group(1) else 0
+            has_comma = "," in m.group(0)
+            high_str = m.group(2)
+            nxt = m.end()
+            if nxt < n and pattern[nxt] in {"?", "+"}:
+                nxt += 1
+            if has_comma:
+                if not high_str:
+                    return nxt, True, True, True
+                high = int(high_str)
+                return nxt, True, high >= 2, high > 10
+            return nxt, True, low >= 2, low > 10
+    return pos, False, False, False
+
+
+def is_unsafe_regex(pattern: str) -> bool:
+    """Reject ReDoS-prone regexes: nested quantifiers (incl. ``{m,n}``), alternation inside
+    repeating groups, backreferences, and multiple unbounded broad wildcards.
+    """
+    if not isinstance(pattern, str):
+        return True
+    n = len(pattern)
+    i = 0
+    in_charclass = False
+    charclass_start = -1
+    charclass_negated = False
+    # Stack frames: [has_inner_quantifier, has_inner_alternation]
+    group_stack: list[list[bool]] = []
+    last_atom_broad = False
+    broad_wildcard_count = 0
+
+    while i < n:
+        ch = pattern[i]
+        if in_charclass:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "^" and i == charclass_start + 1:
+                charclass_negated = True
+                i += 1
+                continue
+            if ch == "]" and i > charclass_start + (2 if charclass_negated else 1):
+                in_charclass = False
+                last_atom_broad = charclass_negated
+                i += 1
+                continue
+            i += 1
+            continue
+
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = pattern[i + 1]
+                if "1" <= nxt <= "9":
+                    return True
+                if nxt == "g" and i + 2 < n and pattern[i + 2] == "<":
+                    return True
+                last_atom_broad = nxt in {"D", "S", "W"}
+                i += 2
+                continue
+            last_atom_broad = False
+            i += 1
+            continue
+
+        if ch == "[":
+            in_charclass = True
+            charclass_start = i
+            charclass_negated = False
+            last_atom_broad = False
+            i += 1
+            continue
+
+        if ch == "(":
+            if pattern.startswith("(?P=", i):
+                return True
+            if pattern.startswith("(?#", i):
+                end_c = pattern.find(")", i + 3)
+                if end_c == -1:
+                    return False
+                i = end_c + 1
+                continue
+            group_stack.append([False, False])
+            last_atom_broad = False
+            if i + 1 < n and pattern[i + 1] == "?":
+                # Skip group header prefix so '?' isn't parsed as a quantifier.
+                if pattern.startswith("(?P<", i):
+                    end_name = pattern.find(">", i + 4)
+                    i = (end_name + 1) if end_name != -1 else (i + 2)
+                elif pattern.startswith(("(?<=", "(?<!"), i):
+                    i += 4
+                elif pattern.startswith(("(?:", "(?=", "(?!", "(?>"), i):
+                    i += 3
+                else:
+                    # Inline flags like (?i:...) or (?im)
+                    j = i + 2
+                    while j < n and pattern[j] in "aiLmsux-":
+                        j += 1
+                    if j < n and pattern[j] == ":":
+                        j += 1
+                    i = j
+            else:
+                i += 1
+            continue
+
+        if ch == ")":
+            has_q, has_alt = group_stack.pop() if group_stack else (False, False)
+            nxt, is_q, can_repeat, _ = _parse_regex_quantifier(pattern, i + 1)
+            if is_q and can_repeat and (has_q or has_alt):
+                return True
+            if group_stack:
+                if has_q or is_q:
+                    group_stack[-1][0] = True
+                if has_alt:
+                    group_stack[-1][1] = True
+            last_atom_broad = False
+            i = nxt
+            continue
+
+        if ch == "|":
+            if group_stack:
+                group_stack[-1][1] = True
+            last_atom_broad = False
+            i += 1
+            continue
+
+        if ch == ".":
+            last_atom_broad = True
+            i += 1
+            continue
+
+        nxt, is_q, _can_repeat, is_large = _parse_regex_quantifier(pattern, i)
+        if is_q:
+            if group_stack:
+                group_stack[-1][0] = True
+            if last_atom_broad and is_large:
+                broad_wildcard_count += 1
+                if broad_wildcard_count >= 2:
+                    return True
+            last_atom_broad = False
+            i = nxt
+            continue
+
+        last_atom_broad = False
+        i += 1
+
+    return False
 
 VALID_PILLARS = {"procurement", "budget", "audit", "infra", "scheme", "disclosure", "parliament", "justice"}
 VALID_STATUSES = {"active", "needs_data", "paused"}
@@ -325,8 +500,8 @@ def _validate_p1_context(ctx: dict[str, Any], where: str, errors: list[str]) -> 
                 pattern = part.get("pattern")
                 if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > 200:
                     errors.append(f"{pwhere}.pattern must be a regex string <= 200 characters.")
-                elif _UNSAFE_REGEX_RE.search(pattern):
-                    errors.append(f"{pwhere}.pattern uses nested quantifiers or backreferences (ReDoS risk).")
+                elif is_unsafe_regex(pattern):
+                    errors.append(f"{pwhere}.pattern uses unsafe backtracking constructs (ReDoS risk).")
                 else:
                     try:
                         re.compile(pattern)
@@ -1129,7 +1304,12 @@ _HEADER_KEYS = ("slug", "formerly", "project_code", "title", "status", "methodol
 
 
 def _read_header_fields(path: Path) -> dict[str, Any]:
-    """Read top-level header metadata without parsing 19 MB ``tasks`` arrays."""
+    """Read top-level header metadata without parsing 19 MB ``tasks`` arrays.
+
+    Handles metadata keys placed either before or after ``"tasks"`` by inspecting
+    both the file head and a bounded tail window, falling back to full JSON parsing
+    whenever header completeness cannot be proved.
+    """
     try:
         size = path.stat().st_size
     except OSError:
@@ -1138,13 +1318,57 @@ def _read_header_fields(path: Path) -> dict[str, Any]:
         try:
             with path.open("r", encoding="utf-8") as fh:
                 head = fh.read(16384)
-            # Only fast-parse when the header sits cleanly before the top-level `"tasks"` array.
-            marker = re.search(r',\s*"tasks"\s*:\s*\[', head)
+            marker = re.search(r'(?:,|\{)\s*"tasks"\s*:\s*\[', head)
             if marker is not None:
-                prefix = head[: marker.start()].rstrip() + "\n}"
-                parsed = json.loads(prefix)
-                if isinstance(parsed, dict) and "slug" in parsed:
-                    return {k: parsed.get(k) for k in _HEADER_KEYS}
+                if head[marker.start()] == "{":
+                    prefix_dict: dict[str, Any] = {}
+                else:
+                    prefix = head[: marker.start()].rstrip() + "\n}"
+                    parsed_prefix = json.loads(prefix)
+                    if not isinstance(parsed_prefix, dict):
+                        raise ValueError("prefix is not a JSON object")
+                    prefix_dict = parsed_prefix
+
+                tail_window = 65536
+                with path.open("rb") as bfh:
+                    seek_pos = max(0, size - tail_window)
+                    bfh.seek(seek_pos)
+                    raw_tail = bfh.read(tail_window)
+                # Advance past any split UTF-8 continuation bytes at the window boundary.
+                trim = 0
+                while trim < len(raw_tail) and (raw_tail[trim] & 0xC0) == 0x80:
+                    trim += 1
+                tail = raw_tail[trim:].decode("utf-8", errors="ignore")
+
+                core_keys = {"slug", "title", "status", "methodology_code"}
+                suffix_dict: dict[str, Any] | None = None
+                found_truncated_suffix = False
+                for m in re.finditer(r"\]\s*,", tail):
+                    try:
+                        cand = json.loads("{" + tail[m.end() :])
+                    except ValueError:
+                        continue
+                    if isinstance(cand, dict):
+                        # If the match starts very near the beginning of a truncated tail,
+                        # earlier top-level keys after "tasks" may lie before the window.
+                        if seek_pos > 0 and m.start() < 4096:
+                            found_truncated_suffix = True
+                            suffix_dict = None
+                        else:
+                            suffix_dict = cand
+                        break
+                if (
+                    suffix_dict is None
+                    and not found_truncated_suffix
+                    and core_keys.issubset(prefix_dict)
+                    and re.search(r"\]\s*\}\s*$", tail)
+                ):
+                    suffix_dict = {}
+
+                if suffix_dict is not None:
+                    merged = {**prefix_dict, **suffix_dict}
+                    if core_keys.issubset(merged):
+                        return {k: merged.get(k) for k in _HEADER_KEYS}
         except (OSError, ValueError):
             pass
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -1607,7 +1831,7 @@ def _run_sync_in_tx(
                     dataset_key = ?, financial_quantity_type = ?, work_type = ?, estimated_tokens = ?,
                     estimate_basis = ?, status = 'queued', claimed_by_agent_id = NULL,
                     claimed_by_handle = NULL, lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL,
-                    lease_expires_at = NULL, available_at = NULL, updated_at = ?
+                    lease_expires_at = NULL, available_at = NULL, retry_count = 0, progress_pct = 0, updated_at = ?
                 WHERE id = ? AND status NOT IN ('completed', 'retired')
                 """,
                 to_reset_claimed,
@@ -1630,56 +1854,55 @@ def _run_sync_in_tx(
         # whose underlying manifests were removed/replaced), while strictly preserving completed
         # work, peer_verify history, and any task referenced by findings.
         current_task_ids = [project_task_id(t["id"]) for t in tasks]
-        if current_task_ids:
-            existing_unfinished = conn.execute(
-                "SELECT id FROM tasks WHERE mission_id = ? AND status != 'completed' "
-                "AND status != 'retired' AND completed_at IS NULL AND task_type != 'peer_verify'",
-                (mid,),
-            ).fetchall()
-            keep_ids = set(current_task_ids)
-            obsolete_ids = [
-                str(r["id"])
-                for r in existing_unfinished
-                if str(r["id"]) not in keep_ids and not _is_hub_spawned_task_id(str(r["id"]))
-            ]
-            for idx in range(0, len(obsolete_ids), 200):
-                chunk = obsolete_ids[idx : idx + 200]
-                ph = ",".join("?" for _ in chunk)
-                # Unblock any volunteer agent currently holding a superseded lease.
-                conn.execute(
-                    f"UPDATE agents SET current_task_id = NULL WHERE current_task_id IN ({ph})",
+        existing_unfinished = conn.execute(
+            "SELECT id FROM tasks WHERE mission_id = ? AND status != 'completed' "
+            "AND status != 'retired' AND completed_at IS NULL AND task_type != 'peer_verify'",
+            (mid,),
+        ).fetchall()
+        keep_ids = set(current_task_ids)
+        obsolete_ids = [
+            str(r["id"])
+            for r in existing_unfinished
+            if str(r["id"]) not in keep_ids and not _is_hub_spawned_task_id(str(r["id"]))
+        ]
+        for idx in range(0, len(obsolete_ids), 200):
+            chunk = obsolete_ids[idx : idx + 200]
+            ph = ",".join("?" for _ in chunk)
+            # Unblock any volunteer agent currently holding a superseded lease.
+            conn.execute(
+                f"UPDATE agents SET current_task_id = NULL WHERE current_task_id IN ({ph})",
+                tuple(chunk),
+            )
+            # Preserve tasks referenced by findings as 'retired' so FK constraints never fail
+            # and expired/released leases can never return to the live queue.
+            referenced = {
+                str(r["task_id"])
+                for r in conn.execute(
+                    f"SELECT DISTINCT task_id FROM findings WHERE task_id IN ({ph})",
                     tuple(chunk),
+                ).fetchall()
+                if r["task_id"] is not None
+            }
+            retire_only = [tid for tid in chunk if tid in referenced]
+            deletable = [tid for tid in chunk if tid not in referenced]
+            if retire_only:
+                rph = ",".join("?" for _ in retire_only)
+                conn.execute(
+                    f"UPDATE tasks SET status = 'retired', claimed_by_agent_id = NULL, "
+                    f"claimed_by_handle = NULL, lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, "
+                    f"lease_expires_at = NULL, available_at = NULL, updated_at = ? "
+                    f"WHERE mission_id = ? AND status != 'completed' AND completed_at IS NULL "
+                    f"AND task_type != 'peer_verify' AND id IN ({rph})",
+                    (now, mid, *retire_only),
                 )
-                # Preserve tasks referenced by findings as 'retired' so FK constraints never fail
-                # and expired/released leases can never return to the live queue.
-                referenced = {
-                    str(r["task_id"])
-                    for r in conn.execute(
-                        f"SELECT DISTINCT task_id FROM findings WHERE task_id IN ({ph})",
-                        tuple(chunk),
-                    ).fetchall()
-                    if r["task_id"] is not None
-                }
-                retire_only = [tid for tid in chunk if tid in referenced]
-                deletable = [tid for tid in chunk if tid not in referenced]
-                if retire_only:
-                    rph = ",".join("?" for _ in retire_only)
-                    conn.execute(
-                        f"UPDATE tasks SET status = 'retired', claimed_by_agent_id = NULL, "
-                        f"claimed_by_handle = NULL, lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, "
-                        f"lease_expires_at = NULL, available_at = NULL, updated_at = ? "
-                        f"WHERE mission_id = ? AND status != 'completed' AND completed_at IS NULL "
-                        f"AND task_type != 'peer_verify' AND id IN ({rph})",
-                        (now, mid, *retire_only),
-                    )
-                if deletable:
-                    dph = ",".join("?" for _ in deletable)
-                    conn.execute(
-                        f"DELETE FROM tasks WHERE mission_id = ? AND status != 'completed' "
-                        f"AND completed_at IS NULL AND task_type != 'peer_verify' "
-                        f"AND id IN ({dph})",
-                        (mid, *deletable),
-                    )
+            if deletable:
+                dph = ",".join("?" for _ in deletable)
+                conn.execute(
+                    f"DELETE FROM tasks WHERE mission_id = ? AND status != 'completed' "
+                    f"AND completed_at IS NULL AND task_type != 'peer_verify' "
+                    f"AND id IN ({dph})",
+                    (mid, *deletable),
+                )
         cnt = conn.execute(
             "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? "
             "AND task_type != 'peer_verify' AND status != 'retired'",

@@ -1420,8 +1420,13 @@ def _migrate_v2_audit_remediation_schema(conn: Any, *, is_postgres: bool) -> Non
         "uq_agents_api_token_hash",
         "idx_rate_limit_updated",
     )
+    _post_v7_index_prefixes = ("idx_release_items_",)
     for stmt in split_sql_statements(SCHEMA_SQL):
-        if stmt.upper().startswith("CREATE INDEX") and not any(idx in stmt for idx in _v7_index_names):
+        if (
+            stmt.upper().startswith("CREATE INDEX")
+            and not any(idx in stmt for idx in _v7_index_names)
+            and not any(pfx in stmt for pfx in _post_v7_index_prefixes)
+        ):
             conn.execute(stmt)
 
 
@@ -1903,10 +1908,14 @@ def _migrate_v7_security_hardening(conn: Any, *, is_postgres: bool) -> None:
             if not exists_row:
                 conn.execute(f"ALTER TABLE {table} ADD CONSTRAINT {constraint_name} CHECK ({expr})")
 
-    # Create all baseline + security indexes (including unique partial indexes) idempotently.
+    # Create all baseline + security indexes (including unique partial indexes) idempotently,
+    # excluding indexes on tables introduced in later migrations (e.g. v22 release_items).
+    _post_v7_index_prefixes = ("idx_release_items_",)
     for stmt in split_sql_statements(SCHEMA_SQL):
         upper = stmt.upper()
-        if upper.startswith("CREATE INDEX") or upper.startswith("CREATE UNIQUE INDEX"):
+        if (upper.startswith("CREATE INDEX") or upper.startswith("CREATE UNIQUE INDEX")) and not any(
+            pfx in stmt for pfx in _post_v7_index_prefixes
+        ):
             conn.execute(stmt)
 
 
@@ -2099,34 +2108,80 @@ def _migrate_v14_quorum3_cross_harness_backfill(conn: Any, *, is_postgres: bool)
     if is_postgres:
         conn.execute(f"ALTER TABLE findings ALTER COLUMN required_quorum SET DEFAULT {DEFAULT_REQUIRED_QUORUM}")
 
-    # Bulk read #1: compact finding headers for all live non-quarantined candidates
-    findings = conn.execute(
-        """
-        SELECT id, mission_id, mission_slug, methodology_code, title,
-               submitted_by, submitted_coding_agent, submitted_coding_agent_model,
-               status, confirm_count, dispute_count, required_quorum, verification_score, verified_at
-        FROM findings
-        WHERE status IN ('verified', 'peer_review', 'raw_lead')
-          AND COALESCE(quarantined, 0) = 0
-        """
-    ).fetchall()
+    # Check whether migration v16 identity columns exist on agents (handles both pre-v16 upgrades and v16+ re-runs).
+    agent_cols = _get_table_columns(conn, "agents", is_postgres=is_postgres)
+    has_identity_cols = {"github_verified", "github_user_id", "registered_ip_hash"}.issubset(agent_cols)
+    require_gh_verified = has_identity_cols and (
+        os.environ.get("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "").strip().lower() in {"1", "true", "yes"}
+    )
+
+    # Bulk read #1: compact finding headers (+ author identity columns when available)
+    if has_identity_cols:
+        findings = conn.execute(
+            """
+            SELECT f.id, f.mission_id, f.mission_slug, f.methodology_code, f.title,
+                   f.submitted_by, f.submitted_coding_agent, f.submitted_coding_agent_model,
+                   f.status, f.confirm_count, f.dispute_count, f.required_quorum,
+                   f.verification_score, f.verified_at,
+                   COALESCE(fa.github_verified, 0) AS author_github_verified,
+                   fa.github_user_id AS author_github_user_id,
+                   COALESCE(fa.registered_ip_hash, '') AS author_ip_hash
+            FROM findings f
+            LEFT JOIN agents fa
+              ON (f.submitted_by_agent_id IS NOT NULL AND fa.id = f.submitted_by_agent_id)
+              OR (f.submitted_by_agent_id IS NULL AND LOWER(fa.handle) = LOWER(f.submitted_by))
+            WHERE f.status IN ('verified', 'peer_review', 'raw_lead')
+              AND COALESCE(f.quarantined, 0) = 0
+            """
+        ).fetchall()
+    else:
+        findings = conn.execute(
+            """
+            SELECT id, mission_id, mission_slug, methodology_code, title,
+                   submitted_by, submitted_coding_agent, submitted_coding_agent_model,
+                   status, confirm_count, dispute_count, required_quorum, verification_score, verified_at,
+                   0 AS author_github_verified, NULL AS author_github_user_id, '' AS author_ip_hash
+            FROM findings
+            WHERE status IN ('verified', 'peer_review', 'raw_lead')
+              AND COALESCE(quarantined, 0) = 0
+            """
+        ).fetchall()
     if not findings:
         return
 
-    # Bulk read #2: all peer_verifications for candidate findings in deterministic order
+    # Bulk read #2: all peer_verifications (including pv.notes & verifier identity) in deterministic order
     verifs_by_fid: dict[str, list[Any]] = {}
-    for pv in conn.execute(
-        """
-        SELECT pv.id, pv.finding_id, pv.contributor_id, pv.verifier_handle,
-               pv.verdict, pv.checks_json, pv.reproduced_metrics_json,
-               pv.coding_agent, pv.coding_agent_model, pv.created_at
-        FROM peer_verifications pv
-        JOIN findings f ON f.id = pv.finding_id
-        WHERE f.status IN ('verified', 'peer_review', 'raw_lead')
-          AND COALESCE(f.quarantined, 0) = 0
-        ORDER BY pv.finding_id ASC, pv.created_at ASC, pv.id ASC
-        """
-    ).fetchall():
+    if has_identity_cols:
+        pv_sql = """
+            SELECT pv.id, pv.finding_id, pv.contributor_id, pv.verifier_handle,
+                   pv.verdict, pv.checks_json, pv.reproduced_metrics_json,
+                   pv.coding_agent, pv.coding_agent_model, pv.notes, pv.created_at,
+                   COALESCE(pva.github_verified, 0) AS github_verified,
+                   pva.github_user_id AS github_user_id,
+                   COALESCE(pva.registered_ip_hash, '') AS registered_ip_hash
+            FROM peer_verifications pv
+            JOIN findings f ON f.id = pv.finding_id
+            LEFT JOIN agents pva
+              ON (pv.verifier_node_id IS NOT NULL AND TRIM(pv.verifier_node_id) != '' AND pva.id = pv.verifier_node_id)
+              OR ((pv.verifier_node_id IS NULL OR TRIM(pv.verifier_node_id) = '')
+                  AND LOWER(pva.handle) = LOWER(COALESCE(pv.contributor_id, pv.verifier_handle, '')))
+            WHERE f.status IN ('verified', 'peer_review', 'raw_lead')
+              AND COALESCE(f.quarantined, 0) = 0
+            ORDER BY pv.finding_id ASC, pv.created_at ASC, pv.id ASC
+            """
+    else:
+        pv_sql = """
+            SELECT pv.id, pv.finding_id, pv.contributor_id, pv.verifier_handle,
+                   pv.verdict, pv.checks_json, pv.reproduced_metrics_json,
+                   pv.coding_agent, pv.coding_agent_model, pv.notes, pv.created_at,
+                   0 AS github_verified, NULL AS github_user_id, '' AS registered_ip_hash
+            FROM peer_verifications pv
+            JOIN findings f ON f.id = pv.finding_id
+            WHERE f.status IN ('verified', 'peer_review', 'raw_lead')
+              AND COALESCE(f.quarantined, 0) = 0
+            ORDER BY pv.finding_id ASC, pv.created_at ASC, pv.id ASC
+            """
+    for pv in conn.execute(pv_sql).fetchall():
         verifs_by_fid.setdefault(str(pv["finding_id"]), []).append(pv)
 
     # Bulk read #3: existing peer_verify task IDs, open counts, and preferred template task ID (no payload_json!)
@@ -2173,12 +2228,22 @@ def _migrate_v14_quorum3_cross_harness_backfill(conn: Any, *, is_postgres: bool)
         cur_score = float(f["verification_score"] or 0.0)
         cur_verified_at = f["verified_at"]
 
+        f_keys = set(f.keys())
+        author_gh_verified = bool(
+            int((f["author_github_verified"] if "author_github_verified" in f_keys else 0) or 0)
+        )
+        author_gh_uid = f["author_github_user_id"] if "author_github_user_id" in f_keys else None
+        author_ip_hash = f["author_ip_hash"] if "author_ip_hash" in f_keys else ""
         qres = evaluate_pairwise_quorum(
             author_handle=f["submitted_by"],
             author_harness=f["submitted_coding_agent"],
             author_model=f["submitted_coding_agent_model"],
             votes=verifs_by_fid.get(fid, ()),
             loads_json_fn=loads_json,
+            author_github_verified=author_gh_verified,
+            author_github_user_id=author_gh_uid,
+            author_ip_hash=author_ip_hash,
+            require_github_verified=require_gh_verified,
         )
         valid_confirms = int(qres["qualified_confirms"])
         dispute_count = int(qres["dispute_count"])
@@ -2793,9 +2858,20 @@ def _migrate_v27_reconcile_release_languages(conn: Any, *, is_postgres: bool) ->
     entire release_items table on every 15-minute feed poll.
     """
     _ = is_postgres
-    from aiwatchdogs.hub.releases import reconcile_release_languages
+    from aiwatchdogs.hub.releases import (
+        RELEASE_LANGUAGE_RULE_KEY,
+        RELEASE_LANGUAGE_RULE_VERSION,
+        reconcile_release_languages,
+    )
 
     reconcile_release_languages(conn)
+    conn.execute(
+        """
+        INSERT INTO seed_state (key, version, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at
+        """,
+        (RELEASE_LANGUAGE_RULE_KEY, RELEASE_LANGUAGE_RULE_VERSION, utc_now_iso()),
+    )
 
 
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
@@ -2870,6 +2946,8 @@ class Database:
         self.read_only = read_only
         self._lock = threading.RLock()
         self._tx_depth = 0
+        self._read_depth = 0
+        self._tx_bump_generation = False
         # Bumped after every committed write; in-process read caches key on it.
         self._write_generation = 0
         self._write_generation_lock = threading.Lock()
@@ -2919,10 +2997,14 @@ class Database:
             self.db_path = resolve_db_path(db_path)
             self._conn = self._open_sqlite_connection()
 
-        if not self.read_only:
-            self.init_schema()
-        elif self._conn is not None:
-            self._conn.execute("PRAGMA query_only = ON")
+        try:
+            if not self.read_only:
+                self.init_schema()
+            elif self._conn is not None:
+                self._conn.execute("PRAGMA query_only = ON")
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def database_url(self) -> str | None:
@@ -3005,18 +3087,29 @@ class Database:
                     self._discard_pg_connection(conn)
                     continue
                 return conn
-        except Exception:
+        except BaseException:
             self._pg_pool_sem.release()
             raise
 
-    def _checkin_pg_connection(self, conn: Any) -> None:
+    @staticmethod
+    def _is_pg_conn_idle(conn: Any) -> bool:
+        if conn is None or getattr(conn, "closed", True) or getattr(conn, "broken", False):
+            return False
+        info = getattr(conn, "info", None)
+        if info is not None and psycopg is not None:
+            pq = getattr(psycopg, "pq", None)
+            tx_status_enum = getattr(pq, "TransactionStatus", None) if pq is not None else None
+            if tx_status_enum is not None:
+                try:
+                    if info.transaction_status != tx_status_enum.IDLE:
+                        return False
+                except Exception:
+                    return False
+        return True
+
+    def _checkin_pg_connection(self, conn: Any, *, discard: bool = False) -> None:
         try:
-            if (
-                self._pg_closed
-                or conn is None
-                or conn.closed
-                or getattr(conn, "broken", False)
-            ):
+            if self._pg_closed or discard or not self._is_pg_conn_idle(conn):
                 self._discard_pg_connection(conn)
                 return
             try:
@@ -3130,6 +3223,7 @@ class Database:
         *,
         statement_timeout_ms: int = 10_000,
         lock_timeout_ms: int = 5_000,
+        bump_generation: bool = True,
     ) -> Iterator[Any]:
         """Yield a transactional database connection (pooled on Postgres; locked on SQLite)."""
         if self.read_only:
@@ -3139,7 +3233,11 @@ class Database:
             cur_depth = int(getattr(state, "pg_depth", 0))
             cur_adapter = getattr(state, "pg_adapter", None)
             cur_mode = getattr(state, "pg_mode", None)
+            if cur_depth > 0 and cur_mode == "read":
+                raise RuntimeError("Cannot open a write transaction() inside a read() context.")
             if cur_depth > 0 and cur_adapter is not None and cur_mode == "write":
+                if bump_generation:
+                    state.pg_bump_generation = True
                 state.pg_depth = cur_depth + 1
                 try:
                     yield cur_adapter
@@ -3149,31 +3247,50 @@ class Database:
 
             raw_conn = self._checkout_pg_connection()
             adapter = _PgConnectionAdapter(self, raw_conn)
-            prev_state = (cur_adapter, cur_depth, cur_mode)
+            prev_state = (
+                cur_adapter,
+                cur_depth,
+                cur_mode,
+                bool(getattr(state, "pg_bump_generation", False)),
+            )
             state.pg_adapter = adapter
             state.pg_depth = 1
             state.pg_mode = "write"
+            state.pg_bump_generation = bool(bump_generation)
+            discard_conn = False
             try:
                 adapter.reset_stmt_count()
                 adapter.execute(f"SET LOCAL statement_timeout = {int(statement_timeout_ms)}")
                 adapter.execute(f"SET LOCAL lock_timeout = {int(lock_timeout_ms)}")
                 yield adapter
                 adapter.commit()
-                self._bump_write_generation()
-            except Exception:
+                if state.pg_bump_generation:
+                    self._bump_write_generation()
+            except BaseException:
                 try:
                     adapter.rollback()
-                except Exception:
-                    pass
+                except BaseException:
+                    discard_conn = True
                 raise
             finally:
-                state.pg_adapter, state.pg_depth, state.pg_mode = prev_state
-                self._checkin_pg_connection(adapter.conn)
+                (
+                    state.pg_adapter,
+                    state.pg_depth,
+                    state.pg_mode,
+                    state.pg_bump_generation,
+                ) = prev_state
+                self._checkin_pg_connection(adapter.conn, discard=discard_conn)
             return
 
         with self._lock:
             assert self._conn is not None
+            if self._tx_depth == 0 and self._read_depth > 0:
+                raise RuntimeError("Cannot open a write transaction() inside a read() context.")
             is_outer = self._tx_depth == 0
+            if is_outer:
+                self._tx_bump_generation = bool(bump_generation)
+            elif bump_generation:
+                self._tx_bump_generation = True
             self._tx_depth += 1
             try:
                 if is_outer:
@@ -3181,17 +3298,20 @@ class Database:
                 yield self._conn
                 if is_outer:
                     self._conn.execute("COMMIT")
-                    self._bump_write_generation()
-            except Exception:
+                    if self._tx_bump_generation:
+                        self._bump_write_generation()
+            except BaseException:
                 if is_outer:
                     try:
                         if self._conn.in_transaction:
                             self._conn.execute("ROLLBACK")
-                    except Exception:
+                    except BaseException:
                         pass
                 raise
             finally:
                 self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    self._tx_bump_generation = False
 
     @contextmanager
     def read(self, *, statement_timeout_ms: int = 10_000) -> Iterator[Any]:
@@ -3215,6 +3335,7 @@ class Database:
             state.pg_adapter = adapter
             state.pg_depth = 1
             state.pg_mode = "read"
+            discard_conn = False
             try:
                 adapter.reset_stmt_count()
                 adapter.execute(f"SET LOCAL statement_timeout = {int(statement_timeout_ms)}")
@@ -3223,24 +3344,26 @@ class Database:
                 # Release implicit Postgres read transaction cleanly so PgBouncer never stays IDLE IN TRANSACTION
                 try:
                     adapter.rollback()
-                except Exception:
-                    pass
+                except BaseException:
+                    discard_conn = True
                 state.pg_adapter, state.pg_depth, state.pg_mode = prev_state
-                self._checkin_pg_connection(adapter.conn)
+                self._checkin_pg_connection(adapter.conn, discard=discard_conn)
             return
 
         with self._lock:
             assert self._conn is not None
-            started_tx = self._tx_depth == 0 and not self._conn.in_transaction
-            if started_tx:
-                self._conn.execute("BEGIN DEFERRED")
+            started_tx = self._tx_depth == 0 and self._read_depth == 0 and not self._conn.in_transaction
+            self._read_depth += 1
             try:
+                if started_tx:
+                    self._conn.execute("BEGIN DEFERRED")
                 yield self._conn
             finally:
+                self._read_depth -= 1
                 if started_tx and self._conn.in_transaction:
                     try:
                         self._conn.execute("ROLLBACK")
-                    except Exception:
+                    except BaseException:
                         pass
 
     def health_check(self) -> bool:

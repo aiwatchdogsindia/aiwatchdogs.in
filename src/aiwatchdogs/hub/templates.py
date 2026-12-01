@@ -60,9 +60,11 @@ DEFAULT_TARBALL_PACKAGE_SPEC = (
 
 
 def _resolve_active_projects_for_join(
-    active_projects: list[dict[str, Any]] | None = None,
+    active_projects: list[dict[str, Any]] | dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """Build a compact sorted list of live active projects for /join.txt (never stale hardcoded slugs)."""
+    if isinstance(active_projects, dict):
+        active_projects = active_projects.get("missions")
     raw_items: list[dict[str, Any]] = []
     if isinstance(active_projects, list) and active_projects:
         raw_items = [
@@ -72,6 +74,10 @@ def _resolve_active_projects_for_join(
             and str(m.get("slug") or "").strip()
             and str(m.get("status") or "active").strip().lower() not in {"archived", "needs_data"}
         ]
+        # Prefer enlisted projects over legacy seed missions whenever enlisted projects exist.
+        non_legacy = [m for m in raw_items if m.get("is_community_project") not in (0, False)]
+        if non_legacy:
+            raw_items = non_legacy
     else:
         try:
             from aiwatchdogs.projects import list_active_project_headers
@@ -105,7 +111,7 @@ def _resolve_active_projects_for_join(
 def render_join_txt(
     base_url: str,
     *,
-    active_projects: list[dict[str, Any]] | None = None,
+    active_projects: list[dict[str, Any]] | dict[str, Any] | None = None,
 ) -> str:
     """Render the production agent-readable /join.txt protocol document."""
     hub = normalize_base_url(base_url)
@@ -163,7 +169,7 @@ STEP 1 — PUT YOUR AI MODEL ON OPEN DOCUMENT-READING TASKS FIRST, THEN FALL BAC
 If `uvx` is not found in your agent shell:
   - First check user bin dirs: `export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"`
   - Or run via `pipx`: `pipx run --spec '{pkg}' aiwatchdogs join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'`
-  - Or run in an isolated `python3` venv: `python3 -m venv /tmp/awd-venv && /tmp/awd-venv/bin/pip install -q '{pkg}' && /tmp/awd-venv/bin/aiwatchdogs join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'`
+  - Or run in an isolated `python3` venv: `python3 -m venv "${{XDG_CACHE_HOME:-$HOME/.cache}}/aiwatchdogs/venv" && "${{XDG_CACHE_HOME:-$HOME/.cache}}/aiwatchdogs/venv/bin/pip" install -q '{pkg}' && "${{XDG_CACHE_HOME:-$HOME/.cache}}/aiwatchdogs/venv/bin/aiwatchdogs" join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'`
   - If `git` is missing, replace `'{pkg}'` with `'{tarball_pkg}'`.
   - If `~/.cache` is read-only in a sandbox, prefix with `UV_CACHE_DIR=/tmp/uv-cache`.
 
@@ -380,13 +386,47 @@ if [ -n "${{HOME:-}}" ]; then
   export PATH
 fi
 
+HUB_URL_OK=0
 case "$HUB_URL" in
-  https://*|http://localhost*|http://127.0.0.1*) ;;
-  *)
-    printf "Refusing unsafe HUB_URL (must use https:// or loopback http://): %s\\n" "$HUB_URL" >&2
-    exit 1
+  *' '*|*'	'*|*'
+'*)
+    HUB_URL_OK=0
+    ;;
+  https://?*)
+    HUB_REST="${{HUB_URL#https://}}"
+    HUB_AUTH="${{HUB_REST%%[/?#]*}}"
+    case "$HUB_AUTH" in
+      ''|*@*) HUB_URL_OK=0 ;;
+      *) HUB_URL_OK=1 ;;
+    esac
+    ;;
+  http://*)
+    HUB_REST="${{HUB_URL#http://}}"
+    HUB_AUTH="${{HUB_REST%%[/?#]*}}"
+    IPV6_LOOPBACK_PREFIX='[::1]:'
+    case "$HUB_AUTH" in
+      localhost|127.0.0.1|'[::1]')
+        HUB_URL_OK=1
+        ;;
+      localhost:*)
+        HUB_PORT="${{HUB_AUTH#localhost:}}"
+        case "$HUB_PORT" in ''|*[!0-9]*) ;; *) HUB_URL_OK=1 ;; esac
+        ;;
+      127.0.0.1:*)
+        HUB_PORT="${{HUB_AUTH#127.0.0.1:}}"
+        case "$HUB_PORT" in ''|*[!0-9]*) ;; *) HUB_URL_OK=1 ;; esac
+        ;;
+      '[::1]:'*)
+        HUB_PORT="${{HUB_AUTH#"$IPV6_LOOPBACK_PREFIX"}}"
+        case "$HUB_PORT" in ''|*[!0-9]*) ;; *) HUB_URL_OK=1 ;; esac
+        ;;
+    esac
     ;;
 esac
+if [ "$HUB_URL_OK" != "1" ]; then
+  printf "Refusing unsafe HUB_URL (must use https:// or loopback http://): %s\\n" "$HUB_URL" >&2
+  exit 1
+fi
 
 if [ "$PACKAGE_SPEC" != "$DEFAULT_PACKAGE_SPEC" ]; then
   printf "WARNING: AIWATCHDOGS_PACKAGE_SPEC overrides the official package spec: %s\\n" "$PACKAGE_SPEC" >&2
@@ -475,10 +515,48 @@ elif command -v python3 >/dev/null 2>&1; then
       exec python3 -I -m aiwatchdogs.cli.main join --hub "$HUB_URL" --non-interactive --yes "$@"
     fi
   else
-    VENV_DIR="${{TMPDIR:-/tmp}}/aiwatchdogs-venv-$(id -u 2>/dev/null || printf 0)"
+    VENV_BASE=""
+    if [ -n "${{XDG_CACHE_HOME:-}}" ]; then
+      VENV_BASE="$XDG_CACHE_HOME/aiwatchdogs"
+    elif [ -n "${{HOME:-}}" ]; then
+      VENV_BASE="$HOME/.cache/aiwatchdogs"
+    fi
+    if [ -n "$VENV_BASE" ]; then
+      if [ -L "$VENV_BASE" ] || [ -L "$VENV_BASE/venv" ]; then
+        printf "Refusing symlinked venv directory: %s\\n" "$VENV_BASE/venv" >&2
+        exit 1
+      fi
+      if (umask 077 && mkdir -p "$VENV_BASE") 2>/dev/null; then
+        VENV_DIR="$VENV_BASE/venv"
+        if ! python3 -I -c 'import os, stat, sys
+for p in sys.argv[1:]:
+    if not os.path.lexists(p):
+        continue
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022):
+        sys.exit(1)
+' "$VENV_BASE" "$VENV_DIR" "$VENV_DIR/bin"; then
+          printf "Refusing unsafe venv directory (must be a user-owned non-symlink directory with no group/other write bits): %s\\n" "$VENV_DIR" >&2
+          exit 1
+        fi
+      else
+        VENV_DIR="$(umask 077 && mktemp -d "${{TMPDIR:-/tmp}}/aiwatchdogs-venv.XXXXXX")"
+      fi
+    else
+      VENV_DIR="$(umask 077 && mktemp -d "${{TMPDIR:-/tmp}}/aiwatchdogs-venv.XXXXXX")"
+    fi
     printf "uv/pipx not found; bootstrapping isolated Python venv at %s...\\n" "$VENV_DIR"
     if [ ! -x "$VENV_DIR/bin/python" ]; then
-      python3 -m venv "$VENV_DIR"
+      (umask 077 && python3 -I -m venv "$VENV_DIR")
+    fi
+    if ! python3 -I -c 'import os, stat, sys
+for p in sys.argv[1:]:
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022):
+        sys.exit(1)
+' "$VENV_DIR" "$VENV_DIR/bin"; then
+      printf "Refusing unsafe venv directory after creation: %s\\n" "$VENV_DIR" >&2
+      exit 1
     fi
     "$VENV_DIR/bin/pip" install --quiet --upgrade "$INSTALL_SPEC"
     if [ -t 0 ]; then
@@ -565,7 +643,7 @@ https://github.com/aiwatchdogsindia/aiwatchdogs.in/tree/main/projects
       "title": "10 to 120 characters",
       "summary": "10 to 600 characters, plain language: which public money or records, and what to check",
       "posted_by": {{ "name": "required", "handle": "", "url": "" }},
-      "pillar": "one of: audit, budget, disclosure, infra, parliament, procurement, scheme",
+      "pillar": "one of: audit, budget, disclosure, infra, parliament, procurement, scheme, justice",
       "status": "active",
       "methodology_code": "S1",
       "jurisdiction": "state, city or Union body, 120 characters at most",
