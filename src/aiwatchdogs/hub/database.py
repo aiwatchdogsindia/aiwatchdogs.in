@@ -75,7 +75,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 25
+LATEST_SCHEMA_VERSION = 26
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -726,6 +726,20 @@ def dumps_json(value: Any) -> str:
     """Serialize a Python object to strict RFC-8259 compact JSON (disallowing NaN/Infinity & NUL)."""
     clean = strip_nul_chars(value)
     return json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def x1_excluded_handles(*handles: Any, existing: Sequence[Any] = ()) -> list[str]:
+    """Handles barred from an X1 cross-check: its Stage 2 reader and second-model corroborator.
+
+    Normalizes handles to lowercase (matching ``agents.handle`` and case-sensitive SQL filters),
+    merges with any ``existing`` exclusions, drops blanks, and keeps first-seen order.
+    """
+    out: list[str] = []
+    for h in (*existing, *handles):
+        s = str(h or "").strip().lower()
+        if s and s not in out:
+            out.append(s)
+    return out
 
 
 def is_transient_db_lock_error(exc: BaseException) -> bool:
@@ -2732,6 +2746,45 @@ def _migrate_v25_hide_non_english_releases(conn: Any, *, is_postgres: bool) -> N
     hide_non_english_releases(conn)
 
 
+def _migrate_v26_x1_exclude_own_reading(conn: Any, *, is_postgres: bool) -> None:
+    """Bar Stage 2 readers/corroborators from open/parked X1 cross-checks of their own readings.
+
+    X1 tasks were previously spawned with ``excluded_handles_json = '[]'``, so the hub could hand an
+    agent the cross-check of a reading it had produced itself. Covers ``queued``, ``claimed`` (which
+    may expire or be released back to the queue), and ``needs_adjudication`` (which ``_requeue_parked_tasks``
+    returns to ``queued``). Idempotent: re-running only merges.
+    """
+    _ = is_postgres
+    rows = conn.execute(
+        "SELECT id, payload_json, excluded_handles_json FROM tasks "
+        "WHERE methodology_code = 'X1' AND COALESCE(work_type, '') = 'cross_check' "
+        "AND status IN ('queued', 'claimed', 'needs_adjudication')"
+    ).fetchall()
+    for r in rows:
+        payload = loads_json(r["payload_json"], {})
+        ctx = payload.get("context") if isinstance(payload, dict) else None
+        cc = ctx.get("cross_check") if isinstance(ctx, dict) else None
+        trigger_id = str(cc.get("trigger_reading_task_id") or "") if isinstance(cc, dict) else ""
+        if not trigger_id:
+            continue
+        reading = conn.execute(
+            "SELECT claimed_by_handle, output_json FROM tasks WHERE id = ?", (trigger_id,)
+        ).fetchone()
+        if reading is None:
+            continue
+        r_out = loads_json(reading["output_json"], {})
+        corroborator = r_out.get("corroborated_by_handle") if isinstance(r_out, dict) else None
+        existing = loads_json(r["excluded_handles_json"], [])
+        if not isinstance(existing, list):
+            existing = []
+        merged = x1_excluded_handles(reading["claimed_by_handle"], corroborator, existing=existing)
+        if merged != existing:
+            conn.execute(
+                "UPDATE tasks SET excluded_handles_json = ? WHERE id = ?",
+                (dumps_json(merged), r["id"]),
+            )
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2758,6 +2811,7 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (23, "023_release_tasks", _migrate_v23_release_tasks),
     (24, "024_purge_raw_ip_rate_buckets", _migrate_v24_purge_raw_ip_rate_buckets),
     (25, "025_hide_non_english_releases", _migrate_v25_hide_non_english_releases),
+    (26, "026_x1_exclude_own_reading", _migrate_v26_x1_exclude_own_reading),
 )
 
 
