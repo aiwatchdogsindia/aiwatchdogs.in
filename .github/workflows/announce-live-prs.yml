@@ -1,29 +1,37 @@
 name: Announce live PRs on Discord
 
 # When Vercel finishes a production deployment of a commit on main, post the pull request it
-# came from to Discord. Fires on Vercel's Production deployment_status event, so a PR is
-# announced only once it is actually live on aiwatchdogs.in (and never on spoofed commit
-# statuses, preview deployments, or rollbacks behind main).
+# came from to Discord. Fires on Vercel's commit status event (and supports manual backfill via
+# workflow_dispatch), verifying via the GitHub Statuses API that vercel[bot] reported a
+# successful "Vercel" status and gating automatic announcements strictly to the tip of main.
 on:
-  deployment_status:
+  status:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit SHA on main to announce (defaults to current main tip)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
   pull-requests: read
-  deployments: read
+  statuses: read
 
 concurrency:
-  group: announce-live-${{ github.event.deployment.sha }}
+  group: announce-live-${{ github.event.sha || inputs.sha || github.sha }}
   cancel-in-progress: false
 
 jobs:
   announce:
     name: Post the live PR to Discord
     if: >-
-      github.event.deployment_status.state == 'success' &&
-      github.event.deployment_status.environment == 'Production' &&
-      github.event.deployment_status.creator.login == 'vercel[bot]' &&
-      github.event.deployment.ref == 'main'
+      (github.event_name == 'status' &&
+       github.event.context == 'Vercel' &&
+       github.event.state == 'success' &&
+       github.event.sender.login == 'vercel[bot]') ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -32,18 +40,47 @@ jobs:
           WEBHOOK: ${{ secrets.DISCORD_DEPLOY_WEBHOOK }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.event.deployment.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          STATUS_SHA: ${{ github.event.sha }}
+          INPUT_SHA: ${{ inputs.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ -z "${WEBHOOK}" ]; then
             echo "DISCORD_DEPLOY_WEBHOOK is not set; nothing to post."
             exit 0
           fi
-          # Only announce the current tip of main (skip preview deploys and historical rollbacks).
-          rel=$(gh api "repos/${REPO}/compare/main...${SHA}" --jq '.status')
-          if [ "${rel}" != "identical" ]; then
-            echo "Commit ${SHA} is not the tip of main (${rel}); skipping."
+          if [ "${EVENT_NAME}" = "status" ]; then
+            SHA="${STATUS_SHA}"
+          elif [ -n "${INPUT_SHA}" ]; then
+            SHA="${INPUT_SHA}"
+          else
+            SHA="${HEAD_SHA}"
+          fi
+          if ! [[ "${SHA}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "Invalid commit SHA '${SHA}'; aborting." >&2
+            exit 1
+          fi
+          # Confirm via the Statuses API that vercel[bot] reported a successful Vercel deployment.
+          vercel_ok=$(gh api "repos/${REPO}/commits/${SHA}/statuses?per_page=100" \
+            --jq 'any(.[]; .context == "Vercel" and .state == "success" and .creator.login == "vercel[bot]")')
+          if [ "${vercel_ok}" != "true" ]; then
+            echo "Commit ${SHA} has no successful Vercel status from vercel[bot]; skipping."
             exit 0
+          fi
+          # Automatic status events announce only the current tip of main; manual workflow_dispatch
+          # also allows historical commits already on main (behind) for backfilling live PRs.
+          rel=$(gh api "repos/${REPO}/compare/main...${SHA}" --jq '.status')
+          if [ "${EVENT_NAME}" = "status" ]; then
+            if [ "${rel}" != "identical" ]; then
+              echo "Commit ${SHA} is not the tip of main (${rel}); skipping."
+              exit 0
+            fi
+          else
+            if [ "${rel}" != "identical" ] && [ "${rel}" != "behind" ]; then
+              echo "Commit ${SHA} is not on main (${rel}); skipping."
+              exit 0
+            fi
           fi
           pr=$(gh api "repos/${REPO}/commits/${SHA}/pulls" \
             --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0] // empty')

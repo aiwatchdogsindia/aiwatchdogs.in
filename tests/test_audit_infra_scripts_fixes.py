@@ -559,22 +559,39 @@ def test_m23_announce_live_prs_and_changelog_workflows() -> None:
     ann = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "announce-live-prs.yml").read_text(encoding="utf-8"))
     # PyYAML parses bare `on:` as boolean True
     triggers = ann.get("on") or ann.get(True)
-    assert "deployment_status" in triggers
+    assert "status" in triggers
+    assert "workflow_dispatch" in triggers
+    assert "sha" in (triggers["workflow_dispatch"].get("inputs") or {})
+    assert "deployment_status" not in triggers
     assert "check_suite" not in triggers
+
+    assert ann["permissions"] == {"contents": "read", "pull-requests": "read", "statuses": "read"}
+    assert ann["concurrency"]["group"] == "announce-live-${{ github.event.sha || inputs.sha || github.sha }}"
 
     job = ann["jobs"]["announce"]
     cond = str(job["if"])
     for needle in (
-        "deployment_status.state == 'success'",
-        "deployment_status.environment == 'Production'",
-        "deployment_status.creator.login == 'vercel[bot]'",
-        "deployment.ref == 'main'",
+        "github.event_name == 'status'",
+        "github.event.context == 'Vercel'",
+        "github.event.state == 'success'",
+        "github.event.sender.login == 'vercel[bot]'",
+        "github.event_name == 'workflow_dispatch'",
     ):
         assert needle in cond, f"announce-live-prs.yml missing guard: {needle}"
 
-    runs = "\n".join(str(s.get("run") or "") for s in job["steps"])
+    step = job["steps"][0]
+    step_env = step.get("env") or {}
+    assert step_env.get("EVENT_NAME") == "${{ github.event_name }}"
+    assert step_env.get("STATUS_SHA") == "${{ github.event.sha }}"
+    assert step_env.get("INPUT_SHA") == "${{ inputs.sha }}"
+    assert step_env.get("HEAD_SHA") == "${{ github.sha }}"
+
+    runs = str(step.get("run") or "")
+    assert "${{" not in runs, "announce-live-prs.yml run script must not interpolate GitHub expressions directly"
+    assert "^[0-9a-fA-F]{7,40}$" in runs
+    assert '.context == "Vercel" and .state == "success" and .creator.login == "vercel[bot]"' in runs
     assert '"${rel}" != "identical"' in runs
-    assert "behind" not in runs
+    assert '"${EVENT_NAME}" = "status"' in runs
 
     ch = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "changelog.yml").read_text(encoding="utf-8"))
     ch_job = ch["jobs"]["sync-changelog"]
