@@ -153,6 +153,7 @@ def test_only_english_titles_are_kept() -> None:
     assert rw.is_english_title("Launch of the PM-KISAN (पीएम-किसान) portal for farmers across India")
     # Exact docstring example (no padding words) and an English title quoting a long Hindi scheme name.
     assert rw.is_english_title("Launch of the PM-KISAN (पीएम-किसान) portal for farmers")
+    assert not rw.is_english_title("PM-KISAN: \u0915\u093f\u0938\u094d\u0924 \u091c\u093e\u0930\u0940")
     assert rw.is_english_title("Cabinet approves PM-KISAN (प्रधानमंत्री किसान सम्मान निधि योजना) extension")
     assert not rw.is_english_title("पीएम किसान की किस्त जारी PM-KISAN")
     assert not rw.is_english_title("பிரதமர் கிசான் தவணை வெளியீடு PM-KISAN")
@@ -182,10 +183,11 @@ def test_stored_non_english_rows_are_hidden_and_their_unclaimed_tasks_withdrawn(
         rw.ReleaseItem("pib", "press", hindi_no_marks, "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=3003", pib),
         rw.ReleaseItem("pib", "press", tamil, "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=3004", pib),
     ]
-    # Rows stored before the English-only rule (store_results itself does not filter).
     rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T00:00:00Z")
     hindi_id = items[1].id
     with db.transaction() as conn:
+        # store_results now re-judges languages itself; simulate rows stored before the English-only rule.
+        conn.execute("UPDATE release_items SET status = 'new'")
         mission = conn.execute("SELECT id FROM missions WHERE slug = 'just-released'").fetchone()
         conn.execute(
             "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, "
@@ -418,12 +420,56 @@ def test_tasks_of_hidden_releases_are_never_claimable(tmp_path: Path, monkeypatc
         assert explicit.status_code == 409, explicit.text
         assert "no longer listed" in explicit.text
 
+        # An R1 reading spawned from a hidden release's S1 task (by a scout already in flight) is hidden too.
+        with db.transaction() as conn:
+            mission = conn.execute("SELECT id FROM missions WHERE slug = 'just-released'").fetchone()
+            conn.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, "
+                "payload_json, excluded_handles_json, status, work_type, created_at, updated_at) VALUES "
+                "('tsk-sw-r1-hiddenkid', ?, 'just-released', 'R1', 'anomaly_scan', 't', 'i', ?, '[]', 'queued', "
+                "'extract_data', ?, ?)",
+                (mission["id"], '{"context":{"reading":{"discovered_by_task_id":"' + hidden_ids[1] + '"}}}',
+                 "2026-11-30T00:00:00Z", "2026-11-30T00:00:00Z"),
+            )
+        kid = client.post("/api/desk/next", headers=headers, json={**body, "task_id": "tsk-sw-r1-hiddenkid"})
+        assert kid.status_code == 409, kid.text
+
+        # Hidden work is not advertised as waiting AI work either: removing it changes nothing in the count.
+        advertised = app.state.desk.count_open_ai_tasks(token=reg["api_token"])
+        with db.transaction() as conn:
+            for tid in [*hidden_ids, "tsk-sw-r1-hiddenkid"]:
+                conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
+        assert app.state.desk.count_open_ai_tasks(token=reg["api_token"]) == advertised
+
         claim = client.post("/api/desk/next", headers=headers, json=body)
         assert claim.status_code in (200, 204), claim.text
         if claim.status_code == 200 and claim.content.strip():
             task_obj = claim.json().get("task") or claim.json()
             assert str(task_obj.get("id") or "") not in hidden_ids
     app.state.db.close()
+
+
+def test_rescan_restores_english_releases_hidden_by_an_older_rule(tmp_path: Path, monkeypatch) -> None:
+    db = _hub(tmp_path, monkeypatch).state.db
+    pib = "Press Information Bureau"
+    english = "Launch of the PM-KISAN (\u092a\u0940\u090f\u092e-\u0915\u093f\u0938\u093e\u0928) portal for farmers"
+    hindi_acronym = "PM-KISAN: \u0915\u093f\u0938\u094d\u0924 \u091c\u093e\u0930\u0940"
+    items = [
+        rw.ReleaseItem("pib", "press", english, "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=4001", pib),
+        rw.ReleaseItem("pib", "press", hindi_acronym, "https://pib.gov.in/PressReleaseIframePage.aspx?PRID=4002", pib),
+    ]
+    rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T00:00:00Z")
+    with db.transaction() as conn:
+        # As left by the old letter-counting rule: English hidden, Hindi-with-acronym listed.
+        conn.execute("UPDATE release_items SET status = 'non_english' WHERE id = ?", (items[0].id,))
+        conn.execute("UPDATE release_items SET status = 'new' WHERE id = ?", (items[1].id,))
+
+    out = rw.store_results(db, [rw.FeedResult("pib", items=items)], now="2026-11-30T01:00:00Z")
+    assert out["language"]["restored"] == 1 and out["language"]["hidden"] == 1
+    assert [i["title"] for i in rw.list_releases(db)["items"]] == [english]
+    with db.read() as conn:
+        status = conn.execute("SELECT status FROM release_items WHERE id = ?", (items[0].id,)).fetchone()["status"]
+    assert status == "baseline"  # listed again, but no retroactive alert or task
 
 
 def test_daily_cap_kill_switch_and_categories(tmp_path: Path, monkeypatch) -> None:

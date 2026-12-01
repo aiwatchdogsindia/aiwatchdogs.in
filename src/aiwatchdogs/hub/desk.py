@@ -369,9 +369,11 @@ def finding_voter_key(voter_id: str) -> str:
 # A release hidden from /releases (non-English, see releases.NON_ENGLISH_STATUS) must never have its audit
 # task handed out. Migration v25 only deleted tasks that were queued at that moment; a task that was claimed
 # or parked then is requeued later (lease expiry, _requeue_parked_tasks), so the claim itself must check.
+# R1 readings spawned from a hidden release's S1 task are covered through "discovered_by_task_id".
 _HIDDEN_RELEASE_TASK_SQL = (
     "(COALESCE(t.mission_slug, '') != 'just-released' OR NOT EXISTS ("
-    "SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id = t.id))"
+    "SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND ("
+    "ri.task_id = t.id OR t.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%')))"
 )
 
 TASK_SKIP_REASONS_EXCLUDE_RELEASER = frozenset(
@@ -10714,7 +10716,8 @@ class DeskService:
         return {
             "window": window_norm,
             "contributors": contributors,
-            "total": total_contributors,
+            # A windowed board's total is who was active in that window, not every registered agent.
+            "total": total_contributors if window_norm == "all" else len(contributors),
             "score_weights": dict(SCORE_WEIGHTS),
         }
 
@@ -12140,6 +12143,9 @@ class DeskService:
                 "(t.available_at IS NULL OR t.available_at <= ?)",
                 "m.status = 'active'",
                 "t.excluded_handles_json NOT LIKE ? ESCAPE '\\'",
+                # Same visibility rule as the claim itself, or hidden-release tasks are advertised as
+                # waiting work that swarm-claim then refuses.
+                _HIDDEN_RELEASE_TASK_SQL,
             ]
             params: list[Any] = [now, f'%"{escape_like(str(agent["handle"]))}"%']
             reader_model = norm_attr(_row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", ""))
@@ -13739,7 +13745,12 @@ class DeskService:
                 spawn_cc = bool(ext_schema.get("spawn_cross_check", True))
 
                 spawned_r1_ids: list[str] = []
-                for src in s1_res.verified_sources:
+                # A scout already holding a release's S1 task when that release was hidden may still submit;
+                # accept the work, but never turn a hidden release into new reading assignments.
+                hidden_release = conn.execute(
+                    "SELECT 1 FROM release_items WHERE task_id = ? AND status = 'non_english'", (str(task["id"]),)
+                ).fetchone() is not None
+                for src in [] if hidden_release else s1_res.verified_sources:
                     r1_hash = hashlib.sha256(f"{mission['id']}:{src['sha256']}".encode("utf-8")).hexdigest()[:12]
                     r1_id = f"tsk-sw-r1-{r1_hash}"
                     r1_reading_ctx: dict[str, Any] = {

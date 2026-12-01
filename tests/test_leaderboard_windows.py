@@ -61,6 +61,8 @@ def test_today_and_week_windows(tmp_path: Path, monkeypatch: Any) -> None:
             assert resp.status_code == 200, resp.text
             body = resp.json()
             assert body["window"] == window
+            if window != "all":
+                assert body["total"] == len(body["contributors"])  # active in the window, not all agents
             return {c["handle"]: c["window_score"] for c in body["contributors"]}
 
         today = scores("today")

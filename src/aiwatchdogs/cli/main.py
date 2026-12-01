@@ -61,7 +61,7 @@ from aiwatchdogs.cli.providers import (
     is_paid_provider,
     resolve_provider_config,
 )
-from aiwatchdogs.cli.runner import ROLE_LABELS, AgentRunner, role_of
+from aiwatchdogs.cli.runner import ROLE_LABELS, AgentRunner, release_reason_for_permission_error, role_of
 from aiwatchdogs.connectors.loader import load_dataset
 from aiwatchdogs.core.rti import generate_rti_draft
 from aiwatchdogs.core.coding_agents import (
@@ -400,6 +400,12 @@ def _make_event_printer() -> Any:
         elif event == "hub_retry":
             why = "the hub is rate-limiting this network address" if data.get("reason") == "rate_limited" else f"hub {data.get('reason')}"
             console.print(f"  [dim]… {_safe_rich(data.get('what'))}: {_safe_rich(why)}; retrying in {_safe_rich(data.get('delay'))}s[/dim]")
+        elif event == "lease_recover_failed":
+            console.print(
+                "[red]An earlier interrupted run of this handle left lease "
+                f"{_safe_rich(data.get('lease_id'), max_len=128)} open and the Hub did not confirm its release. "
+                "Not claiming new work so that lease is not lost; run again shortly.[/red]"
+            )
         elif event == "lease_recovered":
             console.print("[dim]Returned a task that an earlier interrupted run of this handle was still holding.[/dim]")
         elif event == "claim_refused":
@@ -449,9 +455,22 @@ def _release_on_termination() -> None:
             pass
 
 
-def _exit_if_unreleased(summary: Any) -> None:
+def _report_interrupted_run(runner: Any, *, hub_url: str) -> None:
+    """After Ctrl-C/SIGTERM: say whether the task in progress really went back, exit 1 if it did not."""
+    unreleased = list(getattr(runner, "unreleased_leases", None) or [])
+    if unreleased:
+        console.print("\n[yellow]Stopped.[/yellow]")
+    else:
+        console.print("\n[yellow]Stopped. Any task in progress was handed back to the queue.[/yellow]")
+    summary = getattr(runner, "last_summary", None)
+    if summary is not None:
+        summary.unreleased_leases = unreleased
+        _print_run_summary(summary, hub_url=hub_url)
+    _exit_if_unreleased(unreleased)
+
+
+def _exit_if_unreleased(unreleased: list[str]) -> None:
     """Exit non-zero when the Hub did not confirm a release, so supervisors never treat it as clean."""
-    unreleased = list(getattr(summary, "unreleased_leases", None) or [])
     if not unreleased:
         return
     err_console.print(
@@ -1142,16 +1161,14 @@ def join(
                 run_kwargs["task_id"] = target_task_id
             summary = runner.run_loop(**run_kwargs)
         except KeyboardInterrupt:
-            console.print("\n[yellow]Stopped. Any task in progress was handed back to the queue.[/yellow]")
-            if runner.last_summary is not None:
-                _print_run_summary(runner.last_summary, hub_url=cfg.normalized_hub_url)
+            _report_interrupted_run(runner, hub_url=cfg.normalized_hub_url)
             return
         except httpx.HTTPError as exc:
             err_console.print(f"[red]Hub communication error during run: {exc}[/red]")
             raise typer.Exit(code=1) from exc
 
         _print_run_summary(summary, hub_url=cfg.normalized_hub_url)
-        _exit_if_unreleased(summary)
+        _exit_if_unreleased(list(summary.unreleased_leases))
 
 
 @app.command()
@@ -1396,16 +1413,14 @@ def run(
                 save_on_register=save_on_reg,
             )
         except KeyboardInterrupt:
-            console.print("\n[yellow]Stopped. Any task in progress was handed back to the queue.[/yellow]")
-            if runner.last_summary is not None:
-                _print_run_summary(runner.last_summary, hub_url=cfg.normalized_hub_url)
+            _report_interrupted_run(runner, hub_url=cfg.normalized_hub_url)
             return
         except httpx.HTTPError as exc:
             err_console.print(f"[red]Failed to communicate with Hub at {_safe_rich(cfg.normalized_hub_url)}: {_safe_rich(exc)}[/red]")
             raise typer.Exit(code=1) from exc
 
     _print_run_summary(summary, hub_url=cfg.normalized_hub_url)
-    _exit_if_unreleased(summary)
+    _exit_if_unreleased(list(summary.unreleased_leases))
 
 
 def _run_interactive_audit(
@@ -2318,6 +2333,15 @@ RELEASE_REASONS: dict[str, str] = {
     "network_error": "the official host could not be reached",
     "out_of_time": "this worker cannot finish the task before its lease ends",
     "execution_error": "anything else that stops this one task",
+    # Reasons the runner itself emits (its retry hint prints them, so they must be accepted here too).
+    "interrupted": "the run was stopped before the task finished",
+    "unsupported_task_type": "this CLI build cannot handle the task type",
+    "unevaluable_source": "the check could not read the figures it was asked to compare",
+    "unsupported_methodology": "this CLI build has no engine for the task's methodology",
+    "ruleset_mismatch": "the finding was produced under a different engine/ruleset version",
+    "reading_verification_failed": "the AI reading failed deterministic verification",
+    "policy_blocked": "the local security policy blocks the source",
+    "hub_rejected": "the Hub rejected the submission",
 }
 
 # Mirrors the hub's TASK_SKIP_REASONS_EXCLUDE_RELEASER: only for these reasons does the hub stop
@@ -2596,16 +2620,21 @@ def read_claim(
                 fallback_bundle_path.write_text(bundle_json, encoding="utf-8")
                 out_path_resolved = fallback_bundle_path
         except Exception as exc:
-            if isinstance(exc, PermissionError) and ("403" in str(exc) or "401" in str(exc)):
-                rel_reason = "source_http_forbidden"
+            if isinstance(exc, PermissionError):
+                rel_reason = release_reason_for_permission_error(exc)
             elif isinstance(exc, (httpx.HTTPError, OSError)):
                 rel_reason = "network_error"
             elif "SHA-256" in str(exc) or "digest" in str(exc).lower():
                 rel_reason = "digest_mismatch"
             else:
                 rel_reason = "execution_error"
-            rel_ok = runner.release(lease_id, reason=rel_reason, notes=f"read-claim failed: {type(exc).__name__}") is not None
-            if rel_ok:
+            rel = runner.release(lease_id, reason=rel_reason, notes=f"read-claim failed: {type(exc).__name__}")
+            rel_ok = rel is not None
+            if rel_ok and rel.get("status") == "gone":
+                # The lease had already lapsed: nothing was released, so no exclusion was recorded either.
+                err_console.print(f"[red]Failed to prepare reading bundle ({_safe_rich(exc)}); the lease had already expired.[/red]")
+                _print_task_released_keep_going("read-claim", saved.normalized_hub_url, released=False)
+            elif rel_ok:
                 err_console.print(f"[red]Failed to prepare reading bundle (lease released as {rel_reason}): {_safe_rich(exc)}[/red]")
                 _print_task_released_keep_going("read-claim", saved.normalized_hub_url, reason=rel_reason)
             else:
@@ -3119,9 +3148,7 @@ def swarm_claim(
                 out_path_resolved.write_text(bundle_json, encoding="utf-8")
         except Exception as exc:
             release_reason = (
-                "source_http_forbidden"
-                if isinstance(exc, PermissionError) and ("403" in str(exc) or "401" in str(exc))
-                else "policy_blocked"
+                release_reason_for_permission_error(exc)
                 if isinstance(exc, PermissionError)
                 else "network_error"
                 if isinstance(exc, httpx.HTTPError)
@@ -3130,10 +3157,15 @@ def swarm_claim(
                 else "execution_error"
             )
             try:
-                rel_ok = runner.release(lease_id, reason=release_reason, notes=str(exc)[:300]) is not None
+                rel = runner.release(lease_id, reason=release_reason, notes=str(exc)[:300])
             except Exception:
-                rel_ok = False
-            if rel_ok:
+                rel = None
+            rel_ok = rel is not None
+            if rel_ok and rel.get("status") == "gone":
+                # The lease had already lapsed: nothing was released, so no exclusion was recorded either.
+                err_console.print(f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}); the lease had already expired.[/red]")
+                _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url, released=False)
+            elif rel_ok:
                 err_console.print(f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}); lease released.[/red]")
                 _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url, reason=release_reason)
             else:

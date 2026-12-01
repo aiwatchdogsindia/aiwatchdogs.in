@@ -179,30 +179,46 @@ def _clean_text(raw: str | None) -> str:
 NON_ENGLISH_STATUS = "non_english"
 
 
-def is_english_title(title: str) -> bool:
-    """True when a title is written mainly in Latin script.
+_BRACKETED_RE = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
 
-    Counts words, not letters: each run of letters/combining marks is one word, attributed to the script
-    of its first letter. A title is kept when its Latin words are at least as many as its words in every
-    other script (Devanagari, Tamil, Bengali, Gurmukhi, ...). Counting letters let Indic vowel signs
-    outweigh English, so a mostly English title that quotes a scheme name in Hindi, such as
-    "Launch of the PM-KISAN (पीएम-किसान) portal for farmers", was wrongly hidden; a Hindi or Tamil
-    headline with an English acronym in it is still dropped.
+
+def is_english_title(title: str) -> bool:
+    """True when a title is written mainly in English.
+
+    Works on words, not letters (Indic vowel signs used to outweigh English): every run of letters and
+    combining marks is one word, attributed to the script of its first letter.
+
+    - Text in (...) or [...] is ignored: English titles routinely quote a scheme name there, e.g.
+      "Launch of the PM-KISAN (पीएम-किसान) portal for farmers".
+    - A Latin word counts as English only if it has a lowercase letter, so acronyms such as PM-KISAN,
+      GDP or CAG -- which Hindi headlines carry too -- are not evidence either way.
+
+    A title with no non-Latin words is English. Otherwise it is English when its English words are at
+    least as many as its other-script words, so "PM-KISAN: किस्त जारी" is dropped.
     """
-    latin_words = other_words = 0
-    in_word = False
-    for ch in title or "":
-        cat = unicodedata.category(ch)[0]
-        if cat == "L" or (cat == "M" and in_word):
-            if not in_word:
-                in_word = True
-                if ord(ch) < 0x0250:
-                    latin_words += 1
-                else:
-                    other_words += 1
+    text = _BRACKETED_RE.sub(" ", title or "")
+    english_words = other_words = 0
+    word: list[str] = []
+
+    def _close() -> None:
+        nonlocal english_words, other_words
+        if not word:
+            return
+        if ord(word[0]) < 0x0250:
+            if any(c.islower() for c in word):
+                english_words += 1
         else:
-            in_word = False
-    return other_words == 0 or latin_words >= other_words
+            other_words += 1
+        word.clear()
+
+    for ch in text:
+        cat = unicodedata.category(ch)[0]
+        if cat == "L" or (cat == "M" and word):
+            word.append(ch)
+        else:
+            _close()
+    _close()
+    return other_words == 0 or english_words >= other_words
 
 
 def hide_non_english_releases(conn: Any) -> dict[str, int]:
@@ -476,7 +492,40 @@ def store_results(db: Any, results: list[FeedResult], *, now: str | None = None)
                 "skipped": res.skipped,
                 "error": res.error,
             }
+        # Rows stored under an older English rule are re-judged on every scan, so a rule fix takes effect
+        # without a migration: wrongly hidden English releases return, newly caught non-English ones go.
+        summary["language"] = reconcile_release_languages(conn)
     return summary
+
+
+def restore_english_releases(conn: Any) -> int:
+    """Un-hide stored releases that the current English rule accepts (they were hidden by an older rule).
+
+    A restored row comes back as ``baseline`` -- listed on /releases, but never alerted on or turned into
+    a task after the fact -- or as ``queued`` when its audit task still exists.
+    """
+    rows = conn.execute(
+        "SELECT ri.id, ri.title, ri.task_id, t.id AS live_task FROM release_items ri "
+        "LEFT JOIN tasks t ON t.id = ri.task_id WHERE ri.status = ?",
+        (NON_ENGLISH_STATUS,),
+    ).fetchall()
+    restored = 0
+    for row in rows:
+        if not is_english_title(str(row["title"] or "")):
+            continue
+        conn.execute(
+            "UPDATE release_items SET status = ? WHERE id = ?",
+            ("queued" if row["live_task"] else "baseline", row["id"]),
+        )
+        restored += 1
+    return restored
+
+
+def reconcile_release_languages(conn: Any) -> dict[str, int]:
+    """Re-apply the current English-only rule to every stored release, in both directions."""
+    out = hide_non_english_releases(conn)
+    out["restored"] = restore_english_releases(conn)
+    return out
 
 
 # ----------------------------------------------------------------------------- alerts

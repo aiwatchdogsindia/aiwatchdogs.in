@@ -435,6 +435,23 @@ def _is_lease_cap_429(resp: httpx.Response) -> bool:
     return "active task lease" in low or "already holds" in low
 
 
+def release_reason_for_permission_error(exc: PermissionError) -> str:
+    """Map a PermissionError to the release reason the hub should see.
+
+    Source-policy refusals are raised as ``PermissionError(message)`` (no errno). A local filesystem
+    error (e.g. an unwritable ``--out`` path) carries an errno and must not be reported as a policy
+    block, because the hub permanently excludes the releasing worker for ``policy_blocked``.
+    """
+    msg = str(exc)
+    if exc.errno is not None:
+        return "execution_error"
+    if "HTTP 403" in msg or "HTTP 401" in msg:
+        return "source_http_forbidden"
+    if msg.startswith("Could not resolve hostname"):
+        return "network_error"  # DNS hiccup: transient, not a policy decision
+    return "policy_blocked"
+
+
 class RunSummary(BaseModel):
     """Aggregate telemetry returned when an AgentRunner loop finishes."""
 
@@ -1344,6 +1361,9 @@ class AgentRunner:
         # AI swarm tasks the Hub reported waiting when it last had nothing for this runner.
         self._open_ai_tasks: int = 0
         self._lease_note_enabled = bool(record_lease_note)
+        # Leases whose release the hub never confirmed (still locked under this handle). Kept on the runner,
+        # not per summary, so a failed startup recovery or a failed release on Ctrl-C/SIGTERM is counted too.
+        self.unreleased_leases: list[str] = []
         self.last_summary: RunSummary | None = None
 
     # ------------------------------------------------------------------
@@ -1421,20 +1441,23 @@ class AgentRunner:
                 # Do not revoke a lease held by a sibling agent still running with the same handle.
                 self._emit("lease_note_active_sibling", {"pid": owner_pid, "lease_id": note.get("lease_id")})
                 return False
-        self._clear_lease_note()
-        if not isinstance(note, dict):
-            return False
-        lease_id = str(note.get("lease_id") or "").strip()
-        same_identity = (
+        lease_id = str(note.get("lease_id") or "").strip() if isinstance(note, dict) else ""
+        same_identity = isinstance(note, dict) and (
             str(note.get("hub") or "") == self.config.normalized_hub_origin
             and str(note.get("handle") or "") == self.config.handle
         )
         if not lease_id or len(lease_id) > 128 or not same_identity:
+            # Unusable note (corrupt, another hub/handle): nothing this run can hand back.
+            self._clear_lease_note()
             return False
+        # release() clears the note only once the hub confirms; on failure it stays for the next run.
         released = self.release(lease_id, reason="interrupted", notes="Earlier run was interrupted; returning the task.")
-        if released is not None and released.get("status") != "gone":
+        if released is None:
+            self._emit("lease_recover_failed", {"lease_id": lease_id})
+            return False
+        if released.get("status") != "gone":
             self._emit("lease_recovered", {"lease_id": lease_id})
-        return released is not None
+        return True
 
     # ------------------------------------------------------------------
     # Hub transport: wait out rate limits, retry short outages
@@ -1861,15 +1884,24 @@ class AgentRunner:
                 rate_limit_waits=2,
             )
             if resp.status_code in (404, 410):
-                self._clear_lease_note()
+                self._clear_lease_note(lease_id=lease_id)
+                self._forget_unreleased(lease_id)
                 return {"status": "gone"}
             resp.raise_for_status()
             data = resp.json() if resp.content.strip() else {"status": "released"}
-            self._clear_lease_note()
+            self._clear_lease_note(lease_id=lease_id)
+            self._forget_unreleased(lease_id)
             self._emit("task_released", {"lease_id": lease_id, "reason": reason})
             return data
         except httpx.HTTPError:
+            # Keep the lease note: the next run must still be able to hand this lease back.
+            if lease_id not in self.unreleased_leases:
+                self.unreleased_leases.append(lease_id)
             return None
+
+    def _forget_unreleased(self, lease_id: str) -> None:
+        if lease_id in self.unreleased_leases:
+            self.unreleased_leases.remove(lease_id)
 
     def _engine_usage(self) -> dict[str, Any] | None:
         """Tokens and time this CLI measured for the current task (0 tokens for code-only checks)."""
@@ -2967,13 +2999,12 @@ class AgentRunner:
                 release_reason = "reading_verification_failed"
                 safe_release_note = "AI document reading extraction failed deterministic verification."
             elif isinstance(exc, PermissionError):
-                exc_msg = str(exc)
-                if "returned HTTP 403" in exc_msg or "returned HTTP 401" in exc_msg:
-                    release_reason = "source_http_forbidden"
-                    safe_release_note = "Remote source returned HTTP 401/403 (access control respected under IT Act Sec 43)."
-                else:
-                    release_reason = "policy_blocked"
-                    safe_release_note = "Dataset source disallowed by local runner security policy."
+                release_reason = release_reason_for_permission_error(exc)
+                safe_release_note = {
+                    "source_http_forbidden": "Remote source returned HTTP 401/403 (access control respected under IT Act Sec 43).",
+                    "policy_blocked": "Dataset source disallowed by local runner security policy.",
+                    "network_error": "Could not resolve the source host.",
+                }.get(release_reason, f"Local file permission error ({type(exc).__name__}).")
             elif isinstance(exc, httpx.HTTPStatusError) and self._is_hub_http_error(exc):
                 code = exc.response.status_code if exc.response is not None else 0
                 release_reason = "hub_rejected"
@@ -3050,6 +3081,13 @@ class AgentRunner:
             profile_url=self.config.profile_url,
         )
         self.last_summary = summary
+        if self.unreleased_leases:
+            # The lease an earlier run left behind could not be handed back. Claiming more work would
+            # overwrite its lease note, so stop now and let the caller retry the release later.
+            summary.stopped_reason = "lease_recovery_failed"
+            summary.unreleased_leases = list(self.unreleased_leases)
+            self._emit("run_finished", summary.model_dump(mode="json"))
+            return summary
         source_failures = 0
         consecutive_task_errors = 0
         consecutive_claim_429 = 0
@@ -3167,8 +3205,6 @@ class AgentRunner:
                     summary.aborted_410 += 1
                 elif status == "error":
                     summary.errors += 1
-                if result.get("released") is False and result.get("lease_id"):
-                    summary.unreleased_leases.append(str(result["lease_id"]))
                 elif status == "completed":
                     summary.tasks_completed += 1
                     if outcome == "finding":
@@ -3217,12 +3253,14 @@ class AgentRunner:
             budget_snap = self.budget_tracker.snapshot()
             summary.session_spent_usd = float(budget_snap.get("session_spent_usd", 0.0))
             summary.budget = budget_snap
+            summary.unreleased_leases = list(self.unreleased_leases)
             self.last_summary = summary
             raise
 
         budget_snap = self.budget_tracker.snapshot()
         summary.session_spent_usd = float(budget_snap.get("session_spent_usd", 0.0))
         summary.budget = budget_snap
+        summary.unreleased_leases = list(self.unreleased_leases)
         self.last_summary = summary
         self._emit("run_finished", summary.model_dump(mode="json"))
         return summary
