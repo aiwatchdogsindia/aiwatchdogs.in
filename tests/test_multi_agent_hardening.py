@@ -331,7 +331,15 @@ def test_auto_settled_peer_verify_clears_agent_current_task_id(
         assert l1["task"]["target_finding_id"] == fid
         assert l2["task"]["target_finding_id"] == fid
 
-        # Verifier 1 flags PII/legal -> quarantines finding and auto-settles Verifier 2's claimed lease.
+        # Simulate legacy/unscrubbed residual PII so server-side H20 check confirms the violation,
+        # triggering immediate quarantine and auto-settling Verifier 2's claimed lease.
+        with app.state.db.transaction() as conn:
+            conn.execute(
+                "UPDATE findings SET summary = summary || ' Contact PAN ABCDE1234F.' WHERE id = ?",
+                (fid,),
+            )
+
+        # Verifier 1 flags PII/legal -> server-confirmed quarantine auto-settles Verifier 2's claimed lease.
         flag = client.post(
             "/api/desk/submit",
             headers=v1,
@@ -352,6 +360,7 @@ def test_auto_settled_peer_verify_clears_agent_current_task_id(
             },
         )
         assert flag.status_code == 200, flag.text
+        assert flag.json()["quarantined"] is True
 
         # Verifier 2's agents.current_task_id must be cleared to NULL (not left stale on the settled task).
         with app.state.db.read() as conn:

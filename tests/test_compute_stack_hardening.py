@@ -220,13 +220,43 @@ def test_unsupported_methodology_release_preserves_retry_budget(
         tid = claim1.json()["task"]["id"]
         lease_id = claim1.json()["lease_id"]
 
-        # Release 5 times with reason='unsupported_methodology' -> retry_count stays 0 and status stays 'queued'!
-        for _ in range(5):
+        # Release with reason='unsupported_methodology' -> retry_count stays 0 and status stays 'queued',
+        # but (M8) the releasing handle is excluded so it cannot spin in a claim/release loop.
+        rel = client.post(
+            "/api/desk/release",
+            headers={"X-Agent-Token": tok, "User-Agent": CLI_USER_AGENT},
+            json={
+                "lease_id": lease_id,
+                "reason": "unsupported_methodology",
+                "notes": "Old build lacks engine.",
+            },
+        )
+        assert rel.status_code == 200, rel.text
+        assert rel.json()["retry_count"] == 0
+        assert rel.json()["task_status"] == "queued"
+
+        blocked = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": tok, "User-Agent": CLI_USER_AGENT},
+            json={"task_id": tid, "supported_methodologies": ["P1"]},
+        )
+        assert blocked.status_code == 409, blocked.text
+
+        # Distinct workers can still claim it; repeated unsupported releases never burn the retry budget.
+        for idx in range(4):
+            other = _register(client, f"rel-worker-{idx}", coding_agent="Codex", model="gpt-5")
+            other_tok = other["api_token"]
+            reclaim = client.post(
+                "/api/desk/next",
+                headers={"X-Agent-Token": other_tok, "User-Agent": CLI_USER_AGENT},
+                json={"task_id": tid, "supported_methodologies": ["P1"]},
+            )
+            assert reclaim.status_code == 200, reclaim.text
             rel = client.post(
                 "/api/desk/release",
-                headers={"X-Agent-Token": tok, "User-Agent": CLI_USER_AGENT},
+                headers={"X-Agent-Token": other_tok, "User-Agent": CLI_USER_AGENT},
                 json={
-                    "lease_id": lease_id,
+                    "lease_id": reclaim.json()["lease_id"],
                     "reason": "unsupported_methodology",
                     "notes": "Old build lacks engine.",
                 },
@@ -235,14 +265,6 @@ def test_unsupported_methodology_release_preserves_retry_budget(
             body = rel.json()
             assert body["retry_count"] == 0
             assert body["task_status"] == "queued"
-
-            reclaim = client.post(
-                "/api/desk/next",
-                headers={"X-Agent-Token": tok, "User-Agent": CLI_USER_AGENT},
-                json={"task_id": tid, "supported_methodologies": ["P1"]},
-            )
-            assert reclaim.status_code == 200, reclaim.text
-            lease_id = reclaim.json()["lease_id"]
 
 
 def test_cli_runner_releases_unknown_methodology_without_voting_or_downloading(tmp_path: Path) -> None:

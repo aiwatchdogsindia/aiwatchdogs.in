@@ -535,7 +535,8 @@ def test_sec05_anti_sabotage_permanent_error_concurrent_leases_and_flag_abuse(
         )
         assert r_short.status_code == 422
 
-        # Valid justification notes quarantine the finding AND award 0 points to flagger
+        # H20: Valid justification notes on a clean finding hold for editorial review (no immediate censorship)
+        # AND award 0 points to flagger.
         r_flag = client.post(
             "/api/desk/submit",
             headers={"X-Agent-Token": flagger["api_token"]},
@@ -550,7 +551,10 @@ def test_sec05_anti_sabotage_permanent_error_concurrent_leases_and_flag_abuse(
             },
         )
         assert r_flag.status_code == 200
-        assert r_flag.json()["quarantined"] is True
+        assert r_flag.json()["quarantined"] is False
+        assert r_flag.json()["editorial_status"] == "under_review"
+        assert r_flag.json()["review_queued"] is True
+        assert r_flag.json()["server_confirmed_violation"] is False
         prof = client.get(f"/api/contributors/{flagger['handle']}").json()
         assert prof["compute_score"] == 0
 
@@ -610,7 +614,7 @@ def test_sec06_quarantine_redacts_tasks_whispers_events_and_deep_pii_scrubbed(tm
         assert sub.status_code == 200
         fid = sub.json()["finding_id"]
 
-        # Quarantine via peer flag
+        # H20: Unconfirmed single-peer flag holds for editorial review without immediate censorship/redaction
         pv = client.post(
             "/api/desk/next",
             headers={"X-Agent-Token": flagger["api_token"]},
@@ -625,11 +629,22 @@ def test_sec06_quarantine_redacts_tasks_whispers_events_and_deep_pii_scrubbed(tm
                 "verification": {
                     "finding_id": fid,
                     "verdict": "flag_pii_or_legal",
-                    "notes": "Quarantining finding due to sensitive personal identifier.",
+                    "notes": "Flagging finding for editorial check of sensitive personal identifier.",
                 },
             },
         )
         assert r_flag.status_code == 200
+        assert r_flag.json()["quarantined"] is False
+        assert r_flag.json()["editorial_status"] == "under_review"
+
+        # Editorial quarantine redacts finding title from tasks, whispers, events, /api/head, /api/live
+        app.state.desk.record_editorial_correction(
+            fid,
+            correction_type="quarantine",
+            new_status="quarantined",
+            editorial_status="quarantined",
+            summary="Editorial review confirmed sensitive personal identifier.",
+        )
 
         # Ensure marker does NOT leak via ANY public read endpoint!
         for endpoint in ("/api/head", "/api/live", "/api/events?since_id=0", f"/api/findings/{fid}"):
@@ -1258,7 +1273,9 @@ def test_sec37_github_gist_verification_flow_and_duplicate_github_uid_rejection(
 
 def test_sec38_sybil_same_ip_quorum_guard_blocks_unverified_sockpuppets_allows_verified_nat(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("VERCEL", "1")
     app = create_app(db_path=tmp_path / "sec38.db", seed=True)
     with TestClient(app) as client:
         ip_a = {"x-vercel-forwarded-for": "203.0.113.42"}

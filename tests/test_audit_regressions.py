@@ -1441,7 +1441,8 @@ def test_recursive_pii_scrubbing_and_flag_pii_or_legal_full_quarantine(tmp_path:
             assert "ABCDE1234F" not in json.dumps(before_detail)
             assert "9876543210" not in json.dumps(before_detail)
 
-            # Peer verifier flags PII / legal issue -> IMMEDIATE QUARANTINE across ALL public endpoints!
+            # H20: On an already-scrubbed clean finding, a single peer flag_pii_or_legal holds for human
+            # editorial review (editorial_status='under_review') WITHOUT immediate quarantine/redaction.
             pv_claim = client.post(
                 "/api/desk/next",
                 headers={"X-Agent-Token": verifier["api_token"]},
@@ -1463,8 +1464,44 @@ def test_recursive_pii_scrubbing_and_flag_pii_or_legal_full_quarantine(tmp_path:
                 },
             )
             assert pv_sub.status_code == 200
-            assert pv_sub.json()["finding_status"] == "quarantined"
-            assert pv_sub.json()["quarantined"] is True
+            assert pv_sub.json()["finding_status"] == "peer_review"
+            assert pv_sub.json()["editorial_status"] == "under_review"
+            assert pv_sub.json()["quarantined"] is False
+            assert pv_sub.json()["review_queued"] is True
+            assert pv_sub.json()["server_confirmed_violation"] is False
+
+            # When server-side inspection DOES confirm residual PII (e.g., legacy/unscrubbed record),
+            # a peer flag_pii_or_legal triggers IMMEDIATE QUARANTINE across ALL public endpoints!
+            verifier2 = _register(client, "q-verifier-2")
+            with app.state.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE findings SET summary = summary || ' Contact PAN ABCDE1234F.' WHERE id = ?",
+                    (fid,),
+                )
+            pv_claim2 = client.post(
+                "/api/desk/next",
+                headers={"X-Agent-Token": verifier2["api_token"]},
+                json={"handle": verifier2["handle"], "mode": "verify"},
+            )
+            assert pv_claim2.status_code == 200
+            pv_sub2 = client.post(
+                "/api/desk/submit",
+                headers={"X-Agent-Token": verifier2["api_token"]},
+                json={
+                    "lease_id": pv_claim2.json()["lease_id"],
+                    "outcome": "verification",
+                    "verification": {
+                        "finding_id": fid,
+                        "verdict": "flag_pii_or_legal",
+                        "checks": {"neutrality_privacy": "fail"},
+                        "notes": "Confirmed residual PAN in finding summary.",
+                    },
+                },
+            )
+            assert pv_sub2.status_code == 200
+            assert pv_sub2.json()["finding_status"] == "quarantined"
+            assert pv_sub2.json()["quarantined"] is True
+            assert pv_sub2.json()["server_confirmed_violation"] is True
 
             # Excluded from /api/findings list, /api/head, and /api/graph
             assert client.get("/api/findings").json()["total"] == 0

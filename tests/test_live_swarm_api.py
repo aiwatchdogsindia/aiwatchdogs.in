@@ -511,11 +511,22 @@ def test_swarm_live_quarantine_redaction_and_sse_release_event(tmp_path: Path) -
                 "verification": {
                     "finding_id": fid,
                     "verdict": "flag_pii_or_legal",
-                    "notes": "Quarantining finding due to sensitive personal identifier.",
+                    "notes": "Flagging finding for editorial check of sensitive personal identifier.",
                 },
             },
         )
         assert flag.status_code == 200
+        assert flag.json()["quarantined"] is False
+        assert flag.json()["editorial_status"] == "under_review"
+
+        # Editorial review confirms quarantine -> redacts marker from /api/swarm/live
+        app.state.desk.record_editorial_correction(
+            fid,
+            correction_type="quarantine",
+            new_status="quarantined",
+            editorial_status="quarantined",
+            summary="Editorial review confirmed sensitive personal identifier.",
+        )
 
         # Marker MUST NOT leak via /api/swarm/live
         live_resp = client.get("/api/swarm/live")

@@ -17,7 +17,7 @@ _BASE = datetime(2026, 11, 1, tzinfo=UTC)
 
 
 def _seed(db: Database) -> None:
-    """Ten fresh exam findings (P9), two older police ones (P1), one older budget one (UB1)."""
+    """Ten fresh exam findings (P9), two older police ones (P1), one older budget one (UB1), one project each."""
     rows: list[tuple[str, str, str, str]] = []
     for i in range(10):
         rows.append((f"fnd-p9-{i:02d}", "P9", "verified", (_BASE + timedelta(days=20, hours=i)).isoformat()))
@@ -25,27 +25,31 @@ def _seed(db: Database) -> None:
     rows.append(("fnd-p1-b", "P1", "verified", (_BASE + timedelta(days=1)).isoformat()))
     rows.append(("fnd-ub1-a", "UB1", "verified", (_BASE + timedelta(days=3)).isoformat()))
     rows.append(("fnd-p1-review", "P1", "peer_review", (_BASE + timedelta(days=30)).isoformat()))
+    # The mix takes turns between projects (missions), so each methodology lives in its own mission.
+    mission_for_code = {"P9": "m-p9", "P1": "m-p1", "UB1": "m-ub1"}
     with db.transaction() as conn:
-        conn.execute(
-            """
-            INSERT INTO missions (
-                id, slug, title, description, pillar, methodology_code, jurisdiction,
-                ministry_or_authority, status, priority, total_tasks, completed_tasks, created_at
-            ) VALUES ('m-1', 'm-1', 'Mixed', 'Desc', 'budget', 'P1', 'Union', 'MoF', 'active', 1, 1, 1, ?)
-            """,
-            (_BASE.isoformat(),),
-        )
+        for code, mid in mission_for_code.items():
+            conn.execute(
+                """
+                INSERT INTO missions (
+                    id, slug, title, description, pillar, methodology_code, jurisdiction,
+                    ministry_or_authority, status, priority, total_tasks, completed_tasks, created_at
+                ) VALUES (?, ?, ?, 'Desc', 'budget', ?, 'Union', 'MoF', 'active', 1, 1, 1, ?)
+                """,
+                (mid, mid, f"Project {code}", code, _BASE.isoformat()),
+            )
         for fid, code, status, when in rows:
+            mid = mission_for_code[code]
             conn.execute(
                 """
                 INSERT INTO findings (
                     id, mission_id, mission_slug, pillar, title, summary, methodology_code,
                     entity_name, jurisdiction, fiscal_year, severity, rule_triggered, submitted_by, status,
                     created_at, verified_at
-                ) VALUES (?, 'm-1', 'm-1', 'budget', ?, 'Summary', ?, 'Entity', 'Union', '2025-26', 'medium',
+                ) VALUES (?, ?, ?, 'budget', ?, 'Summary', ?, 'Entity', 'Union', '2025-26', 'medium',
                     'RULE', 'auditor-1', ?, ?, ?)
                 """,
-                (fid, f"Lead {fid}", code, status, when, when if status == "verified" else None),
+                (fid, mid, mid, f"Lead {fid}", code, status, when, when if status == "verified" else None),
             )
 
 
