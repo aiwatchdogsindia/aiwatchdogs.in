@@ -29,7 +29,12 @@ const SSE_EVENTS = [
 ];
 
 const MAX_IMMEDIATE_FAILURES = 3;
-const PERMANENT_DISABLE_STATUSES = new Set([404, 405, 501, 503]);
+// Only truly unsupported endpoints (405/501) disable the stream permanently.
+// Transient 404/503 (e.g. during deploys or capacity caps) back off to a slow cooldown retry.
+const PERMANENT_DISABLE_STATUSES = new Set([405, 501]);
+const COOLDOWN_STATUSES = new Set([404, 503]);
+const COOLDOWN_BASE_MS = 60_000;
+const COOLDOWN_MAX_MS = 300_000;
 
 export function useSwarmStream(
   onEvent?: (evt: SseEventPacket) => void,
@@ -65,6 +70,7 @@ export function useSwarmStream(
     let probeAbort: AbortController | null = null;
     let attempts = 0;
     let immediateFailures = 0;
+    let cooldownSteps = 0;
 
     const clearRetryTimer = () => {
       if (retryTimer !== null) {
@@ -90,8 +96,26 @@ export function useSwarmStream(
       retryTimer = window.setTimeout(connect, delay);
     };
 
-    const probeStreamAvailability = async (url: string): Promise<boolean> => {
-      if (typeof fetch !== 'function') return false;
+    const scheduleCooldownRetry = (hintDelayMs?: number) => {
+      if (closed || permanentlyDisabled) return;
+      cooldownSteps += 1;
+      immediateFailures = 0;
+      setStatus('offline');
+      clearRetryTimer();
+      if (document.visibilityState === 'hidden') return;
+      const backoffMs = Math.min(
+        COOLDOWN_MAX_MS,
+        COOLDOWN_BASE_MS * Math.pow(2, Math.min(cooldownSteps - 1, 3)),
+      );
+      const baseMs = hintDelayMs && hintDelayMs > 0 ? Math.min(COOLDOWN_MAX_MS, Math.max(5000, hintDelayMs)) : backoffMs;
+      const jitter = Math.floor(Math.random() * Math.min(15_000, baseMs * 0.25));
+      retryTimer = window.setTimeout(connect, baseMs + jitter);
+    };
+
+    const probeStreamAvailability = async (
+      url: string,
+    ): Promise<{ outcome: 'permanent' | 'cooldown' | 'retry'; retryAfterMs?: number }> => {
+      if (typeof fetch !== 'function') return { outcome: 'retry' };
       probeAbort?.abort();
       const controller = new AbortController();
       probeAbort = controller;
@@ -101,16 +125,24 @@ export function useSwarmStream(
           headers: { Accept: 'text/event-stream' },
           signal: controller.signal,
         });
-        const disabled = PERMANENT_DISABLE_STATUSES.has(res.status);
+        const retryAfterRaw = res.headers.get('Retry-After');
+        const retryAfterSec = retryAfterRaw && /^\d+$/.test(retryAfterRaw.trim()) ? Number(retryAfterRaw.trim()) : 0;
+        const retryAfterMs = retryAfterSec > 0 ? retryAfterSec * 1000 : undefined;
+        let outcome: 'permanent' | 'cooldown' | 'retry' = 'retry';
+        if (PERMANENT_DISABLE_STATUSES.has(res.status)) {
+          outcome = 'permanent';
+        } else if (COOLDOWN_STATUSES.has(res.status)) {
+          outcome = 'cooldown';
+        }
         controller.abort();
         try {
           await res.body?.cancel();
         } catch {
           // ignore body cancel error after abort
         }
-        return disabled;
+        return { outcome, retryAfterMs };
       } catch {
-        return false;
+        return { outcome: 'retry' };
       } finally {
         if (probeAbort === controller) probeAbort = null;
       }
@@ -132,6 +164,7 @@ export function useSwarmStream(
         openedThisAttempt = true;
         attempts = 0;
         immediateFailures = 0;
+        cooldownSteps = 0;
         setStatus('live');
       };
 
@@ -139,6 +172,7 @@ export function useSwarmStream(
         if (closed || es !== currentEs) return;
         openedThisAttempt = true;
         immediateFailures = 0;
+        cooldownSteps = 0;
         setStatus('live');
         let parsed: Record<string, unknown> = {};
         try {
@@ -193,19 +227,21 @@ export function useSwarmStream(
         if (!openedThisAttempt) {
           immediateFailures += 1;
           if (immediateFailures >= MAX_IMMEDIATE_FAILURES) {
-            permanentlyDisabled = true;
-            clearRetryTimer();
-            setStatus('offline');
+            scheduleCooldownRetry();
             return;
           }
           if (immediateFailures === 1) {
             setStatus('reconnecting');
-            void probeStreamAvailability(streamUrl).then((isPermanent) => {
+            void probeStreamAvailability(streamUrl).then(({ outcome, retryAfterMs }) => {
               if (closed) return;
-              if (isPermanent) {
+              if (outcome === 'permanent') {
                 permanentlyDisabled = true;
                 clearRetryTimer();
                 setStatus('offline');
+                return;
+              }
+              if (outcome === 'cooldown') {
+                scheduleCooldownRetry(retryAfterMs);
                 return;
               }
               scheduleReconnect();

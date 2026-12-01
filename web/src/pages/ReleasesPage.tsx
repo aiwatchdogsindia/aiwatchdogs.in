@@ -189,7 +189,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
         </ul>
       )}
 
-      {loadMoreError && (
+      {loadMoreError && !loading && !error && (
         <div
           className="state-banner"
           role="alert"
@@ -214,7 +214,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
       )}
 
       <nav className="pagination-bar" aria-label="Release pages">
-        {hasMore && !loading ? (
+        {hasMore && !loading && !error ? (
           <button
             type="button"
             className="btn btn-secondary btn-sm"

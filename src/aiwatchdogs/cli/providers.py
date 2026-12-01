@@ -335,6 +335,42 @@ def wrap_untrusted_data_block(tag_name: str, body: str) -> tuple[str, str]:
     return f"{open_tag}\n{sanitized}\n{close_tag}", nonce
 
 
+def _safe_nonneg_int(value: Any) -> int:
+    """Coerce provider-reported token counts safely without crashing on strings, commas, NaN, or Infinity."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return 0
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    if isinstance(value, str):
+        cleaned = value.strip().replace(",", "")
+        if not cleaned:
+            return 0
+        try:
+            return max(0, int(cleaned))
+        except ValueError:
+            try:
+                fval = float(cleaned)
+            except ValueError:
+                return 0
+            if not math.isfinite(fval):
+                return 0
+            try:
+                return max(0, int(fval))
+            except (TypeError, ValueError, OverflowError):
+                return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def calculate_actual_cost_usd(
     provider_cfg: ProviderInfo,
     *,
@@ -355,14 +391,8 @@ def calculate_actual_cost_usd(
             return round(rep_val, 6)
     if prompt_tokens is not None or completion_tokens is not None:
         in_rate, out_rate = _lookup_pricing_per_1m(provider_cfg)
-        try:
-            in_tok = max(0, int(prompt_tokens or 0)) if not isinstance(prompt_tokens, bool) else 0
-        except (TypeError, ValueError):
-            in_tok = 0
-        try:
-            out_tok = max(0, int(completion_tokens or 0)) if not isinstance(completion_tokens, bool) else 0
-        except (TypeError, ValueError):
-            out_tok = 0
+        in_tok = _safe_nonneg_int(prompt_tokens)
+        out_tok = _safe_nonneg_int(completion_tokens)
         calc = (in_tok / 1_000_000.0) * in_rate + (out_tok / 1_000_000.0) * out_rate
         if math.isfinite(calc) and calc > 0:
             return round(max(1e-6, calc), 6)

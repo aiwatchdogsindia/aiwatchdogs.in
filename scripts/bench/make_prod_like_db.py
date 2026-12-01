@@ -174,7 +174,8 @@ def main() -> None:
             for j in range(nf):
                 fcount += 1
                 base = dict(tmpl[(fcount + j) % len(tmpl)]) if tmpl else {}
-                fid = f"fnd-{hashlib.sha1(f'{t["id"]}-{j}'.encode()).hexdigest()[:16]}"
+                tid = t["id"]
+                fid = f"fnd-{hashlib.sha1(f'{tid}-{j}'.encode()).hexdigest()[:16]}"
                 verified_at = at(frac * 0.97 + 0.02 + rnd.random() * 0.01)
                 finding_rows.append(
                     (

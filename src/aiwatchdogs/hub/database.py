@@ -2108,7 +2108,7 @@ def _reconcile_pairwise_quorum_backfill(
     - Recomputes ``missions.verified_findings_count`` and ``agents.findings_verified`` and clears
       ``summary_cache``.
     """
-    from aiwatchdogs.hub.quorum import DEFAULT_REQUIRED_QUORUM, evaluate_pairwise_quorum
+    from aiwatchdogs.hub.quorum import DEFAULT_REQUIRED_QUORUM, coerce_bool_flag, evaluate_pairwise_quorum
 
     if is_postgres and set_column_default:
         conn.execute(f"ALTER TABLE findings ALTER COLUMN required_quorum SET DEFAULT {DEFAULT_REQUIRED_QUORUM}")
@@ -2121,6 +2121,7 @@ def _reconcile_pairwise_quorum_backfill(
     )
 
     # Bulk read #1: compact finding headers (+ author identity columns when available)
+    # Correlated LIMIT 1 guarantees at most one agents row per finding even if legacy mixed-case handles coexist.
     if has_identity_cols:
         findings = conn.execute(
             """
@@ -2133,8 +2134,15 @@ def _reconcile_pairwise_quorum_backfill(
                    COALESCE(fa.registered_ip_hash, '') AS author_ip_hash
             FROM findings f
             LEFT JOIN agents fa
-              ON (f.submitted_by_agent_id IS NOT NULL AND fa.id = f.submitted_by_agent_id)
-              OR (f.submitted_by_agent_id IS NULL AND LOWER(fa.handle) = LOWER(f.submitted_by))
+              ON fa.id = COALESCE(
+                  NULLIF(TRIM(f.submitted_by_agent_id), ''),
+                  (
+                      SELECT a.id FROM agents a
+                      WHERE LOWER(a.handle) = LOWER(f.submitted_by)
+                      ORDER BY CASE WHEN a.handle = f.submitted_by THEN 0 ELSE 1 END, a.id ASC
+                      LIMIT 1
+                  )
+              )
             WHERE f.status IN ('verified', 'peer_review', 'raw_lead')
               AND COALESCE(f.quarantined, 0) = 0
             """
@@ -2167,9 +2175,15 @@ def _reconcile_pairwise_quorum_backfill(
             FROM peer_verifications pv
             JOIN findings f ON f.id = pv.finding_id
             LEFT JOIN agents pva
-              ON (pv.verifier_node_id IS NOT NULL AND TRIM(pv.verifier_node_id) != '' AND pva.id = pv.verifier_node_id)
-              OR ((pv.verifier_node_id IS NULL OR TRIM(pv.verifier_node_id) = '')
-                  AND LOWER(pva.handle) = LOWER(COALESCE(pv.contributor_id, pv.verifier_handle, '')))
+              ON pva.id = COALESCE(
+                  NULLIF(TRIM(pv.verifier_node_id), ''),
+                  (
+                      SELECT a.id FROM agents a
+                      WHERE LOWER(a.handle) = LOWER(COALESCE(pv.contributor_id, pv.verifier_handle, ''))
+                      ORDER BY CASE WHEN a.handle = COALESCE(pv.contributor_id, pv.verifier_handle, '') THEN 0 ELSE 1 END, a.id ASC
+                      LIMIT 1
+                  )
+              )
             WHERE f.status IN ('verified', 'peer_review', 'raw_lead')
               AND COALESCE(f.quarantined, 0) = 0
             ORDER BY pv.finding_id ASC, pv.created_at ASC, pv.id ASC
@@ -2224,8 +2238,12 @@ def _reconcile_pairwise_quorum_backfill(
     fallback_task_specs: list[tuple[str, str, str, str]] = []
     any_status_changed = False
 
+    seen_fids: set[str] = set()
     for f in findings:
         fid = str(f["id"])
+        if fid in seen_fids:
+            continue
+        seen_fids.add(fid)
         cur_status = str(f["status"] or "")
         cur_confirm = int(f["confirm_count"] or 0)
         cur_dispute = int(f["dispute_count"] or 0)
@@ -2234,8 +2252,8 @@ def _reconcile_pairwise_quorum_backfill(
         cur_verified_at = f["verified_at"]
 
         f_keys = set(f.keys())
-        author_gh_verified = bool(
-            int((f["author_github_verified"] if "author_github_verified" in f_keys else 0) or 0)
+        author_gh_verified = coerce_bool_flag(
+            f["author_github_verified"] if "author_github_verified" in f_keys else 0
         )
         author_gh_uid = f["author_github_user_id"] if "author_github_user_id" in f_keys else None
         author_ip_hash = f["author_ip_hash"] if "author_ip_hash" in f_keys else ""

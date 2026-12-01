@@ -232,9 +232,19 @@ def _frontmatter(
     return "\n".join(lines)
 
 
+def _escape_md_inline_syntax(text: str) -> str:
+    """Escape Markdown link/image/code syntax while keeping normal prose punctuation readable."""
+    return (
+        text.replace("\\", "\\\\")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("`", "\\`")
+    )
+
+
 def _md_cell(val: Any, *, max_len: int = 120) -> str:
     text = sanitize_markdown_inline(val, max_len=max_len)
-    text = text.replace("|", "\\|").replace("[", "\\[").replace("]", "\\]").replace("`", "\\`")
+    text = _escape_md_inline_syntax(text).replace("|", "\\|")
     if len(text) > max_len:
         cut = text[: max_len - 1]
         if cut.endswith("\\"):
@@ -245,16 +255,20 @@ def _md_cell(val: Any, *, max_len: int = 120) -> str:
 
 def _md_inline(val: Any, *, max_len: int = 400) -> str:
     """Sanitize untrusted single-line text for Markdown inline interpolation."""
-    return sanitize_markdown_inline(val, max_len=max_len)
+    return _escape_md_inline_syntax(sanitize_markdown_inline(val, max_len=max_len))
 
 
 def _md_code(val: Any, *, max_len: int = 120) -> str:
-    """Sanitize untrusted text interpolated inside single-backtick inline code spans."""
-    return sanitize_markdown_inline(val, max_len=max_len).replace("`", "\\`")
+    """Sanitize untrusted text interpolated inside single-backtick inline code spans.
+
+    CommonMark ignores backslash escapes inside inline code spans, so backticks must be
+    removed/replaced rather than backslash-escaped to prevent breaking out of the code span.
+    """
+    return sanitize_markdown_inline(val, max_len=max_len).replace("`", "'")
 
 
 def _md_prose(val: Any, *, max_len: int = 4000) -> str:
-    """Sanitize untrusted prose for Markdown paragraphs (blocks raw HTML & heading/rule injection)."""
+    """Sanitize untrusted prose for Markdown paragraphs (blocks raw HTML, links, and heading/rule injection)."""
     raw = str("" if val is None else val).replace("\r\n", "\n").replace("\r", "\n")
     cleaned_lines: list[str] = []
     for raw_line in raw.split("\n"):
@@ -263,12 +277,16 @@ def _md_prose(val: Any, *, max_len: int = 4000) -> str:
             if cleaned_lines and cleaned_lines[-1] != "":
                 cleaned_lines.append("")
             continue
-        if line[0] in {"#", ">", "`", "~"} or re.fullmatch(r"[-*_]{3,}", line):
+        line = _escape_md_inline_syntax(line)
+        if line[0] in {"#", ">", "~"} or re.fullmatch(r"[-*_=]{3,}", line):
             line = "\\" + line
         cleaned_lines.append(line)
     text = "\n".join(cleaned_lines).strip()
     if len(text) > max_len:
-        text = text[: max_len - 1] + "…"
+        cut = text[: max_len - 1]
+        if cut.endswith("\\"):
+            cut = cut[:-1]
+        text = cut + "…"
     return text
 
 
@@ -1601,19 +1619,20 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         return "\n".join(out)
 
     mission_slug = _md_inline(detail.get("mission_slug") or "", max_len=128)
+    raw_title = sanitize_markdown_inline(detail.get("title"), max_len=300)
     safe_title = _md_inline(detail.get("title"), max_len=300)
     safe_headline = _md_inline(detail.get("headline"), max_len=300) if detail.get("headline") else ""
     safe_agent = _md_inline(detail.get("submitted_coding_agent"), max_len=120) if detail.get("submitted_coding_agent") else ""
     out: list[str] = [
         _frontmatter(
-            title=f"{safe_title} — AI Watchdogs India",
+            title=f"{raw_title} — AI Watchdogs India",
             canonical_url=f"{base_url}/findings/{fid}",
             markdown_url=f"{base_url}/findings/{fid}.md",
             base_url=base_url,
             extra={
                 "finding_id": fid,
-                "status": _md_inline(detail.get("status") or "", max_len=64),
-                "methodology_code": _md_inline(detail.get("methodology_code") or "", max_len=64),
+                "status": sanitize_markdown_inline(detail.get("status") or "", max_len=64),
+                "methodology_code": sanitize_markdown_inline(detail.get("methodology_code") or "", max_len=64),
             },
         ),
         f"# {safe_title}",
@@ -1645,7 +1664,7 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         out.append("| Metric | Value |")
         out.append("| :--- | :--- |")
         for k, v in metrics.items():
-            out.append(f"| `{_md_cell(k, max_len=50)}` | {_md_cell(v, max_len=120)} |")
+            out.append(f"| `{_md_code(k, max_len=50).replace('|', '/')}` | {_md_cell(v, max_len=120)} |")
         out.append("")
 
     benign = detail.get("benign_explanations") or []

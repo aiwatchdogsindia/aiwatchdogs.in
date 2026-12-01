@@ -40,6 +40,7 @@ _INITIAL_DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_PATH
 ENV_CONFIG_PATH = "AIWATCHDOGS_CONFIG_PATH"
 ENV_API_TOKEN = "AIWATCHDOGS_API_TOKEN"
 ENV_HANDLE = "AIWATCHDOGS_HANDLE"
+ENV_HUB_URL = "AIWATCHDOGS_HUB_URL"
 AGENTS_DIRNAME = "agents"
 LEGACY_NODE_FILENAME = "node.json"
 _HANDLE_FILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -145,14 +146,46 @@ class AgentConfig(BaseModel):
         return f"{base}/a/{self.handle}" if self.handle else base
 
 
+def resolve_env_api_token(
+    *,
+    hub_url: str,
+    handle: str = "",
+    existing: AgentConfig | None = None,
+) -> str:
+    """Return ``AIWATCHDOGS_API_TOKEN`` ONLY when both normalized hub origin and bound handle match.
+
+    The env token is scoped strictly to ``AIWATCHDOGS_HUB_URL`` when set, else ``DEFAULT_HUB_URL``
+    (https://aiwatchdogs.in), so running a command with ``--hub https://other-host`` (or loading a
+    config pointing at another Hub) never leaks a shell-exported token to an unrelated Hub.
+    """
+    env_tok = os.environ.get(ENV_API_TOKEN, "").strip()
+    if not env_tok:
+        return ""
+    target_origin = normalize_hub_origin(hub_url)
+    if not target_origin:
+        return ""
+    env_hub = os.environ.get(ENV_HUB_URL, "").strip()
+    allowed_origin = normalize_hub_origin(env_hub or DEFAULT_HUB_URL)
+    if not allowed_origin or allowed_origin != target_origin:
+        return ""
+    target_handle = _clean_handle(handle)
+    env_handle = _clean_handle(os.environ.get(ENV_HANDLE))
+    if env_handle and target_handle and env_handle != target_handle:
+        return ""
+    if not env_handle and existing is not None and existing.handle.strip() and target_handle:
+        if _clean_handle(existing.handle) != target_handle:
+            return ""
+    return env_tok
+
+
 def resolve_reusable_token(
     existing: AgentConfig | None,
     *,
     hub_url: str,
     handle: str,
 ) -> str:
-    """Return a stored API token ONLY when both normalized hub origin AND handle match."""
-    env_tok = os.environ.get(ENV_API_TOKEN, "").strip()
+    """Return a stored or env API token ONLY when both normalized hub origin AND handle match."""
+    env_tok = resolve_env_api_token(hub_url=hub_url, handle=handle, existing=existing)
     if env_tok:
         return env_tok
     if existing is None:
@@ -711,9 +744,10 @@ def load_config(path: str | Path | None = None) -> AgentConfig | None:
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in config file {cfg_path}")
     cfg = AgentConfig.model_validate(data)
-    env_tok = os.environ.get(ENV_API_TOKEN, "").strip()
-    if env_tok and not cfg.api_token:
-        cfg.api_token = env_tok
+    if not cfg.api_token:
+        env_tok = resolve_env_api_token(hub_url=cfg.hub_url, handle=cfg.handle, existing=cfg)
+        if env_tok:
+            cfg.api_token = env_tok
     return cfg
 
 

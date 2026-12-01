@@ -38,6 +38,7 @@ from aiwatchdogs.cli.config import (
 from aiwatchdogs.cli.providers import (
     BudgetTracker,
     ProviderInfo,
+    _safe_nonneg_int,
     enrich_finding_summary,
     is_paid_provider,
     render_deterministic_summary,
@@ -2349,8 +2350,8 @@ class AgentRunner:
                 budget_tracker=self.budget_tracker,
                 http_client=self.llm_http_client,
             )
-            self._task_input_tokens += int(reading_stats.get("input_tokens") or 0)
-            self._task_output_tokens += int(reading_stats.get("output_tokens") or 0)
+            self._task_input_tokens += _safe_nonneg_int(reading_stats.get("input_tokens"))
+            self._task_output_tokens += _safe_nonneg_int(reading_stats.get("output_tokens"))
             rows_extracted = len(submission.get("rows") or [])
             if not self.heartbeat(
                 lease_id,
@@ -2519,8 +2520,8 @@ class AgentRunner:
                 max_usd=self.config.max_usd,
                 budget_tracker=self.budget_tracker,
             )
-            self._task_input_tokens += int(enriched.get("input_tokens") or 0)
-            self._task_output_tokens += int(enriched.get("output_tokens") or 0)
+            self._task_input_tokens += _safe_nonneg_int(enriched.get("input_tokens"))
+            self._task_output_tokens += _safe_nonneg_int(enriched.get("output_tokens"))
 
             # Deterministic verified numbers/summary NEVER overwritten by LLM prose!
             clean_title, _ = scrub_pii(enriched["title"])

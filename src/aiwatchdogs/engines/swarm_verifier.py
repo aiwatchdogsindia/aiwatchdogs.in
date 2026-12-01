@@ -861,6 +861,21 @@ _X1_ALLOWED_FINDING_FIELDS = frozenset(
 )
 
 
+def _norm_quote_matches_row(norm_quote: str, norm_row: str) -> bool:
+    """Match a normalized verbatim quote on token/decimal boundaries inside a normalized row.
+
+    Prevents partial-number or mid-token substring false matches such as ``"1,25,000 outstanding"``
+    matching ``"11,25,000 outstanding"`` or ``"50 crore"`` matching ``"12.50 crore"``.
+    """
+    if not norm_quote or not norm_row or norm_quote not in norm_row:
+        return False
+    first = norm_quote[0]
+    last = norm_quote[-1]
+    left_guard = r"(?<!\w)(?<!\d\.)" if (first.isalnum() or first == "_") else (r"(?<!\d)" if first == "." else "")
+    right_guard = r"(?!\w)(?!\.\d)" if (last.isalnum() or last == "_") else (r"(?!\d)" if last == "." else "")
+    return re.search(f"{left_guard}{re.escape(norm_quote)}{right_guard}", norm_row) is not None
+
+
 def _reading_rows_by_page(reading_entry: dict[str, Any]) -> dict[int, list[tuple[int, dict[str, Any], str]]]:
     """Index verified Stage 2 reading rows strictly by their page number (never including summary text)."""
     extraction = reading_entry.get("extraction") if isinstance(reading_entry.get("extraction"), dict) else {}
@@ -1458,9 +1473,13 @@ def verify_cross_check_submission(
                 grounding_failed = True
                 errors.append(f"{q_where}.verbatim_quote must be >= 8 normalized characters.")
                 continue
-            # Page-exact matching strictly against verified rows on q_page (never summary or wrong page!)
+            # Page-exact token-bounded matching strictly against verified rows on q_page (never summary or wrong page!)
             page_rows = rows_by_tid_page.get(rtid, {}).get(q_page, [])
-            quote_hits = [(r_idx, r_dict) for r_idx, r_dict, r_norm in page_rows if norm_vq in r_norm]
+            quote_hits = [
+                (r_idx, r_dict)
+                for r_idx, r_dict, r_norm in page_rows
+                if _norm_quote_matches_row(norm_vq, r_norm)
+            ]
             if not quote_hits:
                 grounding_failed = True
                 errors.append(

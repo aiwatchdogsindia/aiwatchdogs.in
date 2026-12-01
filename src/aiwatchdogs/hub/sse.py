@@ -19,6 +19,8 @@ import json
 import os
 import re
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +33,9 @@ _SAFE_EVENT_TYPE_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
 DEFAULT_MAX_SUBSCRIBERS = int(os.environ.get("AIWATCHDOGS_SSE_MAX_SUBSCRIBERS", "100"))
 DEFAULT_MAX_PER_CLIENT = int(os.environ.get("AIWATCHDOGS_SSE_MAX_PER_CLIENT", "5"))
 DEFAULT_POLL_SECONDS = max(1.0, float(os.environ.get("AIWATCHDOGS_SSE_POLL_SECONDS", "8.0")))
+DEFAULT_GAP_TTL_SECONDS = max(5.0, float(os.environ.get("AIWATCHDOGS_SSE_GAP_TTL_SECONDS", "60.0")))
+_MAX_PENDING_GAPS = 500
+_MAX_SEEN_IDS = 2000
 
 
 class SSESubscriberLimitError(Exception):
@@ -71,6 +76,34 @@ class SSEBroker:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._poller_task: asyncio.Task[None] | None = None
         self._poller_last_id: int = 0
+        self._pending_gap_ids: dict[int, float] = {}
+        self._poller_seen_ids: OrderedDict[int, None] = OrderedDict()
+        self._gap_ttl_seconds: float = DEFAULT_GAP_TTL_SECONDS
+
+    def _mark_seen_locked(self, ev_id: int) -> None:
+        self._pending_gap_ids.pop(ev_id, None)
+        self._poller_seen_ids[ev_id] = None
+        self._poller_seen_ids.move_to_end(ev_id)
+        while len(self._poller_seen_ids) > _MAX_SEEN_IDS:
+            self._poller_seen_ids.popitem(last=False)
+
+    def _record_gaps_locked(
+        self,
+        prev_high: int,
+        new_high: int,
+        observed_ids: set[int],
+        now_mono: float,
+    ) -> None:
+        if new_high <= prev_high + 1:
+            return
+        start_id = max(prev_high + 1, new_high - _MAX_PENDING_GAPS)
+        for missing_id in range(start_id, new_high):
+            if missing_id in observed_ids or missing_id in self._poller_seen_ids:
+                continue
+            self._pending_gap_ids.setdefault(missing_id, now_mono)
+        while len(self._pending_gap_ids) > _MAX_PENDING_GAPS:
+            oldest_key = min(self._pending_gap_ids, key=self._pending_gap_ids.__getitem__)
+            self._pending_gap_ids.pop(oldest_key, None)
 
     @property
     def subscriber_count(self) -> int:
@@ -193,7 +226,11 @@ class SSEBroker:
         with self._state_lock:
             if assigned_id is not None:
                 envelope["id"] = assigned_id
-                if assigned_id > self._poller_last_id:
+                prev_high = self._poller_last_id
+                self._mark_seen_locked(assigned_id)
+                if assigned_id > prev_high:
+                    if prev_high > 0 or (self._poller_task is not None and not self._poller_task.done()):
+                        self._record_gaps_locked(prev_high, assigned_id, {assigned_id}, time.monotonic())
                     self._poller_last_id = assigned_id
             subscribers_snapshot = list(self._subscribers)
             target_loop = self._loop
@@ -326,6 +363,117 @@ class SSEBroker:
                     self._poller_last_id = start_id
                 self._poller_task = loop.create_task(self._shared_cross_instance_poller())
 
+    def _fetch_events_by_ids(self, event_ids: list[int]) -> tuple[list[dict[str, Any]], set[int]]:
+        """Fetch committed non-quarantined events matching specific IDs (for late-committing gap recovery)."""
+        if self._db is None or not event_ids:
+            return [], set()
+        ids = sorted({int(x) for x in event_ids if int(x) > 0})[:_MAX_PENDING_GAPS]
+        if not ids:
+            return [], set()
+        placeholders = ", ".join("?" for _ in ids)
+        quarantine_guard = (
+            "(e.finding_id IS NULL OR NOT EXISTS ("
+            "SELECT 1 FROM findings f WHERE f.id = e.finding_id "
+            "AND (COALESCE(f.quarantined, 0) = 1 OR f.status = 'quarantined')))"
+        )
+        with self._db.read() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT e.id, e.event_type, e.payload_json, e.created_at
+                FROM events e
+                WHERE e.id IN ({placeholders}) AND {quarantine_guard}
+                ORDER BY e.id ASC
+                """,
+                tuple(ids),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        found_raw_ids: set[int] = set()
+        for r in rows:
+            ev_id = int(r["id"])
+            found_raw_ids.add(ev_id)
+            payload = loads_json(r["payload_json"], {})
+            if not isinstance(payload, dict):
+                payload = {}
+            if payload.get("redacted") is True:
+                continue
+            if "id" in payload:
+                payload.setdefault("item_id", payload.pop("id"))
+            results.append(
+                {
+                    **payload,
+                    "id": ev_id,
+                    "type": _sanitize_event_type(str(r["event_type"])),
+                    "timestamp": str(r["created_at"]),
+                }
+            )
+        return results, found_raw_ids
+
+    async def _poll_once(self) -> None:
+        """Run one poller cycle: resolve pending sequence gaps, then fetch newly committed events."""
+        now_mono = time.monotonic()
+        with self._state_lock:
+            if not self._subscribers:
+                return
+            expired = [
+                gid for gid, ts in self._pending_gap_ids.items() if (now_mono - ts) > self._gap_ttl_seconds
+            ]
+            for gid in expired:
+                self._pending_gap_ids.pop(gid, None)
+            pending_ids = sorted(self._pending_gap_ids.keys())
+
+        if pending_ids:
+            try:
+                recovered, found_raw_ids = await asyncio.to_thread(self._fetch_events_by_ids, pending_ids)
+            except Exception:
+                recovered, found_raw_ids = [], set()
+            if found_raw_ids:
+                to_deliver: list[dict[str, Any]] = []
+                with self._state_lock:
+                    for ev in recovered:
+                        ev_id = int(ev.get("id") or 0)
+                        if ev_id > 0 and ev_id not in self._poller_seen_ids:
+                            to_deliver.append(ev)
+                    for rid in found_raw_ids:
+                        self._mark_seen_locked(rid)
+                    subscribers_snapshot = list(self._subscribers)
+                for ev in to_deliver:
+                    for queue in subscribers_snapshot:
+                        self._enqueue(queue, ev)
+
+        with self._state_lock:
+            if not self._subscribers:
+                return
+            cursor = self._poller_last_id
+        batch_limit = 100
+        for _ in range(20):
+            try:
+                missed, last_raw_id, raw_count = await asyncio.to_thread(
+                    self._fetch_events_page, cursor, limit=batch_limit
+                )
+            except Exception:
+                break
+            prev_cursor = cursor
+            to_deliver = []
+            if last_raw_id > cursor:
+                cursor = last_raw_id
+                observed_ids = {int(ev["id"]) for ev in missed if ev.get("id") is not None}
+                with self._state_lock:
+                    for ev in missed:
+                        ev_id = int(ev.get("id") or 0)
+                        if ev_id > 0 and ev_id not in self._poller_seen_ids:
+                            to_deliver.append(ev)
+                    for oid in observed_ids:
+                        self._mark_seen_locked(oid)
+                    if last_raw_id > self._poller_last_id:
+                        self._record_gaps_locked(prev_cursor, last_raw_id, observed_ids, time.monotonic())
+                        self._poller_last_id = last_raw_id
+                    subscribers_snapshot = list(self._subscribers)
+                for ev in to_deliver:
+                    for queue in subscribers_snapshot:
+                        self._enqueue(queue, ev)
+            if raw_count < batch_limit:
+                break
+
     async def _shared_cross_instance_poller(self) -> None:
         """Single O(1) background task polling DB via asyncio.to_thread and fanning out to subscribers."""
         current_task = asyncio.current_task()
@@ -335,31 +483,7 @@ class SSEBroker:
                     if not self._subscribers:
                         break
                 await asyncio.sleep(self._poll_interval)
-                with self._state_lock:
-                    if not self._subscribers:
-                        break
-                    cursor = self._poller_last_id
-                batch_limit = 100
-                for _ in range(20):
-                    try:
-                        missed, last_raw_id, raw_count = await asyncio.to_thread(
-                            self._fetch_events_page, cursor, limit=batch_limit
-                        )
-                    except Exception:
-                        break
-                    if last_raw_id > cursor:
-                        cursor = last_raw_id
-                        with self._state_lock:
-                            if last_raw_id > self._poller_last_id:
-                                self._poller_last_id = last_raw_id
-                    if missed:
-                        with self._state_lock:
-                            subscribers_snapshot = list(self._subscribers)
-                        for ev in missed:
-                            for queue in subscribers_snapshot:
-                                self._enqueue(queue, ev)
-                    if raw_count < batch_limit:
-                        break
+                await self._poll_once()
         except asyncio.CancelledError:
             return
         finally:
@@ -395,6 +519,14 @@ class SSEBroker:
                 last_sent_id = await asyncio.to_thread(self.latest_event_id)
             else:
                 last_sent_id = 0
+            initial_floor_id = last_sent_id
+            delivered_ids: OrderedDict[int, None] = OrderedDict()
+
+            def _record_delivered(ev_id: int) -> None:
+                delivered_ids[ev_id] = None
+                delivered_ids.move_to_end(ev_id)
+                while len(delivered_ids) > _MAX_SEEN_IDS:
+                    delivered_ids.popitem(last=False)
 
             self._ensure_poller_running(loop, last_sent_id)
             deadline = (loop.time() + max_duration_seconds) if max_duration_seconds is not None else None
@@ -424,9 +556,11 @@ class SSEBroker:
                         replay_cursor = last_raw_id
                     for ev in replayed:
                         ev_id = int(ev.get("id") or 0)
-                        if ev_id <= last_sent_id:
+                        if ev_id <= initial_floor_id or ev_id in delivered_ids:
                             continue
-                        last_sent_id = ev_id
+                        _record_delivered(ev_id)
+                        if ev_id > last_sent_id:
+                            last_sent_id = ev_id
                         yield self._format_sse(str(ev.get("type", "whisper")), ev, event_id=ev_id)
                         sent += 1
                         if max_events is not None and sent >= max_events:
@@ -456,10 +590,13 @@ class SSEBroker:
                     event = await asyncio.wait_for(queue.get(), timeout=max(0.05, wait_timeout))
                     ev_id_raw = event.get("id")
                     ev_id = int(ev_id_raw) if ev_id_raw is not None else None
-                    if ev_id is not None and ev_id <= last_sent_id:
-                        continue
                     if ev_id is not None:
-                        last_sent_id = ev_id
+                        min_late_id = max(initial_floor_id, last_sent_id - _MAX_SEEN_IDS)
+                        if ev_id <= min_late_id or ev_id in delivered_ids:
+                            continue
+                        _record_delivered(ev_id)
+                        if ev_id > last_sent_id:
+                            last_sent_id = ev_id
                     yield self._format_sse(str(event.get("type", "whisper")), event, event_id=ev_id)
                     sent += 1
                     last_keepalive = loop.time()

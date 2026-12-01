@@ -1256,13 +1256,13 @@ def run_p7_only_one_bid(
                     target_value >= PROCESS_GAP_MIN_VALUE_INR
                     and target.bid_window_days is not None
                     and target.bid_window_days < CRITICAL_SHORT_WINDOW_DAYS
-                    and (target.effective_bids is None or target.effective_bids <= 2)
+                    and (target.effective_bids is None or 1 <= target.effective_bids <= 2)
                 )
                 or (
                     target_value >= PROCESS_GAP_14D_MIN_VALUE_INR
                     and target.bid_window_days is not None
                     and target.bid_window_days < SHORT_WINDOW_DAYS
-                    and (target.effective_bids is None or target.effective_bids <= 2)
+                    and (target.effective_bids is None or 1 <= target.effective_bids <= 2)
                 )
             )
         )

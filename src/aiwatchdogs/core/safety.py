@@ -98,6 +98,14 @@ _PHONE_BARE_RE = re.compile(r"(?<![\w₹])(?<!\d\.)([6-9]\d{9})(?![\w])")
 _PHONE_BARE_SPLIT_RE = re.compile(
     rf"(?<![\w])([6-9]\d{{4}}{_SEP}\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}})(?![\w])"
 )
+# 3) Phone numbers with an explicit contact/phone label glued directly onto the digits
+# (e.g. Mob9876543210, Phone9876543210, contact_9876543210, tel_no9876543210) while keeping
+# unrelated alphanumeric IDs and hex digests untouched.
+_PHONE_GLUED_LABEL_RE = re.compile(
+    rf"(?i)(\b(?:phone|mobile|mob|tel|telephone|ph|cell|contact|call|helpline|whatsapp)"
+    rf"(?:_?no\.?|_?num(?:ber)?)?_?)"
+    rf"((?:\+?91{_SEP}?|0)?(?:[6-9]\d{{4}}{_SEP}?\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}}))(?![\w])"
+)
 _PHONE_CONTEXT_CUE_RE = re.compile(
     r"\b(?:phone|mobile|mob|tel|telephone|contact|call|helpline|whatsapp)\b",
     re.IGNORECASE,
@@ -690,9 +698,27 @@ def _normalize_pii_scalar(val: Any) -> str:
     return format_re.sub("", raw.translate(digit_table)).strip()
 
 
+_SENSITIVE_NUMERIC_KEY_TOKENS = frozenset(
+    {
+        "aadhaar",
+        "aadhar",
+        "uidai",
+        "phone",
+        "mobile",
+        "mob",
+        "tel",
+        "telephone",
+        "whatsapp",
+        "contact",
+    }
+)
+
+
 def _is_non_pii_numeric_key(key: str) -> bool:
     norm = re.sub(r"[^a-z0-9]+", "_", key.replace("\x00", "").strip().lower()).strip("_")
     if not norm:
+        return False
+    if set(norm.split("_")) & _SENSITIVE_NUMERIC_KEY_TOKENS:
         return False
     if norm in _NON_PII_NUMERIC_KEYS:
         return True
@@ -955,6 +981,10 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
         return True
 
     if cleaned.isascii():
+        def _replace_glued_phone(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "phone")
+            return f"{match.group(1)}[REDACTED_PHONE]"
+
         def _replace_prefixed_phone(match: re.Match[str]) -> str:
             _record_redaction(redactions, "phone")
             return "[REDACTED_PHONE]"
@@ -971,10 +1001,14 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
             _record_redaction(redactions, "phone")
             return "[REDACTED_PHONE]"
 
+        cleaned = _PHONE_GLUED_LABEL_RE.sub(_replace_glued_phone, cleaned)
         cleaned = _PHONE_PREFIXED_RE.sub(_replace_prefixed_phone, cleaned)
         cleaned = _PHONE_BARE_SPLIT_RE.sub(_replace_bare_split_phone, cleaned)
         cleaned = _PHONE_BARE_RE.sub(_replace_bare_phone, cleaned)
     else:
+        cleaned, phone_hit_0 = _replace_spans_with_views(
+            cleaned, _PHONE_GLUED_LABEL_RE, "[REDACTED_PHONE]", group=2
+        )
         cleaned, phone_hit_1 = _replace_spans_with_views(cleaned, _PHONE_PREFIXED_RE, "[REDACTED_PHONE]")
         cleaned, phone_hit_2 = _replace_spans_with_views(
             cleaned, _PHONE_BARE_SPLIT_RE, "[REDACTED_PHONE]", predicate=_is_bare_split_phone
@@ -982,7 +1016,7 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
         cleaned, phone_hit_3 = _replace_spans_with_views(
             cleaned, _PHONE_BARE_RE, "[REDACTED_PHONE]", predicate=_is_bare_phone
         )
-        if phone_hit_1 or phone_hit_2 or phone_hit_3:
+        if phone_hit_0 or phone_hit_1 or phone_hit_2 or phone_hit_3:
             _record_redaction(redactions, "phone")
 
     return cleaned, redactions, kept_table_numbers

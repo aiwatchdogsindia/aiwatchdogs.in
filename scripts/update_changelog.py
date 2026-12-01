@@ -167,12 +167,26 @@ def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
     if not _REVERT_TITLE_RE.match(title):
         return set()
     numbers: set[int] = set()
+    revert_number = pr_obj.get("number")
+    has_revert_num = isinstance(revert_number, int) and not isinstance(revert_number, bool)
 
-    explicit_match = _EXPLICIT_REVERT_REF_RE.match(title)
+    # Strip a squash-merge self-suffix like `Revert "Add foo (#49)" (#160)` when `#160` is the
+    # revert PR's own number, so the quoted reverted PR `(#49)` becomes the trailing suffix.
+    effective_title = title
+    if has_revert_num:
+        stripped_self = re.sub(
+            rf"\s*\(\s*#{revert_number}\s*\)\s*$",
+            "",
+            effective_title,
+        )
+        if stripped_self != effective_title and stripped_self.strip():
+            effective_title = stripped_self
+
+    explicit_match = _EXPLICIT_REVERT_REF_RE.match(effective_title)
     if explicit_match:
         numbers.update(_extract_pr_number_list(explicit_match.group(1)))
 
-    trailing_match = _TRAILING_PR_PAREN_RE.search(title)
+    trailing_match = _TRAILING_PR_PAREN_RE.search(effective_title)
     if trailing_match:
         numbers.update(_extract_pr_number_list(trailing_match.group(1)))
 
@@ -180,8 +194,7 @@ def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
     for body_match in _BODY_REVERTS_RE.finditer(body):
         numbers.add(int(body_match.group(1)))
 
-    revert_number = pr_obj.get("number")
-    if numbers and isinstance(revert_number, int) and not isinstance(revert_number, bool):
+    if numbers and has_revert_num:
         numbers.add(revert_number)
     return numbers
 

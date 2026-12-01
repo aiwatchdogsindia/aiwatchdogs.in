@@ -231,7 +231,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
         </ul>
       )}
 
-      {loadMoreError && (
+      {loadMoreError && !loading && !error && (
         <div
           className="state-banner"
           role="alert"
@@ -256,7 +256,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
       )}
 
       <nav className="pagination-bar" aria-label="Graveyard pages">
-        {hasMore && !loading ? (
+        {hasMore && !loading && !error ? (
           <button
             type="button"
             className="btn btn-secondary btn-sm"

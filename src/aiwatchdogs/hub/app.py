@@ -743,26 +743,47 @@ def _is_trusted_proxy_peer(peer_host: str | None) -> bool:
     return any(peer_ip.version == net.version and peer_ip in net for net in _DEFAULT_TRUSTED_PROXY_NETS)
 
 
+def _parse_proxy_client_ip(raw_header: str, *, take_last: bool = False) -> str | None:
+    """Parse and validate a proxy-forwarded client IP header, rejecting non-IP and loopback values."""
+    text = str(raw_header or "").strip()
+    if not text:
+        return None
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if not parts:
+        return None
+    candidate = (parts[-1] if take_last else parts[0])[:64].strip()
+    if candidate.startswith("[") and "]" in candidate:
+        candidate = candidate[1 : candidate.index("]")]
+    elif candidate.count(":") == 1 and "." in candidate:
+        candidate = candidate.split(":", 1)[0]
+    ip_obj = _normalize_ip_address(candidate)
+    if ip_obj is None or ip_obj.is_loopback or ip_obj.is_unspecified or ip_obj.is_multicast:
+        return None
+    return str(ip_obj)
+
+
 def _extract_client_ip(request: Request) -> str:
     """Extract a trusted client IP for rate limiting & SSE slot capping (never spoofable headers)."""
     # Only trust CF-Connecting-IP when explicitly deployed behind Cloudflare proxy.
     if os.environ.get("AIWATCHDOGS_TRUST_CLOUDFLARE", "").strip().lower() in {"1", "true", "yes"}:
-        cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+        cf_ip = _parse_proxy_client_ip(request.headers.get("cf-connecting-ip", ""))
         if cf_ip:
-            return cf_ip.split(",")[0].strip()[:64]
+            return cf_ip
     # Only trust x-vercel-forwarded-for when actually running on Vercel edge.
     if os.environ.get("VERCEL"):
-        vercel_ip = request.headers.get("x-vercel-forwarded-for", "").strip()
+        vercel_ip = _parse_proxy_client_ip(
+            request.headers.get("x-vercel-forwarded-for", ""), take_last=True
+        )
         if vercel_ip:
-            return vercel_ip.split(",")[-1].strip()[:64]
+            return vercel_ip
     # Only trust X-Real-IP when explicitly deployed behind a trusted reverse proxy (e.g. Caddy/nginx)
     # AND the direct TCP peer matches AIWATCHDOGS_TRUSTED_PROXY_IPS (or private/loopback/link-local).
     if os.environ.get("AIWATCHDOGS_TRUST_PROXY", "").strip().lower() in {"1", "true", "yes"}:
         peer_host = request.client.host if request.client else None
         if _is_trusted_proxy_peer(peer_host):
-            real_ip = request.headers.get("x-real-ip", "").strip()
+            real_ip = _parse_proxy_client_ip(request.headers.get("x-real-ip", ""))
             if real_ip:
-                return real_ip.split(",")[0].strip()[:64]
+                return real_ip
     if request.client and request.client.host:
         return str(request.client.host)[:64]
     return "unknown"

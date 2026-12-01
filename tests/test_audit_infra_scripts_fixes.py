@@ -117,10 +117,10 @@ def test_h18_dockerfile_and_docker_compose_hardening() -> None:
         "AIWATCHDOGS_ADMIN_SECRET",
     ):
         assert var in env, f"docker-compose.yml missing forwarded env var {var}"
-    assert str(env["AIWATCHDOGS_TRUST_PROXY"]) == "${AIWATCHDOGS_TRUST_PROXY:-1}"
-    assert str(env["AIWATCHDOGS_TRUSTED_PROXY_IPS"]) == (
-        "${AIWATCHDOGS_TRUSTED_PROXY_IPS:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}"
-    )
+    # Fail-closed by default: direct Compose publishes 127.0.0.1:8000 (Docker bridge gateway),
+    # so X-Real-IP must NOT be trusted unless operators opt in behind a proxy that overwrites it.
+    assert str(env["AIWATCHDOGS_TRUST_PROXY"]) == "${AIWATCHDOGS_TRUST_PROXY:-0}"
+    assert str(env["AIWATCHDOGS_TRUSTED_PROXY_IPS"]) == "${AIWATCHDOGS_TRUSTED_PROXY_IPS:-}"
 
 
 def test_h18_and_m23_ci_workflow_container_smoke_and_pinned_audit() -> None:

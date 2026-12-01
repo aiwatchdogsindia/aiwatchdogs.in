@@ -611,8 +611,9 @@ def test_cli_non_interactive_join_uses_github_handle_reuses_profile_and_auto_res
         assert not get_handle_config_path("octocat-2").exists()
         assert not get_handle_config_path("octocat").exists()
 
-        # Passing AIWATCHDOGS_API_TOKEN on the second machine reconnects directly as @octocat (1 profile!)
+        # Passing AIWATCHDOGS_API_TOKEN (+ AIWATCHDOGS_HUB_URL for custom hub) reconnects directly as @octocat (1 profile!)
         monkeypatch.setenv("AIWATCHDOGS_API_TOKEN", saved1.api_token)
+        monkeypatch.setenv("AIWATCHDOGS_HUB_URL", "https://testserver")
         res3_tok = cli_runner.invoke(
             cli_app,
             [
@@ -627,6 +628,7 @@ def test_cli_non_interactive_join_uses_github_handle_reuses_profile_and_auto_res
             ],
         )
         monkeypatch.delenv("AIWATCHDOGS_API_TOKEN", raising=False)
+        monkeypatch.delenv("AIWATCHDOGS_HUB_URL", raising=False)
         assert res3_tok.exit_code == 0, res3_tok.output
         assert "https://testserver/a/octocat" in res3_tok.stdout
         assert [c["handle"] for c in asgi_client.get("/api/contributors").json()["contributors"]] == ["octocat"]

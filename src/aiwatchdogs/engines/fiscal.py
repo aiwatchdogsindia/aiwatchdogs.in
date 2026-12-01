@@ -1167,7 +1167,12 @@ _ATN_SETTLED_RE = re.compile(
     r")"
 )
 _ATN_NEGATED_SETTLED_RE = re.compile(
-    r"(?i)\b(?:not|never|yet\s+to\s+be)\s+(?:been\s+|yet\s+)?(?:settled|dropped|closed)\b"
+    r"(?i)\b(?:"
+    r"(?:can|could|will|would|shall|should|may|might|has|have|had|is|are|was|were|do|does|did)\s+not|"
+    r"cannot|can't|couldn't|won't|wouldn't|hasn't|haven't|isn't|aren't|wasn't|weren't|"
+    r"not|never|yet\s+to\s+be"
+    r")\s+(?:(?:yet|still|so\s+far|as\s+yet|finally|fully|to\s+be|been|be|reconciled\s+and)\s+){0,4}"
+    r"(?:settled|dropped|closed)\b"
 )
 
 
@@ -1180,9 +1185,15 @@ def _extract_dated_disposition(
     """
     atn_status = "unrecorded"
     settled_match = _ATN_SETTLED_RE.search(text)
-    if settled_match and not _ATN_NEGATED_SETTLED_RE.search(settled_match.group(0)):
-        atn_status = "settled"
-    elif re.search(
+    if settled_match:
+        clause_start = max(
+            text.rfind("\n", 0, settled_match.start()) + 1,
+            text.rfind(".", 0, settled_match.start()) + 1,
+        )
+        clause_window = text[clause_start : settled_match.end()]
+        if not _ATN_NEGATED_SETTLED_RE.search(clause_window):
+            atn_status = "settled"
+    if atn_status != "settled" and re.search(
         r"(?i)\b(?:atn|action\s+taken\s+note|departmental\s+reply|reply|response)\b[^\n.]{0,60}?"
         r"\b(?:unresolved|awaited|not\s+furnished|not\s+received|pending|still\s+awaited|no\s+reply)\b",
         text,

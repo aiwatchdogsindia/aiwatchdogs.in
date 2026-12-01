@@ -34,10 +34,13 @@ services:
       AIWATCHDOGS_TOKEN_PEPPER: ${AIWATCHDOGS_TOKEN_PEPPER:-}
       AIWATCHDOGS_IP_HASH_SECRET: ${AIWATCHDOGS_IP_HASH_SECRET:-}
       AIWATCHDOGS_VOTE_SALT: ${AIWATCHDOGS_VOTE_SALT:-}
-      # Trust X-Real-IP from Docker-internal Caddy/private proxy CIDRs by default (hub binds to 127.0.0.1 only).
-      # Direct non-proxied deployments can set AIWATCHDOGS_TRUST_PROXY=0.
-      AIWATCHDOGS_TRUST_PROXY: ${AIWATCHDOGS_TRUST_PROXY:-1}
-      AIWATCHDOGS_TRUSTED_PROXY_IPS: ${AIWATCHDOGS_TRUSTED_PROXY_IPS:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
+      # Fail closed by default: the default Compose stack publishes 127.0.0.1:8000 directly
+      # (traffic arrives from the Docker bridge gateway), so caller-supplied X-Real-IP headers
+      # must NOT be trusted unless running behind a reverse proxy that overwrites X-Real-IP
+      # (e.g. `docker compose --profile tls up` with AIWATCHDOGS_TRUST_PROXY=1 and a pinned
+      # AIWATCHDOGS_TRUSTED_PROXY_IPS allowlist for the proxy container IP).
+      AIWATCHDOGS_TRUST_PROXY: ${AIWATCHDOGS_TRUST_PROXY:-0}
+      AIWATCHDOGS_TRUSTED_PROXY_IPS: ${AIWATCHDOGS_TRUSTED_PROXY_IPS:-}
       AIWATCHDOGS_ADMIN_SECRET: ${AIWATCHDOGS_ADMIN_SECRET:-}
     volumes:
       - aiwatchdogs_data:/app/data

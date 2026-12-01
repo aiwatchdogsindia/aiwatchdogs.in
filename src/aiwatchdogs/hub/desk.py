@@ -4921,15 +4921,6 @@ class DeskService:
             f"AND {status_expr} IN ('deterministic_verified', 'two_model_verified')"
         )
 
-    _VERIFIED_READING_SQL_WHERE = (
-        "t.mission_id = ? "
-        "AND t.methodology_code = 'R1' "
-        "AND t.status = 'completed' "
-        "AND COALESCE(t.work_type, '') != 'cross_check' "
-        "AND t.output_json LIKE '{%' "
-        f"AND {_reading_status_expr(is_postgres=False)} IN ('deterministic_verified', 'two_model_verified')"
-    )
-
     @classmethod
     def _count_verified_mission_readings(cls, conn: Any, mission_id: str, *, is_postgres: bool = False) -> int:
         where_sql = cls._verified_reading_sql_where(is_postgres=is_postgres)
@@ -11898,6 +11889,8 @@ class DeskService:
                             SET display_name = ?, provider = ?, model = ?, mode = ?, region = ?,
                                 capabilities_json = ?, api_token_hash = ?, status = 'active',
                                 last_heartbeat_at = ?,
+                                registration_key_hash = NULL,
+                                token_rotated_at = ?,
                                 coding_agent = CASE WHEN ? != '' THEN ? ELSE coding_agent END,
                                 coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END,
                                 registered_ip_hash = CASE
@@ -11914,6 +11907,7 @@ class DeskService:
                                 region,
                                 dumps_json(capabilities),
                                 recovered_hash,
+                                now,
                                 now,
                                 coding_agent,
                                 coding_agent,

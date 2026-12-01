@@ -496,12 +496,14 @@ test('M21 & M26: async race guards, pagination error preservation, calendar guar
   assert.match(releasesSrc, /new Set\(prev\.map\(\(x\) => x\.id\)\)/);
   assert.match(releasesSrc, /setNextOffset\(offset \+ res\.items\.length\)/);
   assert.match(releasesSrc, /!exhausted && nextOffset < total/);
+  assert.match(releasesSrc, /hasMore && !loading && !error/);
   assert.match(releasesSrc, /load\(nextOffset, true\)/);
 
   const graveyardSrc = readSrc('pages/GraveyardPage.tsx');
   assert.match(graveyardSrc, /loadMoreError/);
   assert.match(graveyardSrc, /new Set\(prev\.map\(\(x\) => x\.id\)\)/);
   assert.match(graveyardSrc, /setNextOffset\(offset \+ res\.entries\.length\)/);
+  assert.match(graveyardSrc, /hasMore && !loading && !error/);
   assert.match(graveyardSrc, /loadPage\(nextOffset, true\)/);
 
   const profileViewSrc = readSrc('components/ContributorProfileView.tsx');
@@ -531,6 +533,8 @@ test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog st
 
   const statusSrc = readSrc('components/SystemStatus.tsx');
   assert.match(statusSrc, /addEventListener\('visibilitychange'/);
+  assert.match(statusSrc, /new AbortController\(\)/);
+  assert.match(statusSrc, /reqId === seq/);
 
   const headerSrc = readSrc('components/Header.tsx');
   assert.match(headerSrc, /pathname === '\/missions'/);
@@ -540,6 +544,8 @@ test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog st
   assert.match(appSrc, /if \(!tabVisible \|\| !needsLiveUpdates\) return;/);
 
   const sseSrc = readSrc('hooks/useSwarmStream.ts');
-  assert.match(sseSrc, /PERMANENT_DISABLE_STATUSES = new Set\(\[[^\]]*503[^\]]*\]\)/);
+  assert.match(sseSrc, /COOLDOWN_STATUSES = new Set\(\[[^\]]*503[^\]]*\]\)/);
+  assert.doesNotMatch(sseSrc, /PERMANENT_DISABLE_STATUSES = new Set\(\[[^\]]*(?:404|503)[^\]]*\]\)/);
+  assert.match(sseSrc, /scheduleCooldownRetry/);
   assert.match(sseSrc, /MAX_IMMEDIATE_FAILURES/);
 });
