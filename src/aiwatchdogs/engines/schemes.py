@@ -45,6 +45,14 @@ def _to_float_opt(value: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+def _first_num(rec: dict[str, Any], *keys: str, default: float = 0.0) -> float:
+    for key in keys:
+        val = _to_float_opt(rec.get(key))
+        if val is not None:
+            return val
+    return default
+
+
 def _safe_int(value: Any, default: int = 0) -> int:
     import math
     val = _to_float(value, float(default))
@@ -147,21 +155,21 @@ def _detect_scheme(rec: dict[str, Any]) -> str:
 def _eval_pmgsy(idx: int, rec: dict[str, Any]) -> tuple[AuditLeadCandidate | None, float, bool]:
     """Evaluate a PMGSY record preserving missing physical progress (None, never 0) and identifier provenance."""
     used_ommas_crore = False
-    if rec.get("sanctioned_cost_inr") not in (None, "") or rec.get("sanctioned_inr") not in (None, ""):
-        sanctioned_cost = _to_float(rec.get("sanctioned_cost_inr", rec.get("sanctioned_inr", 0)))
+    if _to_float_opt(rec.get("sanctioned_cost_inr")) is not None or _to_float_opt(rec.get("sanctioned_inr")) is not None:
+        sanctioned_cost = _first_num(rec, "sanctioned_cost_inr", "sanctioned_inr")
     else:
         sanctioned_cost = _to_float(rec.get("COST_OF_WORKS_SANCTIONED", 0)) * _INR_CRORE
         used_ommas_crore = rec.get("COST_OF_WORKS_SANCTIONED") not in (None, "")
 
-    if rec.get("expenditure_inr") not in (None, "") or rec.get("released_inr") not in (None, ""):
-        expenditure = _to_float(rec.get("expenditure_inr", rec.get("released_inr", 0)))
+    if _to_float_opt(rec.get("expenditure_inr")) is not None or _to_float_opt(rec.get("released_inr")) is not None:
+        expenditure = _first_num(rec, "expenditure_inr", "released_inr")
     else:
         expenditure = _to_float(rec.get("EXPENDITURE_OCCURED", 0)) * _INR_CRORE
         if rec.get("EXPENDITURE_OCCURED") not in (None, ""):
             used_ommas_crore = True
 
-    dpr_cost = _to_float(rec.get("dpr_cost_inr", sanctioned_cost))
-    awarded_cost = _to_float(rec.get("awarded_cost_inr", sanctioned_cost))
+    dpr_cost = _first_num(rec, "dpr_cost_inr", default=sanctioned_cost)
+    awarded_cost = _first_num(rec, "awarded_cost_inr", default=sanctioned_cost)
 
     sanctioned_km = _to_float_opt(
         rec.get("sanctioned_km")
@@ -350,13 +358,11 @@ def _eval_mplads(
     as_of_override: date | None = None,
 ) -> tuple[AuditLeadCandidate | None, float, bool]:
     """Evaluate an MPLADS work deterministically — NEVER calls date.today()."""
-    sanctioned = _to_float(
-        rec.get("sanctioned_inr", rec.get("sanctioned_cost_inr", rec.get("ALLOCATION AMOUNT", 0)))
-    )
+    sanctioned = _first_num(rec, "sanctioned_inr", "sanctioned_cost_inr", "ALLOCATION AMOUNT")
     has_release_col = any(
         rec.get(k) not in (None, "") for k in ("released_inr", "expenditure_inr", "funds_released_pct")
     )
-    released = _to_float(rec.get("released_inr", rec.get("expenditure_inr", 0)))
+    released = _first_num(rec, "released_inr", "expenditure_inr")
     audited = max(sanctioned, released, 0.0)
 
     released_pct = (
@@ -444,7 +450,7 @@ def _eval_mplads(
             f"portal extract omits disbursement/geotag fields)."
         )
 
-    row_num = int(rec.get("source_row_index") or (idx + 1))
+    row_num = _safe_int(rec.get("source_row_index"), idx + 1) or (idx + 1)
 
     return (
         AuditLeadCandidate(
@@ -568,11 +574,20 @@ def _eval_mgnrega(idx: int, rec: dict[str, Any]) -> tuple[AuditLeadCandidate | N
     severity = "critical" if (material_share_pct >= 55.0 or unrecovered >= 5_000_000.0 or exposure >= 100_000_000.0) else (
         "high" if len(triggers) >= 2 or exposure >= 10_000_000.0 else "medium"
     )
-    row_num = int(rec.get("source_row_index") or (idx + 1))
+    row_num = _safe_int(rec.get("source_row_index"), idx + 1) or (idx + 1)
+
+    has_ratio_breach = total_wm > 0 and material_share_pct > 40.0
+    has_sa_breach = sa_flagged > 0 and unrecovered >= 100_000.0 and unrecovered_pct >= 50.0
+    if has_ratio_breach and has_sa_breach:
+        lead_title = f"MGNREGA Compliance Lead: 60:40 Ratio ({material_share_pct:.1f}% Material) & R9.2 Social Audit — {entity}"
+    elif has_ratio_breach:
+        lead_title = f"MGNREGA Compliance Lead: 60:40 Ratio ({material_share_pct:.1f}% Material) — {entity}"
+    else:
+        lead_title = f"MGNREGA Compliance Lead: R9.2 Social Audit Unrecovered Outlay ({unrecovered_pct:.0f}% Pending) — {entity}"
 
     return (
         AuditLeadCandidate(
-            title=f"MGNREGA Compliance Lead: 60:40 Ratio ({material_share_pct:.1f}% Material) — {entity}",
+            title=lead_title,
             summary=(
                 f"Public record anomaly in MGNREGA expenditure & social audit records for {entity} "
                 f"({jurisdiction}, {fiscal_year}): material expenditure share is {material_share_pct:.1f}% "

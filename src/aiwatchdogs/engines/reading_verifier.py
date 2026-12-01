@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from aiwatchdogs.core.safety import scan_forbidden_terms, scrub_pii_in_obj
+from aiwatchdogs.hub.database import strip_nul_chars
 
 _WS_RE = re.compile(r"\s+")
 _PUNCT_NORM_RE = re.compile(r"[^\w.%₹/-]+")
@@ -104,8 +105,8 @@ class ReadingVerificationResult:
     accepted: bool
     verification_mode: str  # "deterministic_verified" | "requires_second_model" | "rejected"
     checks: dict[str, str]
-    column_sums: dict[str, float]
-    printed_grand_total: dict[str, float]
+    column_sums: dict[str, float] = field(default_factory=dict)
+    printed_grand_total: dict[str, float] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     golden_accuracy: float | None = None
@@ -209,6 +210,9 @@ def verify_budget_extraction(
             printed_grand_total={},
             errors=["Submission must be a JSON object."],
         )
+
+    # Strip NUL characters BEFORE privacy/neutrality checks so split PII/terms cannot bypass DPDP/BNS lint
+    submission = strip_nul_chars(submission)
 
     # 1. Privacy & neutrality lint
     _, pii_hits = scrub_pii_in_obj(submission)
@@ -425,18 +429,18 @@ def verify_budget_extraction(
         horizontal_failed += h_fail
         errors.extend(h_errs)
 
-        # Verbatim quote verification + numeric figure grounding against text layer
+        # Verbatim quote verification + numeric figure & label grounding against text layer
         quote = str(row.get("verbatim_quote") or "").strip()
-        if not quote:
+        norm_q = _norm_text(quote)
+        if not quote or len(norm_q) < 6:
             quote_failed += 1
-            errors.append(f"rows[{idx}] is missing required 'verbatim_quote'.")
+            errors.append(f"rows[{idx}] must include a non-empty 'verbatim_quote' (>= 6 chars).")
         elif _SUMMARY_QUOTE_RE.search(quote):
             quote_failed += 1
             errors.append(
                 f"rows[{idx}] verbatim_quote must cite a leaf budget row, not a Total/Revenue/Capital summary line."
             )
         elif has_text_layer:
-            norm_q = _norm_text(quote)
             if row_nonzero_vals:
                 q_key = (row_page, norm_q)
                 if q_key in seen_nonzero_quotes:
@@ -447,47 +451,78 @@ def verify_budget_extraction(
                 else:
                     seen_nonzero_quotes.add(q_key)
 
-            if row_page in sparse_pages:
-                # Mixed document: this specific table page is an image-only scan without extractable text.
-                # Do not reject genuine scan transcriptions; route the extraction to 2nd-model corroboration.
+            if row_page not in text_backed_pages:
+                # Non-text-backed page (image-only scan or page without server-pinned text):
+                # never fall back to combined_norm_text or mark deterministic_verified; route to 2nd model.
                 unverified_scan_rows += 1
             else:
                 quote_checked += 1
-                page_has_own_text = row_page in text_backed_pages
-                target_text = norm_pages[row_page] if page_has_own_text else combined_norm_text
-                if norm_q not in target_text and (page_has_own_text or norm_q not in combined_norm_text):
+                target_text = norm_pages[row_page]
+                if norm_q not in target_text:
                     quote_failed += 1
                     errors.append(f"rows[{idx}] verbatim_quote not found on page {row_page}.")
                 else:
                     # Reject truncated summary quotes (e.g. quoting only '1231.66 585.00' from a
                     # 'Total 1231.66 ...' or 'Revenue 1221.70 ...' summary line on the page).
-                    cand_lines = raw_pages_lines.get(row_page, []) if page_has_own_text else []
+                    cand_lines = raw_pages_lines.get(row_page, [])
                     matching_lines = [raw_ln for raw_ln, norm_ln in cand_lines if norm_q and norm_q in norm_ln]
                     if matching_lines and all(_SUMMARY_QUOTE_RE.search(raw_ln) for raw_ln in matching_lines):
                         quote_failed += 1
                         errors.append(
                             f"rows[{idx}] verbatim_quote matches only a Total/Revenue/Capital summary line on page {row_page}, not a leaf row."
                         )
-                    elif row_nonzero_vals:
-                        grounded_checked += 1
-                        page_nums = page_num_tokens[row_page] if page_has_own_text else combined_num_tokens
-                        missing_on_page = [
-                            f"{col}={val:.2f}"
-                            for col, val in row_nonzero_vals
-                            if not _num_present_in_set(val, page_nums)
-                        ]
-                        quote_nums = _extract_numeric_tokens(quote)
-                        any_in_quote = any(_num_present_in_set(val, quote_nums) for _, val in row_nonzero_vals)
-                        if missing_on_page:
-                            grounded_failed += 1
-                            errors.append(
-                                f"rows[{idx}] figure(s) not printed on page {row_page}: {', '.join(missing_on_page[:3])}."
-                            )
-                        elif not any_in_quote:
-                            grounded_failed += 1
-                            errors.append(
-                                f"rows[{idx}] verbatim_quote does not include any of the row's non-zero numeric figures."
-                            )
+                    else:
+                        if row_nonzero_vals:
+                            grounded_checked += 1
+                            page_nums = page_num_tokens[row_page]
+                            missing_on_page = [
+                                f"{col}={val:.2f}"
+                                for col, val in row_nonzero_vals
+                                if not _num_present_in_set(val, page_nums)
+                            ]
+                            quote_nums = _extract_numeric_tokens(quote)
+                            any_in_quote = any(_num_present_in_set(val, quote_nums) for _, val in row_nonzero_vals)
+                            missing_in_matching_line: list[str] = []
+                            if matching_lines:
+                                line_nums: set[float] = set()
+                                for raw_ln in matching_lines:
+                                    line_nums.update(_extract_numeric_tokens(raw_ln))
+                                # Enforce per-line grounding against distinct non-zero row values when the
+                                # matched line carries the row's columns (falling back to page_nums only if
+                                # a single PDF row wrapped across multiple lines).
+                                distinct_row_vals = {round(abs(val), 2) for _, val in row_nonzero_vals}
+                                if len(line_nums) >= len(distinct_row_vals):
+                                    missing_in_matching_line = [
+                                        f"{col}={val:.2f}"
+                                        for col, val in row_nonzero_vals
+                                        if not _num_present_in_set(val, line_nums)
+                                    ]
+                            if missing_on_page:
+                                grounded_failed += 1
+                                errors.append(
+                                    f"rows[{idx}] figure(s) not printed on page {row_page}: {', '.join(missing_on_page[:3])}."
+                                )
+                            elif not any_in_quote:
+                                grounded_failed += 1
+                                errors.append(
+                                    f"rows[{idx}] verbatim_quote does not contain any of the row's non-zero figures."
+                                )
+                            elif missing_in_matching_line:
+                                grounded_failed += 1
+                                errors.append(
+                                    f"rows[{idx}] figure(s) not on the cited line of page {row_page}: {', '.join(missing_in_matching_line[:3])}."
+                                )
+                        # Ground row["label"] against the cited page text so a fabricated label
+                        # cannot be paired with another row's real numbers.
+                        if len(norm_label) >= 3 and norm_label not in norm_q:
+                            label_words = [w for w in norm_label.split() if len(w) >= 3]
+                            if label_words:
+                                in_page_ratio = sum(1 for w in label_words if w in target_text) / len(label_words)
+                                if in_page_ratio < 0.5:
+                                    grounded_failed += 1
+                                    errors.append(
+                                        f"rows[{idx}].label ({raw_label[:60]!r}) is not grounded in page {row_page} text."
+                                    )
 
     if min_rows > 1 and any(abs(v) > 1e-6 for v in printed_gt.values()) and non_zero_rows < min_rows:
         errors.append(
@@ -533,38 +568,15 @@ def verify_budget_extraction(
         checks["row_figures_grounded"] = "pass"
 
     # 5. Optional seeded known-answer (golden) accuracy scoring
-    golden_accuracy: float | None = None
-    if isinstance(golden_expected, dict) and isinstance(golden_expected.get("rows"), list):
-        exp_rows = golden_expected["rows"]
-        fields_checked = 0
-        fields_matched = 0
-        for g_idx, g_row in enumerate(exp_rows):
-            if not isinstance(g_row, dict):
-                continue
-            sub_row = rows[g_idx] if g_idx < len(rows) and isinstance(rows[g_idx], dict) else {}
-            for k, g_val in g_row.items():
-                if k == "verbatim_quote":
-                    continue
-                fields_checked += 1
-                g_num = _to_float(g_val)
-                if g_num is not None:
-                    s_num = _to_float(sub_row.get(k))
-                    if s_num is not None and _within_tol(s_num, g_num, abs_tol=abs_tolerance, rel_tol=rel_tolerance):
-                        fields_matched += 1
-                else:
-                    if _norm_text(str(sub_row.get(k) or "")) == _norm_text(str(g_val or "")):
-                        fields_matched += 1
-        if fields_checked > 0:
-            golden_accuracy = round(fields_matched / fields_checked, 4)
-            if min_golden_accuracy is not None:
-                if golden_accuracy >= float(min_golden_accuracy):
-                    checks["golden_calibration"] = "pass"
-                else:
-                    checks["golden_calibration"] = "fail"
-                    errors.append(
-                        f"Golden calibration accuracy {golden_accuracy:.2%} below minimum required "
-                        f"{float(min_golden_accuracy):.2%}."
-                    )
+    golden_accuracy = _evaluate_golden_calibration(
+        rows,
+        golden_expected,
+        min_golden_accuracy,
+        abs_tolerance=abs_tolerance,
+        rel_tolerance=rel_tolerance,
+        checks=checks,
+        errors=errors,
+    )
 
     if errors:
         return ReadingVerificationResult(
@@ -604,32 +616,103 @@ def verify_budget_extraction(
     )
 
 
+def _evaluate_golden_calibration(
+    rows: list[Any],
+    golden_expected: dict[str, Any] | None,
+    min_golden_accuracy: float | None,
+    *,
+    abs_tolerance: float,
+    rel_tolerance: float,
+    checks: dict[str, str],
+    errors: list[str],
+) -> float | None:
+    """Compute seeded known-answer (golden) critical-field accuracy across extracted rows."""
+    if not (isinstance(golden_expected, dict) and isinstance(golden_expected.get("rows"), list)):
+        return None
+    exp_rows = golden_expected["rows"]
+    fields_checked = 0
+    fields_matched = 0
+    for g_idx, g_row in enumerate(exp_rows):
+        if not isinstance(g_row, dict):
+            continue
+        sub_row = rows[g_idx] if g_idx < len(rows) and isinstance(rows[g_idx], dict) else {}
+        for k, g_val in g_row.items():
+            if k == "verbatim_quote":
+                continue
+            fields_checked += 1
+            g_num = _to_float(g_val)
+            if g_num is not None:
+                s_num = _to_float(sub_row.get(k))
+                if s_num is not None and _within_tol(s_num, g_num, abs_tol=abs_tolerance, rel_tol=rel_tolerance):
+                    fields_matched += 1
+            else:
+                if _norm_text(str(sub_row.get(k) or "")) == _norm_text(str(g_val or "")):
+                    fields_matched += 1
+    if fields_checked <= 0:
+        return None
+    golden_accuracy = round(fields_matched / fields_checked, 4)
+    if min_golden_accuracy is not None:
+        if golden_accuracy >= float(min_golden_accuracy):
+            checks["golden_calibration"] = "pass"
+        else:
+            checks["golden_calibration"] = "fail"
+            errors.append(
+                f"Golden calibration accuracy {golden_accuracy:.2%} below minimum required "
+                f"{float(min_golden_accuracy):.2%}."
+            )
+    return golden_accuracy
+
+
 _META_NON_METRIC_KEYS = frozenset(
     {"page", "line_number", "label", "verbatim_quote", "year", "fy", "financial_year", "id", "serial_no", "s_no"}
 )
 
 
 _UNIT_SCALE_MULTIPLIERS: tuple[tuple[str, float], ...] = (
+    ("crores", 10_000_000.0),
     ("crore", 10_000_000.0),
+    ("crs", 10_000_000.0),
     ("cr", 10_000_000.0),
+    ("lakhs", 100_000.0),
     ("lakh", 100_000.0),
+    ("lacs", 100_000.0),
     ("lac", 100_000.0),
+    ("thousands", 1_000.0),
     ("thousand", 1_000.0),
 )
-_UNIT_BASE_CURRENCY_MARKERS: tuple[str, ...] = ("rupee", "rs", "inr")
+_UNIT_BASE_CURRENCY_MARKERS: tuple[str, ...] = ("rupees", "rupee", "rs", "inr")
+_TEXT_SCALE_TOKEN_RE = re.compile(
+    r"(?<![a-z])(crores?|crs?|lakhs?|lacs?|thousands?)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _extract_scale_multipliers_in_text(text: str) -> set[float]:
+    """Extract Indian currency scale multipliers explicitly printed in document/page text."""
+    found: set[float] = set()
+    for match in _TEXT_SCALE_TOKEN_RE.finditer(str(text or "")):
+        tok = match.group(1).lower()
+        if tok.startswith(("crore", "cr")):
+            found.add(10_000_000.0)
+        elif tok.startswith(("lakh", "lac")):
+            found.add(100_000.0)
+        elif tok.startswith("thousand"):
+            found.add(1_000.0)
+    return found
 
 
 def unit_to_inr_multiplier(unit_val: Any) -> float | None:
-    """Map an Indian currency unit string ('crore', 'Rs in lakh', 'rupees', 'Rs', '₹', 'INR') to its INR multiplier.
+    """Map an Indian currency unit string ('crore', 'Rs in Lacs', 'Rs in Crs', 'rupees', 'Rs', '₹', 'INR') to its INR multiplier.
 
-    Resolves scale words (crore/lakh/thousand) across ALL tokens before currency markers (Rs/rupees/₹/INR)
-    so compound printed headers like 'Rs in lakh' or '₹ in crore' resolve to 100,000 / 10,000,000 rather than 1.
+    Resolves scale words (crores/crore/crs/cr/lakhs/lakh/lacs/lac/thousands/thousand) across ALL
+    tokens before currency markers (Rs/rupees/₹/INR) so compound printed headers like 'Rs. in Lacs'
+    or '₹ in Crs' resolve to 100,000 / 10,000,000 rather than 1.
     """
     raw = str(unit_val or "").strip()
     if not raw:
         return None
     norm = _norm_text(raw)
-    tokens = [t.strip(".,;:()[]{}") for t in norm.split() if t.strip(".,;:()[]{}")]
+    tokens = [t.strip(".,;:()[]{}") for t in re.split(r"[\s/]+", norm) if t.strip(".,;:()[]{}")]
     for tok in tokens:
         for prefix, mult in _UNIT_SCALE_MULTIPLIERS:
             if tok == prefix or (len(prefix) >= 4 and tok.startswith(prefix)):
@@ -729,8 +812,13 @@ def verify_document_extraction(
             accepted=False,
             verification_mode="rejected",
             checks=checks,
+            column_sums={},
+            printed_grand_total={},
             errors=["Extraction submission must be a JSON object."],
         )
+
+    # Strip NUL characters BEFORE privacy/neutrality screening so split PII/terms cannot bypass DPDP/BNS lint
+    submission = strip_nul_chars(submission)
 
     # 1. Privacy & neutrality screening across every submitted string
     _, pii_cats = scrub_pii_in_obj(submission)
@@ -789,6 +877,7 @@ def verify_document_extraction(
     # 3. Text layer inspection (per page)
     norm_page_texts: dict[int, str] = {}
     page_num_tokens: dict[int, set[float]] = {}
+    page_scale_mults: dict[int, set[float]] = {}
     text_backed_pages: set[int] = set()
     sparse_pages: set[int] = set()
     if page_texts:
@@ -802,8 +891,10 @@ def verify_document_extraction(
             page_num_tokens[p_int] = _extract_numeric_tokens(raw or "")
             if len(nt) >= 20:
                 text_backed_pages.add(p_int)
+                page_scale_mults[p_int] = _extract_scale_multipliers_in_text(raw or "")
             else:
                 sparse_pages.add(p_int)
+    doc_scale_mults: set[float] = set().union(*page_scale_mults.values()) if page_scale_mults else set()
     has_text_layer = bool(text_backed_pages)
     if require_text_verification and not has_text_layer:
         errors.append("No extractable text layer available to verify verbatim quotes.")
@@ -874,10 +965,14 @@ def verify_document_extraction(
         if not isinstance(row, dict):
             errors.append(f"rows[{idx}] must be an object.")
             continue
-        r_page_raw = row.get("page", page_num)
-        r_page = int(r_page_raw) if isinstance(r_page_raw, int) and not isinstance(r_page_raw, bool) else page_num
-        if r_page < 1 or (effective_max_page is not None and r_page > effective_max_page):
-            errors.append(f"rows[{idx}].page={r_page_raw!r} is outside valid page bounds.")
+        r_page_raw = row["page"] if "page" in row else page_num
+        if isinstance(r_page_raw, bool) or not isinstance(r_page_raw, int) or r_page_raw < 1:
+            errors.append(f"rows[{idx}].page must be a positive integer (>= 1), got {r_page_raw!r}.")
+            r_page = page_num
+        else:
+            r_page = r_page_raw
+            if effective_max_page is not None and r_page > effective_max_page:
+                errors.append(f"rows[{idx}].page={r_page!r} is outside valid page bounds.")
 
         label = str(row.get("label") or "").strip()
         if not label:
@@ -925,34 +1020,46 @@ def verify_document_extraction(
                 row_nums[k] = fval
                 column_sums[k] = column_sums.get(k, 0.0) + fval
 
-        # Unit-exact INR normalization: verify amount_inr == amount_printed * unit multiplier when unit is present
+        # Unit-exact INR normalization: verify amount_inr == amount_printed * unit multiplier when unit is present,
+        # AND ground scaled unit tokens (crore/lakh/thousand) against document text before exempting amount_inr.
         row_computed_inr_verified = False
         raw_unit = row.get("unit")
-        if raw_unit is not None and str(raw_unit).strip() and "amount_printed" in row_nums:
+        raw_unit_str = str(raw_unit).strip() if raw_unit is not None else ""
+        if raw_unit_str:
             u_mult = unit_to_inr_multiplier(raw_unit)
-            if u_mult is None:
+            if u_mult is None and "amount_printed" in row_nums:
                 errors.append(
                     f"rows[{idx}].unit ({raw_unit!r}) is not a recognized Indian currency unit "
                     "(use printed unit such as crore, lakh, thousand, rupees, Rs, or ₹)."
                 )
-            else:
-                seen_row_unit_mults.add(u_mult)
-                expected_inr = round(row_nums["amount_printed"] * u_mult, 2)
-                if "amount_inr" in row_nums:
-                    if not _within_tol(
-                        row_nums["amount_inr"],
-                        expected_inr,
-                        abs_tol=max(1.0, abs_tolerance),
-                        rel_tol=0.005,
-                    ):
+            elif u_mult is not None:
+                unit_scale_grounded = True
+                if u_mult > 1.0 and has_text_layer and r_page in text_backed_pages:
+                    p_scales = page_scale_mults.get(r_page, set())
+                    unit_scale_grounded = (u_mult in p_scales) or (not p_scales and u_mult in doc_scale_mults)
+                    if not unit_scale_grounded:
+                        grounded_failed += 1
                         errors.append(
-                            f"rows[{idx}].amount_inr={row_nums['amount_inr']:g} does not match "
-                            f"amount_printed={row_nums['amount_printed']:g} * unit({raw_unit!r}) = {expected_inr:g}."
+                            f"rows[{idx}].unit ({raw_unit!r}) scale is not grounded in page {r_page} text."
                         )
+                if "amount_printed" in row_nums:
+                    seen_row_unit_mults.add(u_mult)
+                    expected_inr = round(row_nums["amount_printed"] * u_mult, 2)
+                    if "amount_inr" in row_nums:
+                        if not _within_tol(
+                            row_nums["amount_inr"],
+                            expected_inr,
+                            abs_tol=max(1.0, abs_tolerance),
+                            rel_tol=0.005,
+                        ):
+                            errors.append(
+                                f"rows[{idx}].amount_inr={row_nums['amount_inr']:g} does not match "
+                                f"amount_printed={row_nums['amount_printed']:g} * unit({raw_unit!r}) = {expected_inr:g}."
+                            )
+                        elif unit_scale_grounded:
+                            row_computed_inr_verified = True
                     else:
-                        row_computed_inr_verified = True
-                else:
-                    column_sums["amount_inr"] = column_sums.get("amount_inr", 0.0) + expected_inr
+                        column_sums["amount_inr"] = column_sums.get("amount_inr", 0.0) + expected_inr
 
         # Horizontal check if standard Revenue+Capital / Plan+Non-Plan / Charged+Voted triples exist
         if row_nums:
@@ -1082,6 +1189,17 @@ def verify_document_extraction(
     elif grounded_checked > 0 or has_text_layer:
         checks["row_figures_grounded"] = "pass"
 
+    # 5. Optional seeded known-answer (golden) accuracy scoring
+    golden_accuracy = _evaluate_golden_calibration(
+        rows,
+        golden_expected,
+        min_golden_accuracy,
+        abs_tolerance=abs_tolerance,
+        rel_tolerance=rel_tolerance,
+        checks=checks,
+        errors=errors,
+    )
+
     if errors:
         return ReadingVerificationResult(
             accepted=False,
@@ -1091,6 +1209,7 @@ def verify_document_extraction(
             printed_grand_total=printed_gt,
             errors=errors,
             warnings=warnings,
+            golden_accuracy=golden_accuracy,
         )
 
     if has_text_layer and unverified_scan_rows == 0:
@@ -1102,6 +1221,7 @@ def verify_document_extraction(
             printed_grand_total=printed_gt,
             errors=[],
             warnings=warnings,
+            golden_accuracy=golden_accuracy,
         )
 
     return ReadingVerificationResult(
@@ -1112,4 +1232,5 @@ def verify_document_extraction(
         printed_grand_total=printed_gt,
         errors=[],
         warnings=warnings,
+        golden_accuracy=golden_accuracy,
     )

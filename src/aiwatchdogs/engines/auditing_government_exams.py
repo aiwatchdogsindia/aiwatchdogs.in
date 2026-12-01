@@ -626,7 +626,8 @@ def run_p9_auditing_government_exams(
         if isinstance(ctx.get("auditing_government_exams"), dict)
         else {}
     )
-    as_of_iso = str(ctx.get("as_of_date") or "").strip()[:10] or datetime.now(UTC).date().isoformat()
+    as_of_dt = parse_iso_date(ctx.get("as_of_date")) or parse_iso_date(spec.get("as_of_date"))
+    as_of_iso: str | None = as_of_dt.isoformat() if as_of_dt is not None else None
 
     meta: dict[str, Any] = {
         "as_of_date": as_of_iso,

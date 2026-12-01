@@ -88,6 +88,37 @@ def _to_float_opt(value: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+def _first_num(rec: dict[str, Any], *keys: str, default: float = 0.0) -> float:
+    """Return the first finite numeric value among ``keys``, safely skipping ``None``/blank entries."""
+    for key in keys:
+        val = _to_float_opt(rec.get(key))
+        if val is not None:
+            return val
+    return default
+
+
+def _first_int_opt(rec: dict[str, Any], *keys: str) -> int | None:
+    """Return the first integer value among ``keys``, safely skipping ``None``/blank entries."""
+    for key in keys:
+        val = _to_int_opt(rec.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _m4_sku_key(rec: dict[str, Any], *, unit_price: float) -> tuple[tuple[str, str], str, str]:
+    """Shared M4 SKU benchmark key + display labels used identically across both passes."""
+    cat_display = _norm_str(
+        rec.get("item_category")
+        or rec.get("tenderclassification/description")
+        or rec.get("sku_category")
+        or rec.get("item_name"),
+        "Standard Item",
+    )
+    unit_display = _norm_str(rec.get("unit"), "contract" if unit_price <= 0 else "unit")
+    return (_norm_key(cat_display, "standard item"), _norm_key(unit_display, "unit")), cat_display, unit_display
+
+
 def _to_int_opt(value: Any) -> int | None:
     import math
     if value is None or isinstance(value, bool):
@@ -446,13 +477,13 @@ def run_m1_single_bidder(
         vendor_single_rows: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
 
         for idx, rec in competitive:
-            raw_bc = rec.get("bid_count")
-            if raw_bc is None or str(raw_bc).strip() == "":
-                raw_bc = rec.get(
-                    "num_bids",
-                    rec.get("number_of_tenderers", rec.get("tender/numberOfTenderers")),
-                )
-            bid_count = _to_int_opt(raw_bc)
+            bid_count = _first_int_opt(
+                rec,
+                "bid_count",
+                "num_bids",
+                "number_of_tenderers",
+                "tender/numberOfTenderers",
+            )
             if bid_count is None or bid_count < 0:
                 unknown_bid_count += 1
                 continue
@@ -697,54 +728,215 @@ def run_m2_split_tendering(
     flagged_record_indices: set[int] = set()
     unevaluable_indices: set[int] = set()
 
-    for (buyer, category), rows in sorted(grouped.items()):
-        sample_jur = _norm_str(rows[0][1].get("jurisdiction"), "Union of India")
-        all_group_event_dates = [
-            d for item in rows for d in (item[4], item[5]) if d is not None
-        ]
-        _, _, _, group_fys = _extract_fiscal_year_span([item[1] for item in rows])
-        schedule = _resolve_threshold_schedule(sample_jur, all_group_event_dates, group_fys)
+    for (buyer, category), group_rows in sorted(grouped.items()):
+        sample_jur = _norm_str(group_rows[0][1].get("jurisdiction"), "Union of India")
+        jur_lower = sample_jur.strip().lower()
+        is_central_group = jur_lower in {"", "union", "union of india", "central", "india", "government of india"}
 
-        for threshold_inr, threshold_label, rule_anchor in schedule["thresholds"]:
-            low_bound = lower_ratio * threshold_inr
-            high_bound = upper_ratio * threshold_inr
+        if is_central_group:
+            # Partition Central rows at 2024-07-10 so pre- and post-revision orders each use their own GFR schedule.
+            regime_buckets: dict[
+                str, list[tuple[int, dict[str, Any], float, str, date | None, date | None, date | None]]
+            ] = defaultdict(list)
+            for item in group_rows:
+                ref_dt = item[4] or item[5]
+                if ref_dt is not None:
+                    bkey = "post_jul2024" if ref_dt >= GFR_JULY_2024_EFFECTIVE_DATE else "pre_jul2024"
+                else:
+                    fy_y = _fy_sort_key(_norm_str(item[1].get("fiscal_year")))[0]
+                    if fy_y <= 2023:
+                        bkey = "pre_jul2024"
+                    elif fy_y >= 2025:
+                        bkey = "post_jul2024"
+                    else:
+                        bkey = "undated"
+                regime_buckets[bkey].append(item)
+            partitions = [
+                regime_buckets[k] for k in ("pre_jul2024", "post_jul2024", "undated") if regime_buckets.get(k)
+            ]
+        else:
+            partitions = [group_rows]
 
-            hugging = [item for item in rows if low_bound <= item[2] <= high_bound]
-            if len(hugging) < min_cluster_count:
-                continue
+        for rows in partitions:
+            all_group_event_dates = [
+                d for item in rows for d in (item[4], item[5]) if d is not None
+            ]
+            _, _, _, group_fys = _extract_fiscal_year_span([item[1] for item in rows])
+            schedule = _resolve_threshold_schedule(sample_jur, all_group_event_dates, group_fys)
 
-            # Track A: Genuine award/PO temporal clustering (requires real award_value AND real award/PO date)
-            dated_awards = sorted(
-                [h for h in hugging if h[3] == "award_value" and h[4] is not None],
-                key=lambda item: (item[4], item[0]),  # type: ignore[arg-type]
-            )
-            best_award_cluster: list[tuple[int, dict[str, Any], float, str, date | None, date | None, date | None]] = []
-            best_award_sum = 0.0
-            if len(dated_awards) >= min_cluster_count:
-                right = 0
-                running_sum = 0.0
-                for left in range(len(dated_awards)):
-                    start_dt = dated_awards[left][4]
-                    while right < len(dated_awards) and (dated_awards[right][4] - start_dt).days <= window_days_limit:  # type: ignore[operator]
-                        running_sum += dated_awards[right][2]
-                        right += 1
-                    count = right - left
-                    if count >= min_cluster_count and running_sum > threshold_inr and running_sum > best_award_sum:
-                        best_award_sum = running_sum
-                        best_award_cluster = dated_awards[left:right]
-                    running_sum -= dated_awards[left][2]
+            for threshold_inr, threshold_label, rule_anchor in schedule["thresholds"]:
+                low_bound = lower_ratio * threshold_inr
+                high_bound = upper_ratio * threshold_inr
 
-            if best_award_cluster:
-                for item in best_award_cluster:
-                    flagged_record_indices.add(item[0])
-                dates = [x[4] for x in best_award_cluster if x[4] is not None]
-                span_days: int | None = (max(dates) - min(dates)).days if len(dates) >= 2 else None
-                ratios = [round((x[2] / threshold_inr) * 100.0, 2) for x in best_award_cluster]
-                fy_display, fy_start, fy_end, fy_list = _extract_fiscal_year_span(
-                    [x[1] for x in best_award_cluster]
+                hugging = [item for item in rows if low_bound <= item[2] <= high_bound]
+                if len(hugging) < min_cluster_count:
+                    continue
+
+                # Track A: Genuine award/PO temporal clustering (requires real award_value AND real award/PO date)
+                dated_awards = sorted(
+                    [h for h in hugging if h[3] == "award_value" and h[4] is not None],
+                    key=lambda item: (item[4], item[0]),  # type: ignore[arg-type]
                 )
-                # Re-resolve threshold metadata specifically on this cluster's dates
-                cluster_sched = _resolve_threshold_schedule(sample_jur, dates, fy_list)
+                best_award_cluster: list[tuple[int, dict[str, Any], float, str, date | None, date | None, date | None]] = []
+                best_award_sum = 0.0
+                if len(dated_awards) >= min_cluster_count:
+                    right = 0
+                    running_sum = 0.0
+                    for left in range(len(dated_awards)):
+                        start_dt = dated_awards[left][4]
+                        while right < len(dated_awards) and (dated_awards[right][4] - start_dt).days <= window_days_limit:  # type: ignore[operator]
+                            running_sum += dated_awards[right][2]
+                            right += 1
+                        count = right - left
+                        if count >= min_cluster_count and running_sum > threshold_inr and running_sum > best_award_sum:
+                            best_award_sum = running_sum
+                            best_award_cluster = dated_awards[left:right]
+                        running_sum -= dated_awards[left][2]
+
+                if best_award_cluster:
+                    for item in best_award_cluster:
+                        flagged_record_indices.add(item[0])
+                    dates = [x[4] for x in best_award_cluster if x[4] is not None]
+                    span_days: int | None = (max(dates) - min(dates)).days if len(dates) >= 2 else None
+                    ratios = [round((x[2] / threshold_inr) * 100.0, 2) for x in best_award_cluster]
+                    fy_display, fy_start, fy_end, fy_list = _extract_fiscal_year_span(
+                        [x[1] for x in best_award_cluster]
+                    )
+                    # Re-resolve threshold metadata specifically on this cluster's dates
+                    cluster_sched = _resolve_threshold_schedule(sample_jur, dates, fy_list)
+                    safe_buyer = _neutralize_external_text(buyer)
+                    safe_cat = _neutralize_external_text(category)
+
+                    citations = [
+                        _build_citation(
+                            rec,
+                            idx,
+                            (
+                                f"PO/Award {rec.get('po_id') or rec.get('award_id') or rec.get('tender_id') or rec.get('ocid')}: "
+                                f"award_value=INR {val:,.0f} ({(val / threshold_inr) * 100:.1f}% of {threshold_label}) "
+                                f"on award_date={dt.isoformat() if dt else 'unrecorded'}"
+                            ),
+                        )
+                        for idx, rec, val, _, dt, _, _ in best_award_cluster[:6]
+                    ]
+
+                    summary = (
+                        f"Public record anomaly in {safe_buyer} ({sample_jur}, {fy_display}) for '{safe_cat}': "
+                        f"{len(best_award_cluster)} awarded purchase orders within {span_days} day(s) "
+                        f"(award dates {min(dates).isoformat()} to {max(dates).isoformat()}) clustered between "
+                        f"{min(ratios):.1f}% and {max(ratios):.1f}% of {threshold_label} ({rule_anchor}), "
+                        f"aggregating INR {best_award_sum:,.0f} in award values "
+                        f"({best_award_sum / threshold_inr:.2f}x the ceiling). "
+                        f"Governing instrument scope: {cluster_sched['governing_instrument']}."
+                    )
+
+                    leads.append(
+                        AuditLeadCandidate(
+                            title=f"Procurement Red-Flag Lead: {len(best_award_cluster)} Awarded POs Clustering Below {threshold_label} — {safe_buyer}",
+                            summary=summary,
+                            methodology_code="M2",
+                            entity_name=safe_buyer,
+                            jurisdiction=sample_jur,
+                            fiscal_year=fy_display,
+                            fiscal_year_start=fy_start,
+                            fiscal_year_end=fy_end,
+                            source_locator=_row_locator([(x[0], x[1]) for x in best_award_cluster]),
+                            amount_type="award_value",
+                            monetary_exposure_inr=round(best_award_sum, 2),
+                            severity=_severity_from_exposure(best_award_sum, high_signal=len(best_award_cluster) >= 4),
+                            anomaly_metrics={
+                                "item_category": safe_cat,
+                                "threshold_inr": threshold_inr,
+                                "threshold_label": threshold_label,
+                                "cluster_po_count": len(best_award_cluster),
+                                "cluster_sum_inr": round(best_award_sum, 2),
+                                "span_days": span_days,
+                                "date_basis": "award_date",
+                                "amount_type": "award_value",
+                                "evidence_type": "award_order_temporal_cluster",
+                                "splitting_claim_supported": True,
+                                "has_award_evidence": True,
+                                "min_threshold_pct": min(ratios),
+                                "max_threshold_pct": max(ratios),
+                                "threshold_multiple": round(best_award_sum / threshold_inr, 2),
+                                "governing_instrument": cluster_sched["governing_instrument"],
+                                "threshold_scope": cluster_sched["threshold_scope"],
+                                "threshold_effective_date": cluster_sched["threshold_effective_date"],
+                                "statutory_applicability_verified": cluster_sched["statutory_applicability_verified"],
+                                "fiscal_year_start": fy_start,
+                                "fiscal_year_end": fy_end,
+                            },
+                            rule_triggered=(
+                                f"{rule_anchor}; CVC Splitting Circulars "
+                                "(>=3 dated awarded POs in 85%-99.9% band within 60d summing > threshold)"
+                            ),
+                            citations=citations,
+                            benign_explanations=[
+                                "Staggered budget allocations or phased sub-office indents can lawfully produce separate purchase orders across a 60-day period.",
+                                "Emergent operational requirements or distinct delivery locations may necessitate independent call-offs under approved rate contracts.",
+                                "Standardized unit pack sizes or GeM lot limits can naturally price individual orders just below administrative ceilings.",
+                            ],
+                            suggested_authority=safe_buyer,
+                        )
+                    )
+                    continue
+
+                # Track B: Tender-estimate / undated price-band observation ONLY (NEVER a splitting or 0-day claim!)
+                # Exclude dated award_value rows (Track A rows cleared by spacing must never enter Track B).
+                track_b_hugging = [h for h in hugging if not (h[3] == "award_value" and h[4] is not None)]
+                if len(track_b_hugging) < min_cluster_count:
+                    continue
+
+                dated_tenders = sorted(
+                    [h for h in track_b_hugging if h[5] is not None],
+                    key=lambda item: (item[5], item[0]),  # type: ignore[arg-type]
+                )
+                obs_cluster: list[tuple[int, dict[str, Any], float, str, date | None, date | None, date | None]] = []
+                obs_sum = 0.0
+                obs_date_basis = "unrecorded"
+                obs_span_days: int | None = None
+
+                if len(dated_tenders) >= min_cluster_count:
+                    right = 0
+                    running_sum = 0.0
+                    for left in range(len(dated_tenders)):
+                        start_dt = dated_tenders[left][5]
+                        while right < len(dated_tenders) and (dated_tenders[right][5] - start_dt).days <= window_days_limit:  # type: ignore[operator]
+                            running_sum += dated_tenders[right][2]
+                            right += 1
+                        count = right - left
+                        if count >= min_cluster_count and running_sum > threshold_inr and running_sum > obs_sum:
+                            obs_sum = running_sum
+                            obs_cluster = dated_tenders[left:right]
+                        running_sum -= dated_tenders[left][2]
+                    if obs_cluster:
+                        pub_dates = [x[5] for x in obs_cluster if x[5] is not None]
+                        obs_date_basis = "tender_published_date"
+                        obs_span_days = (max(pub_dates) - min(pub_dates)).days if len(pub_dates) >= 2 else None
+
+                if not obs_cluster:
+                    # Undated tender estimates in price band: retain as non-temporal price-band observation ONLY;
+                    # NEVER assign span_days=0 or make a same-day order / splitting claim!
+                    u_sum = sum(x[2] for x in track_b_hugging)
+                    if len(track_b_hugging) >= min_cluster_count and u_sum > threshold_inr:
+                        obs_cluster = track_b_hugging
+                        obs_sum = u_sum
+                        obs_date_basis = "unrecorded"
+                        obs_span_days = None
+
+                if not obs_cluster:
+                    continue
+
+                for item in obs_cluster:
+                    flagged_record_indices.add(item[0])
+
+                ratios = [round((x[2] / threshold_inr) * 100.0, 2) for x in obs_cluster]
+                obs_amount_type = _summarize_amount_type([x[3] for x in obs_cluster])
+                fy_display, fy_start, fy_end, fy_list = _extract_fiscal_year_span([x[1] for x in obs_cluster])
+                bid_open_dates = sorted({x[6] for x in obs_cluster if x[6] is not None})
+                bid_open_span_days = (
+                    (max(bid_open_dates) - min(bid_open_dates)).days if len(bid_open_dates) >= 2 else None
+                )
                 safe_buyer = _neutralize_external_text(buyer)
                 safe_cat = _neutralize_external_text(category)
 
@@ -753,27 +945,43 @@ def run_m2_split_tendering(
                         rec,
                         idx,
                         (
-                            f"PO/Award {rec.get('po_id') or rec.get('award_id') or rec.get('tender_id') or rec.get('ocid')}: "
-                            f"award_value=INR {val:,.0f} ({(val / threshold_inr) * 100:.1f}% of {threshold_label}) "
-                            f"on award_date={dt.isoformat() if dt else 'unrecorded'}"
+                            f"Tender {rec.get('tender_id') or rec.get('ocid')}: "
+                            f"{vtype}=INR {val:,.0f} ({(val / threshold_inr) * 100:.1f}% of {threshold_label}); "
+                            f"tender_published={pub_dt.isoformat() if pub_dt else 'unrecorded'}; "
+                            f"bid_opening={bo_dt.isoformat() if bo_dt else 'unrecorded'}; "
+                            f"award_date=unrecorded"
                         ),
                     )
-                    for idx, rec, val, _, dt, _, _ in best_award_cluster[:6]
+                    for idx, rec, val, vtype, _, pub_dt, bo_dt in obs_cluster[:6]
                 ]
 
-                summary = (
-                    f"Public record anomaly in {safe_buyer} ({sample_jur}, {fy_display}) for '{safe_cat}': "
-                    f"{len(best_award_cluster)} awarded purchase orders within {span_days} day(s) "
-                    f"(award dates {min(dates).isoformat()} to {max(dates).isoformat()}) clustered between "
-                    f"{min(ratios):.1f}% and {max(ratios):.1f}% of {threshold_label} ({rule_anchor}), "
-                    f"aggregating INR {best_award_sum:,.0f} in award values "
-                    f"({best_award_sum / threshold_inr:.2f}x the ceiling). "
-                    f"Governing instrument scope: {cluster_sched['governing_instrument']}."
+                timing_clause = (
+                    f"published across {obs_span_days} day(s) by tender publication date"
+                    if obs_span_days is not None
+                    else (
+                        f"with award and tender publication dates unrecorded "
+                        f"({len(bid_open_dates)} distinct bid-opening date(s) spanning {bid_open_span_days} days)"
+                        if bid_open_dates
+                        else "with award and tender publication dates unrecorded"
+                    )
                 )
+                summary = (
+                    f"Price-band observation (tender estimates only; no award-date evidence) in {safe_buyer} "
+                    f"({sample_jur}, {fy_display}) for '{safe_cat}': {len(obs_cluster)} tender records "
+                    f"{timing_clause} carry {obs_amount_type} values between {min(ratios):.1f}% and "
+                    f"{max(ratios):.1f}% of the {threshold_label} reference band ({rule_anchor}), "
+                    f"totalling INR {obs_sum:,.0f} in {obs_amount_type}. "
+                    f"Because neither award dates nor award values are present in these source rows, this "
+                    f"observation does NOT establish same-day ordering or statutory split-tendering; "
+                    f"governing scope: {schedule['governing_instrument']}."
+                )
+
+                # Cap severity strictly for estimate-only observations lacking award/order evidence
+                obs_severity = "medium" if obs_date_basis == "tender_published_date" else "low"
 
                 leads.append(
                     AuditLeadCandidate(
-                        title=f"Procurement Red-Flag Lead: {len(best_award_cluster)} Awarded POs Clustering Below {threshold_label} — {safe_buyer}",
+                        title=f"Price-Band Observation (Tender Estimates): {len(obs_cluster)} Tenders Near {threshold_label} — {safe_buyer}",
                         summary=summary,
                         methodology_code="M2",
                         entity_name=safe_buyer,
@@ -781,192 +989,48 @@ def run_m2_split_tendering(
                         fiscal_year=fy_display,
                         fiscal_year_start=fy_start,
                         fiscal_year_end=fy_end,
-                        source_locator=_row_locator([(x[0], x[1]) for x in best_award_cluster]),
-                        amount_type="award_value",
-                        monetary_exposure_inr=round(best_award_sum, 2),
-                        severity=_severity_from_exposure(best_award_sum, high_signal=len(best_award_cluster) >= 4),
+                        source_locator=_row_locator([(x[0], x[1]) for x in obs_cluster]),
+                        amount_type=obs_amount_type,
+                        monetary_exposure_inr=round(obs_sum, 2),
+                        severity=obs_severity,
                         anomaly_metrics={
                             "item_category": safe_cat,
                             "threshold_inr": threshold_inr,
                             "threshold_label": threshold_label,
-                            "cluster_po_count": len(best_award_cluster),
-                            "cluster_sum_inr": round(best_award_sum, 2),
-                            "span_days": span_days,
-                            "date_basis": "award_date",
-                            "amount_type": "award_value",
-                            "evidence_type": "award_order_temporal_cluster",
-                            "splitting_claim_supported": True,
-                            "has_award_evidence": True,
+                            "cluster_po_count": len(obs_cluster),
+                            "tender_count": len(obs_cluster),
+                            "cluster_sum_inr": round(obs_sum, 2),
+                            "span_days": obs_span_days,
+                            "date_basis": obs_date_basis,
+                            "amount_type": obs_amount_type,
+                            "evidence_type": "tender_estimate_price_band_observation",
+                            "splitting_claim_supported": False,
+                            "has_award_evidence": False,
+                            "distinct_bid_opening_dates": len(bid_open_dates),
+                            "bid_opening_span_days": bid_open_span_days,
                             "min_threshold_pct": min(ratios),
                             "max_threshold_pct": max(ratios),
-                            "threshold_multiple": round(best_award_sum / threshold_inr, 2),
-                            "governing_instrument": cluster_sched["governing_instrument"],
-                            "threshold_scope": cluster_sched["threshold_scope"],
-                            "threshold_effective_date": cluster_sched["threshold_effective_date"],
-                            "statutory_applicability_verified": cluster_sched["statutory_applicability_verified"],
+                            "threshold_multiple": round(obs_sum / threshold_inr, 2),
+                            "governing_instrument": schedule["governing_instrument"],
+                            "threshold_scope": schedule["threshold_scope"],
+                            "threshold_effective_date": schedule["threshold_effective_date"],
+                            "statutory_applicability_verified": schedule["statutory_applicability_verified"],
                             "fiscal_year_start": fy_start,
                             "fiscal_year_end": fy_end,
                         },
                         rule_triggered=(
-                            f"{rule_anchor}; CVC Splitting Circulars "
-                            "(>=3 dated awarded POs in 85%-99.9% band within 60d summing > threshold)"
+                            f"Price-Band Observation Only ({rule_anchor}; "
+                            f"amount_type={obs_amount_type}; award dates unrecorded — splitting claim not established)"
                         ),
                         citations=citations,
                         benign_explanations=[
-                            "Staggered budget allocations or phased sub-office indents can lawfully produce separate purchase orders across a 60-day period.",
-                            "Emergent operational requirements or distinct delivery locations may necessitate independent call-offs under approved rate contracts.",
-                            "Standardized unit pack sizes or GeM lot limits can naturally price individual orders just below administrative ceilings.",
+                            "Source rows contain tender estimates without award dates or award values; distinct tenders may have been issued across months or fiscal years and may not have been awarded.",
+                            "Applicable State Public Procurement Rules and Delegation of Financial Powers (DFP) monetary limits may differ materially from Central GFR 2017 ceilings.",
+                            "Standardized departmental cost estimates, recurring district-level works, or phased budget releases can naturally fall within the same nominal price band.",
                         ],
                         suggested_authority=safe_buyer,
                     )
                 )
-                continue
-
-            # Track B: Tender-estimate / undated price-band observation ONLY (NEVER a splitting or 0-day claim!)
-            dated_tenders = sorted(
-                [h for h in hugging if h[5] is not None],
-                key=lambda item: (item[5], item[0]),  # type: ignore[arg-type]
-            )
-            obs_cluster: list[tuple[int, dict[str, Any], float, str, date | None, date | None, date | None]] = []
-            obs_sum = 0.0
-            obs_date_basis = "unrecorded"
-            obs_span_days: int | None = None
-
-            if len(dated_tenders) >= min_cluster_count:
-                right = 0
-                running_sum = 0.0
-                for left in range(len(dated_tenders)):
-                    start_dt = dated_tenders[left][5]
-                    while right < len(dated_tenders) and (dated_tenders[right][5] - start_dt).days <= window_days_limit:  # type: ignore[operator]
-                        running_sum += dated_tenders[right][2]
-                        right += 1
-                    count = right - left
-                    if count >= min_cluster_count and running_sum > threshold_inr and running_sum > obs_sum:
-                        obs_sum = running_sum
-                        obs_cluster = dated_tenders[left:right]
-                    running_sum -= dated_tenders[left][2]
-                if obs_cluster:
-                    pub_dates = [x[5] for x in obs_cluster if x[5] is not None]
-                    obs_date_basis = "tender_published_date"
-                    obs_span_days = (max(pub_dates) - min(pub_dates)).days if len(pub_dates) >= 2 else None
-
-            if not obs_cluster:
-                # Undated tender estimates in price band: retain as non-temporal price-band observation ONLY;
-                # NEVER assign span_days=0 or make a same-day order / splitting claim!
-                u_sum = sum(x[2] for x in hugging)
-                if len(hugging) >= min_cluster_count and u_sum > threshold_inr:
-                    obs_cluster = hugging
-                    obs_sum = u_sum
-                    obs_date_basis = "unrecorded"
-                    obs_span_days = None
-
-            if not obs_cluster:
-                continue
-
-            for item in obs_cluster:
-                flagged_record_indices.add(item[0])
-
-            ratios = [round((x[2] / threshold_inr) * 100.0, 2) for x in obs_cluster]
-            obs_amount_type = _summarize_amount_type([x[3] for x in obs_cluster])
-            fy_display, fy_start, fy_end, fy_list = _extract_fiscal_year_span([x[1] for x in obs_cluster])
-            bid_open_dates = sorted({x[6] for x in obs_cluster if x[6] is not None})
-            bid_open_span_days = (
-                (max(bid_open_dates) - min(bid_open_dates)).days if len(bid_open_dates) >= 2 else None
-            )
-            safe_buyer = _neutralize_external_text(buyer)
-            safe_cat = _neutralize_external_text(category)
-
-            citations = [
-                _build_citation(
-                    rec,
-                    idx,
-                    (
-                        f"Tender {rec.get('tender_id') or rec.get('ocid')}: "
-                        f"{vtype}=INR {val:,.0f} ({(val / threshold_inr) * 100:.1f}% of {threshold_label}); "
-                        f"tender_published={pub_dt.isoformat() if pub_dt else 'unrecorded'}; "
-                        f"bid_opening={bo_dt.isoformat() if bo_dt else 'unrecorded'}; "
-                        f"award_date=unrecorded"
-                    ),
-                )
-                for idx, rec, val, vtype, _, pub_dt, bo_dt in obs_cluster[:6]
-            ]
-
-            timing_clause = (
-                f"published across {obs_span_days} day(s) by tender publication date"
-                if obs_span_days is not None
-                else (
-                    f"with award and tender publication dates unrecorded "
-                    f"({len(bid_open_dates)} distinct bid-opening date(s) spanning {bid_open_span_days} days)"
-                    if bid_open_dates
-                    else "with award and tender publication dates unrecorded"
-                )
-            )
-            summary = (
-                f"Price-band observation (tender estimates only; no award-date evidence) in {safe_buyer} "
-                f"({sample_jur}, {fy_display}) for '{safe_cat}': {len(obs_cluster)} tender records "
-                f"{timing_clause} carry {obs_amount_type} values between {min(ratios):.1f}% and "
-                f"{max(ratios):.1f}% of the {threshold_label} reference band ({rule_anchor}), "
-                f"totalling INR {obs_sum:,.0f} in {obs_amount_type}. "
-                f"Because neither award dates nor award values are present in these source rows, this "
-                f"observation does NOT establish same-day ordering or statutory split-tendering; "
-                f"governing scope: {schedule['governing_instrument']}."
-            )
-
-            # Cap severity strictly for estimate-only observations lacking award/order evidence
-            obs_severity = "medium" if obs_date_basis == "tender_published_date" else "low"
-
-            leads.append(
-                AuditLeadCandidate(
-                    title=f"Price-Band Observation (Tender Estimates): {len(obs_cluster)} Tenders Near {threshold_label} — {safe_buyer}",
-                    summary=summary,
-                    methodology_code="M2",
-                    entity_name=safe_buyer,
-                    jurisdiction=sample_jur,
-                    fiscal_year=fy_display,
-                    fiscal_year_start=fy_start,
-                    fiscal_year_end=fy_end,
-                    source_locator=_row_locator([(x[0], x[1]) for x in obs_cluster]),
-                    amount_type=obs_amount_type,
-                    monetary_exposure_inr=round(obs_sum, 2),
-                    severity=obs_severity,
-                    anomaly_metrics={
-                        "item_category": safe_cat,
-                        "threshold_inr": threshold_inr,
-                        "threshold_label": threshold_label,
-                        "cluster_po_count": len(obs_cluster),
-                        "tender_count": len(obs_cluster),
-                        "cluster_sum_inr": round(obs_sum, 2),
-                        "span_days": obs_span_days,
-                        "date_basis": obs_date_basis,
-                        "amount_type": obs_amount_type,
-                        "evidence_type": "tender_estimate_price_band_observation",
-                        "splitting_claim_supported": False,
-                        "has_award_evidence": False,
-                        "distinct_bid_opening_dates": len(bid_open_dates),
-                        "bid_opening_span_days": bid_open_span_days,
-                        "min_threshold_pct": min(ratios),
-                        "max_threshold_pct": max(ratios),
-                        "threshold_multiple": round(obs_sum / threshold_inr, 2),
-                        "governing_instrument": schedule["governing_instrument"],
-                        "threshold_scope": schedule["threshold_scope"],
-                        "threshold_effective_date": schedule["threshold_effective_date"],
-                        "statutory_applicability_verified": schedule["statutory_applicability_verified"],
-                        "fiscal_year_start": fy_start,
-                        "fiscal_year_end": fy_end,
-                    },
-                    rule_triggered=(
-                        f"Price-Band Observation Only ({rule_anchor}; "
-                        f"amount_type={obs_amount_type}; award dates unrecorded — splitting claim not established)"
-                    ),
-                    citations=citations,
-                    benign_explanations=[
-                        "Source rows contain tender estimates without award dates or award values; distinct tenders may have been issued across months or fiscal years and may not have been awarded.",
-                        "Applicable State Public Procurement Rules and Delegation of Financial Powers (DFP) monetary limits may differ materially from Central GFR 2017 ceilings.",
-                        "Standardized departmental cost estimates, recurring district-level works, or phased budget releases can naturally fall within the same nominal price band.",
-                    ],
-                    suggested_authority=safe_buyer,
-                )
-            )
 
     # Track rows lacking both value and award date as unevaluable if not flagged
     for idx, rec in enumerate(records):
@@ -1041,16 +1105,11 @@ def run_m3_vendor_concentration(
         )
         val = 0.0
         if rec.get("has_award") is True:
-            val = _to_float(rec.get("award_amount_inr", rec.get("award_value_inr", 0)))
+            val = _first_num(rec, "award_amount_inr", "award_value_inr")
         elif rec.get("has_award") is False:
             val = 0.0
         else:
-            val = _to_float(
-                rec.get(
-                    "award_value_inr",
-                    rec.get("awards/0/value/amount", rec.get("value_inr", rec.get("l1_bid_inr", 0))),
-                )
-            )
+            val = _first_num(rec, "award_value_inr", "awards/0/value/amount", "value_inr", "l1_bid_inr")
         total_audited += max(0.0, val)
         if not vendor or val <= 0:
             unawarded_cleared += 1
@@ -1072,14 +1131,9 @@ def run_m3_vendor_concentration(
 
         for idx, rec in rows:
             val = (
-                _to_float(rec.get("award_amount_inr", rec.get("award_value_inr", 0)))
+                _first_num(rec, "award_amount_inr", "award_value_inr")
                 if rec.get("has_award") is True
-                else _to_float(
-                    rec.get(
-                        "award_value_inr",
-                        rec.get("awards/0/value/amount", rec.get("value_inr", rec.get("l1_bid_inr", 0))),
-                    )
-                )
+                else _first_num(rec, "award_value_inr", "awards/0/value/amount", "value_inr", "l1_bid_inr")
             )
             vendor = _norm_str(
                 rec.get("vendor_name")
@@ -1165,7 +1219,7 @@ def run_m3_vendor_concentration(
                 (
                     f"Contract {rec.get('tender_id') or rec.get('contract_id') or rec.get('ocid')}: "
                     f"vendor={rec.get('vendor_name') or rec.get('awards/0/suppliers/0/name')}, "
-                    f"award_value=INR {_to_float(rec.get('award_amount_inr') if rec.get('has_award') is True else rec.get('award_value_inr', rec.get('l1_bid_inr', 0))):,.0f}"
+                    f"award_value=INR {_first_num(rec, 'award_amount_inr', 'award_value_inr') if rec.get('has_award') is True else _first_num(rec, 'award_value_inr', 'awards/0/value/amount', 'value_inr', 'l1_bid_inr'):,.0f}"
                 ),
             )
             for idx, rec in rows[:5]
@@ -1306,18 +1360,16 @@ def run_m4_unit_price_outliers(
 
     for idx, rec in enumerate(records):
         unit_price = _to_float(rec.get("unit_price_inr", 0))
-        qty = _to_float(rec.get("quantity", 1), 1.0)
-        tender_est = _to_float(
-            rec.get("tender_estimate_inr", rec.get("tender_value_inr", rec.get("tender/value/amount", 0)))
-        )
+        raw_qty = _to_float_opt(rec.get("quantity"))
+        qty = raw_qty if (raw_qty is not None and raw_qty > 0) else 1.0
+        tender_est = _first_num(rec, "tender_estimate_inr", "tender_value_inr", "tender/value/amount")
         awarded, _ = _get_award_val(rec, unit_price, qty)
-        final_val = _to_float(rec.get("final_value_inr", rec.get("revised_value_inr", 0)))
+        final_val = _first_num(rec, "final_value_inr", "revised_value_inr")
         total_audited += max(tender_est, awarded, final_val, 0.0)
 
         if unit_price > 0:
-            cat = _norm_key(rec.get("item_category") or rec.get("sku_category") or rec.get("item_name"), "item")
-            unit = _norm_key(rec.get("unit"), "unit")
-            by_sku[(cat, unit)].append((idx, rec, unit_price))
+            sku_key, _, _ = _m4_sku_key(rec, unit_price=unit_price)
+            by_sku[sku_key].append((idx, rec, unit_price))
 
     sku_stats: dict[tuple[str, str], tuple[float, float, int]] = {}
     for key, items in by_sku.items():
@@ -1331,12 +1383,11 @@ def run_m4_unit_price_outliers(
 
     for idx, rec in enumerate(records):
         unit_price = _to_float(rec.get("unit_price_inr", 0))
-        qty = max(1.0, _to_float(rec.get("quantity", 1), 1.0))
-        tender_est = _to_float(
-            rec.get("tender_estimate_inr", rec.get("tender_value_inr", rec.get("tender/value/amount", 0)))
-        )
+        raw_qty = _to_float_opt(rec.get("quantity"))
+        qty = raw_qty if (raw_qty is not None and raw_qty > 0) else 1.0
+        tender_est = _first_num(rec, "tender_estimate_inr", "tender_value_inr", "tender/value/amount")
         awarded, has_explicit_award = _get_award_val(rec, unit_price, qty)
-        final_val = _to_float(rec.get("final_value_inr", rec.get("revised_value_inr", 0)))
+        final_val = _first_num(rec, "final_value_inr", "revised_value_inr")
         has_final_val = (
             rec.get("final_value_inr") not in (None, "") or rec.get("revised_value_inr") not in (None, "")
         ) and final_val > 0
@@ -1352,15 +1403,7 @@ def run_m4_unit_price_outliers(
             rec.get("final_cost_date") or rec.get("completion_date") or rec.get("disbursement_date")
         )
 
-        cat_display = _norm_str(
-            rec.get("item_category")
-            or rec.get("tenderclassification/description")
-            or rec.get("sku_category")
-            or rec.get("item_name"),
-            "Standard Item",
-        )
-        unit_display = _norm_str(rec.get("unit"), "contract" if unit_price <= 0 else "unit")
-        key = (_norm_key(cat_display, "item"), _norm_key(unit_display, "unit"))
+        key, cat_display, unit_display = _m4_sku_key(rec, unit_price=unit_price)
 
         price_outlier = False
         med_price = 0.0

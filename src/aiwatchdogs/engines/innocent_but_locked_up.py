@@ -281,6 +281,19 @@ def _norm_search(text: str) -> str:
     return norm
 
 
+def _compile_token_pattern(norm_tok: str) -> re.Pattern[str]:
+    """Compile a word-boundary-guarded regex on alphanumeric edges for normalized token matching."""
+    prefix = r"(?<![^\W_])" if norm_tok[0].isalnum() else ""
+    suffix = r"(?![^\W_])" if norm_tok[-1].isalnum() else ""
+    return re.compile(prefix + re.escape(norm_tok) + suffix)
+
+
+def _match_token_in_norm(norm_tok: str, norm_text: str) -> re.Match[str] | None:
+    if not norm_tok or not norm_text:
+        return None
+    return _compile_token_pattern(norm_tok).search(norm_text)
+
+
 def _format_inr_brief(amount: float | None) -> str:
     if amount is None or not math.isfinite(amount) or amount <= 0:
         return "none recorded"
@@ -493,16 +506,17 @@ def _build_segments(pool: list[dict[str, Any]], doc_role: str) -> list[_TextSegm
 
 
 def _extract_verbatim_window(raw_text: str, token: str, *, window_chars: int = 340) -> str:
-    """Extract a clean BNS-neutral, PII-scrubbed verbatim context window around ``token``."""
+    """Extract a clean BNS-neutral, PII-scrubbed verbatim context window around a word-boundary match for ``token``."""
     compact_raw = _MULTI_SPACE_RE.sub(" ", _CTRL_CHARS_RE.sub(" ", raw_text or "")).strip()
     if not compact_raw:
         return ""
     norm_raw = _norm_search(compact_raw)
     norm_tok = _norm_search(token)
-    pos = norm_raw.find(norm_tok) if norm_tok else -1
-    if pos == -1:
+    m = _match_token_in_norm(norm_tok, norm_raw) if norm_tok else None
+    if m is None:
         return clean_custody_text(compact_raw[:window_chars], max_len=window_chars)
 
+    pos = m.start()
     ratio = len(compact_raw) / max(1, len(norm_raw))
     approx_start = int(pos * ratio)
     half = window_chars // 2
@@ -526,7 +540,7 @@ def _verify_evidence_tokens(
     *,
     preferred_page: int | None = None,
 ) -> _TokenVerification:
-    """Verify every required documentary token exists in the fetched official bytes."""
+    """Verify every required documentary token exists via word-boundary normalized matching."""
     total_chars = sum(len(s.norm_text) for s in segments)
     if not segments or total_chars < MIN_READABLE_DOC_CHARS:
         return _TokenVerification(
@@ -541,11 +555,14 @@ def _verify_evidence_tokens(
         )
 
     combined_norm = "\n".join(s.norm_text for s in segments)
+    compiled: list[tuple[str, str, re.Pattern[str] | None]] = []
     matched: list[str] = []
     missing: list[str] = []
     for tok in tokens:
         ntok = _norm_search(tok)
-        if ntok and ntok in combined_norm:
+        pat = _compile_token_pattern(ntok) if ntok else None
+        compiled.append((tok, ntok, pat))
+        if pat is not None and pat.search(combined_norm) is not None:
             matched.append(tok)
         else:
             missing.append(tok)
@@ -562,11 +579,12 @@ def _verify_evidence_tokens(
             excerpt="",
         )
 
+    matched_patterns = [(tok, pat) for tok, _, pat in compiled if pat is not None and tok in matched]
     best_seg = segments[0]
     best_hits = -1
     best_first_tok = matched[0]
     for seg in segments:
-        seg_hits = [tok for tok in matched if _norm_search(tok) in seg.norm_text]
+        seg_hits = [tok for tok, pat in matched_patterns if pat.search(seg.norm_text) is not None]
         hit_count = len(seg_hits)
         bonus = 1 if (preferred_page is not None and seg.page == preferred_page and hit_count > 0) else 0
         if (hit_count + bonus) > best_hits:
@@ -685,7 +703,8 @@ def run_p10_innocent_but_locked_up(
     """Run deterministic, fail-closed P10 post-acquittal detention overrun & contempt verification."""
     ctx = context or {}
     spec = ctx.get("innocent_but_locked_up") if isinstance(ctx.get("innocent_but_locked_up"), dict) else {}
-    as_of_iso = str(ctx.get("as_of_date") or "").strip()[:10] or datetime.now(timezone.utc).date().isoformat()
+    as_of_dt = parse_iso_date(ctx.get("as_of_date")) or parse_iso_date(spec.get("as_of_date"))
+    as_of_iso: str | None = as_of_dt.isoformat() if as_of_dt is not None else None
 
     meta: dict[str, Any] = {
         "as_of_date": as_of_iso,
@@ -1044,8 +1063,8 @@ def run_p10_innocent_but_locked_up(
         all_tokens = custody_tokens + contempt_tokens
         pri_combined = "\n".join(s.norm_text for s in primary_segments)
         sec_combined = "\n".join(s.norm_text for s in secondary_segments)
-        pri_hit = any(_norm_search(t) in pri_combined for t in all_tokens)
-        sec_hit = any(_norm_search(t) in sec_combined for t in all_tokens)
+        pri_hit = any(_match_token_in_norm(_norm_search(t), pri_combined) is not None for t in all_tokens)
+        sec_hit = any(_match_token_in_norm(_norm_search(t), sec_combined) is not None for t in all_tokens)
         if not pri_hit or not sec_hit:
             meta.update(
                 {

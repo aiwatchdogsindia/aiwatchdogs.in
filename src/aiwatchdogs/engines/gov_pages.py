@@ -1021,6 +1021,8 @@ async def _observe(result: dict, start_url: str, *, timeout_seconds: float = SIT
     if rti_found:
         if rti_url is None:
             rti_failed = True
+        elif rti_url == contact_url and contact_failed:
+            rti_failed = True
         elif rti_url not in {home_url, contact_url}:
             rem = deadline - loop.time()
             if rem <= 0.05:
@@ -1064,6 +1066,8 @@ async def _observe(result: dict, start_url: str, *, timeout_seconds: float = SIT
     elif rti_failed:
         if not rti_exempt and checks["pio_faa_disclosure"] != "observed":
             checks["pio_faa_disclosure"] = "unassessable"
+        if checks["wim_disclosure"] != "observed":
+            checks["wim_disclosure"] = "unassessable"
         result["reason"] = "rti_unavailable"
 
 

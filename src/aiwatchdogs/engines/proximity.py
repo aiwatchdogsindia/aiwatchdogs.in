@@ -8,7 +8,7 @@ from collections import defaultdict
 from datetime import date, datetime
 from typing import Any
 
-from aiwatchdogs.connectors.loader import _build_csr_lookup, load_dataset, normalize_company_name
+from aiwatchdogs.connectors.loader import _build_csr_lookup, normalize_company_name
 from aiwatchdogs.core.models import AuditLeadCandidate
 
 _INR_CRORE = 10_000_000.0
@@ -37,6 +37,35 @@ def _to_float(value: Any, default: float = 0.0) -> float:
     except ValueError:
         return default
     return parsed if math.isfinite(parsed) else default
+
+
+def _to_float_opt(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    text = str(value).strip().replace(",", "").replace("₹", "").replace("INR", "").strip()
+    if not text or text in {"--", "-", "NA", "N/A", "null", "None"}:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _first_num(rec: dict[str, Any], *keys: str, default: float = 0.0) -> float:
+    for key in keys:
+        val = _to_float_opt(rec.get(key))
+        if val is not None:
+            return val
+    return default
+
+
+def _indian_fy_label(dt: date) -> str:
+    start_year = dt.year if dt.month >= 4 else dt.year - 1
+    return f"FY {start_year}-{str(start_year + 1)[-2:]}"
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -155,19 +184,6 @@ def _run_electoral_bond_csr_disclosure(
         strict_csr, core_csr, cin_csr = _build_csr_lookup(inline_csr_rows)
     elif isinstance(ctx.get("secondary_records"), list):
         strict_csr, core_csr, cin_csr = _build_csr_lookup(ctx["secondary_records"])
-    elif not already_joined:
-        # Never allow untrusted context to escalate allow_local_files or read local secondary_path.
-        sec_ref = str(
-            ctx.get("secondary_url") or ctx.get("secondary_dataset_url") or ""
-        ).strip()
-        if sec_ref:
-            sec_expected = str(ctx.get("secondary_expected_sha256") or ctx.get("secondary_sha256") or "").strip() or None
-            sec_ds = load_dataset(
-                sec_ref,
-                allow_local_files=False,
-                expected_sha256=sec_expected,
-            )
-            strict_csr, core_csr, cin_csr = _build_csr_lookup(sec_ds.records)
 
     has_csr_mode = already_joined or bool(strict_csr or cin_csr)
     min_standalone_inr = float(ctx.get("min_disclosure_inr", 50.0 * _INR_CRORE))
@@ -176,7 +192,7 @@ def _run_electoral_bond_csr_disclosure(
     total_audited = 0.0
 
     for idx, rec in enumerate(eb_rows):
-        amt = _to_float(rec.get("amount", rec.get("Denominations", 0)))
+        amt = _first_num(rec, "amount", "Denominations")
         total_audited += max(0.0, amt)
         purchaser = _norm_str(rec.get("purchaser_name") or rec.get("Name of the Purchaser"))
         party = _norm_str(
@@ -317,8 +333,8 @@ def _run_electoral_bond_csr_disclosure(
         top_party_share_pct = (top_party_inr / eb_inr * 100.0) if eb_inr > 0 else 0.0
         dates: list[date] = entry["dates"]
         date_span = f"{min(dates).isoformat()} to {max(dates).isoformat()}" if dates else "2019-2024"
-        fy_start = f"FY {min(dates).year}-{str(min(dates).year + 1)[-2:]}" if dates else "FY 2019-20"
-        fy_end = f"FY {max(dates).year}-{str(max(dates).year + 1)[-2:]}" if dates else "FY 2023-24"
+        fy_start = _indian_fy_label(min(dates)) if dates else "FY 2019-20"
+        fy_end = _indian_fy_label(max(dates)) if dates else "FY 2023-24"
         fy_span = f"{fy_start} to {fy_end}" if fy_start != fy_end else fy_start
 
         safe_company = _neutralize_text(entry["display_name"])
@@ -511,7 +527,7 @@ def run_m8_corporate_proximity(
     seen_overlap_tenders: set[str] = set()
 
     for idx, rec in enumerate(records):
-        award_val = _to_float(rec.get("award_value_inr", rec.get("value_inr", 0)))
+        award_val = _first_num(rec, "award_value_inr", "value_inr")
         total_audited += max(0.0, award_val)
 
         tender_id = _norm_str(rec.get("tender_id"), f"PROX-{idx + 1}")
@@ -556,9 +572,7 @@ def run_m8_corporate_proximity(
         elif overlap_flag:
             seen_overlap_tenders.add(tender_id)
 
-        electoral_inr = _to_float(
-            rec.get("electoral_bond_inr", rec.get("political_disclosure_inr", 0))
-        )
+        electoral_inr = _first_num(rec, "electoral_bond_inr", "political_disclosure_inr")
         disc_dt = _parse_date(rec.get("disclosure_date") or rec.get("bond_purchase_date"))
         days_gap: int | None = None
         if rec.get("days_between_disclosure_and_award") not in (None, ""):

@@ -990,18 +990,33 @@ def execute_live_pinned_tasks(
                 ctx.setdefault("retrieval_url", url)
                 if expected_sha:
                     ctx.setdefault("expected_sha256", expected_sha)
-                ds = load_dataset(url, expected_sha256=expected_sha, context=ctx)
-                records = list(ds.records)
-                sec_url = str(payload.get("secondary_url") or ctx.get("secondary_url") or "").strip()
-                sec_sha = str(payload.get("secondary_expected_sha256") or payload.get("secondary_sha256") or ctx.get("secondary_expected_sha256") or "").strip() or None
+                sec_url = str(
+                    payload.get("secondary_url")
+                    or ctx.get("secondary_url")
+                    or ctx.get("secondary_dataset_url")
+                    or ""
+                ).strip()
+                sec_sha = (
+                    str(
+                        payload.get("secondary_expected_sha256")
+                        or payload.get("secondary_sha256")
+                        or ctx.get("secondary_expected_sha256")
+                        or ctx.get("secondary_sha256")
+                        or ""
+                    ).strip()
+                    or None
+                )
                 if sec_url:
-                    sec_ds = load_dataset(sec_url, expected_sha256=sec_sha, context=ctx)
-                    primary_tagged = [{**r, "document": r.get("document", "primary")} for r in records]
-                    secondary_tagged = [
-                        {**r, "document": "secondary", "secondary_sha256": sec_ds.sha256}
-                        for r in sec_ds.records
-                    ]
-                    records = primary_tagged + secondary_tagged
+                    ctx.setdefault("secondary_url", sec_url)
+                if sec_sha:
+                    ctx.setdefault("secondary_expected_sha256", sec_sha)
+                ds = load_dataset(
+                    url,
+                    expected_sha256=expected_sha,
+                    secondary_expected_sha256=sec_sha,
+                    context=ctx,
+                )
+                records = list(ds.records)
                 eng_res = run_engine(method, records, context=ctx, as_of_date=REPRODUCE_AS_OF_DATE)
                 norm = normalize_engine_result(eng_res)
                 results.append(

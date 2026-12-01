@@ -127,8 +127,25 @@ class UdiseStateMetrics:
         return round(self.gov_primary_1_5_teachers / self.gov_primary_1_5_schools, 2)
 
     @property
+    def gov_overall_ptr(self) -> float | None:
+        """Government-wide Pupil-Teacher Ratio using matched Table 5.2 / Table 4.3 totals."""
+        if self.gov_total_teachers <= 0:
+            return None
+        return round(self.gov_total_enrolments / self.gov_total_teachers, 2)
+
+    @property
     def gov_primary_ptr(self) -> float | None:
+        """Primary PTR only when the state has solely standalone Primary (I-V) Government schools.
+
+        UDISE+ Table 5.2 counts Classes I-V enrolments across all school categories (including
+        composite I-VIII / I-X / I-XII schools), while Table 4.3 reports teachers by school
+        category (standalone Primary I-V only). Dividing across mismatched universes inflates PTR,
+        so return ``None`` whenever composite Government schools exist; use ``gov_overall_ptr``
+        for the matched Government universe.
+        """
         if self.gov_primary_1_5_teachers <= 0:
+            return None
+        if self.gov_total_schools != self.gov_primary_1_5_schools:
             return None
         return round(self.gov_primary_enrolments / self.gov_primary_1_5_teachers, 2)
 
@@ -353,7 +370,7 @@ def evaluate_state_metrics(m: UdiseStateMetrics) -> tuple[bool, list[str], str, 
         rule_triggered = "P5-GOV-PRIMARY-UNDERSTAFFED"
 
     if (
-        m.single_teacher_share_pct >= 15.0
+        (high_share and m.single_teacher_share_pct >= 15.0)
         or (m.single_teacher_schools >= MIN_SINGLE_TEACHER_SCHOOLS_FOR_PTR and m.students_per_single_teacher >= 45.0)
         or (gov_primary_understaffed and gov_avg is not None and gov_avg < 1.85)
     ):
@@ -463,7 +480,7 @@ def run_p5_single_teacher_schools(
             f"across {metrics.gov_primary_1_5_schools:,} schools"
         )
 
-    gov_ptr_str = f"{metrics.gov_primary_ptr:.1f}:1" if metrics.gov_primary_ptr is not None else "n/a"
+    gov_ptr_str = f"{metrics.gov_overall_ptr:.1f}:1" if metrics.gov_overall_ptr is not None else "n/a"
     summary = (
         f"Official UDISE+ {academic_year} records for {state_name} show {metrics.single_teacher_schools:,} "
         f"single-teacher schools out of {metrics.total_schools:,} total schools "
@@ -472,8 +489,9 @@ def run_p5_single_teacher_schools(
         f"Government schools make up {metrics.gov_school_share_pct:.1f}% of all schools "
         f"({metrics.gov_total_schools:,} of {metrics.total_schools:,}), with {metrics.gov_primary_1_5_schools:,} "
         f"Government Primary (Classes I-V) schools staffed by {metrics.gov_primary_1_5_teachers:,} teachers "
-        f"({gov_avg_str} teachers per school; Primary PTR {gov_ptr_str} across {metrics.gov_primary_enrolments:,} "
-        f"Government Primary pupils). Triggered rule(s): {', '.join(triggered)}. "
+        f"({gov_avg_str} teachers per school; Government overall PTR {gov_ptr_str} across "
+        f"{metrics.gov_total_enrolments:,} Government pupils and {metrics.gov_total_teachers:,} teachers). "
+        f"Triggered rule(s): {', '.join(triggered)}. "
         f"Note: Table 2.2 single-teacher totals cover all school managements combined; Tables 3.3, 4.3, and 5.2 "
         f"isolate Government-managed schools."
     )
@@ -535,6 +553,9 @@ def run_p5_single_teacher_schools(
             "gov_primary_1_5_schools": metrics.gov_primary_1_5_schools,
             "gov_primary_1_5_teachers": metrics.gov_primary_1_5_teachers,
             "gov_primary_teachers_per_school": metrics.gov_primary_teachers_per_school,
+            "gov_total_teachers": metrics.gov_total_teachers,
+            "gov_total_enrolments": metrics.gov_total_enrolments,
+            "gov_overall_ptr": metrics.gov_overall_ptr,
             "gov_primary_enrolments": metrics.gov_primary_enrolments,
             "gov_primary_ptr": metrics.gov_primary_ptr,
             "single_teacher_vs_gov_schools_pct": metrics.single_teacher_vs_gov_schools_pct,
@@ -561,7 +582,6 @@ def run_p5_single_teacher_schools(
         ],
         suggested_authority=f"Department of School Education, {state_name}; Department of School Education & Literacy (MoE)",
         amount_type="school_staffing_and_enrolment",
-        evidence_text=summary[:1000],
     )
 
     return [lead], 0, 0.0, f"P5 flagged {state_name} ({academic_year}): {signal_category} ({metrics.single_teacher_schools:,} single-teacher schools).", meta

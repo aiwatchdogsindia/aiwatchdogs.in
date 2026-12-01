@@ -58,7 +58,7 @@ _RECOMMENDATION_SENTENCE_RE = re.compile(
     re.IGNORECASE,
 )
 _AMOUNT_FOOTNOTE_RE = re.compile(
-    r"\b(crore|cr\.?|lakhs?|thousand)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})"
+    r"\b(crores?|crs?\.?|lakhs?|lacs?|thousands?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})"
     r"(?:\s+[0-9]{1,3}(?=\s))?(?!\w)", re.IGNORECASE,
 )
 _NUMBERED_HEADING_RE = re.compile(
@@ -86,8 +86,8 @@ _ABBREV_DOT_RE = re.compile(
 _SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
 
 _RUPEE_AMOUNT_PATTERN = (
-    r"(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crore|cr\.?|lakhs?|thousand)"
-    r"(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?(?!\w)"
+    r"(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?)"
+    r"(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?(?![A-Za-z0-9_])"
 )
 _RUPEE_AMOUNT_RE = re.compile(_RUPEE_AMOUNT_PATTERN, re.IGNORECASE)
 
@@ -449,7 +449,7 @@ def _extract_amounts_inr(text: str) -> list[float]:
         unit = match.group(2).lower()
         if unit.startswith("cr"):
             mult = _INR_CRORE
-        elif unit.startswith("lakh"):
+        elif unit.startswith(("lakh", "lac")):
             mult = _INR_LAKH
         else:
             mult = _INR_THOUSAND
@@ -937,6 +937,21 @@ def _extract_agencies(text: str) -> list[str]:
     return seen
 
 
+def _parse_strict_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
+
+
 def _evaluate_window(
     pages: dict[int, str],
     win: dict[str, Any],
@@ -945,9 +960,14 @@ def _evaluate_window(
 ) -> dict[str, Any]:
     """Evaluate one non-overlapping window deterministically."""
     key = str(win.get("key") or "window")
-    page = int(win["page"])
-    line_start = int(win["line_start"])
-    line_end = int(win["line_end"])
+    page = _parse_strict_int(win.get("page"))
+    line_start = _parse_strict_int(win.get("line_start"))
+    line_end = _parse_strict_int(win.get("line_end"))
+    block_index = _parse_strict_int(win.get("block_index", 0))
+    if page is None or page < 1 or line_start is None or line_end is None:
+        return {"key": key, "status": "unevaluable", "reason": "invalid window coordinates"}
+    if block_index is None or block_index < 0:
+        block_index = 0
 
     if page not in pages:
         return {"key": key, "status": "unevaluable", "reason": f"page {page} is missing from the PDF"}
@@ -1042,7 +1062,7 @@ def _evaluate_window(
     if min_amount_inr > 0 and not amount_disclosed:
         return {"key": key, "status": "unevaluable", "reason": "unattributed_amount"}
     if amount_inr < min_amount_inr:
-        return {"key": key, "status": "cleared", "excluded_cofunding": has_cofunding, "reason": "below_threshold"}
+        return {"key": key, "status": "cleared", "excluded_cofunding": False, "reason": "below_threshold"}
 
     section = _find_enclosing_section(pages, page, observation.line)
     para_number, heading = section[:2] if section else ("", "")
@@ -1069,7 +1089,7 @@ def _evaluate_window(
         "key": key,
         "status": "lead",
         "page": page,
-        "block_index": int(win.get("block_index", 0)),
+        "block_index": block_index,
         "para_number": para_number or f"p.{page}",
         "heading": neutral_text(heading),
         "signal_category": signal_category,
@@ -1079,7 +1099,8 @@ def _evaluate_window(
         "actor_source": actor_source,
         "amount_disclosed": amount_disclosed,
         "amount_inr": round(amount_inr, 2),
-        "legitimate_cofunding_excluded": has_cofunding,
+        "legitimate_cofunding_excluded": False,
+        "cofunding_language_present": has_cofunding,
         "reference_kind": "summary" if is_summary else "detail",
         "reference_section": _summary_reference(page_lines, line_end, observation) if is_summary else para_number,
         "evidence": evidence,
@@ -1299,7 +1320,7 @@ def validate_context(ctx: Any, where: str) -> list[str]:
         errors.append(f"{base}.windows must list 1 to {MAX_WINDOWS_PER_TASK} non-overlapping page blocks.")
     else:
         seen_keys: set[str] = set()
-        seen_spans: set[tuple[int, int, int]] = set()
+        spans_by_page: dict[int, list[tuple[int, int, int]]] = {}
         for i, win in enumerate(windows):
             w_where = f"{base}.windows[{i}]"
             if not isinstance(win, dict):
@@ -1330,15 +1351,23 @@ def validate_context(ctx: Any, where: str) -> list[str]:
             if (
                 isinstance(page, int)
                 and not isinstance(page, bool)
+                and page >= 1
                 and isinstance(line_start, int)
                 and not isinstance(line_start, bool)
+                and line_start >= 0
                 and isinstance(line_end, int)
                 and not isinstance(line_end, bool)
+                and line_end > line_start
             ):
-                span = (page, line_start, line_end)
-                if span in seen_spans:
-                    errors.append(f"{w_where} duplicates page/line span {span}.")
-                seen_spans.add(span)
+                page_spans = spans_by_page.setdefault(page, [])
+                for existing_start, existing_end, existing_idx in page_spans:
+                    if line_start < existing_end and existing_start < line_end:
+                        errors.append(
+                            f"{w_where} overlaps window[{existing_idx}] on page {page} "
+                            f"(lines {line_start}..{line_end} vs {existing_start}..{existing_end})."
+                        )
+                        break
+                page_spans.append((line_start, line_end, i))
 
     thresholds = spec.get("thresholds")
     if thresholds is not None:

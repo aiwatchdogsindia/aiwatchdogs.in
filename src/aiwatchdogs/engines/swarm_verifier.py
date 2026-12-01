@@ -27,7 +27,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from aiwatchdogs.core.safety import (
     scan_forbidden_terms,
@@ -47,9 +47,12 @@ from aiwatchdogs.engines.reading_verifier import (
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _HTML_ENTITY_IN_URL_RE = re.compile(r"&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);")
-_PINNED_GITHUB_RAW_PATH_RE = re.compile(r"^/[^/]+/[^/]+/(?:raw/)?[0-9a-f]{40}/.+")
+_PINNED_RAW_GHUSER_PATH_RE = re.compile(r"^/[^/]+/[^/]+/[0-9a-f]{40}/.+")
+_PINNED_GH_BLOB_OR_RAW_PATH_RE = re.compile(r"^/[^/]+/[^/]+/(?:raw|blob)/[0-9a-f]{40}/.+")
+_PINNED_GITHUB_RAW_PATH_RE = re.compile(r"^/[^/]+/[^/]+/(?:(?:raw|blob)/)?[0-9a-f]{40}/.+")
 
 MAX_SWARM_DISCOVERY_SOURCES = 25
+MAX_EDITORIAL_INTERPRETATION_CHARS = 2000
 MIN_SOURCE_BYTES = 100
 MAX_SOURCE_BYTES = 100 * 1024 * 1024  # 100 MiB
 
@@ -181,9 +184,16 @@ def is_official_public_record_url(
         return False, "URL path must not contain '..' segments."
     if host == "raw.github.com":
         return False, "Use immutable commit-pinned raw.githubusercontent.com URLs, not raw.github.com."
-    if host == "raw.githubusercontent.com" or (host == "github.com" and "/raw/" in path):
-        if not _PINNED_GITHUB_RAW_PATH_RE.match(path):
+    if host == "raw.githubusercontent.com":
+        if not _PINNED_RAW_GHUSER_PATH_RE.match(path):
             return False, "GitHub raw URLs must pin an immutable 40-character lowercase commit SHA."
+    if host in {"github.com", "www.github.com"}:
+        query_params = parse_qs(parsed.query, keep_blank_values=True)
+        raw_vals = [v.strip().lower() for v in query_params.get("raw", [])]
+        is_blob_raw = "/blob/" in path and any(v in {"1", "true", "yes"} for v in raw_vals)
+        if "/raw/" in path or is_blob_raw:
+            if not _PINNED_GH_BLOB_OR_RAW_PATH_RE.match(path):
+                return False, "GitHub raw URLs must pin an immutable 40-character lowercase commit SHA."
 
     if host in OFFICIAL_PUBLIC_RECORD_HOSTS or any(host.endswith(suf) for suf in OFFICIAL_PUBLIC_RECORD_SUFFIXES):
         return True, ""
@@ -460,6 +470,15 @@ def verify_source_discovery(
         for o_idx, o_entry in enumerate(seed_outcomes[:30]):
             if not isinstance(o_entry, dict):
                 continue
+            # Strip NUL characters BEFORE DPDP/BNS screening so split PII/terms cannot bypass checks.
+            o_entry = strip_nul_chars(o_entry)
+            _, pii_entry = scrub_pii_in_obj(o_entry)
+            if pii_entry:
+                safety_failed = True
+                errors.append(
+                    f"seed_outcomes[{o_idx}] contains personal data (DPDP Act 2023): {', '.join(sorted(set(pii_entry)))}."
+                )
+                continue
             s_url = str(o_entry.get("seed_url") or o_entry.get("url") or "").strip()
             s_status = str(o_entry.get("status") or "").strip().lower()
             s_notes = str(o_entry.get("notes") or "").strip()[:300]
@@ -468,11 +487,6 @@ def verify_source_discovery(
             if s_status not in VALID_SEED_OUTCOME_STATUSES:
                 s_status = "unchecked"
             if s_notes:
-                _, pii_note = scrub_pii(s_notes)
-                if pii_note:
-                    safety_failed = True
-                    errors.append(f"seed_outcomes[{o_idx}] contains personal data (DPDP Act 2023).")
-                    continue
                 if scan_forbidden_terms(s_notes):
                     safety_failed = True
                     errors.append(f"seed_outcomes[{o_idx}] violates neutral wording (BNS Sec 356).")
@@ -614,6 +628,10 @@ def verify_generalized_reading_agreement(
                 fv = _to_float(v)
                 if fv is not None:
                     out[str(k)] = fv
+            elif isinstance(v, str) and any(ch.isdigit() for ch in v):
+                fv = _to_float(v)
+                if fv is not None:
+                    out[str(k)] = fv
         # Mirror reading_verifier.py's deterministic unit-to-INR derivation so rows agree when
         # one reader provides explicit amount_inr and the other relies on amount_printed + unit.
         if "amount_inr" not in out and "amount_printed" in out:
@@ -623,6 +641,54 @@ def verify_generalized_reading_agreement(
                 if u_mult is not None:
                     out["amount_inr"] = round(out["amount_printed"] * u_mult, 2)
         return out
+
+    _polarity_flip_words = frozenset(
+        {
+            "not",
+            "no",
+            "non",
+            "never",
+            "neither",
+            "nor",
+            "without",
+            "pending",
+            "outstanding",
+            "overdue",
+            "unrecovered",
+            "unspent",
+            "unpaid",
+            "unresolved",
+            "unsettled",
+            "incomplete",
+            "unverified",
+            "unapproved",
+            "disapproved",
+        }
+    )
+
+    def _is_token_subseq(shorter: list[str], longer: list[str]) -> bool:
+        n = len(shorter)
+        if n == 0 or n > len(longer):
+            return False
+        return any(longer[i : i + n] == shorter for i in range(len(longer) - n + 1))
+
+    def _row_strings_agree(key_name: str, raw1: str, raw2: str) -> bool:
+        if key_name == "unit":
+            m1 = unit_to_inr_multiplier(raw1)
+            m2 = unit_to_inr_multiplier(raw2)
+            if m1 is not None and m2 is not None:
+                return m1 == m2
+        s1 = _norm_text(raw1)
+        s2 = _norm_text(raw2)
+        if not s1 or not s2 or s1 == s2:
+            return True
+        if min(len(s1), len(s2)) < 4:
+            return False
+        w1 = s1.split()
+        w2 = s2.split()
+        if (set(w1) & _polarity_flip_words) != (set(w2) & _polarity_flip_words):
+            return False
+        return _is_token_subseq(w1, w2) or _is_token_subseq(w2, w1)
 
     used_r2: set[int] = set()
     matched_rows = 0
@@ -677,6 +743,16 @@ def verify_generalized_reading_agreement(
         r2 = rows_2[match_idx]
         nums1 = _row_nums(r1)
         nums2 = _row_nums(r2)
+        # Reconcile numeric fields where one reader emitted a number (e.g. 0.0) and the other emitted "-" / "nil"
+        for nk in list(set(nums1.keys()) ^ set(nums2.keys())):
+            if nk not in nums1 and nk in r1:
+                fv = _to_float(r1.get(nk))
+                if fv is not None:
+                    nums1[nk] = fv
+            elif nk not in nums2 and nk in r2:
+                fv = _to_float(r2.get(nk))
+                if fv is not None:
+                    nums2[nk] = fv
         row_ok = True
         p2 = _row_page(r2, second_submission)
         if p1 is not None and p2 is not None and p1 != p2:
@@ -692,14 +768,12 @@ def verify_generalized_reading_agreement(
                 row_field_mismatches.append(
                     f"row '{lbl1[:30]}'.{nk}: reader1={nums1[nk]:.2f} vs reader2={nums2[nk]:.2f}"
                 )
-        # Compare non-empty string fields present on both rows
+        # Compare non-empty string fields present on both rows (word-bounded & polarity-safe)
         for sk in sorted(set(r1.keys()) & set(r2.keys())):
             if sk in _meta_skip or sk in nums1 or sk in nums2:
                 continue
             if isinstance(r1.get(sk), str) and isinstance(r2.get(sk), str):
-                s1 = _norm_text(r1[sk])
-                s2 = _norm_text(r2[sk])
-                if s1 and s2 and s1 != s2 and not (min(len(s1), len(s2)) >= 4 and (s1 in s2 or s2 in s1)):
+                if not _row_strings_agree(sk, r1[sk], r2[sk]):
                     row_ok = False
                     row_field_mismatches.append(f"row '{lbl1[:30]}'.{sk} text diverges")
         if row_ok:
@@ -908,28 +982,61 @@ def _single_entity_name_matches(submitted: str, row_entity: str) -> bool:
     return (len(overlap) / len(sub_toks) >= 0.8) and (len(overlap) / len(row_toks) >= 0.8)
 
 
-def _entity_matches_rows(entity_name: str, matched_rows: list[dict[str, Any]]) -> bool:
-    """Verify the finding's audited entity_name matches at least one cited Stage 2 row (not publisher or another PSU)."""
+_X1_QUOTE_SKIP_KEYS = frozenset({"evidence_quotes", "citations", "verbatim_quote"})
+
+
+def _scan_forbidden_terms_in_obj(
+    obj: Any,
+    *,
+    skip_keys: frozenset[str] = _X1_QUOTE_SKIP_KEYS,
+    max_depth: int = 16,
+) -> list[str]:
+    """Recursively scan all non-quote string fields/keys for BNS Sec 356 forbidden accusatory terms."""
+    hits: list[str] = []
+
+    def _walk(val: Any, depth: int) -> None:
+        if depth > max_depth:
+            return
+        if isinstance(val, str):
+            if val.strip():
+                hits.extend(scan_forbidden_terms(val))
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                if isinstance(k, str) and k in skip_keys:
+                    continue
+                if isinstance(k, str) and k.strip():
+                    hits.extend(scan_forbidden_terms(k))
+                _walk(v, depth + 1)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _walk(item, depth + 1)
+
+    _walk(obj, 0)
+    return hits
+
+
+def _row_matches_entity(entity_name: str, row: dict[str, Any]) -> bool:
+    """Return True if a single verified Stage 2 row matches ``entity_name``."""
     norm_ent = _norm_text(entity_name)
     if len(norm_ent) < 2:
         return False
-    for row in matched_rows:
-        row_ent = str(row.get("entity_name") or "").strip()
-        if row_ent:
-            # When the verified Stage 2 row carries an explicit entity_name, match strictly against it!
-            if _single_entity_name_matches(entity_name, row_ent):
-                return True
-            continue
-        # Fallback when legacy rows have no entity_name column: require full distinctive token coverage in row label/quote
-        combined = _norm_text(f"{row.get('label') or ''} {row.get('verbatim_quote') or ''}")
-        if not combined:
-            continue
-        if norm_ent in combined:
-            return True
-        ent_toks = _entity_distinctive_tokens(entity_name)
-        if ent_toks and all(tok in combined for tok in ent_toks):
-            return True
-    return False
+    row_ent = str(row.get("entity_name") or "").strip()
+    if row_ent:
+        # When the verified Stage 2 row carries an explicit entity_name, match strictly against it!
+        return _single_entity_name_matches(entity_name, row_ent)
+    # Fallback when legacy rows have no entity_name column: require full distinctive token coverage in row label/quote
+    combined = _norm_text(f"{row.get('label') or ''} {row.get('verbatim_quote') or ''}")
+    if not combined:
+        return False
+    if norm_ent in combined:
+        return True
+    ent_toks = _entity_distinctive_tokens(entity_name)
+    return bool(ent_toks and all(tok in combined for tok in ent_toks))
+
+
+def _entity_matches_rows(entity_name: str, matched_rows: list[dict[str, Any]]) -> bool:
+    """Verify the finding's audited entity_name matches at least one cited Stage 2 row (not publisher or another PSU)."""
+    return any(_row_matches_entity(entity_name, row) for row in matched_rows)
 
 
 def _derive_grounded_metric_pools(matched_rows: list[dict[str, Any]]) -> tuple[list[float], list[float]]:
@@ -1103,7 +1210,7 @@ def verify_cross_check_submission(
     rows_by_tid_page = {tid: _reading_rows_by_page(entry) for tid, entry in verified_readings.items()}
 
     if clean_outcome == "cleared":
-        clean_metrics = metrics if isinstance(metrics, dict) else {}
+        clean_metrics = strip_nul_chars(metrics) if isinstance(metrics, dict) else {}
         _, pii_cats = scrub_pii_in_obj(clean_metrics)
         if pii_cats:
             checks["neutrality_privacy"] = "fail"
@@ -1124,7 +1231,7 @@ def verify_cross_check_submission(
                 ],
                 checks=checks,
             )
-        bad_terms = scan_forbidden_terms(summary_str)
+        bad_terms = _scan_forbidden_terms_in_obj(clean_metrics)
         if bad_terms:
             checks["neutrality_privacy"] = "fail"
             return CrossCheckVerificationResult(
@@ -1220,11 +1327,30 @@ def verify_cross_check_submission(
     benign_failed = False
     metrics_failed = False
 
+    if isinstance(metrics, dict) and metrics:
+        clean_outer_metrics = strip_nul_chars(metrics)
+        _, outer_pii = scrub_pii_in_obj(clean_outer_metrics)
+        if outer_pii:
+            safety_failed = True
+            errors.append(
+                f"metrics contains personal data (DPDP Act 2023): {', '.join(sorted(set(outer_pii)))}."
+            )
+        outer_bad_terms = _scan_forbidden_terms_in_obj(clean_outer_metrics)
+        if outer_bad_terms:
+            safety_failed = True
+            errors.append(
+                f"metrics violates neutral wording (BNS Sec 356): {', '.join(sorted(set(outer_bad_terms))[:5])}."
+            )
+        metrics = clean_outer_metrics
+
     for idx, fobj in enumerate(findings_list):
         where = f"findings[{idx}]"
         if not isinstance(fobj, dict):
             errors.append(f"{where} must be a JSON object.")
             continue
+
+        # Strip NUL bytes BEFORE DPDP/BNS checks so split PII/defamatory terms cannot bypass verification
+        fobj = strip_nul_chars(fobj)
 
         _, pii_cats = scrub_pii_in_obj(fobj)
         if pii_cats:
@@ -1242,7 +1368,17 @@ def verify_cross_check_submission(
         if severity not in VALID_FINDING_SEVERITIES:
             errors.append(f"{where}.severity must be one of {sorted(VALID_FINDING_SEVERITIES)}.")
 
-        bad_terms = scan_forbidden_terms(title) + scan_forbidden_terms(summary)
+        raw_editorial = fobj.get("editorial_interpretation")
+        if raw_editorial is not None:
+            if not isinstance(raw_editorial, str):
+                errors.append(f"{where}.editorial_interpretation must be a string.")
+            elif len(raw_editorial.strip()) > MAX_EDITORIAL_INTERPRETATION_CHARS:
+                errors.append(
+                    f"{where}.editorial_interpretation must be <= {MAX_EDITORIAL_INTERPRETATION_CHARS} characters."
+                )
+
+        # Recursively enforce BNS Sec 356 neutrality across ALL non-quote string fields of the finding
+        bad_terms = _scan_forbidden_terms_in_obj(fobj, skip_keys=_X1_QUOTE_SKIP_KEYS)
         benign_raw = fobj.get("benign_explanations")
         benign_clean: list[str] = []
         if isinstance(benign_raw, list):
@@ -1331,6 +1467,30 @@ def verify_cross_check_submission(
                     f"{q_where}.verbatim_quote was not found on page {q_page} of verified Stage 2 reading '{rtid}'."
                 )
                 continue
+            # Reject overly generic quotes that match multiple distinct entities/rows on the page
+            distinct_hit_entities = {
+                _norm_text(str(r_dict.get("entity_name") or ""))
+                for _, r_dict in quote_hits
+                if str(r_dict.get("entity_name") or "").strip()
+            }
+            distinct_hit_labels = {
+                _norm_text(str(r_dict.get("label") or ""))
+                for _, r_dict in quote_hits
+                if str(r_dict.get("label") or "").strip()
+            }
+            if len(distinct_hit_entities) > 1:
+                grounding_failed = True
+                errors.append(
+                    f"{q_where}.verbatim_quote is too generic: it matches {len(distinct_hit_entities)} distinct "
+                    f"entities on page {q_page} of '{rtid}'. Cite a row-specific quote identifying the audited entity."
+                )
+                continue
+            if len(quote_hits) > 1 and len(distinct_hit_labels) > 1 and len(norm_vq) < 24:
+                grounding_failed = True
+                errors.append(
+                    f"{q_where}.verbatim_quote is too generic: it matches multiple distinct rows on page {q_page} of '{rtid}'."
+                )
+                continue
             for r_idx, r_dict in quote_hits:
                 matched_rows_by_key[(rtid, r_idx)] = r_dict
             clean_quotes.append(
@@ -1350,10 +1510,32 @@ def verify_cross_check_submission(
             if doc_pair not in cited_docs:
                 cited_docs.append(doc_pair)
 
-        # Verify every numeric anomaly_metric, monetary_exposure_inr, entity_name, and fiscal_year against cited rows
+        # Verify entity_name FIRST, then ground anomaly_metrics and monetary_exposure_inr STRICTLY
+        # against rows matching entity_name (preventing cross-row Entity B -> Entity A misattribution!).
         matched_rows_list = list(matched_rows_by_key.values())
         if clean_quotes and matched_rows_list:
-            general_pool, inr_pool = _derive_grounded_metric_pools(matched_rows_list)
+            raw_entity = str(fobj.get("entity_name") or "").strip()
+            rows_carry_entity = any(str(r.get("entity_name") or "").strip() for r in matched_rows_list)
+            entity_rows_for_grounding: list[dict[str, Any]] = matched_rows_list
+            if raw_entity and ("<" in raw_entity and ">" in raw_entity):
+                grounding_failed = True
+                errors.append(f"{where}.entity_name contains an unset template placeholder.")
+            elif rows_carry_entity and not raw_entity:
+                grounding_failed = True
+                errors.append(
+                    f"{where}.entity_name is required and must match the audited entity printed on the cited row."
+                )
+            elif raw_entity:
+                entity_matched = [r for r in matched_rows_list if _row_matches_entity(raw_entity, r)]
+                if not entity_matched:
+                    grounding_failed = True
+                    errors.append(
+                        f"{where}.entity_name ({raw_entity!r}) does not match the entity printed on the cited Stage 2 row(s)."
+                    )
+                else:
+                    entity_rows_for_grounding = entity_matched
+
+            general_pool, inr_pool = _derive_grounded_metric_pools(entity_rows_for_grounding)
             if clean_metrics:
                 for mk, mv in clean_metrics.items():
                     if mk.lower() in _X1_METRIC_SKIP_KEYS:
@@ -1371,10 +1553,10 @@ def verify_cross_check_submission(
                             metrics_failed = True
                             errors.append(
                                 f"{where}.anomaly_metrics['{mk}']={mv} is not grounded in or unit-consistent "
-                                "with the cited verified Stage 2 rows."
+                                "with the cited verified Stage 2 rows for this entity."
                             )
 
-            # Ground monetary_exposure_inr strictly against non-recovered (exposure-eligible) cited rows
+            # Ground monetary_exposure_inr strictly against non-recovered (exposure-eligible) entity-matched rows
             raw_exp = fobj.get("monetary_exposure_inr")
             if raw_exp is not None:
                 exp_val = _to_float(raw_exp)
@@ -1382,7 +1564,7 @@ def verify_cross_check_submission(
                     metrics_failed = True
                     errors.append(f"{where}.monetary_exposure_inr must be a non-negative finite number.")
                 elif exp_val > 1e-6:
-                    exposure_eligible_rows = [r for r in matched_rows_list if not _row_is_purely_recovered(r)]
+                    exposure_eligible_rows = [r for r in entity_rows_for_grounding if not _row_is_purely_recovered(r)]
                     if not exposure_eligible_rows:
                         metrics_failed = True
                         errors.append(
@@ -1397,25 +1579,8 @@ def verify_cross_check_submission(
                             metrics_failed = True
                             errors.append(
                                 f"{where}.monetary_exposure_inr={exp_val:g} does not match the unit-derived rupee "
-                                "amount of the non-recovered (outstanding) cited Stage 2 rows."
+                                "amount of the non-recovered (outstanding) cited Stage 2 rows for this entity."
                             )
-
-            # Require entity_name to match a cited verified row (blocks misattribution & publisher prefill!)
-            raw_entity = str(fobj.get("entity_name") or "").strip()
-            rows_carry_entity = any(str(r.get("entity_name") or "").strip() for r in matched_rows_list)
-            if raw_entity and ("<" in raw_entity and ">" in raw_entity):
-                grounding_failed = True
-                errors.append(f"{where}.entity_name contains an unset template placeholder.")
-            elif rows_carry_entity and not raw_entity:
-                grounding_failed = True
-                errors.append(
-                    f"{where}.entity_name is required and must match the audited entity printed on the cited row."
-                )
-            elif raw_entity and not _entity_matches_rows(raw_entity, matched_rows_list):
-                grounding_failed = True
-                errors.append(
-                    f"{where}.entity_name ({raw_entity!r}) does not match the entity printed on the cited Stage 2 row(s)."
-                )
 
         # Reject unset placeholder fiscal_year and never silently fabricate FY2024-25
         raw_fy = str(fobj.get("fiscal_year") or "").strip()

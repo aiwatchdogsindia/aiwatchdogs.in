@@ -17,6 +17,7 @@ import html
 from html.parser import HTMLParser
 import io
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -30,6 +31,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -129,8 +131,8 @@ def _is_url(value: str) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
-def _validate_public_https_url(url: str, *, resolve_dns: bool = False) -> None:
-    """Enforce HTTPS and reject private/loopback/link-local/metadata/CGNAT hosts & DNS records."""
+def _resolve_and_validate_public_https_url(url: str, *, resolve_dns: bool = False) -> str | None:
+    """Enforce HTTPS, reject non-public hosts/IPs, and return a validated pinned IP when DNS is resolved."""
     try:
         cleaned = validate_safe_http_url(url, require_https=True, allow_private=False)
     except ValueError as exc:
@@ -150,17 +152,19 @@ def _validate_public_https_url(url: str, *, resolve_dns: bool = False) -> None:
             raise PermissionError(
                 f"Refused non-public IP address '{hostname}' (loopback/private/link-local/reserved) in {url!r}."
             )
-        return
+        return str(ip)
 
     if resolve_dns:
         port = parsed.port or 443
+        live_transport = httpx.Client.get is _ORIGINAL_HTTPX_GET and httpx.Client.stream is _ORIGINAL_HTTPX_STREAM
         try:
             infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
             # Fail closed on real network clients; allow mocked httpx tests using synthetic hostnames.
-            if httpx.Client.get is _ORIGINAL_HTTPX_GET and httpx.Client.stream is _ORIGINAL_HTTPX_STREAM:
+            if live_transport:
                 raise PermissionError(f"Could not resolve hostname '{hostname}' for {url!r}: {exc}") from exc
-            return
+            return None
+        resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
         for _family, _socktype, _proto, _canonname, sockaddr in infos:
             addr_str = sockaddr[0]
             try:
@@ -171,6 +175,19 @@ def _validate_public_https_url(url: str, *, resolve_dns: bool = False) -> None:
                 raise PermissionError(
                     f"Refused URL {url!r}: hostname '{hostname}' resolved to non-public IP address '{resolved_ip}'."
                 )
+            resolved_ips.append(resolved_ip)
+        if not resolved_ips:
+            if live_transport:
+                raise PermissionError(f"Could not resolve public IP address for hostname '{hostname}' in {url!r}.")
+            return None
+        # Prefer a public IPv4 address when available (matches gov_pages.py transport pinning).
+        return str(min(resolved_ips, key=lambda addr: addr.version))
+    return None
+
+
+def _validate_public_https_url(url: str, *, resolve_dns: bool = False) -> None:
+    """Enforce HTTPS and reject private/loopback/link-local/metadata/CGNAT hosts & DNS records."""
+    _resolve_and_validate_public_https_url(url, resolve_dns=resolve_dns)
 
 
 def _cache_dir() -> Path:
@@ -224,15 +241,19 @@ def _parse_datetime_flex(value: Any) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
         return value
     raw = str(value).strip()
     if not raw or raw in {"--", "-", "NA", "N/A"}:
         return None
 
-    iso_candidate = raw.replace("Z", "+00:00")
+    iso_candidate = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
     try:
         dt = datetime.fromisoformat(iso_candidate)
-        return dt.replace(tzinfo=None)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
     except ValueError:
         pass
 
@@ -270,7 +291,9 @@ def _parse_iso_days(start_str: Any, end_str: Any) -> int | None:
     e = _parse_datetime_flex(end_str)
     if s is None or e is None:
         return None
-    return max(0, (e - s).days)
+    if e < s:
+        return None
+    return (e - s).days
 
 
 def _unwrap_dict(value: Any) -> dict[str, Any]:
@@ -785,14 +808,21 @@ def _ensure_private_cache_dir(cdir: Path, *, create: bool) -> bool:
         return False
 
 
-def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes | None:
-    """Open with O_NOFOLLOW, verify S_ISREG and st_size <= max_bytes before reading."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def _read_regular_file_bounded(
+    path: Path,
+    max_bytes: int,
+    *,
+    allow_empty: bool = False,
+) -> bytes | None:
+    """Open with O_NOFOLLOW|O_NONBLOCK, verify S_ISREG and st_size <= max_bytes before reading."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd: int | None = None
     try:
         fd = os.open(str(path), flags)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        if not allow_empty and st.st_size <= 0:
             return None
         with os.fdopen(fd, "rb") as fh:
             fd = None
@@ -928,6 +958,7 @@ def _read_pinned_mem_cache(
     expected_sha256: str | None,
     max_download_bytes: int,
 ) -> tuple[bytes, str, str] | None:
+    global _PINNED_MEM_CACHE_BYTES
     if not expected_sha256:
         return None
     key = (url, expected_sha256.lower())
@@ -937,7 +968,9 @@ def _read_pinned_mem_cache(
             return None
         raw_bytes, content_type, fetched_at = entry
         if len(raw_bytes) > max_download_bytes or compute_sha256(raw_bytes).lower() != key[1]:
-            _PINNED_MEM_CACHE.pop(key, None)
+            removed = _PINNED_MEM_CACHE.pop(key, None)
+            if removed is not None:
+                _PINNED_MEM_CACHE_BYTES = max(0, _PINNED_MEM_CACHE_BYTES - len(removed[0]))
             return None
         _PINNED_MEM_CACHE.move_to_end(key)
         return raw_bytes, content_type, fetched_at
@@ -974,26 +1007,67 @@ def _store_pinned_mem_cache(
         _PINNED_MEM_CACHE_BYTES += len(raw_bytes)
 
 
+def _build_pinned_stream_kwargs(
+    url: str,
+    pinned_ip: str | None,
+    *,
+    live_transport: bool,
+) -> tuple[httpx.URL | str, dict[str, Any], bool]:
+    """Connect directly to the DNS-validated IP while preserving Host and TLS SNI."""
+    if not live_transport or not pinned_ip:
+        return url, {}, False
+    parsed = urlparse(url)
+    req_host = (parsed.hostname or "").strip().rstrip(".")
+    if not req_host:
+        return url, {}, False
+    try:
+        ipaddress.ip_address(req_host)
+        return url, {}, False
+    except ValueError:
+        pass
+    pinned_url = httpx.URL(url).copy_with(host=pinned_ip)
+    host_header = f"{req_host}:{parsed.port}" if parsed.port and parsed.port != 443 else req_host
+    return (
+        pinned_url,
+        {
+            "headers": {"Host": host_header},
+            "extensions": {"sni_hostname": req_host},
+        },
+        True,
+    )
+
+
 def _fetch_remote_bytes(
     url: str,
     timeout: float = 60.0,
     use_cache: bool = False,
     expected_sha256: str | None = None,
     max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
-) -> tuple[bytes, str, str, bool]:
-    """Fetch remote public HTTPS bytes with hop-by-hop redirect SSRF validation and size bounds.
+    *,
+    url_validator: Callable[[str], None] | None = None,
+    return_final_url: bool = False,
+) -> tuple[bytes, str, str, bool] | tuple[bytes, str, str, bool, str]:
+    """Fetch remote public HTTPS bytes with IP-pinned DNS validation, per-hop redirect checks, and size bounds.
 
-    Returns ``(raw_bytes, content_type, fetched_at_iso, from_cache)``.
+    Returns ``(raw_bytes, content_type, fetched_at_iso, from_cache)``, or
+    ``(raw_bytes, content_type, fetched_at_iso, from_cache, final_url)`` when
+    ``return_final_url=True``.
     """
-    _validate_public_https_url(url, resolve_dns=True)
+    initial_pinned_ip = _resolve_and_validate_public_https_url(url, resolve_dns=True)
+    if url_validator is not None:
+        url_validator(url)
 
     cache_enabled = use_cache and os.environ.get("AIWATCHDOGS_DISABLE_CACHE") != "1"
     if cache_enabled:
         mem_hit = _read_pinned_mem_cache(url, expected_sha256, max_download_bytes)
         if mem_hit is not None:
+            if return_final_url:
+                return mem_hit[0], mem_hit[1], mem_hit[2], True, url
             return mem_hit[0], mem_hit[1], mem_hit[2], True
         hit = _read_validated_cache(url, expected_sha256, max_download_bytes)
         if hit is not None:
+            if return_final_url:
+                return hit[0], hit[1], hit[2], True, url
             return hit[0], hit[1], hit[2], True
 
     headers = {
@@ -1003,37 +1077,62 @@ def _fetch_remote_bytes(
     fetched_at = _utc_now_iso()
     raw_bytes = b""
     content_type = ""
+    final_url = url
     live_transport = httpx.Client.get is _ORIGINAL_HTTPX_GET and httpx.Client.stream is _ORIGINAL_HTTPX_STREAM
     max_attempts = (1 + _MAX_SOURCE_RETRIES) if live_transport else 1
 
-    # Never enable automatic redirect following: validate every redirect hop BEFORE connecting.
-    with httpx.Client(headers=headers, timeout=timeout, follow_redirects=False) as client:
+    # Never enable automatic redirect following: validate every redirect hop BEFORE connecting,
+    # and pin live connections to the DNS-validated IP to prevent DNS-rebinding TOCTOU.
+    client_kwargs: dict[str, Any] = {"headers": headers, "timeout": timeout, "follow_redirects": False}
+    if live_transport:
+        client_kwargs["trust_env"] = False
+    with httpx.Client(**client_kwargs) as client:
         for attempt in range(max_attempts):
             current_url = url
+            pinned_ip = initial_pinned_ip if attempt == 0 else _resolve_and_validate_public_https_url(url, resolve_dns=True)
             try:
                 for _hop in range(DEFAULT_MAX_REDIRECTS + 1):
-                    _validate_public_https_url(current_url, resolve_dns=True)
+                    if pinned_ip is None and live_transport:
+                        pinned_ip = _resolve_and_validate_public_https_url(current_url, resolve_dns=True)
+                    if url_validator is not None:
+                        url_validator(current_url)
                     if httpx.Client.get is _ORIGINAL_HTTPX_GET:
-                        with client.stream("GET", current_url) as response:
+                        req_url, req_kwargs, used_pinned_ip = _build_pinned_stream_kwargs(
+                            current_url, pinned_ip, live_transport=live_transport
+                        )
+                        with client.stream("GET", req_url, **req_kwargs) as response:
                             if response.status_code in {301, 302, 303, 307, 308}:
-                                location = response.headers.get("location", "").strip()
+                                location = str(
+                                    response.headers.get("location") or response.headers.get("Location") or ""
+                                ).strip()
                                 if not location:
                                     raise ValueError(f"Redirect response from {current_url} missing Location header.")
                                 next_url = urljoin(current_url, location)
-                                _validate_public_https_url(next_url, resolve_dns=True)
+                                next_pinned_ip = _resolve_and_validate_public_https_url(next_url, resolve_dns=True)
+                                if url_validator is not None:
+                                    url_validator(next_url)
                                 current_url = next_url
+                                pinned_ip = next_pinned_ip
                                 continue
-                            final_url = str(getattr(response, "url", "") or current_url)
-                            if _is_url(final_url):
-                                _validate_public_https_url(final_url, resolve_dns=False)
+                            if used_pinned_ip:
+                                final_url = current_url
+                            else:
+                                resp_url = str(getattr(response, "url", "") or current_url)
+                                final_url = resp_url if _is_url(resp_url) else current_url
+                                if _is_url(final_url):
+                                    _validate_public_https_url(final_url, resolve_dns=False)
+                            if url_validator is not None:
+                                url_validator(final_url)
                             if response.status_code in {401, 403}:
                                 raise PermissionError(
                                     f"Remote source {current_url} returned HTTP {response.status_code}. "
                                     "AI Watchdogs does not bypass authentication walls or access controls (IT Act Sec 43)."
                                 )
                             response.raise_for_status()
-                            content_type = response.headers.get("content-type", "")
-                            cl_hdr = response.headers.get("content-length")
+                            content_type = str(
+                                response.headers.get("content-type") or response.headers.get("Content-Type") or ""
+                            )
+                            cl_hdr = response.headers.get("content-length") or response.headers.get("Content-Length")
                             if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > max_download_bytes:
                                 raise ValueError(
                                     f"Remote artifact {current_url} declares Content-Length={int(cl_hdr)} bytes, "
@@ -1051,16 +1150,24 @@ def _fetch_remote_bytes(
                     else:
                         response = client.get(current_url)
                         if response.status_code in {301, 302, 303, 307, 308}:
-                            location = response.headers.get("location", "").strip()
+                            location = str(
+                                response.headers.get("location") or response.headers.get("Location") or ""
+                            ).strip()
                             if not location:
                                 raise ValueError(f"Redirect response from {current_url} missing Location header.")
                             next_url = urljoin(current_url, location)
-                            _validate_public_https_url(next_url, resolve_dns=True)
+                            next_pinned_ip = _resolve_and_validate_public_https_url(next_url, resolve_dns=True)
+                            if url_validator is not None:
+                                url_validator(next_url)
                             current_url = next_url
+                            pinned_ip = next_pinned_ip
                             continue
-                        final_url = str(getattr(response, "url", "") or current_url)
+                        resp_url = str(getattr(response, "url", "") or current_url)
+                        final_url = resp_url if _is_url(resp_url) else current_url
                         if _is_url(final_url):
                             _validate_public_https_url(final_url, resolve_dns=False)
+                        if url_validator is not None:
+                            url_validator(final_url)
                         if response.status_code in {401, 403}:
                             raise PermissionError(
                                 f"Remote source {current_url} returned HTTP {response.status_code}. "
@@ -1102,6 +1209,8 @@ def _fetch_remote_bytes(
                         "Per IT Act Sec 43 policy, please download the official file manually and audit locally."
                     )
 
+    if return_final_url:
+        return raw_bytes, content_type, fetched_at, False, final_url
     return raw_bytes, content_type, fetched_at, False
 
 
@@ -1120,36 +1229,43 @@ def _parse_csv_bytes(
     *,
     max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
 ) -> tuple[list[dict[str, Any]], str]:
-    text = raw_bytes.decode("utf-8-sig", errors="replace")
-    data_lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
-    first_non_empty = next((ln for ln in data_lines if ln.strip()), "")
-    delimiter = _sniff_csv_delimiter(first_non_empty)
-
-    reader = csv.DictReader(io.StringIO("\n".join(data_lines)), delimiter=delimiter)
-    fieldnames = {str(h).strip() for h in (reader.fieldnames or []) if h is not None and str(h).strip()}
-    is_ocds = _is_ocds_flat_row(fieldnames)
-
+    preview = raw_bytes[:16_384].decode("utf-8-sig", errors="replace")[:8192]
     records: list[dict[str, Any]] = []
-    for row_idx, row in enumerate(reader, start=1):
-        if len(records) >= max_parse_rows:
-            raise ValueError(
-                f"CSV dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows} rows)."
-            )
-        cleaned_row = {
-            str(k).strip(): (v.strip() if isinstance(v, str) else v)
-            for k, v in row.items()
-            if k is not None and str(k).strip() != ""
-        }
-        if not any(str(v or "").strip() for v in cleaned_row.values()):
-            continue
-        if is_ocds:
-            cleaned_row = _normalize_ocds_flat_row(cleaned_row, source_ref, row_index=row_idx)
-        else:
-            cleaned_row.setdefault("source_row_index", row_idx)
-            if _is_url(source_ref):
-                cleaned_row.setdefault("source_url", source_ref)
-        records.append(cleaned_row)
-    return records, text[:8192]
+    with io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8-sig", errors="replace", newline="") as stream:
+        header_line = ""
+        for raw_line in stream:
+            stripped = raw_line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            header_line = raw_line
+            break
+        if not header_line:
+            return [], preview
+        delimiter = _sniff_csv_delimiter(header_line)
+        reader = csv.DictReader(itertools.chain([header_line], stream), delimiter=delimiter)
+        fieldnames = {str(h).strip() for h in (reader.fieldnames or []) if h is not None and str(h).strip()}
+        is_ocds = _is_ocds_flat_row(fieldnames)
+
+        for row_idx, row in enumerate(reader, start=1):
+            if len(records) >= max_parse_rows:
+                raise ValueError(
+                    f"CSV dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows} rows)."
+                )
+            cleaned_row = {
+                str(k).strip(): (v.strip() if isinstance(v, str) else v)
+                for k, v in row.items()
+                if k is not None and str(k).strip() != ""
+            }
+            if not any(str(v or "").strip() for v in cleaned_row.values()):
+                continue
+            if is_ocds:
+                cleaned_row = _normalize_ocds_flat_row(cleaned_row, source_ref, row_index=row_idx)
+            else:
+                cleaned_row.setdefault("source_row_index", row_idx)
+                if _is_url(source_ref):
+                    cleaned_row.setdefault("source_url", source_ref)
+            records.append(cleaned_row)
+    return records, preview
 
 
 def _check_xml_safe(xml_bytes: bytes, member_name: str) -> None:
@@ -1775,8 +1891,37 @@ _WB_AWARD_DATE_RE = re.compile(
 _WB_DIRECT_METHODS = frozenset({"DIR", "CDS", "SSS"})
 
 
+def _wb_norm_bidder_name(name: str) -> str:
+    return re.sub(r"\s+", " ", (name or "")).strip().lower()
+
+
+def _dedupe_wb_bidders(
+    bidders: list[tuple[str, str]],
+    *,
+    exclude_ids: set[str] | None = None,
+    exclude_names: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Deduplicate (supplier_name, supplier_id) entries preserving order and excluding prior-section matches."""
+    seen_ids = set(exclude_ids or ())
+    seen_names = set(exclude_names or ())
+    out: list[tuple[str, str]] = []
+    for name, sid in bidders:
+        norm_id = sid.strip()
+        norm_name = _wb_norm_bidder_name(name)
+        if not norm_id and not norm_name:
+            continue
+        if (norm_id and norm_id in seen_ids) or (norm_name and norm_name in seen_names):
+            continue
+        if norm_id:
+            seen_ids.add(norm_id)
+        if norm_name:
+            seen_names.add(norm_name)
+        out.append((name, sid))
+    return out
+
+
 def _extract_wb_bidders(section_lines: list[str]) -> list[tuple[str, str]]:
-    """Extract (supplier_name, numeric_supplier_id) entries from a World Bank STEP bidder section."""
+    """Extract deduplicated (supplier_name, numeric_supplier_id) entries from a World Bank STEP bidder section."""
     bidders: list[tuple[str, str]] = []
     for ln in section_lines:
         m_name = _WB_NAME_LINE_RE.match(ln)
@@ -1789,7 +1934,7 @@ def _extract_wb_bidders(section_lines: list[str]) -> list[tuple[str, str]]:
                 else:
                     bidders.append((cand, ""))
     if bidders:
-        return bidders
+        return _dedupe_wb_bidders(bidders)
 
     # Fallback: table/paragraph lines bearing World Bank numeric Supplier IDs "(123456)"
     for ln in section_lines:
@@ -1799,7 +1944,7 @@ def _extract_wb_bidders(section_lines: list[str]) -> list[tuple[str, str]]:
         m_id = _WB_SUPPLIER_ID_RE.match(first_cell)
         if m_id and m_id.group(1).strip():
             bidders.append((m_id.group(1).strip(), m_id.group(2).strip()))
-    return bidders
+    return _dedupe_wb_bidders(bidders)
 
 
 def _parse_worldbank_procnotices(notices: list[Any], source_ref: str) -> list[dict[str, Any]]:
@@ -1871,8 +2016,25 @@ def _parse_worldbank_procnotices(notices: list[Any], source_ref: str) -> list[di
                 sections[active_sec].append(ln)
 
         awarded_bidders = _extract_wb_bidders(sections["awarded"])
-        evaluated_bidders = _extract_wb_bidders(sections["evaluated"])
-        rejected_bidders = _extract_wb_bidders(sections["rejected"])
+        raw_evaluated_bidders = _extract_wb_bidders(sections["evaluated"])
+        raw_rejected_bidders = _extract_wb_bidders(sections["rejected"])
+
+        awarded_ids = {sid.strip() for _, sid in awarded_bidders if sid.strip()}
+        awarded_names = {_wb_norm_bidder_name(name) for name, _ in awarded_bidders if _wb_norm_bidder_name(name)}
+        evaluated_bidders = _dedupe_wb_bidders(
+            raw_evaluated_bidders,
+            exclude_ids=awarded_ids,
+            exclude_names=awarded_names,
+        )
+        seen_eval_ids = awarded_ids | {sid.strip() for _, sid in evaluated_bidders if sid.strip()}
+        seen_eval_names = awarded_names | {
+            _wb_norm_bidder_name(name) for name, _ in evaluated_bidders if _wb_norm_bidder_name(name)
+        }
+        rejected_bidders = _dedupe_wb_bidders(
+            raw_rejected_bidders,
+            exclude_ids=seen_eval_ids,
+            exclude_names=seen_eval_names,
+        )
 
         winner_name = awarded_bidders[0][0] if awarded_bidders else ""
         vendor_id = awarded_bidders[0][1] if awarded_bidders else ""
@@ -1910,13 +2072,16 @@ def _parse_worldbank_procnotices(notices: list[Any], source_ref: str) -> list[di
         method_name = str(item.get("procurement_method_name") or "").strip()
         is_direct = method_code in _WB_DIRECT_METHODS or "direct selection" in method_name.lower() or "single source" in method_name.lower()
 
+        n_awd = len(awarded_bidders)
+        raw_n_eval = len(raw_evaluated_bidders)
+        raw_n_rej = len(raw_rejected_bidders)
         n_eval = len(evaluated_bidders)
         n_rej = len(rejected_bidders)
         if is_direct:
             proc_method = "direct"
             if awarded_bidders:
-                bid_count: int | None = 1 + n_eval + n_rej
-                qualified_bid_count: int | None = 1 + n_eval
+                bid_count: int | None = max(1, n_awd) + n_eval + n_rej
+                qualified_bid_count: int | None = max(1, n_awd) + n_eval
             else:
                 # Fail closed when direct-selection notice lacks a parsed awarded bidder
                 bid_count = None
@@ -1924,13 +2089,14 @@ def _parse_worldbank_procnotices(notices: list[Any], source_ref: str) -> list[di
         else:
             proc_method = "open"
             # Fail closed to None when Evaluated Bidder(s) heading existed but parsed 0 bidders,
-            # or when headings existed with 0 total parsed non-winning bidders (prevents false single-bid).
-            if has_evaluated_section and n_eval == 0:
+            # or when headings existed with 0 total parsed bidders (prevents false single-bid).
+            if has_evaluated_section and raw_n_eval == 0:
                 bid_count = None
                 qualified_bid_count = None
-            elif (has_evaluated_section or has_rejected_section) and (n_eval + n_rej) > 0:
-                bid_count = 1 + n_eval + n_rej
-                qualified_bid_count = 1 + n_eval
+            elif (has_evaluated_section or has_rejected_section) and (raw_n_eval + raw_n_rej) > 0:
+                base_awd = max(1, n_awd)
+                bid_count = base_awd + n_eval + n_rej
+                qualified_bid_count = base_awd + n_eval
             else:
                 # Awarded-only RFB/RFQ without parsed Evaluated/Rejected bidders: NEVER misclassify as 1 bid!
                 bid_count = None
@@ -3057,7 +3223,7 @@ def _fast_scrub_records(
         if depth > max_depth:
             return "[TRUNCATED_DEPTH]"
         if isinstance(item, str):
-            if len(item) >= 6 and ("@" in item or any("0" <= ch <= "9" for ch in item)):
+            if len(item) >= 6 and ("@" in item or any(ch.isdigit() for ch in item)):
                 cleaned, tags = scrub_pii(item)
                 for tag in tags:
                     if tag not in redactions:
@@ -3073,7 +3239,7 @@ def _fast_scrub_records(
             for k, v in item.items():
                 clean_k = k
                 if isinstance(k, str):
-                    if len(k) >= 6 and ("@" in k or any("0" <= ch <= "9" for ch in k)):
+                    if len(k) >= 6 and ("@" in k or any(ch.isdigit() for ch in k)):
                         ck, ktags = scrub_pii(k)
                         if ktags:
                             for tag in ktags:
@@ -3141,6 +3307,110 @@ def _clamp_float_cap(raw: Any, default: float, *, minimum: float = 1.0) -> float
     if not math.isfinite(val):
         return default
     return max(minimum, min(val, default))
+
+
+def _dispatch_parsed_bytes(
+    payload_bytes: bytes,
+    ref: str,
+    fmt_name: str,
+    *,
+    requested_archive_member: str | None,
+    wants_html_visible_text: bool,
+    max_decompressed_bytes: int,
+    max_compression_ratio: float,
+    max_zip_members: int,
+    max_parse_rows: int,
+    max_pdf_pages: int,
+    max_pdf_chars: int,
+) -> tuple[list[dict[str, Any]], str, Any, str, str | None]:
+    """Dispatch non-gzip payload bytes by format consistently across direct and gzip-wrapped inputs."""
+    parsed_json: Any = None
+    resolved_fmt = fmt_name
+    source_locator: str | None = None
+    if resolved_fmt == "tar":
+        records, raw_text, parsed_json, resolved_fmt, source_locator = _parse_tar_bytes(
+            payload_bytes,
+            ref,
+            archive_member=requested_archive_member,
+            extract_html_text=wants_html_visible_text,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_compression_ratio=max_compression_ratio,
+            max_zip_members=max_zip_members,
+            max_parse_rows=max_parse_rows,
+            max_pdf_pages=max_pdf_pages,
+            max_pdf_chars=max_pdf_chars,
+        )
+    elif resolved_fmt == "csv":
+        records, raw_text = _parse_csv_bytes(payload_bytes, ref, max_parse_rows=max_parse_rows)
+        source_locator = f"rows=1-{len(records)}" if records else "rows=0"
+    elif resolved_fmt == "jsonl":
+        records, raw_text, resolved_fmt = _parse_jsonl_bytes(
+            payload_bytes, ref, max_parse_rows=max_parse_rows
+        )
+        source_locator = f"records=1-{len(records)}" if records else "records=0"
+    elif resolved_fmt == "xlsx":
+        records, raw_text, resolved_fmt, source_locator = _parse_xlsx_bytes(
+            payload_bytes,
+            ref,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_compression_ratio=max_compression_ratio,
+            max_zip_members=max_zip_members,
+            max_parse_rows=max_parse_rows,
+        )
+    elif resolved_fmt == "zip":
+        records, raw_text, parsed_json, resolved_fmt, source_locator = _parse_zip_bytes(
+            payload_bytes,
+            ref,
+            archive_member=requested_archive_member,
+            extract_html_text=wants_html_visible_text,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_compression_ratio=max_compression_ratio,
+            max_zip_members=max_zip_members,
+            max_parse_rows=max_parse_rows,
+            max_pdf_pages=max_pdf_pages,
+            max_pdf_chars=max_pdf_chars,
+        )
+    elif resolved_fmt == "json":
+        records, raw_text, parsed_json, resolved_fmt = _parse_json_bytes(
+            payload_bytes, ref, max_parse_rows=max_parse_rows
+        )
+        source_locator = f"records=1-{len(records)}" if records else "records=0"
+    elif resolved_fmt == "html":
+        records, raw_text, resolved_fmt = _parse_html_bytes(
+            payload_bytes, ref, max_parse_rows=max_parse_rows
+        )
+        if wants_html_visible_text:
+            visible_text = _extract_html_visible_text(payload_bytes, max_chars=max_pdf_chars)
+            html_body_record = {
+                "page": 1,
+                "raw_text": visible_text,
+                "source_ref": ref,
+                "source_url": ref if _is_url(ref) else "",
+                "source_format": "html",
+                "jurisdiction": _infer_jurisdiction(ref),
+            }
+            records = [html_body_record, *records]
+            raw_text = visible_text[:65_536]
+            resolved_fmt = "html"
+            source_locator = "html_body"
+        else:
+            source_locator = f"table_rows=1-{len(records)}" if records else "table_rows=0"
+    elif resolved_fmt == "pdf":
+        records, raw_text, source_locator = _parse_pdf_bytes(
+            payload_bytes, ref, max_pdf_pages=max_pdf_pages, max_pdf_chars=max_pdf_chars
+        )
+    else:
+        raw_text = payload_bytes.decode("utf-8-sig", errors="replace")
+        stripped = raw_text.lstrip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            records, raw_text, parsed_json, resolved_fmt = _parse_json_bytes(
+                payload_bytes, ref, max_parse_rows=max_parse_rows
+            )
+            source_locator = f"records=1-{len(records)}" if records else "records=0"
+        else:
+            records = [{"raw_text": raw_text, "page": 1, "source_ref": ref}]
+            source_locator = "page=1"
+    return records, raw_text, parsed_json, resolved_fmt, source_locator
 
 
 def load_dataset(
@@ -3212,13 +3482,22 @@ def load_dataset(
                 "Use interactive local auditing with allow_local_files=True for local files."
             )
         path = Path(source_ref)
-        if not path.exists():
-            raise FileNotFoundError(f"Dataset path does not exist: {source_ref}")
-        if path.stat().st_size > max_download_bytes:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"Dataset path does not exist: {source_ref}") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Local dataset path is not a regular file: {source_ref}")
+        if st.st_size > max_download_bytes:
             raise ValueError(
-                f"Local file {source_ref} size {path.stat().st_size} bytes exceeds limit of {max_download_bytes} bytes."
+                f"Local file {source_ref} size {st.st_size} bytes exceeds limit of {max_download_bytes} bytes."
             )
-        raw_bytes = path.read_bytes()
+        raw_bytes_opt = _read_regular_file_bounded(path, max_download_bytes, allow_empty=True)
+        if raw_bytes_opt is None:
+            raise ValueError(
+                f"Local file {source_ref} could not be read safely as a regular bounded file (limit {max_download_bytes} bytes)."
+            )
+        raw_bytes = raw_bytes_opt
         fetched_at = _utc_now_iso()
 
     sha256 = compute_sha256(raw_bytes)
@@ -3246,83 +3525,26 @@ def load_dataset(
         or ctx.get("_extract_html_text")
     )
 
-    parsed_json: Any = None
-    source_locator: str | None = None
-    if resolved_fmt == "tar":
-        records, raw_text, parsed_json, resolved_fmt, source_locator = _parse_tar_bytes(
-            raw_bytes,
-            source_ref,
-            archive_member=requested_archive_member,
-            extract_html_text=wants_html_visible_text,
-            max_decompressed_bytes=max_decompressed_bytes,
-            max_compression_ratio=max_compression_ratio,
-            max_zip_members=max_zip_members,
-            max_parse_rows=max_parse_rows,
-            max_pdf_pages=max_pdf_pages,
-            max_pdf_chars=max_pdf_chars,
-        )
-    elif resolved_fmt == "gzip":
+    if resolved_fmt == "gzip":
         decompressed = _decompress_gzip_bounded(
             raw_bytes,
             source_ref,
             max_decompressed_bytes=max_decompressed_bytes,
             max_compression_ratio=max_compression_ratio,
         )
+        if decompressed[:2] == b"\x1f\x8b":
+            raise ValueError(f"Nested gzip streams are not supported for {source_ref}.")
         inner_ref = re.sub(r"\.gz(?=$|[?&#])", "", source_ref, flags=re.IGNORECASE)
         inner_fmt = _infer_format(inner_ref, None, "", decompressed)
         if inner_fmt == "gzip":
             head_strip = decompressed[:2048].decode("utf-8-sig", errors="replace").lstrip()
             inner_fmt = "json" if (head_strip.startswith("{") or head_strip.startswith("[")) else "csv"
-        if inner_fmt == "tar":
-            records, raw_text, parsed_json, resolved_fmt, source_locator = _parse_tar_bytes(
-                decompressed,
-                inner_ref,
-                archive_member=requested_archive_member,
-                extract_html_text=wants_html_visible_text,
-                max_decompressed_bytes=max_decompressed_bytes,
-                max_compression_ratio=max_compression_ratio,
-                max_zip_members=max_zip_members,
-                max_parse_rows=max_parse_rows,
-                max_pdf_pages=max_pdf_pages,
-                max_pdf_chars=max_pdf_chars,
-            )
-        elif inner_fmt == "csv":
-            records, raw_text = _parse_csv_bytes(decompressed, inner_ref, max_parse_rows=max_parse_rows)
-            resolved_fmt = "csv"
-            source_locator = f"rows=1-{len(records)}" if records else "rows=0"
-        elif inner_fmt == "jsonl":
-            records, raw_text, resolved_fmt = _parse_jsonl_bytes(
-                decompressed, inner_ref, max_parse_rows=max_parse_rows
-            )
-            source_locator = f"records=1-{len(records)}" if records else "records=0"
-        else:
-            records, raw_text, parsed_json, resolved_fmt = _parse_json_bytes(
-                decompressed, inner_ref, max_parse_rows=max_parse_rows
-            )
-            source_locator = f"records=1-{len(records)}" if records else "records=0"
-    elif resolved_fmt == "csv":
-        records, raw_text = _parse_csv_bytes(raw_bytes, source_ref, max_parse_rows=max_parse_rows)
-        source_locator = f"rows=1-{len(records)}" if records else "rows=0"
-    elif resolved_fmt == "jsonl":
-        records, raw_text, resolved_fmt = _parse_jsonl_bytes(
-            raw_bytes, source_ref, max_parse_rows=max_parse_rows
-        )
-        source_locator = f"records=1-{len(records)}" if records else "records=0"
-    elif resolved_fmt == "xlsx":
-        records, raw_text, resolved_fmt, source_locator = _parse_xlsx_bytes(
-            raw_bytes,
-            source_ref,
-            max_decompressed_bytes=max_decompressed_bytes,
-            max_compression_ratio=max_compression_ratio,
-            max_zip_members=max_zip_members,
-            max_parse_rows=max_parse_rows,
-        )
-    elif resolved_fmt == "zip":
-        records, raw_text, parsed_json, resolved_fmt, source_locator = _parse_zip_bytes(
-            raw_bytes,
-            source_ref,
-            archive_member=requested_archive_member,
-            extract_html_text=wants_html_visible_text,
+        records, raw_text, parsed_json, resolved_fmt, source_locator = _dispatch_parsed_bytes(
+            decompressed,
+            inner_ref,
+            inner_fmt,
+            requested_archive_member=requested_archive_member,
+            wants_html_visible_text=wants_html_visible_text,
             max_decompressed_bytes=max_decompressed_bytes,
             max_compression_ratio=max_compression_ratio,
             max_zip_members=max_zip_members,
@@ -3330,46 +3552,20 @@ def load_dataset(
             max_pdf_pages=max_pdf_pages,
             max_pdf_chars=max_pdf_chars,
         )
-    elif resolved_fmt == "json":
-        records, raw_text, parsed_json, resolved_fmt = _parse_json_bytes(
-            raw_bytes, source_ref, max_parse_rows=max_parse_rows
-        )
-        source_locator = f"records=1-{len(records)}" if records else "records=0"
-    elif resolved_fmt == "html":
-        records, raw_text, resolved_fmt = _parse_html_bytes(
-            raw_bytes, source_ref, max_parse_rows=max_parse_rows
-        )
-        if wants_html_visible_text:
-            visible_text = _extract_html_visible_text(raw_bytes, max_chars=max_pdf_chars)
-            html_body_record = {
-                "page": 1,
-                "raw_text": visible_text,
-                "source_ref": source_ref,
-                "source_url": source_ref if _is_url(source_ref) else "",
-                "source_format": "html",
-                "jurisdiction": _infer_jurisdiction(source_ref),
-            }
-            records = [html_body_record, *records]
-            raw_text = visible_text[:65_536]
-            resolved_fmt = "html"
-            source_locator = "html_body"
-        else:
-            source_locator = f"table_rows=1-{len(records)}" if records else "table_rows=0"
-    elif resolved_fmt == "pdf":
-        records, raw_text, source_locator = _parse_pdf_bytes(
-            raw_bytes, source_ref, max_pdf_pages=max_pdf_pages, max_pdf_chars=max_pdf_chars
-        )
     else:
-        raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
-        stripped = raw_text.lstrip()
-        if stripped.startswith("{") or stripped.startswith("["):
-            records, raw_text, parsed_json, resolved_fmt = _parse_json_bytes(
-                raw_bytes, source_ref, max_parse_rows=max_parse_rows
-            )
-            source_locator = f"records=1-{len(records)}" if records else "records=0"
-        else:
-            records = [{"raw_text": raw_text, "page": 1, "source_ref": source_ref}]
-            source_locator = "page=1"
+        records, raw_text, parsed_json, resolved_fmt, source_locator = _dispatch_parsed_bytes(
+            raw_bytes,
+            source_ref,
+            resolved_fmt,
+            requested_archive_member=requested_archive_member,
+            wants_html_visible_text=wants_html_visible_text,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_compression_ratio=max_compression_ratio,
+            max_zip_members=max_zip_members,
+            max_parse_rows=max_parse_rows,
+            max_pdf_pages=max_pdf_pages,
+            max_pdf_chars=max_pdf_chars,
+        )
 
     # Optional secondary dataset join (fail closed on secondary digest mismatch!).
     # In unattended mode (allow_local_files=False), ignore secondary_path so untrusted context

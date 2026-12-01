@@ -21,7 +21,7 @@ _NUMBERED_SECTION_RE = re.compile(
     r"(?m)^[ \t]*(\d+\.\d+(?:\.\d+)?)[ \t]+([A-Z][^\n]{12,130})$"
 )
 _RUPEE_AMOUNT_RE = re.compile(
-    r"(?i)(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crore|cr\.?|lakh|lakhs)\b"
+    r"(?i)(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?)(?![A-Za-z0-9_])"
 )
 _TOC_LINE_RE = re.compile(r"(?:\.{3,}|…|\s{2,}\d{1,3})\s*$|\s+\d{1,3}\s*$")
 _UNIT_FALSE_POS_RE = re.compile(
@@ -383,13 +383,13 @@ def _obds_unit_scale(unit_raw: str) -> tuple[float | None, str]:
     unit_str = (unit_raw or "").strip().lower()
     if not unit_str:
         return None, "unrecorded"
-    if "crore" in unit_str:
+    if re.search(r"(?<![a-z])(?:crores?|crs?)(?![a-z0-9])", unit_str):
         return _INR_CRORE, "crore"
-    if "lakh" in unit_str:
+    if re.search(r"(?<![a-z])(?:lakhs?|lacs?)(?![a-z0-9])", unit_str):
         return _INR_LAKH, "lakh"
-    if "thousand" in unit_str:
+    if re.search(r"(?<![a-z])thousands?(?![a-z0-9])", unit_str):
         return 1_000.0, "thousand"
-    if "rupee" in unit_str or "inr" in unit_str:
+    if re.search(r"(?<![a-z])(?:rupees?|inr|rs)(?![a-z0-9])", unit_str) or "₹" in unit_str:
         return 1.0, "inr"
     return None, f"unrecognized:{unit_str}"
 
@@ -502,8 +502,8 @@ def _rollup_obds_demands(records: list[dict[str, Any]]) -> tuple[list[dict[str, 
                 "obds_agency": agency,
                 "obds_major_head": head_display,
                 "obds_demand_mixed_agencies_quarantined": mixed_agencies_in_demand,
-                "be_inr": 0.0,
-                "re_inr": 0.0,
+                "be_inr": None,
+                "re_inr": None,
                 # Only populate same-year actual_inr if an explicit same-year actual column exists!
                 "actual_inr": None,
                 "prior_audited_actuals_inr": 0.0,
@@ -521,9 +521,9 @@ def _rollup_obds_demands(records: list[dict[str, Any]]) -> tuple[list[dict[str, 
         )
 
         if be_prev is not None:
-            entry["be_inr"] += be_prev * scale
+            entry["be_inr"] = (entry["be_inr"] or 0.0) + be_prev * scale
         if re_prev is not None:
-            entry["re_inr"] += re_prev * scale
+            entry["re_inr"] = (entry["re_inr"] or 0.0) + re_prev * scale
         if act_last_audited is not None:
             entry["prior_audited_actuals_inr"] += act_last_audited * scale
         if same_year_act is not None:
@@ -765,8 +765,10 @@ def run_m5_march_rush(
         actual_inr = _get_inr_opt(rec, "actual_inr", "actual_crore")
 
         has_be = be_inr is not None and be_inr > 0
-        has_re = re_inr is not None and re_inr > 0
-        has_actual = actual_inr is not None and actual_inr > 0
+        has_re = re_inr is not None and re_inr >= 0
+        has_actual = actual_inr is not None and actual_inr >= 0
+        has_re_pos = re_inr is not None and re_inr > 0
+        has_actual_pos = actual_inr is not None and actual_inr > 0
 
         q4_inr = _get_inr(rec, "q4_spend_inr", "q4_spend_crore")
         march_inr = _get_inr(rec, "march_spend_inr", "march_spend_crore")
@@ -779,13 +781,13 @@ def run_m5_march_rush(
         if march_inr <= 0 and rec.get("mar_inr") is not None:
             march_inr = _to_float(rec.get("mar_inr"))
 
-        if has_re:
+        if has_re_pos:
             alloc_inr = re_inr  # type: ignore[assignment]
             allocation_basis = "revised_estimate"
         elif has_be:
             alloc_inr = be_inr  # type: ignore[assignment]
             allocation_basis = "budget_estimate"
-        elif has_actual:
+        elif has_actual_pos:
             alloc_inr = actual_inr  # type: ignore[assignment]
             allocation_basis = "observed_annual_actuals_estimates_unrecorded"
         else:
@@ -825,12 +827,13 @@ def run_m5_march_rush(
             if march_inr <= 0 and march_pct > 0:
                 march_inr = alloc_inr * (march_pct / 100.0)
 
-        # Compute same-year budget variances ONLY when both compared figures are actually observed
+        # Compute same-year budget variances ONLY when both compared figures are observed
+        # (require > 0 strictly on denominators so 0 actuals = -100% and 0 RE = -100% cut are flagged).
         be_var_pct: float | None = (
             ((actual_inr - be_inr) / be_inr * 100.0) if (has_be and has_actual) else None  # type: ignore[operator]
         )
         re_var_pct: float | None = (
-            ((actual_inr - re_inr) / re_inr * 100.0) if (has_re and has_actual) else None  # type: ignore[operator]
+            ((actual_inr - re_inr) / re_inr * 100.0) if (has_re_pos and has_actual) else None  # type: ignore[operator]
         )
         be_re_shift_pct: float | None = (
             ((re_inr - be_inr) / be_inr * 100.0) if (has_be and has_re) else None  # type: ignore[operator]
@@ -1037,7 +1040,15 @@ def _extract_amounts_inr(text: str) -> list[float]:
     for amt_match in _RUPEE_AMOUNT_RE.finditer(text):
         num = _to_float(amt_match.group(1))
         unit = amt_match.group(2).lower()
-        candidate = num * (_INR_CRORE if unit.startswith("cr") else _INR_LAKH)
+        if unit.startswith("cr"):
+            mult = _INR_CRORE
+        elif unit.startswith(("lakh", "lac")):
+            mult = _INR_LAKH
+        elif unit.startswith("thousand"):
+            mult = 1_000.0
+        else:
+            continue
+        candidate = num * mult
         if candidate > 0:
             amounts.append(candidate)
     return amounts
@@ -1146,6 +1157,20 @@ def _extract_linked_cag_amount(
     return best_amount, best_kind, best_sentence
 
 
+_ATN_SETTLED_RE = re.compile(
+    r"(?i)(?:"
+    r"\breconciled\s+and\s+settled\b|"
+    r"\bsettled\s+by\s+the\s+department\b|"
+    r"\b(?:audit\s+)?(?:para(?:graph)?|observation|objection|atn|action\s+taken\s+note)\b"
+    r"[^\n.]{0,50}?\b(?:was|has\s+been|is|stands|were|have\s+been)?\s*(?:settled|dropped|closed)\b|"
+    r"\b(?:settled|dropped|closed)\s+(?:the\s+)?(?:audit\s+)?(?:para(?:graph)?|observation|objection|atn)\b"
+    r")"
+)
+_ATN_NEGATED_SETTLED_RE = re.compile(
+    r"(?i)\b(?:not|never|yet\s+to\s+be)\s+(?:been\s+|yet\s+)?(?:settled|dropped|closed)\b"
+)
+
+
 def _extract_dated_disposition(
     text: str,
 ) -> tuple[str, float | None, str | None, bool | None]:
@@ -1153,10 +1178,9 @@ def _extract_dated_disposition(
 
     Never defaults ATN status to ``pending`` or fabricates ``years_pending = 2`` without dated/explicit evidence.
     """
-    lower = text.lower()
-
     atn_status = "unrecorded"
-    if any(w in lower for w in ("reconciled and settled", "para was settled", "settled by the department", "dropped", "closed")):
+    settled_match = _ATN_SETTLED_RE.search(text)
+    if settled_match and not _ATN_NEGATED_SETTLED_RE.search(settled_match.group(0)):
         atn_status = "settled"
     elif re.search(
         r"(?i)\b(?:atn|action\s+taken\s+note|departmental\s+reply|reply|response)\b[^\n.]{0,60}?"
@@ -1244,8 +1268,18 @@ def _detect_report_metadata(full_text: str, source_ref: str) -> tuple[str, str, 
                 jurisdiction = f"State:{name}"
                 break
 
-    fy_match = re.search(r"(?:20\d{2})\s*[-–]\s*(?:20)?(\d{2})", head)
-    fiscal_year = f"FY {fy_match.group(0).replace('–', '-')}" if fy_match else "Unspecified"
+    fiscal_year = "Unspecified"
+    for fy_m in re.finditer(r"\b(20\d{2})\s*[-–]\s*(?:(20\d{2})|(\d{2}))(?!-\d{1,2}\b)\b", head):
+        start_y = int(fy_m.group(1))
+        if fy_m.group(2):
+            end_y = int(fy_m.group(2))
+            end_2 = end_y % 100
+        else:
+            end_2 = int(fy_m.group(3))
+            end_y = (start_y // 100) * 100 + end_2
+        if end_y == start_y + 1:
+            fiscal_year = f"FY {start_y}-{end_2:02d}"
+            break
     return report_no, jurisdiction, fiscal_year
 
 

@@ -554,7 +554,7 @@ def _extract_row(
     else:
         bids_received = _parse_int_strict(_get_field(rec, "bid_count", field_map))
         qualified_bids = _parse_int_strict(_get_field(rec, "qualified_bid_count", field_map))
-        if qualified_bids is not None and qualified_bids > 0:
+        if qualified_bids is not None:
             effective_bids = qualified_bids
         else:
             effective_bids = bids_received
@@ -756,7 +756,7 @@ def _merge_extracted_rows(base: _ExtractedRow, other: _ExtractedRow) -> _Extract
     primary, secondary = (base, other) if base.doc_role != "secondary" else (other, base)
     bids_received = primary.bids_received if primary.bids_received is not None else secondary.bids_received
     qualified_bids = primary.qualified_bids if primary.qualified_bids is not None else secondary.qualified_bids
-    if qualified_bids is not None and qualified_bids > 0:
+    if qualified_bids is not None:
         effective_bids: int | None = qualified_bids
     else:
         effective_bids = bids_received
@@ -1063,8 +1063,16 @@ def run_p7_only_one_bid(
     target_value = target.value_inr or 0.0
     audited_inr = round(target_value, 2)
 
+    check_single_bidder = audit_mode in {"single_bidder", "both"}
+    check_repeat_winner = audit_mode in {"repeat_winner", "both"}
+
     # 1. Documented statutory/PAC/OEM exemption cleared (unless overridden by sustained dominance)
-    if is_single_bidder and exemption_status != "none_recorded" and not exempt_override:
+    if (
+        check_single_bidder
+        and is_single_bidder
+        and exemption_status != "none_recorded"
+        and not (check_repeat_winner and exempt_override)
+    ):
         return (
             [],
             1,
@@ -1087,7 +1095,7 @@ def run_p7_only_one_bid(
             },
         )
 
-    # Evaluate flagging rules in priority order
+    # Evaluate flagging rules in priority order, strictly respecting audit_mode
     signal_category = ""
     rule_triggered = ""
     verdict = ""
@@ -1095,7 +1103,9 @@ def run_p7_only_one_bid(
     triggered_rules: list[str] = []
 
     if (
-        is_single_bidder
+        check_single_bidder
+        and check_repeat_winner
+        and is_single_bidder
         and (exemption_status == "none_recorded" or exempt_override)
         and bool(target_winner_key)
         and (winner_single_bid_wins >= REPEAT_WINNER_SB_MIN_WINS or winner_total_wins >= REPEAT_WINNER_MIN_WINS)
@@ -1130,12 +1140,12 @@ def run_p7_only_one_bid(
         else:
             severity = "medium"
 
-    elif is_single_bidder and exemption_status == "none_recorded":
+    elif check_single_bidder and is_single_bidder and exemption_status == "none_recorded":
         # Check de minimis clearance (strictly when a positive known value is < INR 5 lakh)
         is_de_minimis = (
             target.value_inr is not None
             and target.value_inr < DE_MINIMIS_VALUE_INR
-            and winner_total_wins < REPEAT_WINNER_MIN_WINS
+            and (not check_repeat_winner or winner_total_wins < REPEAT_WINNER_MIN_WINS)
             and (target.bid_window_days is None or target.bid_window_days >= CRITICAL_SHORT_WINDOW_DAYS)
         )
         if is_de_minimis:
@@ -1201,7 +1211,7 @@ def run_p7_only_one_bid(
         else:
             severity = "low"
 
-    elif repeat_winner_triggered:
+    elif check_repeat_winner and repeat_winner_triggered:
         signal_category = "repeat_winner_concentration"
         rule_triggered = "P7-REPEAT-WINNER"
         verdict = "flagged_repeat_winner"
@@ -1240,18 +1250,28 @@ def run_p7_only_one_bid(
 
     elif exemption_status == "none_recorded" and (
         (
-            target_value >= PROCESS_GAP_MIN_VALUE_INR
-            and target.bid_window_days is not None
-            and target.bid_window_days < CRITICAL_SHORT_WINDOW_DAYS
-            and (target.effective_bids is None or target.effective_bids <= 2)
+            check_single_bidder
+            and (
+                (
+                    target_value >= PROCESS_GAP_MIN_VALUE_INR
+                    and target.bid_window_days is not None
+                    and target.bid_window_days < CRITICAL_SHORT_WINDOW_DAYS
+                    and (target.effective_bids is None or target.effective_bids <= 2)
+                )
+                or (
+                    target_value >= PROCESS_GAP_14D_MIN_VALUE_INR
+                    and target.bid_window_days is not None
+                    and target.bid_window_days < SHORT_WINDOW_DAYS
+                    and (target.effective_bids is None or target.effective_bids <= 2)
+                )
+            )
         )
         or (
-            target_value >= PROCESS_GAP_14D_MIN_VALUE_INR
-            and target.bid_window_days is not None
-            and target.bid_window_days < SHORT_WINDOW_DAYS
-            and (target.effective_bids is None or target.effective_bids <= 2)
+            check_repeat_winner
+            and target.effective_bids is None
+            and bool(target_winner_key)
+            and winner_total_wins >= REPEAT_WINNER_MIN_WINS
         )
-        or (target.effective_bids is None and bool(target_winner_key) and winner_total_wins >= REPEAT_WINNER_MIN_WINS)
     ):
         signal_category = "short_window_or_process_gap"
         rule_triggered = "P7-PROCESS-GAP"

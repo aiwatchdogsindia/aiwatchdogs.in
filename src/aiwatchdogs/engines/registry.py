@@ -546,11 +546,16 @@ def _sanitize_and_lint_lead(lead: AuditLeadCandidate, ruleset_version: str) -> A
     return sanitized
 
 
+# Engines that consume secondary_url purely as citation metadata (never for live network I/O).
+_CITATION_SECONDARY_URL_METHODS = frozenset({"UB1", "P6", "P7", "P8", "P9", "P10"})
+
 _STRIPPED_ENGINE_CTX_KEYS = frozenset(
     {
         "allow_local_files",
         "use_cache",
         "secondary_path",
+        "secondary_url",
+        "secondary_dataset_url",
         "max_download_bytes",
         "max_decompressed_bytes",
         "max_compression_ratio",
@@ -576,8 +581,13 @@ def run_engine(
             f"Unknown methodology code: {methodology_code!r}. Expected one of {sorted(_ENGINE_DISPATCH)}."
         )
 
+    stripped_keys = (
+        _STRIPPED_ENGINE_CTX_KEYS - {"secondary_url", "secondary_dataset_url"}
+        if code in _CITATION_SECONDARY_URL_METHODS
+        else _STRIPPED_ENGINE_CTX_KEYS
+    )
     effective_ctx = {
-        k: v for k, v in (context or {}).items() if k not in _STRIPPED_ENGINE_CTX_KEYS
+        k: v for k, v in (context or {}).items() if k not in stripped_keys
     }
     normalized_as_of = _normalize_as_of_date(
         as_of_date if as_of_date is not None else effective_ctx.get("as_of_date")

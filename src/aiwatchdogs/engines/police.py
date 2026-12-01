@@ -50,9 +50,15 @@ from aiwatchdogs.core.models import AuditLeadCandidate
 from aiwatchdogs.core.safety import validate_safe_http_url
 
 UNIT_MULTIPLIER = {"crore": 1e7, "lakh": 1e5, "thousand": 1e3, "rupee": 1.0}
-_NUM_TOKEN = re.compile(r"^\d[\d,]*(?:\.\d+)?$")
+_NUM_TOKEN = re.compile(r"^[-\u2212]?\d[\d,]*(?:\.\d+)?$")
 _NIL_TOKENS = {"..", "–", "-", "—", "…"}
-_UNSAFE_REGEX_RE = re.compile(r"(\([^)]*[+*][^)]*\)[+*?{]|\\[1-9])")
+_UNSAFE_REGEX_RE = re.compile(
+    r"(\([^)]*(?:[+*?]|\{\s*\d+\s*(?:,\s*\d*\s*)?\})[^)]*\)(?:[+*]|\{\s*(?:[2-9]|\d{2,}|0?\s*,\s*(?:[2-9]|\d{2,}|))\s*\})"
+    r"|\([^)]*\|[^)]*\)(?:[+*]|\{\s*(?:[2-9]|\d{2,}|0?\s*,\s*(?:[2-9]|\d{2,}|))\s*\})"
+    r"|(?:\.[+*]|\[\^[^\]]*\][+*]).*(?:\.[+*]|\[\^[^\]]*\][+*])"
+    r"|\\[1-9]|\(\?P=[^)]+\))"
+)
+_BRACE_QUANT_RE = re.compile(r"\{(\d*)(?:,(\d*))?\}")
 _MAX_PATTERN_LEN = 200
 _MAX_WINDOW_LINES = 12
 _ACB_RE = re.compile(r"\banti[\s-]+corruption\s+bureau\b", re.IGNORECASE)
@@ -62,6 +68,236 @@ _NEUTRAL_REPLACE_RE = re.compile(
     r"crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))(?![a-z])",
     re.IGNORECASE,
 )
+
+
+def _parse_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool, bool, bool]:
+    """Parse a regex quantifier starting at ``pos``.
+
+    Returns ``(next_pos, is_quantifier, can_repeat_gt1, is_unbounded_or_large, is_optional)``.
+    """
+    n = len(pattern)
+    if pos >= n:
+        return pos, False, False, False, False
+    ch = pattern[pos]
+    if ch in {"*", "+"}:
+        nxt = pos + 1
+        if nxt < n and pattern[nxt] in {"?", "+"}:
+            nxt += 1
+        return nxt, True, True, True, ch == "*"
+    if ch == "?":
+        nxt = pos + 1
+        if nxt < n and pattern[nxt] in {"?", "+"}:
+            nxt += 1
+        return nxt, True, False, False, True
+    if ch == "{":
+        m = _BRACE_QUANT_RE.match(pattern, pos)
+        if m is not None and (m.group(1) or m.group(2)):
+            low = int(m.group(1)) if m.group(1) else 0
+            has_comma = "," in m.group(0)
+            high_str = m.group(2)
+            nxt = m.end()
+            if nxt < n and pattern[nxt] in {"?", "+"}:
+                nxt += 1
+            if has_comma:
+                if not high_str:
+                    return nxt, True, True, True, low == 0
+                high = int(high_str)
+                return nxt, True, high >= 2, high > 10, low == 0
+            return nxt, True, low >= 2, low > 10, False
+    return pos, False, False, False, False
+
+
+def _atoms_may_overlap(a: str, b: str) -> bool:
+    """Reject immediately adjacent identical/duplicate unbounded-quantified atoms (e.g. ``\\w+\\w+``)."""
+    if not a or not b:
+        return False
+    return a == b
+
+
+def _is_unsafe_regex(pattern: str) -> bool:
+    """Reject ReDoS-prone regexes: nested quantifiers (including ``{m,n}``),
+    alternation inside repeating groups, optional repetition bombs, backreferences,
+    chained broad wildcards, and immediately adjacent duplicate unbounded quantifiers.
+    """
+    if not isinstance(pattern, str) or len(pattern) > _MAX_PATTERN_LEN:
+        return True
+    if _UNSAFE_REGEX_RE.search(pattern):
+        return True
+
+    n = len(pattern)
+    i = 0
+    in_charclass = False
+    charclass_start = -1
+    charclass_negated = False
+    # Stack frames: [has_inner_quantifier, has_inner_alternation]
+    group_stack: list[list[bool]] = []
+    last_atom_broad = False
+    last_atom_sig = ""
+    prev_quant_atom_sig = ""
+    broad_wildcard_count = 0
+    optional_quant_count = 0
+
+    def _finish_unquantified_atom() -> None:
+        nonlocal prev_quant_atom_sig
+        if last_atom_sig:
+            prev_quant_atom_sig = ""
+
+    while i < n:
+        ch = pattern[i]
+        if in_charclass:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "^" and i == charclass_start + 1:
+                charclass_negated = True
+                i += 1
+                continue
+            if ch == "]" and i > charclass_start + (2 if charclass_negated else 1):
+                in_charclass = False
+                last_atom_broad = charclass_negated
+                cc_body = pattern[charclass_start + 1 : i]
+                last_atom_sig = "broad" if charclass_negated else ("cc:" + cc_body)
+                i += 1
+                continue
+            i += 1
+            continue
+
+        if ch == "\\":
+            _finish_unquantified_atom()
+            if i + 1 < n:
+                nxt = pattern[i + 1]
+                if "1" <= nxt <= "9":
+                    return True
+                if nxt == "g" and i + 2 < n and pattern[i + 2] == "<":
+                    return True
+                last_atom_broad = nxt in {"D", "S", "W"}
+                if nxt in {"b", "B", "A", "Z"}:
+                    last_atom_sig = ""
+                    prev_quant_atom_sig = ""
+                elif last_atom_broad:
+                    last_atom_sig = "broad"
+                elif nxt in {"d", "s", "w"}:
+                    last_atom_sig = f"esc:{nxt}"
+                else:
+                    last_atom_sig = f"lit:{nxt}"
+                i += 2
+                continue
+            last_atom_broad = False
+            last_atom_sig = ""
+            prev_quant_atom_sig = ""
+            i += 1
+            continue
+
+        if ch == "[":
+            _finish_unquantified_atom()
+            in_charclass = True
+            charclass_start = i
+            charclass_negated = False
+            last_atom_broad = False
+            last_atom_sig = ""
+            i += 1
+            continue
+
+        if ch == "(":
+            _finish_unquantified_atom()
+            if pattern.startswith("(?P=", i):
+                return True
+            if pattern.startswith("(?#", i):
+                end_c = pattern.find(")", i + 3)
+                if end_c == -1:
+                    return True
+                i = end_c + 1
+                continue
+            group_stack.append([False, False])
+            last_atom_broad = False
+            last_atom_sig = ""
+            prev_quant_atom_sig = ""
+            if i + 1 < n and pattern[i + 1] == "?":
+                if pattern.startswith("(?P<", i):
+                    end_name = pattern.find(">", i + 4)
+                    i = (end_name + 1) if end_name != -1 else (i + 2)
+                elif pattern.startswith(("(?<=", "(?<!"), i):
+                    i += 4
+                elif pattern.startswith(("(?:", "(?=", "(?!", "(?>"), i):
+                    i += 3
+                else:
+                    j = i + 2
+                    while j < n and pattern[j] in "aiLmsux-":
+                        j += 1
+                    if j < n and pattern[j] == ":":
+                        j += 1
+                    i = j
+            else:
+                i += 1
+            continue
+
+        if ch == ")":
+            has_q, has_alt = group_stack.pop() if group_stack else (False, False)
+            nxt, is_q, can_repeat, is_large, is_opt = _parse_regex_quantifier(pattern, i + 1)
+            if is_q and can_repeat and (has_q or has_alt):
+                return True
+            if is_opt:
+                optional_quant_count += 1
+                if optional_quant_count >= 10:
+                    return True
+            if group_stack:
+                if has_q or is_q:
+                    group_stack[-1][0] = True
+                if has_alt:
+                    group_stack[-1][1] = True
+            last_atom_broad = False
+            last_atom_sig = ""
+            prev_quant_atom_sig = "broad" if (is_q and is_large) else ""
+            i = nxt
+            continue
+
+        if ch == "|":
+            if group_stack:
+                group_stack[-1][1] = True
+            last_atom_broad = False
+            last_atom_sig = ""
+            prev_quant_atom_sig = ""
+            i += 1
+            continue
+
+        if ch == ".":
+            _finish_unquantified_atom()
+            last_atom_broad = True
+            last_atom_sig = "broad"
+            i += 1
+            continue
+
+        nxt, is_q, _can_repeat, is_large, is_opt = _parse_regex_quantifier(pattern, i)
+        if is_q:
+            if group_stack:
+                group_stack[-1][0] = True
+            if is_opt:
+                optional_quant_count += 1
+                if optional_quant_count >= 10:
+                    return True
+            if is_large:
+                if _atoms_may_overlap(prev_quant_atom_sig, last_atom_sig):
+                    return True
+                if last_atom_broad:
+                    broad_wildcard_count += 1
+                    if broad_wildcard_count >= 2:
+                        return True
+                prev_quant_atom_sig = last_atom_sig
+            else:
+                prev_quant_atom_sig = ""
+            last_atom_broad = False
+            last_atom_sig = ""
+            i = nxt
+            continue
+
+        _finish_unquantified_atom()
+        last_atom_broad = False
+        last_atom_sig = f"lit:{ch}" if ch not in {"^", "$"} else ""
+        if ch in {"^", "$"}:
+            prev_quant_atom_sig = ""
+        i += 1
+
+    return False
 
 
 def _neutralize_text(text: str) -> str:
@@ -74,7 +310,7 @@ def _parse_number(token: str) -> float | None:
         return 0.0
     if _NUM_TOKEN.match(token):
         try:
-            val = float(token.replace(",", ""))
+            val = float(token.replace("\u2212", "-").replace(",", ""))
         except ValueError:
             return None
         return val if math.isfinite(val) else None
@@ -101,7 +337,7 @@ def _find_line(pages: dict[int, str], page: int, pattern: str, before: int = 0, 
     text = pages.get(page)
     if text is None or not isinstance(pattern, str) or not pattern.strip():
         return None
-    if len(pattern) > _MAX_PATTERN_LEN or _UNSAFE_REGEX_RE.search(pattern):
+    if _is_unsafe_regex(pattern):
         return None
     try:
         rx = re.compile(pattern)

@@ -576,7 +576,7 @@ class AssuranceAssessment:
     subject: str
     promise_date: date | None
     promise_date_iso: str
-    as_of_date_iso: str
+    as_of_date_iso: str | None
     fiscal_year: str
     original_promise: str
     recorded_status: str
@@ -674,7 +674,7 @@ def assess_assurance_records(
     records: list[dict[str, Any]],
     *,
     spec: dict[str, Any],
-    as_of_date_iso: str,
+    as_of_date_iso: str | None = None,
 ) -> tuple[AssuranceAssessment | None, str | None]:
     """Extract and evaluate one parliamentary assurance from loaded primary JSON + optional secondary PDF."""
     primary_rows, secondary_pages, sec_sha_from_recs = _split_primary_and_secondary(records)
@@ -708,8 +708,9 @@ def assess_assurance_records(
 
     promise_dt = parse_parliament_date(row.get("date")) or parse_parliament_date(spec.get("promise_date"))
     promise_date_iso = promise_dt.isoformat() if promise_dt else str(spec.get("promise_date") or "").strip()
-    as_of_dt = parse_parliament_date(as_of_date_iso) or datetime.now(timezone.utc).date()
-    days_elapsed = max(0, (as_of_dt - promise_dt).days) if promise_dt is not None else None
+    as_of_dt = parse_parliament_date(as_of_date_iso) if as_of_date_iso else None
+    resolved_as_of_iso = as_of_dt.isoformat() if as_of_dt is not None else None
+    days_elapsed = max(0, (as_of_dt - promise_dt).days) if (promise_dt is not None and as_of_dt is not None) else None
     fiscal_year = _indian_fy_from_date(promise_dt, fallback_session=session)
 
     raw_status = clean_parliament_text(row.get("status") or spec.get("raw_status") or "", max_len=60)
@@ -779,8 +780,9 @@ def assess_assurance_records(
             if extension_upto:
                 ext_parts.append(f"extended up to {extension_upto}")
             ext_clause = f"; {'; '.join(ext_parts)}"
+        as_of_clause = f" as of {resolved_as_of_iso}" if resolved_as_of_iso else ""
         followup_answer = (
-            f"No Implementation Statement has been laid on the Table of the {house} as of {as_of_date_iso}; "
+            f"No Implementation Statement has been laid on the Table of the {house}{as_of_clause}; "
             f"Digital Sansad still lists {assurance_ref} as {raw_status or 'PENDING'} ({elapsed_clause}{ext_clause})."
         )
     elif recorded_status == "partly_implemented":
@@ -909,7 +911,7 @@ def assess_assurance_records(
             subject=subject,
             promise_date=promise_dt,
             promise_date_iso=promise_date_iso,
-            as_of_date_iso=as_of_date_iso,
+            as_of_date_iso=resolved_as_of_iso,
             fiscal_year=fiscal_year,
             original_promise=original_promise,
             recorded_status=recorded_status,
@@ -947,7 +949,8 @@ def run_p6_parliamentary_assurances(
     """Run deterministic P6 parliamentary-assurance verification on Digital Sansad records."""
     ctx = context or {}
     spec = ctx.get("parliaments_to_do_list") if isinstance(ctx.get("parliaments_to_do_list"), dict) else {}
-    as_of_iso = str(ctx.get("as_of_date") or "").strip()[:10] or datetime.now(timezone.utc).date().isoformat()
+    as_of_dt = parse_parliament_date(ctx.get("as_of_date")) or parse_parliament_date(spec.get("as_of_date"))
+    as_of_iso: str | None = as_of_dt.isoformat() if as_of_dt is not None else None
 
     retrieval_url = str(ctx.get("retrieval_url") or ctx.get("dataset_url") or "").strip()
     secondary_url = str(ctx.get("secondary_url") or ctx.get("secondary_dataset_url") or "").strip()
@@ -987,6 +990,20 @@ def run_p6_parliamentary_assurances(
             0,
             0.0,
             f"P6 could not locate matching assurance {spec.get('assurance_ref')!r} in the Digital Sansad response.",
+            meta,
+        )
+
+    if assessment.recorded_status == "pending" and assessment.as_of_date_iso is None:
+        meta["unevaluable_count"] = 1
+        meta["reason"] = "missing_as_of_date"
+        return (
+            [],
+            0,
+            0.0,
+            (
+                f"P6 unevaluable ({assessment.assurance_ref}): explicit as_of_date is required to evaluate "
+                f"elapsed days on a pending assurance deterministically."
+            ),
             meta,
         )
 
@@ -1051,7 +1068,7 @@ def run_p6_parliamentary_assurances(
     elapsed_clause = (
         f"{assessment.days_elapsed} days elapsed as of {assessment.as_of_date_iso}"
         if assessment.days_elapsed is not None
-        else f"checked as of {assessment.as_of_date_iso}"
+        else (f"checked as of {assessment.as_of_date_iso}" if assessment.as_of_date_iso else "as-of date unrecorded")
     )
     ext_clause = (
         f"; {assessment.extensions_count} extension(s)"
@@ -1110,7 +1127,7 @@ def run_p6_parliamentary_assurances(
     status_parts = [
         f"Status={assessment.raw_status}",
         f"Promise Date={assessment.promise_date_iso or 'unrecorded'}",
-        f"As Of={assessment.as_of_date_iso}",
+        f"As Of={assessment.as_of_date_iso or 'unrecorded'}",
     ]
     if assessment.days_elapsed is not None:
         status_parts.append(f"Elapsed={assessment.days_elapsed} days (90-day norm)")
@@ -1162,7 +1179,11 @@ def run_p6_parliamentary_assurances(
             else (
                 f"Implementation Statement {assessment.imp_record_no}"
                 if assessment.imp_record_no
-                else f"Follow-up check as of {assessment.as_of_date_iso}"
+                else (
+                    f"Follow-up check as of {assessment.as_of_date_iso}"
+                    if assessment.as_of_date_iso
+                    else "Follow-up status check"
+                )
             )
         ),
         "sha256": resolved_sec_sha if is_ir_pdf else expected_sha,
