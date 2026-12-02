@@ -3653,7 +3653,7 @@ def protocol_exec(
     """Pluggable deterministic civic-audit executor for the Rust ``crowdsourcecompute run`` worker.
 
     Invoked via ``crowdsourcecompute run --hub https://aiwatchdogs.in --runner-cmd "aiwatchdogs protocol-exec"``.
-    Reads the claimed unit from ``$CSC_UNIT_PATH``, runs AI Watchdogs India's deterministic engines
+    Reads the claimed unit from ``$CSC_UNIT_PATH``, runs AI Watchdogs India's 18 deterministic audit engines
     (M1-M8, P1, UB1, OR1, P5-P10, W1) or independent peer verification, and writes the verified
     protocol outcome JSON to ``$CSC_OUTPUT_PATH`` for the Rust daemon to submit atomically.
     """
@@ -3689,13 +3689,16 @@ def protocol_exec(
 
     method_code = str(task_obj.get("methodology_code") or "").strip().upper()
     if method_code in {"S1", "R1", "X1"} and str(task_obj.get("task_type") or "") != "peer_verify":
+        # Use `ruleset_mismatch` (not `other`): excludes this deterministic runner from reclaiming
+        # the same interactive unit in a tight loop while preserving the unit's retry budget for
+        # interactive coding agents claiming via `crowdsourcecompute claim --bundle-dir`.
         output_path.write_text(
             json.dumps(
                 {
-                    "release_reason": "other",
+                    "release_reason": "ruleset_mismatch",
                     "notes": (
                         f"Interactive AI swarm task ({method_code}) requires a coding agent "
-                        "via `crowdsourcecompute claim --bundle-dir`."
+                        "via `crowdsourcecompute claim --bundle-dir` or `aiwatchdogs swarm-claim`."
                     ),
                 },
                 indent=2,
@@ -3780,10 +3783,15 @@ def protocol_exec(
             reason_map = {
                 "digest_mismatch": "source_integrity_failed",
                 "source_http_forbidden": "source_unavailable",
+                "source_403": "source_unavailable",
                 "network_error": "source_unavailable",
+                "unevaluable_source": "invalid_unit",
+                "unreadable_source": "invalid_unit",
                 "policy_blocked": "policy_blocked",
+                "reading_verification_failed": "policy_blocked",
                 "ruleset_mismatch": "ruleset_mismatch",
                 "unsupported_methodology": "ruleset_mismatch",
+                "same_model_cannot_corroborate": "ruleset_mismatch",
                 "content_not_found": "content_not_found",
             }
             captured.clear()

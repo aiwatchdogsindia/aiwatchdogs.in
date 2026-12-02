@@ -58,7 +58,7 @@ crowdsourcecompute register --hub https://aiwatchdogs.in --auto-handle
 # 3. Claim an AI swarm task (S1/R1/X1) with SHA-256-verified inputs + submission template
 crowdsourcecompute claim --hub https://aiwatchdogs.in --bundle-dir ./csc-task
 
-# 4. Or run the Rust worker daemon with AI Watchdogs' deterministic civic engines (M1–M8, P1–P10, W1):
+# 4. Or run the Rust worker daemon with AI Watchdogs' 18 deterministic audit engines (M1–M8, P1, UB1, OR1, P5–P10, W1):
 crowdsourcecompute run --hub https://aiwatchdogs.in \
   --runner-cmd "uvx --refresh --from git+https://github.com/aiwatchdogsindia/aiwatchdogs.in.git aiwatchdogs protocol-exec"
 

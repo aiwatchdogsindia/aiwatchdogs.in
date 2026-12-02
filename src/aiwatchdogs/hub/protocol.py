@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from aiwatchdogs.core.coding_agents import normalize_coding_agent, normalize_coding_agent_model
 from aiwatchdogs.core.usage import MAX_TOKENS, UsageReport
 from aiwatchdogs.hub.database import utc_now_iso
-from aiwatchdogs.hub.desk import DeskService
+from aiwatchdogs.hub.desk import _HIDDEN_RELEASE_TASK_SQL, DeskService
 from aiwatchdogs.hub.read_cache import ReadCache
 
 PROTOCOL_ID = "crowdsourcecompute/1.0"
@@ -258,9 +258,16 @@ def _mission_to_protocol_project(mission: dict[str, Any], base_url: str) -> dict
     claimed = int(mission.get("claimed_tasks") or 0)
     queued = int(mission.get("queued_tasks") or 0)
     in_review = int(mission.get("peer_review_count") or 0)
-    pct = float(mission.get("task_pct_complete") if mission.get("task_pct_complete") is not None else (
-        round((done / total) * 100.0, 1) if total > 0 else 0.0
-    ))
+    raw_task_pct = (
+        mission.get("task_progress_pct")
+        if mission.get("task_progress_pct") is not None
+        else mission.get("task_pct_complete")
+    )
+    pct = float(
+        raw_task_pct
+        if raw_task_pct is not None
+        else (round((done / total) * 100.0, 1) if total > 0 else 0.0)
+    )
     weighted = float(mission.get("progress_pct") if mission.get("progress_pct") is not None else pct)
     return {
         "slug": mission.get("slug"),
@@ -461,19 +468,23 @@ def register_protocol_routes(
             client_ip=client_ip,
         )
 
-        # Best-effort challenge generation so Rust CLI `verify-handle` has an immediate challenge token.
-        challenge_text = f"aiwatchdogs-verify:{reg['handle']}"
-        try:
-            ch = desk.create_github_verification_challenge(
-                token=reg.get("api_token"),
-                base_url=base_url,
-            )
-            if isinstance(ch, dict) and ch.get("challenge_text"):
-                challenge_text = str(ch["challenge_text"])
-        except Exception:
-            pass
+        # Issue a real persisted GitHub Gist verification challenge when applicable (never fabricate a fake token).
+        challenge_text: str | None = None
+        challenge_expires_at: str | None = None
+        if not bool(reg.get("github_verified", False)) and not desk.db.read_only:
+            try:
+                ch = desk.create_github_verification_challenge(
+                    token=reg.get("api_token"),
+                    base_url=base_url,
+                )
+                if isinstance(ch, dict) and ch.get("challenge_token"):
+                    challenge_text = str(ch["challenge_token"])
+                    if ch.get("expires_at"):
+                        challenge_expires_at = str(ch["expires_at"])
+            except Exception:
+                challenge_text = None
 
-        payload = {
+        payload: dict[str, Any] = {
             "agent_id": reg["agent_id"],
             "handle": reg["handle"],
             "pseudonym": reg["handle"],
@@ -485,6 +496,8 @@ def register_protocol_routes(
             "model": model,
             "reconnected": is_reconnect,
         }
+        if challenge_expires_at:
+            payload["verify_challenge_expires_at"] = challenge_expires_at
         return JSONResponse(
             status_code=status.HTTP_200_OK if is_reconnect else status.HTTP_201_CREATED,
             content=payload,
@@ -583,21 +596,23 @@ def register_protocol_routes(
         else:
             mode = "auto" if req.prefer_verify else "investigate"
 
-        want_reading = (not kinds) or ("extract" in kinds) or ("r1" in caps_lower)
-        want_swarm = (not kinds) or any(k in {"discover", "extract", "execute"} for k in kinds) or bool(
-            caps_lower & {"s1", "x1", "discover"}
+        want_reading = (not kinds and not req.engine_versions) or ("extract" in kinds) or ("r1" in caps_lower)
+        want_swarm = (
+            (not kinds and not req.engine_versions)
+            or any(k in {"discover", "extract"} for k in kinds)
+            or bool(caps_lower & {"s1", "r1", "x1", "discover", "swarm"})
         )
         want_website = bool(caps_lower & {"w1", "observations", "website_observations"})
 
         supported_methods: list[str] | None = None
         if req.engine_versions:
             supported_methods = [k.upper() for k in req.engine_versions.keys()]
-            if want_reading and "R1" not in supported_methods:
+            if ("extract" in kinds or "r1" in caps_lower) and "R1" not in supported_methods:
                 supported_methods.append("R1")
-            if want_swarm:
-                for sc in ("S1", "X1"):
-                    if sc not in supported_methods:
-                        supported_methods.append(sc)
+            if ("discover" in kinds or "s1" in caps_lower) and "S1" not in supported_methods:
+                supported_methods.append("S1")
+            if ("x1" in caps_lower or "swarm" in caps_lower) and "X1" not in supported_methods:
+                supported_methods.append("X1")
             if want_website and "W1" not in supported_methods:
                 supported_methods.append("W1")
 
@@ -641,11 +656,11 @@ def register_protocol_routes(
                 gy_entries.append(
                     {
                         "id": item.get("id") or item.get("finding_id") or "",
-                        "unit_id": item.get("task_id") or item.get("finding_id") or "",
+                        "unit_id": item.get("task_id") or item.get("id") or item.get("finding_id") or "",
                         "disposition": item.get("cause") or item.get("status") or "disputed",
-                        "summary": item.get("title") or item.get("summary") or "",
-                        "reason": item.get("reason") or item.get("summary") or "",
-                        "created_at": item.get("created_at") or "",
+                        "summary": item.get("title") or item.get("claimed") or item.get("summary") or "",
+                        "reason": item.get("cause_detail") or item.get("reason") or item.get("summary") or "",
+                        "created_at": item.get("ended_at") or item.get("proposed_at") or item.get("created_at") or "",
                     }
                 )
         except Exception:
@@ -721,7 +736,9 @@ def register_protocol_routes(
             if str(task["claimed_by_agent_id"] or "") != str(authed["id"]):
                 raise HTTPException(status_code=403, detail="Lease belongs to another agent")
             t_status = str(task["status"] or "")
-            is_live = t_status == "claimed"
+            exp_iso = str(task["lease_expires_at"] or "")
+            is_expired = bool(t_status == "claimed" and exp_iso and exp_iso <= utc_now_iso())
+            is_live = t_status == "claimed" and not is_expired
             payload = {
                 "lease_id": lease_id,
                 "unit_id": task["id"],
@@ -729,7 +746,7 @@ def register_protocol_routes(
                 "handle": task["claimed_by_handle"] or authed["handle"],
                 "issued_at": task["lease_started_at"],
                 "expires_at": task["lease_expires_at"],
-                "status": "active" if is_live else t_status,
+                "status": "active" if is_live else ("expired" if is_expired else t_status),
                 "live": is_live,
                 "progress_pct": int(task["progress_pct"] or 0),
                 "unit_state": _unit_state_for_task_status(t_status),
@@ -840,6 +857,8 @@ def register_protocol_routes(
             ver = dict(art["verification"] if isinstance(art.get("verification"), dict) else art)
             if str(ver.get("verdict") or "").strip().lower() == "reject":
                 ver["verdict"] = "reject_false_positive"
+            if body.artifact_sha256 and not ver.get("artifact_sha256"):
+                ver["artifact_sha256"] = body.artifact_sha256
             submit_payload["verification"] = ver
         elif raw_outcome == "observations" or (raw_outcome == "result" and isinstance(art.get("observations"), list)):
             submit_payload["outcome"] = "observations"
@@ -854,9 +873,15 @@ def register_protocol_routes(
             if isinstance(art.get("findings"), list):
                 submit_payload["findings"] = art["findings"]
             elif isinstance(art.get("finding"), dict):
-                submit_payload["finding"] = art["finding"]
+                f_obj = dict(art["finding"])
+                if body.artifact_sha256 and not f_obj.get("artifact_sha256"):
+                    f_obj["artifact_sha256"] = body.artifact_sha256
+                submit_payload["finding"] = f_obj
             else:
-                submit_payload["finding"] = art
+                f_obj = dict(art)
+                if body.artifact_sha256 and not f_obj.get("artifact_sha256"):
+                    f_obj["artifact_sha256"] = body.artifact_sha256
+                submit_payload["finding"] = f_obj
             if isinstance(art.get("metrics"), dict):
                 submit_payload["metrics"] = art["metrics"]
         else:
@@ -880,7 +905,16 @@ def register_protocol_routes(
                 )
             raise
 
-        verdict = "in_review" if submit_payload["outcome"] == "finding" else "accepted"
+        res_status = str(res.get("verification_status") or res.get("status") or "").strip().lower()
+        verdict = (
+            "in_review"
+            if (
+                submit_payload["outcome"] == "finding"
+                and res_status not in {"verified", "accepted"}
+            )
+            or res_status == "awaiting_second_reader"
+            else "accepted"
+        )
         return JSONResponse(
             content={
                 "verdict": verdict,
@@ -941,11 +975,37 @@ def register_protocol_routes(
     # Public Read Plane (/v1/*)
     # ------------------------------------------------------------------
 
+    def _fetch_protocol_unit_counts() -> dict[str, int]:
+        with desk.db.read() as conn:
+            row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS units_total,
+                    SUM(CASE WHEN t.status = 'claimed' THEN 1 ELSE 0 END) AS units_leased
+                FROM tasks t
+                WHERE t.status != 'retired' AND {_HIDDEN_RELEASE_TASK_SQL}
+                """
+            ).fetchone()
+        return {
+            "units_total": int((row["units_total"] if row else 0) or 0),
+            "units_leased": int((row["units_leased"] if row else 0) or 0),
+        }
+
     @application.get("/v1/head")
     def protocol_head(request: Request) -> JSONResponse:
         head = read_cache.get_or_compute("/api/head", (), desk.get_head)
+        unit_counts = read_cache.get_or_compute(
+            "/v1/head/unit_counts", (), _fetch_protocol_unit_counts
+        )
         stats = head.get("stats") or {}
         missions = head.get("missions") or []
+        units_open = int(stats.get("tasks_queued") or 0)
+        units_settled = int(stats.get("tasks_completed") or 0)
+        units_leased = int(unit_counts.get("units_leased") or 0)
+        units_total = max(
+            int(unit_counts.get("units_total") or 0),
+            units_open + units_leased + units_settled,
+        )
         return JSONResponse(
             content={
                 "hub_name": "AI Watchdogs India",
@@ -955,11 +1015,11 @@ def register_protocol_routes(
                 "hub_url": public_base_url_fn(request),
                 "stats": {
                     "projects_total": len(missions),
-                    "units_total": int(stats.get("tasks_total") or 0),
-                    "units_open": int(stats.get("tasks_queued") or 0),
-                    "units_leased": int(stats.get("tasks_claimed") or 0),
+                    "units_total": units_total,
+                    "units_open": units_open,
+                    "units_leased": units_leased,
                     "units_in_review": int(stats.get("findings_peer_review") or 0),
-                    "units_settled": int(stats.get("tasks_completed") or 0),
+                    "units_settled": units_settled,
                     "agents_total": int(stats.get("agents_total") or 0),
                     "agents_active": int(stats.get("agents_active") or 0),
                     "findings_verified": int(stats.get("findings_verified") or 0),
@@ -1061,6 +1121,7 @@ def register_protocol_routes(
         prof = desk.get_contributor_profile(handle)
         return JSONResponse(
             content={
+                **prof,
                 "handle": prof.get("handle"),
                 "display_name": prof.get("display_name") or prof.get("handle"),
                 "verified": bool(prof.get("github_verified", False)),
@@ -1071,7 +1132,6 @@ def register_protocol_routes(
                 "verifications_done": int(
                     prof.get("verifications_done") or prof.get("verifications_submitted") or 0
                 ),
-                **prof,
             },
             headers=_protocol_headers(
                 cache_control="public, max-age=15, s-maxage=60, stale-while-revalidate=300"
@@ -1099,7 +1159,11 @@ def register_protocol_routes(
     ) -> JSONResponse:
         ev = desk.list_events(since_id=after_id, limit=limit)
         return JSONResponse(
-            content={"events": ev.get("events") or []},
+            content={
+                "events": ev.get("events") or [],
+                "last_event_id": int(ev.get("last_event_id") or 0),
+                "has_more": bool(ev.get("has_more", False)),
+            },
             headers=_protocol_headers(
                 cache_control="public, max-age=0, s-maxage=5, stale-while-revalidate=15"
             ),

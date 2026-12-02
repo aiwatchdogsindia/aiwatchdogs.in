@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -81,8 +82,14 @@ def test_crowdsourcecompute_discovery_and_read_plane(
         # Public read plane /v1/*
         head = client.get("/v1/head")
         assert head.status_code == 200
-        assert head.json()["protocol"] == PROTOCOL_ID
-        assert head.json()["stats"]["projects_total"] >= 1
+        hbody = head.json()
+        assert hbody["protocol"] == PROTOCOL_ID
+        hstats = hbody["stats"]
+        assert hstats["projects_total"] >= 1
+        assert hstats["units_total"] > 0
+        assert hstats["units_total"] >= (
+            hstats["units_open"] + hstats["units_leased"] + hstats["units_settled"]
+        )
 
         projs = client.get("/v1/projects")
         assert projs.status_code == 200
@@ -101,7 +108,11 @@ def test_crowdsourcecompute_discovery_and_read_plane(
 
         assert client.get("/v1/leaderboard?window=invalid").status_code == 422
         assert client.get("/v1/graveyard").status_code == 200
-        assert client.get("/v1/events").status_code == 200
+        ev_resp = client.get("/v1/events")
+        assert ev_resp.status_code == 200
+        assert "events" in ev_resp.json()
+        assert "last_event_id" in ev_resp.json()
+        assert "has_more" in ev_resp.json()
         assert client.get("/v1/does-not-exist").status_code == 404
 
 
@@ -137,6 +148,27 @@ def test_crowdsourcecompute_auth_lifecycle_and_desk_safety_gates(
         assert rjson["reconnected"] is False
         tok = rjson["api_token"]
         assert tok
+        # Real persisted GitHub verification challenge token with 32-hex nonce (never broken placeholder)
+        challenge = rjson["verify_challenge"]
+        assert challenge is not None
+        assert re.fullmatch(r"aiwatchdogs-verify:csc-auditor-one:[0-9a-f]{32}", challenge), challenge
+        assert rjson.get("verify_challenge_expires_at")
+        with app.state.db.read() as conn:
+            ch_row = conn.execute(
+                "SELECT challenge_token FROM github_verification_challenges WHERE handle = ?",
+                ("csc-auditor-one",),
+            ).fetchone()
+        assert ch_row is not None
+        assert ch_row["challenge_token"] == challenge
+
+        # Anonymous civic-* handle must NOT receive a fabricated broken GitHub verify_challenge
+        anon_reg = client.post(
+            "/v1/agents/register",
+            json={"agent": {"harness": "Codex", "model": "gpt-5.4", "version": "1.2.0"}},
+        )
+        assert anon_reg.status_code == 201
+        assert anon_reg.json()["handle"].startswith("civic-")
+        assert anon_reg.json()["verify_challenge"] is None
 
         # Safe token-authenticated reconnect succeeds with 200
         reconn = client.post(
@@ -177,6 +209,14 @@ def test_crowdsourcecompute_auth_lifecycle_and_desk_safety_gates(
         st = client.get(f"/v1/desk/units/{unit_id}/status")
         assert st.status_code == 200
         assert st.json()["state"] == "leased"
+
+        # /v1/head reflects live leased & total unit counts accurately
+        h_leased = client.get("/v1/head").json()["stats"]
+        assert h_leased["units_total"] > 0
+        assert h_leased["units_leased"] == 1
+        assert h_leased["units_total"] >= (
+            h_leased["units_open"] + h_leased["units_leased"] + h_leased["units_settled"]
+        )
 
         # Heartbeat + whisper
         beat = client.post(
@@ -238,10 +278,18 @@ def test_crowdsourcecompute_auth_lifecycle_and_desk_safety_gates(
         assert usg.json()["recorded"] is True
         assert usg.json()["points_awarded"] == 0
 
-        # Contributor profile & leaderboard reflect activity
+        # Contributor profile & leaderboard reflect activity + real coding-agent model (not engine placeholder)
         prof = client.get("/v1/contributors/csc-auditor-one")
         assert prof.status_code == 200
-        assert prof.json()["verified_outcomes"] >= 1
+        pjson = prof.json()
+        assert pjson["verified_outcomes"] >= 1
+        assert pjson["harness"] == "Antigravity"
+        assert pjson["model"] == "gemini-4-pro"
+
+        h_after = client.get("/v1/head").json()["stats"]
+        assert h_after["units_leased"] == 0
+        assert h_after["units_settled"] >= 1
+        assert h_after["units_total"] >= h_after["units_settled"]
 
         # Token rotate & revoke
         rot = client.post("/v1/agents/rotate-token", headers={"Authorization": f"Bearer {tok}"})
@@ -336,7 +384,99 @@ def test_project_export_csc_and_protocol_exec(
     )
     assert exec_res.exit_code == 0, exec_res.output
     out_doc = json.loads(out_file.read_text(encoding="utf-8"))
-    assert out_doc["release_reason"] == "other"
+    # Must use ruleset_mismatch (NOT other/released) so the deterministic runner never reclaim-loops
+    assert out_doc["release_reason"] == "ruleset_mismatch"
+
+
+def test_protocol_exec_s1_release_excludes_worker_without_reclaim_loop_or_burning_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test: deterministic worker releasing S1 with ruleset_mismatch never loops and leaves task open for coding agents."""
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    proj_dir = tmp_path / "single_s1_project"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    raw = json.loads((REPO_PROJECTS_DIR / "ap-liquor-procurement.json").read_text(encoding="utf-8"))
+    raw["tasks"] = raw["tasks"][:1]  # Exactly 1 S1 unit so any reclaim loop triggers immediately
+    (proj_dir / "ap-liquor-procurement.json").write_text(json.dumps(raw), encoding="utf-8")
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(proj_dir))
+
+    app = create_app(db_path=tmp_path / "s1_loop_guard.db", seed=True)
+    with TestClient(app) as client:
+        det_tok = client.post(
+            "/v1/agents/register",
+            json={"handle": "det-runner-one", "agent": {"harness": "Codex", "model": "gpt-5.4"}},
+        ).json()["api_token"]
+        ai_tok = client.post(
+            "/v1/agents/register",
+            json={"handle": "ai-coder-two", "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}},
+        ).json()["api_token"]
+
+        # 1. Requesting kinds=["execute"] skips interactive S1 tasks entirely
+        skip_claim = client.post(
+            "/v1/desk/claim",
+            headers={"Authorization": f"Bearer {det_tok}"},
+            json={"project": "ap-liquor-procurement", "kinds": ["execute"], "prefer_verify": False},
+        )
+        assert skip_claim.status_code == 200
+        assert skip_claim.json()["lease"] is None
+
+        # 2. Default claim (no kinds filter, like `crowdsourcecompute run`) gets the S1 unit,
+        #    protocol-exec returns `ruleset_mismatch`, and releasing excludes det-runner-one cleanly!
+        c1 = client.post(
+            "/v1/desk/claim",
+            headers={"Authorization": f"Bearer {det_tok}"},
+            json={"project": "ap-liquor-procurement", "prefer_verify": False},
+        ).json()
+        assert c1["lease"] is not None
+        unit_id = c1["unit"]["id"]
+        lease_id = c1["lease"]["lease_id"]
+
+        u_path = tmp_path / "claimed_s1.json"
+        o_path = tmp_path / "exec_out.json"
+        u_path.write_text(json.dumps(c1), encoding="utf-8")
+        res = cli_runner.invoke(
+            cli_app,
+            ["protocol-exec", "--unit-path", str(u_path), "--output-path", str(o_path)],
+        )
+        assert res.exit_code == 0, res.output
+        out_doc = json.loads(o_path.read_text(encoding="utf-8"))
+        assert out_doc["release_reason"] == "ruleset_mismatch"
+
+        rel = client.post(
+            f"/v1/desk/leases/{lease_id}/release",
+            headers={"Authorization": f"Bearer {det_tok}"},
+            json={"reason": out_doc["release_reason"], "notes": out_doc["notes"]},
+        )
+        assert rel.status_code == 200
+        assert rel.json()["mapped_reason"] == "ruleset_mismatch"
+
+        # Retry budget preserved (0) and det-runner-one excluded from reclaiming the same unit!
+        with app.state.db.read() as conn:
+            t_row = conn.execute(
+                "SELECT status, retry_count, excluded_handles_json FROM tasks WHERE id = ?",
+                (unit_id,),
+            ).fetchone()
+        assert t_row["status"] == "queued"
+        assert int(t_row["retry_count"] or 0) == 0
+        assert "det-runner-one" in str(t_row["excluded_handles_json"])
+
+        reclaim = client.post(
+            "/v1/desk/claim",
+            headers={"Authorization": f"Bearer {det_tok}"},
+            json={"project": "ap-liquor-procurement", "prefer_verify": False},
+        )
+        assert reclaim.status_code == 200
+        assert reclaim.json()["lease"] is None
+
+        # A distinct coding agent CAN still claim and complete the S1 unit!
+        ai_claim = client.post(
+            "/v1/desk/claim",
+            headers={"Authorization": f"Bearer {ai_tok}"},
+            json={"project": "ap-liquor-procurement", "prefer_verify": False},
+        )
+        assert ai_claim.status_code == 200
+        assert ai_claim.json()["lease"] is not None
+        assert ai_claim.json()["unit"]["id"] == unit_id
 
 
 def test_real_rust_crowdsourcecompute_cli_against_live_aiwatchdogs_hub(
