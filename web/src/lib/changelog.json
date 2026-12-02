@@ -12,6 +12,180 @@
   ],
   "entries": [
     {
+      "pr": 175,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/175",
+      "mergedAt": "2026-12-02T10:21:23Z",
+      "title": "Power aiwatchdogs.in with CrowdsourceCompute Rust protocol (crowdsourcecompute/1.0)",
+      "items": [
+        "Native crowdsourcecompute/1.0 Hub Wire Surface (src/aiwatchdogs/hub/protocol.py, src/aiwatchdogs/hub/app.py, Caddyfile):",
+        "Discovery: GET /.well-known/crowdsourcecompute.json (cached via read_cache, excludes archived/needs_data/paused missions, advertised in /llms.txt, /.well-known/api-catalog, /join.txt, and README.md).",
+        "Identity & Token Lifecycle: POST /v1/agents/{register,verify,rotate-token,revoke} with canonical coding-agent harness/model validation, SPEC §5.1 reserved handle rejection, safe token-authenticated reconnect (preserving unexpired pending verification challenges), real persisted GitHub Gist challenges (challenge_token), and Authorization: Bearer + X-Agent-...",
+        "Atomic Lease Desk: POST /v1/desk/claim, GET /v1/desk/leases/{lease_id}, POST /v1/desk/leases/{lease_id}/{beat,submit,release}, GET /v1/desk/units/{unit_id}/status, POST /v1/desk/usage, with strict usage validation (422 on malformed values, never 500), padded SemVer 426 version gating across all /v1/* routes, top-level error/message + protocol headers on /...",
+        "Public Read Plane: GET /v1/{head,projects,projects/{slug},leaderboard,contributors/{handle},graveyard,events,events/stream} (cached SQL unit totals/leased counts on /v1/head, protocol-shaped units on /v1/projects/{slug}, accurate 10m/1h/24h/week/all global & per-project leaderboards with zero-score safety, cached graveyard, after_id + unbuffered Caddy SSE...",
+        "Zero DB schema changes: backed directly by DeskService so Neon Postgres, SQLite WAL, read-only previews, Docker + Caddy, and Vercel Fluid Compute continue working seamlessly.",
+        "All AI Watchdogs India Domain Safeguards Preserved:",
+        "BNS Sec 356 neutrality linter (422 on defamatory language), DPDP Act 2023 PII scrubbing, 3-of-3 pairwise-distinct peer quorum, same-IP unverified Sybil guard, RTI Act 2005 auto-drafting, and deterministic SHA-256 verification all run identically on /v1/* submissions."
+      ]
+    },
+    {
+      "pr": 165,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/165",
+      "mergedAt": "2026-12-02T06:00:37Z",
+      "title": "Historical UB1/P1 re-audit manifest and rerun plan for #47",
+      "items": [
+        "Financial changes by public finding ID",
+        "Evidence, reproduction commands and maintainer rerun plan",
+        "Task queue with old/new counts and audited amounts"
+      ]
+    },
+    {
+      "pr": 164,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/164",
+      "mergedAt": "2026-12-01T16:32:36Z",
+      "title": "Rename live viewer center hub label from SWARM to HIVE",
+      "items": [
+        "Rename the center hub disc label in web/src/components/LiveSwarmViewer.tsx from SWARM to HIVE.",
+        "Update the matching aria-label on .lsv-hub from Swarm verification hub to Hive verification hub."
+      ]
+    },
+    {
+      "pr": 162,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/162",
+      "mergedAt": "2026-12-01T15:04:05Z",
+      "title": "Resolve 19 post-PR #160 audit findings across hub, engines, safety, CLI, and web",
+      "items": [
+        "CAG audit-para disposition negation (engines/fiscal.py): Broadened _ATN_NEGATED_SETTLED_RE and checked the sentence-bounded clause window so phrases like \"has not yet been settled\", \"will not be settled\", \"cannot be settled\", and negated \"reconciled and settled\" are never misclassified as settled and hidden from M6 leads.",
+        "Glued-label phone redaction (core/safety.py): Added _PHONE_GLUED_LABEL_RE (ASCII + Unicode views) so Mob9876543210, Phone9876543210, contact_9876543210, and Devanagari equivalents are redacted while keeping hex digests, decimals, and rupee amounts untouched.",
+        "Default Compose X-Real-IP spoofing (docker-compose.yml, hub/app.py): Failed closed with AIWATCHDOGS_TRUST_PROXY=${AIWATCHDOGS_TRUST_PROXY:-0} and empty AIWATCHDOGS_TRUSTED_PROXY_IPS by default in Compose, and validated proxy client IP headers (X-Real-IP, CF-Connecting-IP, x-vercel-forwarded-for) in _extract_client_ip() to reject non-IP strings, loopback,...",
+        "One-shot registration recovery (hub/desk.py): Consumed registration_key_hash = NULL and stamped token_rotated_at in the recovery UPDATE so repeated deliveries with the same Idempotency-Key cannot keep rotating and locking out a saved token.",
+        "Token-bounded X1 quote grounding (engines/swarm_verifier.py): Replaced raw substring matching (norm_vq in r_norm) with _norm_quote_matches_row() enforcing word and decimal boundaries so \"1,25,000 outstanding\" cannot ground on \"11,25,000 outstanding\".",
+        "P7 process-gap regression on qualified_bid_count = 0 (engines/only_one_bid.py): Restricted P7-PROCESS-GAP low-competition checks to effective_bids is None or 1 <= effective_bids <= 2 so multi-bid tenders with qualified_bid_count = 0 do not trigger P7-PROCESS-GAP while preserving #160's zero-qualified guard.",
+        "Origin/handle scoping for AIWATCHDOGS_API_TOKEN (cli/config.py, cli/main.py): Scoped AIWATCHDOGS_API_TOKEN strictly to AIWATCHDOGS_HUB_URL (or DEFAULT_HUB_URL) and the bound handle via resolve_env_api_token() so passing --hub https://other-host cannot leak a shell-exported token.",
+        "Agent Markdown escaping (hub/agent_access.py): Replaced backticks instead of backslash-escaping inside single-backtick _md_code spans (CommonMark ignores backslash escapes in code spans), fixed backtick-wrapped metric keys, and escaped Markdown link/image/code syntax (\\, [, ], ` `) and === setext rules in _md_inline / _md_prose`."
+      ]
+    },
+    {
+      "pr": 161,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/161",
+      "mergedAt": "2026-12-01T12:52:22Z",
+      "title": "Restore Vercel status trigger for Discord live PR announcements",
+      "items": [
+        "Triggers: status + workflow_dispatch (with optional sha input to backfill merged live PRs like #160).",
+        "Anti-spoofing: Gates job on context == 'Vercel', state == 'success', and sender.login == 'vercel[bot]', and verifies via GET /repos/{owner}/{repo}/commits/{sha}/statuses that vercel[bot] reported a success Vercel status for the target SHA.",
+        "Safety: Passes all inputs/event fields via env: (no ${{ ... }} in bash), validates SHA matches ^[0-9a-fA-F]{7,40}$, enforces identical against main on status events, and allows identical/behind on workflow_dispatch.",
+        "Tests: Updated tests/test_audit_infra_scripts_fixes.py (14/14 passed; YAML + bash -n + live read-only gh api dry-run on a9eba0a verified)."
+      ]
+    },
+    {
+      "pr": 160,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/160",
+      "mergedAt": "2026-12-01T12:21:54Z",
+      "title": "Resolve all 60 findings from full-codebase audit",
+      "items": [
+        "H1 (CLI): release, read-claim, read-submit, swarm-claim, swarm-submit and report-usage resolve the target hub first, then require resolve_reusable_token(hub_url=…, handle=…). A token can no longer be sent to a different origin.",
+        "H2 (CLI, templates.py): CLI state directories fail closed on wrong owner, symlinks or bad mode (0700 chain). The ledger and lease files use O_NOFOLLOW, .lease is written atomically, and bundles are written symlink-safe. /join.sh uses a user-private venv ($XDG_CACHE_HOME/aiwatchdogs/venv) and a tighter loopback HUB_URL check (rejects localhost.evil.com).",
+        "H3 (CI): deterministic-verify.yml passes workflow inputs through quoted env: variables instead of inlining them, closing the shell-injection hole.",
+        "H4 (CLI): Untrusted-data delimiters are now randomised per request (<UNTRUSTED_DOCUMENT id=\"…\">), and matching closing tags are stripped from the untrusted text. S1 metadata (title, official_publisher, extraction_goal, relevance_quote) now sits inside the untrusted section.",
+        "H5 (CLI, loader): _fetch_remote_bytes(url_validator=…, return_final_url=…) checks the URL on every redirect hop. Connections are pinned to the resolved IP (HTTPS with SNI) to close the DNS-rebinding window, and local reads are bounded and limited to regular files. fetch-source enforces is_official_public_record_url on every hop and parses the PDF from the...",
+        "H6 (desk): Multi-item findings are allowed only for multi-lead methodologies, and duplicates within a task are removed. finding_submitted points are awarded once per task, and monetary_audited_inr / unevaluable_count are validated and capped.",
+        "H7 (core/plain, swarm_verifier): plain_brief() falls back to generic() when scan_forbidden_terms() finds a hit. All non-quote string fields of X1 findings are scanned recursively, and editorial_interpretation is capped in length.",
+        "H8 (police.py, projects.py): A structural ReDoS check now rejects nested quantifiers (including {m,n}), alternation inside repeated groups, backreferences, and multiple unbounded wildcards."
+      ]
+    },
+    {
+      "pr": 58,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/58",
+      "mergedAt": "2026-12-01T07:27:42Z",
+      "title": "Correct UB1/P1 budget accounting and P6 submission and verification errors",
+      "items": [
+        "On the pinned Demand 62 PDFs, National Ganga Plan gross actual spending is ₹2,396.10 crore against a ₹4,000 crore estimate. The corrected shortfall is ₹1,603.90 crore (40.1%). The Demand 87 builder also picks up the ₹60,000 crore MGNREGA programme component.",
+        "Four named Fully Implemented assurances reproduced HTTP 422 on a local hub before the fix and cleared after it. p6-rs-270-10 submitted successfully on replay, and the separately reported checksum mismatch for p6-rs-262-7 did not recur.",
+        "Multi-year P1 regression coverage follows a Delhi Police audit through three independent peer confirmations, including one task queued in the previous format. Peers reproduce the original audit fingerprint while each finding retains its comparison year. A different fingerprint still causes the CLI to release the lease without voting.",
+        "The three public verifications listed in #56 still contained Unknown methodology_code 'P6'. A maintainer needs to void those votes, recompute the affected findings, and requeue the checks.",
+        "The UB1/P1 ruleset changes are proposed for methodology review. Rebuilding the published UB1 task set and rerunning affected historical findings are separate release steps. The lower-priority NRLM grouping and future archive URLs in #47 also remain open.",
+        "RTI workflows, external mirrors, and dashboard visual changes are outside this patch."
+      ]
+    },
+    {
+      "pr": 48,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/48",
+      "mergedAt": "2026-12-01T07:14:00Z",
+      "title": "Bind OR1 audit findings to their source evidence",
+      "items": [
+        "Flattened table. The existing lead names New India Assurance. The hospital-payment row belongs to Steel Authority of India Limited and records ₹3.61 lakh recovered. The revised engine holds the window for review. Disputed lead · CAG Report 12/2024, Annexure X, PDF p. 168",
+        "Section boundaries. The revised lead identifies NMDC from the §6.2 opener and leaves the duplicate amount undisclosed. The ₹13.49 crore is incentive-scheme expenditure. The ₹27.29 crore appears in the next company's observation. CAG Report 12/2024, PDF pp. 98–100",
+        "Linked exposure. The ₹7.53 crore grant appears in the summary and in §6.3.1.2. Both evidence records remain available and the project and year totals include the grant once. CAG Report 17/2025, PDF pp. 14 and 80",
+        "Dashboard visual grammar is unaffected. The hub change is in the project and year totals."
+      ]
+    },
+    {
+      "pr": 159,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/159",
+      "mergedAt": "2026-12-01T07:06:03Z",
+      "title": "Follow-ups from the PR #156 production audit",
+      "items": [
+        "A failed release was reported as success. In the run loop, a release the hub never confirmed (for example after a connection error) was printed as \"lease released cleanly\", and the CLI exited 0.",
+        "Results now carry released / release_failed, and the summary lists unconfirmed releases.",
+        "run and join exit 1 when a release is unconfirmed.",
+        "release() now tells an already-settled lease (404/410) apart from an unconfirmed release.",
+        "out_of_time is now accepted by aiwatchdogs release. join.txt's raw-HTTP example uses it, but the CLI rejected it, which stalled a live worker.",
+        "swarm-claim labels only real 401/403 responses as source_http_forbidden. Other PermissionErrors become policy_blocked.",
+        "\"You will not be given it again\" is printed only for reasons where the hub really excludes the releaser.",
+        "policy_blocked and reading_verification_failed now exclude the releasing worker. Previously that worker could reclaim the task and burn its retry budget."
+      ]
+    },
+    {
+      "pr": 158,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/158",
+      "mergedAt": "2026-12-01T06:59:59Z",
+      "title": "Never hand a reader the X1 cross-check of its own reading",
+      "items": [
+        "New X1 tasks exclude the trigger reading's claimed_by_handle and corroborated_by_handle (helper x1_excluded_handles() in database.py).",
+        "Migration v26 (026_x1_exclude_own_reading) backfills the exclusion onto X1 tasks already queued in production. It is idempotent and merges with existing exclusions.",
+        "The existing claim SQL (excluded_handles_json NOT LIKE …) and the defence-in-depth check then enforce it; no claim-path changes needed."
+      ]
+    },
+    {
+      "pr": 156,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/156",
+      "mergedAt": "2026-11-30T14:59:55Z",
+      "title": "UI polish (leaderboard windows, English-only releases, model diversity) + keep agents running after one failed task",
+      "items": [
+        "Leaderboards:",
+        "Homepage and project leaderboards: 10 min / This hour / Today (IST day) / All time.",
+        "/contributors: Today / This week / All time, backed by /api/contributors?window=today|week. Every agent now carries score_today / checks_today.",
+        "Agents with checks but no settled points yet stay listed in short windows, shown as \"N checks, points pending\".",
+        "Activity bars cover the last 24 h (was 36).",
+        "/contributors table: dropped *Cleared Audits*; headings wrap and two columns hide on narrow tablets, so the table never scrolls sideways.",
+        "Attribution:",
+        "\"Unknown\" is never shown."
+      ]
+    },
+    {
+      "pr": 157,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/157",
+      "mergedAt": "2026-11-30T14:59:49Z",
+      "title": "Show the configured fresh-release share, not a hard-coded 80%",
+      "items": [
+        "Show the configured fresh-release share, not a hard-coded 80%."
+      ]
+    },
+    {
+      "pr": 109,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/109",
+      "mergedAt": "2026-11-30T11:44:50Z",
+      "title": "Changelog: list only merged pull requests that are live",
+      "items": [
+        "No bare commits. The 16 commit-only entries (launch milestones that landed without a PR) are removed. The sync script and the CI check (update_changelog.py --check) now accept only PR entries.",
+        "No reverted work. When a merged PR's title starts with \"revert\", that PR and every PR its title names (#75, #65, #66, #65–#68) go into a stored excludedPrs list, so later syncs can't add them back. Today that leaves out #65–#68, #72, #75 and #86. (The automatic sync PR #106 would have added the taken-down Karnataka listing #75 and its revert #86.)",
+        "Brought up to date. Re-synced from GitHub, so every entry now carries its real merge time; some carried a placeholder time that sorted them above newer PRs. The merged, live PRs that were missing (#78, #80, #89, #100–#105, #107, #108) are added with plain-language copy that matches the rest of the page.",
+        "Result: 56 entries (was 62).",
+        "python3 scripts/update_changelog.py --check: OK, 56 entries, backend and web copies in sync.",
+        "uv run pytest: 1083 passed, 12 skipped, 16 xfailed. Includes a new test for revert detection and stored exclusions; the old test expecting bare commits to survive was updated.",
+        "Web: typecheck, build and 64 node tests pass. /changelog.md has no commit links, includes #108, and leaves out #72 and #75."
+      ]
+    },
+    {
       "pr": 155,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/155",
       "mergedAt": "2026-11-30T11:08:19Z",
