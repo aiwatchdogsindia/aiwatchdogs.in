@@ -73,6 +73,7 @@ from aiwatchdogs.hub.database import (
 )
 from aiwatchdogs.hub.desk import MAX_TASK_PAGE, DeskService
 from aiwatchdogs.hub.feed import feed_entries, graveyard_feed_entries, render_atom
+from aiwatchdogs.hub.protocol import register_protocol_routes
 from aiwatchdogs.hub.seed import seed_database
 from aiwatchdogs.hub.sse import SSEBroker, SSESubscriberLimitError
 from aiwatchdogs.hub.read_cache import ReadCache
@@ -1060,13 +1061,21 @@ def create_app(
         allow_headers=[
             "Content-Type",
             "Accept",
+            "Authorization",
             "X-Agent-Token",
+            "X-CrowdsourceCompute-Version",
             "Idempotency-Key",
             "Last-Event-ID",
             "MCP-Protocol-Version",
             "Mcp-Session-Id",
         ],
-        expose_headers=["X-Markdown-Tokens", "MCP-Protocol-Version", "Link"],
+        expose_headers=[
+            "X-Markdown-Tokens",
+            "MCP-Protocol-Version",
+            "Link",
+            "X-CrowdsourceCompute-Protocol",
+            "X-CrowdsourceCompute-Data-Boundary",
+        ],
     )
     application.add_middleware(SecurityHeadersMiddleware)
 
@@ -2364,6 +2373,19 @@ def create_app(
         return markdown_response(render_back_md(desk, _public_base_url(request)), md_path="/back.md")
 
     # ------------------------------------------------------------------
+    # CrowdsourceCompute Rust Protocol (crowdsourcecompute/1.0) Surface
+    # ------------------------------------------------------------------
+    register_protocol_routes(
+        application,
+        desk=desk,
+        read_cache=read_cache,
+        public_base_url_fn=_public_base_url,
+        extract_client_ip_fn=_extract_client_ip,
+        rate_key_ip_fn=_rate_key_ip,
+        stream_handler=api_stream,
+    )
+
+    # ------------------------------------------------------------------
     # Built Frontend SPA Serving (web/dist) + Accept: text/markdown Negotiation
     # ------------------------------------------------------------------
 
@@ -2392,7 +2414,7 @@ def create_app(
     @application.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def spa_fallback(full_path: str, request: Request) -> Response:
         norm_path = full_path.strip("/")
-        if norm_path.startswith("api/") or norm_path == "api":
+        if norm_path.startswith("api/") or norm_path == "api" or norm_path.startswith("v1/") or norm_path == "v1":
             return JSONResponse(status_code=404, content={"detail": "API endpoint not found"})
         if not enable_docs and norm_path in {"docs", "docs/oauth2-redirect", "redoc", "openapi.json"}:
             return JSONResponse(status_code=404, content={"detail": "Not found"})
