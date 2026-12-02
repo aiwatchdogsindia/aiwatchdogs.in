@@ -39,11 +39,11 @@ def _stage_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *slugs: str
 
 
 def _find_rust_csc_binary() -> Path | None:
-    """Locate a compiled Rust crowdsourcecompute binary for live cross-binary integration tests."""
-    candidates = [
-        Path("/home/piyushbodaa/Protocol/target/debug/crowdsourcecompute"),
-        Path("/home/piyushbodaa/Protocol/target/release/crowdsourcecompute"),
-    ]
+    """Locate a compiled Rust crowdsourcecompute binary via env var or PATH (no hardcoded user paths)."""
+    candidates: list[Path] = []
+    env_bin = os.environ.get("CROWDSOURCECOMPUTE_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin))
     which_bin = shutil.which("crowdsourcecompute")
     if which_bin:
         candidates.append(Path(which_bin))
@@ -170,7 +170,7 @@ def test_crowdsourcecompute_auth_lifecycle_and_desk_safety_gates(
         assert anon_reg.json()["handle"].startswith("civic-")
         assert anon_reg.json()["verify_challenge"] is None
 
-        # Safe token-authenticated reconnect succeeds with 200
+        # Safe token-authenticated reconnect succeeds with 200 AND preserves the unexpired verify_challenge nonce!
         reconn = client.post(
             "/v1/agents/register",
             headers={"Authorization": f"Bearer {tok}"},
@@ -183,6 +183,7 @@ def test_crowdsourcecompute_auth_lifecycle_and_desk_safety_gates(
         assert reconn.json()["reconnected"] is True
         assert reconn.json()["harness"] == "Antigravity"
         assert reconn.json()["api_token"] == tok
+        assert reconn.json()["verify_challenge"] == challenge
 
         # Claim a unit via /v1/desk/claim
         claim = client.post(
@@ -477,6 +478,353 @@ def test_protocol_exec_s1_release_excludes_worker_without_reclaim_loop_or_burnin
         assert ai_claim.status_code == 200
         assert ai_claim.json()["lease"] is not None
         assert ai_claim.json()["unit"]["id"] == unit_id
+
+
+def test_protocol_security_conformance_usage_errors_expiry_graveyard_and_all_29_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers audit findings #1-#12: version gating, malformed usage -> 422, reserved handles,
+    loopback spoof guard, verify roundtrip, lease expiry, graveyard_context, windowed/zero-score
+    leaderboard, finding/verification/discovery/extraction/observations/410 submit paths, and
+    UTF-8 byte-length / unique ID validation across ALL 29 production manifests.
+    """
+    from aiwatchdogs.hub.protocol import _extract_unit_inputs, _is_safe_input_url
+
+    # 1. Strict loopback host parsing rejects prefix-spoofed domains
+    assert _is_safe_input_url("https://indiabudget.gov.in/doc.pdf")
+    assert _is_safe_input_url("http://127.0.0.1:8000/test.json")
+    assert _is_safe_input_url("http://localhost:8787/test.json")
+    assert not _is_safe_input_url("http://localhost.evil.com/pwn.json")
+    assert not _is_safe_input_url("http://127.0.0.1.nip.io/pwn.json")
+    assert not _is_safe_input_url("http://example.org/plain.json")
+    assert _extract_unit_inputs({"dataset_url": "http://localhost.evil.com/x.csv"}, "https://aiwatchdogs.in") == []
+
+    # 2. Export ALL 29 production project manifests (full task lists!) & verify Rust UTF-8 byte & ID rules
+    unit_id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,78}[A-Za-z0-9]$")
+    all_manifests = sorted(REPO_PROJECTS_DIR.glob("*.json"))
+    assert len(all_manifests) >= 29
+    rust_bin = _find_rust_csc_binary()
+    for pfile in all_manifests:
+        raw = json.loads(pfile.read_text(encoding="utf-8"))
+        exported = export_project_to_crowdsourcecompute_manifest(raw)
+        assert len(exported["title"].encode("utf-8")) <= 140, pfile.name
+        assert len(exported["summary"].encode("utf-8")) <= 800, pfile.name
+        if raw.get("methodology_code") == "W1":
+            assert exported["verification"]["profile"] == "deterministic"
+        seen_uids: set[str] = set()
+        for u in exported["units"]:
+            assert unit_id_re.fullmatch(u["id"]), f"Invalid unit id {u['id']!r} in {pfile.name}"
+            assert u["id"] not in seen_uids, f"Duplicate unit id {u['id']!r} in {pfile.name}"
+            seen_uids.add(u["id"])
+            assert 5 <= len(u["title"].encode("utf-8")) <= 200, (
+                f"Unit {u['id']} title exceeds 200 UTF-8 bytes in {pfile.name}"
+            )
+        # Validate the previously failing large Unicode projects with real Rust binary when present
+        if rust_bin is not None and pfile.stem in {
+            "union-budget-unspent-funds",
+            "only-one-bid",
+            "gov-in-public-information",
+        }:
+            exp_path = tmp_path / f"full-{pfile.stem}.csc.json"
+            exp_path.write_text(json.dumps(exported), encoding="utf-8")
+            proc = subprocess.run(
+                [str(rust_bin), "validate", str(exp_path)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, f"Rust validate failed on {pfile.stem}:\n{proc.stdout}\n{proc.stderr}"
+
+    # 3. Hub runtime conformance checks
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    _stage_projects(tmp_path, monkeypatch, "police-finances", "ap-liquor-procurement")
+    app = create_app(db_path=tmp_path / "csc_full_audit.db", seed=True)
+    with TestClient(app) as client:
+        # 3a. Version gating: 0.1.0 -> 426 with top-level error/message & protocol headers; 1.0 -> 200!
+        old_ver = client.post(
+            "/v1/agents/register",
+            headers={"X-CrowdsourceCompute-Version": "0.1.0"},
+            json={"handle": "ver-test", "agent": {"harness": "Codex", "model": "gpt-5.4"}},
+        )
+        assert old_ver.status_code == 426
+        assert old_ver.headers["x-crowdsourcecompute-protocol"] == PROTOCOL_ID
+        assert old_ver.json()["error"] == "upgrade_required"
+        assert "below Hub minimum" in old_ver.json()["message"]
+
+        v10 = client.post(
+            "/v1/agents/register",
+            headers={"X-CrowdsourceCompute-Version": "1.0"},
+            json={"handle": "v10-compat-user", "agent": {"harness": "Codex", "model": "gpt-5.4"}},
+        )
+        assert v10.status_code == 201
+        tok_a = v10.json()["api_token"]
+        chal_a = v10.json()["verify_challenge"]
+        assert chal_a and chal_a.startswith("aiwatchdogs-verify:v10-compat-user:")
+
+        # 3b. Reserved protocol handles rejected with 422 + top-level error/message
+        for bad_handle in ("crowdsourcecompute", "rule-engine", "unknown", "anonymous"):
+            r_bad = client.post(
+                "/v1/agents/register",
+                json={"handle": bad_handle, "agent": {"harness": "Codex", "model": "gpt-5.4"}},
+            )
+            assert r_bad.status_code == 422
+            assert r_bad.json()["error"] == "validation_failed"
+            assert r_bad.headers["x-crowdsourcecompute-protocol"] == PROTOCOL_ID
+
+        # 3c. End-to-end POST /v1/agents/verify using exact verify_challenge from /v1/agents/register
+        monkeypatch.setattr(
+            app.state.desk,
+            "_github_api_get_json",
+            lambda path, http_client=None: {
+                "public": True,
+                "owner": {"login": "v10-compat-user", "id": 987654},
+                "files": {"aiwatchdogs-verify.txt": {"content": chal_a}},
+            },
+        )
+        ver_resp = client.post(
+            "/v1/agents/verify",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"proof_url": "https://gist.github.com/v10-compat-user/0123456789abcdef0123456789abcdef"},
+        )
+        assert ver_resp.status_code == 200, ver_resp.text
+        assert ver_resp.json()["verified"] is True
+        assert ver_resp.json()["method"] == "remote_url_fetch"
+
+        # Reconnecting an already-verified handle returns verify_challenge: None
+        reconn_v = client.post(
+            "/v1/agents/register",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"handle": "v10-compat-user", "agent": {"harness": "Codex", "model": "gpt-5.4"}},
+        )
+        assert reconn_v.status_code == 200
+        assert reconn_v.json()["verified"] is True
+        assert reconn_v.json()["verify_challenge"] is None
+
+        # 3d. Seed a graveyard finding on police-finances & verify claim populates graveyard_context
+        with app.state.db.transaction() as conn:
+            mid = str(conn.execute("SELECT id FROM missions WHERE slug = 'police-finances'").fetchone()["id"])
+            tid = str(conn.execute("SELECT id FROM tasks WHERE mission_slug = 'police-finances' LIMIT 1").fetchone()["id"])
+            conn.execute(
+                """
+                INSERT INTO findings (
+                    id, mission_id, mission_slug, task_id, pillar, methodology_code, title, summary,
+                    severity, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr,
+                    rule_triggered, status, submitted_by, created_at
+                ) VALUES (
+                    'fnd-gy-test-01', ?, 'police-finances', ?, 'budget', 'P1',
+                    'Retracted duplicate test observation', 'Claimed variance later retracted.',
+                    'low', 'State Police Dept', 'India', 'FY2024', 0.0, 'P1-TEST',
+                    'retracted', 'v10-compat-user', '2026-11-28T00:00:00Z'
+                )
+                """,
+                (mid, tid),
+            )
+            conn.execute(
+                """
+                INSERT INTO finding_corrections (
+                    id, finding_id, correction_type, previous_status, new_status, summary, details, reviewed_by, created_at
+                ) VALUES (
+                    'corr-gy-01', 'fnd-gy-test-01', 'retraction', 'verified', 'retracted',
+                    'Confirmed reconciliation in revised demand statement.', '',
+                    'maintainer', '2026-11-29T00:00:00Z'
+                )
+                """
+            )
+
+        c_pf = client.post(
+            "/v1/desk/claim",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"project": "police-finances", "prefer_verify": False},
+        )
+        assert c_pf.status_code == 200
+        c_data = c_pf.json()
+        gy_ctx = c_data["graveyard_context"]
+        assert len(gy_ctx) >= 1
+        assert gy_ctx[0]["id"] == "fnd-gy-test-01"
+        assert "Confirmed reconciliation" in gy_ctx[0]["reason"]
+        assert gy_ctx[0]["created_at"] == "2026-11-29T00:00:00Z"
+        lease_pf = c_data["lease"]["lease_id"]
+        unit_pf = c_data["unit"]["id"]
+
+        # 3e. Malformed usage payloads MUST return 422 (NEVER 500) with top-level error/message!
+        for bad_usage in (
+            {"input_tokens": "abc"},
+            {"input_tokens": -1},
+            {"input_tokens": True},
+            {"wall_time_s": "inf"},
+            {"wall_time_s": float("nan")},
+            {"wall_time_s": 999_999_999},
+            {"input_tokens": 10**18},
+        ):
+            raw_body = json.dumps({"unit_ids": [unit_pf], "usage": bad_usage}, allow_nan=True)
+            # Standard JSON parsers reject literal NaN; test both JSON-safe and bad numeric inputs
+            if "NaN" in raw_body:
+                bad_usage = {"wall_time_s": "nan"}
+            u_bad = client.post(
+                "/v1/desk/usage",
+                headers={"Authorization": f"Bearer {tok_a}"},
+                json={"unit_ids": [unit_pf], "usage": bad_usage},
+            )
+            assert u_bad.status_code == 422, (bad_usage, u_bad.status_code, u_bad.text)
+            assert u_bad.headers["x-crowdsourcecompute-protocol"] == PROTOCOL_ID
+            assert "message" in u_bad.json() and "error" in u_bad.json()
+
+        # Unsupported transport rejected with 422
+        bad_tr = client.post(
+            f"/v1/desk/leases/{lease_pf}/submit",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"outcome": "cleared", "transport": "s3-presigned", "artifact": {}},
+        )
+        assert bad_tr.status_code == 422
+
+        # 3f. Expire lease in DB -> inspect reports live=False, status='expired', unit status reports 'open'!
+        with app.state.db.transaction() as conn:
+            conn.execute(
+                "UPDATE tasks SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE lease_id = ?",
+                (lease_pf,),
+            )
+        exp_insp = client.get(
+            f"/v1/desk/leases/{lease_pf}",
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        assert exp_insp.status_code == 200
+        assert exp_insp.json()["live"] is False
+        assert exp_insp.json()["status"] == "expired"
+        assert exp_insp.json()["unit_state"] == "open"
+
+        exp_st = client.get(f"/v1/desk/units/{unit_pf}/status")
+        assert exp_st.status_code == 200
+        assert exp_st.json()["state"] == "open"
+
+        # Submitting against an expired/withdrawn lease returns 410 with withdrawn=True
+        sub_410 = client.post(
+            f"/v1/desk/leases/{lease_pf}/submit",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"outcome": "cleared", "artifact": {"records_scanned": 1, "cleared_count": 1}},
+        )
+        assert sub_410.status_code == 410
+        assert sub_410.json()["withdrawn"] is True
+
+        # 3g. Submit valid finding (verdict == in_review, outcome preserved) + peer verification (confirm & reject)
+        c_f = client.post(
+            "/v1/desk/claim",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"project": "police-finances", "prefer_verify": False},
+        ).json()
+        f_sha = (c_f["unit"]["inputs"][0].get("sha256") if c_f["unit"].get("inputs") else None) or ("a" * 64)
+        f_url = (
+            c_f["unit"]["inputs"][0].get("url")
+            if c_f["unit"].get("inputs")
+            else "https://indiabudget.gov.in/doc/eb/sbe51.pdf"
+        )
+        f_sub = client.post(
+            f"/v1/desk/leases/{c_f['lease']['lease_id']}/submit",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={
+                "outcome": "finding",
+                "artifact_sha256": f_sha,
+                "artifact": {
+                    "title": "Public Record Variance in Police Modernization Grant FY 2024-25",
+                    "summary": "Official demand statement reports 42.5% utilization against revised allocation.",
+                    "entity_name": "State Police Department",
+                    "jurisdiction": "India",
+                    "fiscal_year": "2024-25",
+                    "severity": "medium",
+                    "rule_triggered": "P1-MODERNIZATION-UTILIZATION",
+                    "monetary_exposure_inr": 12_000_000.0,
+                    "benign_explanations": ["Pending capital procurement delivery across financial year boundary"],
+                    "citations": [
+                        {
+                            "source_url": f_url,
+                            "document_title": "Demand for Grants No. 51",
+                            "sha256": f_sha,
+                            "excerpt": "Police modernization utilization summary",
+                        }
+                    ],
+                },
+            },
+        )
+        assert f_sub.status_code == 200, f_sub.text
+        assert f_sub.json()["verdict"] == "in_review"
+        assert f_sub.json()["outcome"] == "finding"
+        fid = f_sub.json()["finding_id"]
+
+        # Register distinct peer reviewer (different handle, harness, model) and submit verification
+        tok_b = client.post(
+            "/v1/agents/register",
+            json={"handle": "peer-rev-beta", "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}},
+        ).json()["api_token"]
+        c_ver = client.post(
+            "/v1/desk/claim",
+            headers={"Authorization": f"Bearer {tok_b}"},
+            json={"project": "police-finances", "kinds": ["verify"]},
+        ).json()
+        assert c_ver["lease"] is not None
+        assert c_ver["unit"]["kind"] == "verify"
+        v_sub = client.post(
+            f"/v1/desk/leases/{c_ver['lease']['lease_id']}/submit",
+            headers={"Authorization": f"Bearer {tok_b}"},
+            json={
+                "outcome": "verification",
+                "artifact_sha256": f_sha,
+                "artifact": {
+                    "finding_id": fid,
+                    "verdict": "confirm",
+                    "confidence": 0.95,
+                    "checks": {
+                        "bytes_digest": True,
+                        "deterministic_reproduction": True,
+                        "metric_tolerance": True,
+                        "neutrality_privacy": True,
+                    },
+                    "reproduced_metrics": {"utilization_pct": 42.5},
+                    "notes": "Independently reproduced utilization ratio from official budget statement.",
+                },
+            },
+        )
+        assert v_sub.status_code == 200, v_sub.text
+        assert v_sub.json()["outcome"] == "verification"
+
+        # 3h. Windowed leaderboard (?project=&window=24h, ?window=10m) & zero-point windowed contributor does NOT fall back to compute_score
+        with app.state.db.transaction() as conn:
+            conn.execute(
+                "UPDATE agents SET compute_score = 999 WHERE handle = 'peer-rev-beta'"
+            )
+            conn.execute("DELETE FROM score_events WHERE agent_handle = 'peer-rev-beta'")
+        lb_proj_24h = client.get("/v1/leaderboard?project=police-finances&window=24h")
+        assert lb_proj_24h.status_code == 200
+        lb_10m = client.get("/v1/leaderboard?window=10m")
+        assert lb_10m.status_code == 200
+        for row in lb_10m.json()["leaderboard"]:
+            if row["handle"] == "peer-rev-beta":
+                assert row["points"] == 0  # MUST NOT fall back to all-time compute_score=999!
+
+        # 3i. /v1/projects/{slug} exposes protocol-shaped units (`kind`, `state`) and /v1/events/stream has protocol headers
+        pdet = client.get("/v1/projects/police-finances")
+        assert pdet.status_code == 200
+        assert pdet.json()["units"]
+        assert "kind" in pdet.json()["units"][0]
+        assert "state" in pdet.json()["units"][0]
+
+        sse = client.get("/v1/events/stream?after_id=0&max_events=1&max_duration=0.6")
+        assert sse.status_code == 200
+        assert sse.headers["x-crowdsourcecompute-protocol"] == PROTOCOL_ID
+        assert sse.headers["x-crowdsourcecompute-data-boundary"] == DATA_BOUNDARY_HEADER
+
+        # 3j. protocol-exec creates missing parent directory for output_path on early S1 release
+        nested_out = tmp_path / "new_nested" / "sub" / "out.json"
+        s1_in = tmp_path / "nested_s1.json"
+        s1_in.write_text(
+            json.dumps({"lease": {"lease_id": "lse-n1"}, "unit": {"id": "u-n1", "stage": "S1", "payload": {"methodology_code": "S1"}}}),
+            encoding="utf-8",
+        )
+        ex_nested = cli_runner.invoke(
+            cli_app,
+            ["protocol-exec", "--unit-path", str(s1_in), "--output-path", str(nested_out)],
+        )
+        assert ex_nested.exit_code == 0, ex_nested.output
+        assert json.loads(nested_out.read_text(encoding="utf-8"))["release_reason"] == "ruleset_mismatch"
 
 
 def test_real_rust_crowdsourcecompute_cli_against_live_aiwatchdogs_hub(

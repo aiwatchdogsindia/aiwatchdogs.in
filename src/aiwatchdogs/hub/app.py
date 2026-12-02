@@ -311,7 +311,7 @@ class SecurityHeadersMiddleware:
                 _add(b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=(), usb=()")
                 _add(b"cross-origin-opener-policy", b"same-origin")
                 _add(b"cross-origin-resource-policy", corp_value)
-                if req_path.startswith("/api/"):
+                if req_path.startswith(("/api/", "/v1/")):
                     _add(b"link", build_link_header(None).encode("ascii"))
                 if is_https:
                     _add(b"strict-transport-security", b"max-age=63072000; includeSubDomains; preload")
@@ -1038,12 +1038,54 @@ def create_app(
             return obj.decode("utf-8", errors="replace")
         return obj
 
+    from aiwatchdogs.hub.protocol import DATA_BOUNDARY_HEADER, PROTOCOL_ID
+
+    def _is_protocol_path(path: str) -> bool:
+        return path == "/.well-known/crowdsourcecompute.json" or path == "/v1" or path.startswith("/v1/")
+
+    @application.exception_handler(HTTPException)
+    async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+        headers = dict(exc.headers or {})
+        if _is_protocol_path(request.url.path):
+            headers.setdefault("X-CrowdsourceCompute-Protocol", PROTOCOL_ID)
+            headers.setdefault("X-CrowdsourceCompute-Data-Boundary", DATA_BOUNDARY_HEADER)
+            if isinstance(exc.detail, dict):
+                body: dict[str, Any] = {
+                    **exc.detail,
+                    "detail": exc.detail,
+                }
+                body.setdefault("error", f"http_{exc.status_code}")
+                body.setdefault("message", str(exc.detail.get("message") or exc.detail.get("error") or "Request failed"))
+            else:
+                msg = str(exc.detail or "Request failed")
+                body = {
+                    "error": f"http_{exc.status_code}",
+                    "message": msg,
+                    "detail": exc.detail,
+                }
+            return JSONResponse(status_code=exc.status_code, content=body, headers=headers)
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=headers)
+
     @application.exception_handler(RequestValidationError)
-    async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         # Ensure non-finite floats (NaN/Infinity) inside Pydantic error details serialize cleanly as HTTP 422.
+        errors = _sanitize_validation_obj(exc.errors())
+        if _is_protocol_path(request.url.path):
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                content={
+                    "error": "validation_failed",
+                    "message": "Request validation failed",
+                    "detail": errors,
+                },
+                headers={
+                    "X-CrowdsourceCompute-Protocol": PROTOCOL_ID,
+                    "X-CrowdsourceCompute-Data-Boundary": DATA_BOUNDARY_HEADER,
+                },
+            )
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            content={"detail": _sanitize_validation_obj(exc.errors())},
+            content={"detail": errors},
         )
 
     if read_only:
@@ -1073,8 +1115,10 @@ def create_app(
             "X-Markdown-Tokens",
             "MCP-Protocol-Version",
             "Link",
+            "Retry-After",
             "X-CrowdsourceCompute-Protocol",
             "X-CrowdsourceCompute-Data-Boundary",
+            "X-CrowdsourceCompute-Open-Units",
         ],
     )
     application.add_middleware(SecurityHeadersMiddleware)

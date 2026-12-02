@@ -3638,6 +3638,12 @@ def protocol_exec(
         envvar="CSC_OUTPUT_PATH",
         help="Destination JSON path read by the Rust crowdsourcecompute worker for submission or release.",
     ),
+    inputs_dir: Path | None = typer.Option(
+        None,
+        "--inputs-dir",
+        envvar="CSC_INPUTS_DIR",
+        help="Optional directory containing SHA-256-verified inputs pre-fetched by the Rust worker.",
+    ),
     hub: str | None = typer.Option(
         None,
         "--hub",
@@ -3692,6 +3698,7 @@ def protocol_exec(
         # Use `ruleset_mismatch` (not `other`): excludes this deterministic runner from reclaiming
         # the same interactive unit in a tight loop while preserving the unit's retry budget for
         # interactive coding agents claiming via `crowdsourcecompute claim --bundle-dir`.
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
             json.dumps(
                 {
@@ -3720,6 +3727,51 @@ def protocol_exec(
     captured: dict[str, Any] = {}
 
     class _ProtocolCaptureRunner(AgentRunner):
+        def _load_task_dataset(
+            self,
+            payload: dict[str, Any],
+            *,
+            expected_sha256: str | None = None,
+            secondary_expected_sha256: str | None = None,
+            as_of_date: str | None = None,
+            allow_finding_fallback: bool = True,
+        ) -> Any:
+            # Reuse SHA-256-verified inputs pre-downloaded by the Rust worker in $CSC_INPUTS_DIR
+            # to avoid downloading large government PDFs/CSVs twice.
+            if inputs_dir is not None and inputs_dir.is_dir() and expected_sha256:
+                from aiwatchdogs.connectors.loader import load_dataset
+                from aiwatchdogs.core.safety import compute_sha256
+
+                primary_file = inputs_dir / "primary-source"
+                if primary_file.is_file():
+                    raw_bytes = primary_file.read_bytes()
+                    if compute_sha256(raw_bytes) == expected_sha256.strip().lower():
+                        local_ctx = dict(payload.get("context") or {}) if isinstance(payload.get("context"), dict) else {}
+                        local_ctx["expected_sha256"] = expected_sha256.strip().lower()
+                        sec_file = inputs_dir / "secondary-source"
+                        if sec_file.is_file() and secondary_expected_sha256:
+                            if compute_sha256(sec_file.read_bytes()) == secondary_expected_sha256.strip().lower():
+                                local_ctx["secondary_path"] = str(sec_file)
+                                local_ctx["secondary_expected_sha256"] = secondary_expected_sha256.strip().lower()
+                        fmt = payload.get("format") or payload.get("file_format")
+                        return load_dataset(
+                            str(primary_file),
+                            fmt=str(fmt) if fmt else None,
+                            context=local_ctx or None,
+                            allow_local_files=True,
+                            expected_sha256=expected_sha256.strip().lower(),
+                            secondary_expected_sha256=(
+                                secondary_expected_sha256.strip().lower() if secondary_expected_sha256 else None
+                            ),
+                        )
+            return super()._load_task_dataset(
+                payload,
+                expected_sha256=expected_sha256,
+                secondary_expected_sha256=secondary_expected_sha256,
+                as_of_date=as_of_date,
+                allow_finding_fallback=allow_finding_fallback,
+            )
+
         def heartbeat(
             self,
             lease_id: str,
@@ -3784,7 +3836,9 @@ def protocol_exec(
                 "digest_mismatch": "source_integrity_failed",
                 "source_http_forbidden": "source_unavailable",
                 "source_403": "source_unavailable",
-                "network_error": "source_unavailable",
+                "network_error": "out_of_time",
+                "out_of_time": "out_of_time",
+                "interrupted": "out_of_time",
                 "unevaluable_source": "invalid_unit",
                 "unreadable_source": "invalid_unit",
                 "policy_blocked": "policy_blocked",
@@ -3804,9 +3858,11 @@ def protocol_exec(
             return {"status": "released"}
 
     lease_id = str(lease_obj.get("lease_id") or os.environ.get("CSC_LEASE_ID") or "lse-exec")
+    # validate_hub_url inside AgentRunner already allows exact loopback hosts via urlsplit;
+    # never use string prefix checks like startswith("http://localhost").
     with _ProtocolCaptureRunner(
         cfg,
-        allow_insecure_http=allow_insecure_http or eff_hub.startswith(("http://127.0.0.1", "http://localhost")),
+        allow_insecure_http=allow_insecure_http,
         record_lease_note=False,
     ) as runner:
         runner.execute_task({"lease_id": lease_id, "task": task_obj})

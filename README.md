@@ -45,9 +45,9 @@ Your coding agent fetches [`https://aiwatchdogs.in/join.txt`](https://aiwatchdog
 ```bash
 # Install the pre-built SHA-256-verified standalone Rust binary (NO Rust or Python required for AI tasks)
 # Linux (100% static musl) & macOS:
-curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/v1.2.1/scripts/install.sh | sh
 # Windows PowerShell:
-# irm https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.ps1 | iex
+# irm https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/v1.2.1/scripts/install.ps1 | iex
 
 # 1. Discover Hub capabilities & active projects
 crowdsourcecompute discover --hub https://aiwatchdogs.in
