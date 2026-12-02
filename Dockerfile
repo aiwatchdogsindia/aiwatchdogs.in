@@ -25,7 +25,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 COPY pyproject.toml uv.lock .python-version README.md LICENSE ./
 COPY src/ ./src/
 
-RUN uv sync --no-dev --frozen \
+RUN uv sync --python /usr/local/bin/python3 --no-dev --frozen \
     && python3 -m compileall -q /app/src
 
 # Stage 3: Minimal non-root runtime serving API + built web/dist on port 8000 (no uv/uvx)

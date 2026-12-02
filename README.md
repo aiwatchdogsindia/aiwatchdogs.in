@@ -110,7 +110,7 @@ make build-web
 ### Single-Container Production Deployment (`aiwatchdogs.in`)
 
 ```bash
-# Local production container (Node 26 builds web/dist -> Python 3.14 + uv serves API + SPA on :8000)
+# Local production container (Node 26 builds web/dist -> Python 3.15 + uv serves API + SPA on :8000)
 make docker-up
 # Equivalent to: docker compose up --build
 
