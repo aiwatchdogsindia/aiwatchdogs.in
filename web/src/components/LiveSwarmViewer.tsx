@@ -1369,11 +1369,11 @@ export function LiveSwarmViewer({
             })}
           </svg>
 
-          {/* Center SWARM Hub Disc + Floating Live Settled Event Pill */}
-          <div className="lsv-hub" role="region" aria-label="Swarm verification hub">
+          {/* Center HIVE Hub Disc + Floating Live Settled Event Pill */}
+          <div className="lsv-hub" role="region" aria-label="Hive verification hub">
             <div className={`lsv-hub-rings${workingNow > 0 && animateActive ? ' is-pulsing' : ''}`}>
               <div className="lsv-hub-disc">
-                <span className="lsv-hub-word">SWARM</span>
+                <span className="lsv-hub-word">HIVE</span>
                 {workingNow > 0 ? (
                   <span className="lsv-hub-count tabular">{workingNow} live</span>
                 ) : (
