@@ -1,5 +1,5 @@
 # Stage 1: Build the React + TypeScript + Vite dashboard
-FROM node:22-bookworm-slim AS web-builder
+FROM node:25-bookworm-slim AS web-builder
 
 WORKDIR /app/web
 
