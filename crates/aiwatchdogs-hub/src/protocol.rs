@@ -2144,7 +2144,9 @@ async fn v1_claim(
                 "whisper": "<optional short public summary>"
             }),
         );
-    } else if let Some(tpl) = protocol_non_r1_submission_template(&method_upper, unit_kind, &t_payload) {
+    } else if let Some(tpl) =
+        protocol_non_r1_submission_template(&method_upper, unit_kind, &t_payload)
+    {
         unit_map.insert("submission_template".into(), tpl);
     }
     unit_map.insert(
@@ -4460,8 +4462,14 @@ mod tests {
         .await;
         assert_eq!(st_bo, StatusCode::OK);
         assert!(bo_json["lease"].is_null());
-        assert_eq!(bo_json["diagnostics"]["requested_unit_id"], json!("t-r1-backoff"));
-        assert_eq!(bo_json["diagnostics"]["requested_unit_state"], json!("backoff"));
+        assert_eq!(
+            bo_json["diagnostics"]["requested_unit_id"],
+            json!("t-r1-backoff")
+        );
+        assert_eq!(
+            bo_json["diagnostics"]["requested_unit_state"],
+            json!("backoff")
+        );
         assert_eq!(bo_json["diagnostics"]["delayed_backoff"], json!(1));
         assert!(bo_json["diagnostics"]["hint"]
             .as_str()
