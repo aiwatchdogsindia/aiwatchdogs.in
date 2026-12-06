@@ -73,6 +73,188 @@ fn protocol_stage_for_method(method: &str) -> Option<&'static str> {
     }
 }
 
+fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u64) -> Value {
+    let reading_ctx = payload
+        .pointer("/context/reading")
+        .and_then(Value::as_object);
+    let doc_type = reading_ctx
+        .and_then(|r| r.get("document_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("public_record");
+    let exp_gt = reading_ctx
+        .and_then(|r| r.get("expected_grand_total"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let req_fields: Vec<String> = reading_ctx
+        .and_then(|r| r.get("required_fields"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let num_fields: Vec<String> = reading_ctx
+        .and_then(|r| r.get("numeric_fields"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut sample_row = Map::new();
+    sample_row.insert("page".into(), json!(1));
+    sample_row.insert("label".into(), json!("<transcribed row/record label>"));
+    if doc_type == "union_budget_sbe" {
+        sample_row.insert("line_number".into(), json!("1.01"));
+    }
+    for rf in &req_fields {
+        let is_num = num_fields.iter().any(|nf| nf == rf);
+        sample_row.entry(rf.clone()).or_insert_with(|| {
+            if is_num {
+                json!(0.0)
+            } else {
+                json!(format!("<{rf}>"))
+            }
+        });
+    }
+    for nf in &num_fields {
+        sample_row.entry(nf.clone()).or_insert_with(|| json!(0.0));
+    }
+    sample_row.insert(
+        "verbatim_quote".into(),
+        json!("<exact verbatim substring from that page>"),
+    );
+
+    let mut extraction = Map::new();
+    extraction.insert("document_sha256".into(), json!(doc_sha));
+    extraction.insert("page".into(), json!(1));
+    extraction.insert("pages".into(), json!([1]));
+    extraction.insert("pages_checked".into(), json!(page_count));
+    if doc_type == "union_budget_sbe" || !exp_gt.is_empty() {
+        extraction.insert("printed_grand_total".into(), Value::Object(exp_gt));
+    }
+    extraction.insert("rows".into(), json!([Value::Object(sample_row)]));
+
+    json!({
+        "outcome": "extraction",
+        "extraction": Value::Object(extraction),
+        "whisper": "<optional short public summary>"
+    })
+}
+
+fn protocol_non_r1_submission_template(
+    method_upper: &str,
+    unit_kind: &str,
+    payload: &Value,
+) -> Option<Value> {
+    match unit_kind {
+        "discover" => {
+            let publisher = payload
+                .get("official_publisher")
+                .and_then(Value::as_str)
+                .unwrap_or("<official publisher>");
+            let landing = payload
+                .get("source_landing_page")
+                .and_then(Value::as_str)
+                .unwrap_or("https://...");
+            let doc_type = payload
+                .get("document_type")
+                .and_then(Value::as_str)
+                .unwrap_or("public_report");
+            let seed_urls: Vec<String> = payload
+                .get("seed_urls")
+                .or_else(|| payload.pointer("/context/seed_urls"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let seed_outcomes: Vec<Value> = if seed_urls.is_empty() {
+                vec![json!({
+                    "seed_url": landing,
+                    "status": "sources_found | checked_no_qualifying_report",
+                    "notes": "<neutral factual notes >= 20 chars>"
+                })]
+            } else {
+                seed_urls
+                    .into_iter()
+                    .map(|u| {
+                        json!({
+                            "seed_url": u,
+                            "status": "sources_found | checked_no_qualifying_report",
+                            "notes": "<neutral factual notes >= 20 chars>"
+                        })
+                    })
+                    .collect()
+            };
+            Some(json!({
+                "outcome": "discovery",
+                "discovered_sources": [{
+                    "url": "<exact official https:// PDF/CSV/JSON/HTML document URL>",
+                    "sha256": "<64-char lowercase SHA-256 from `crowdsourcecompute fingerprint`>",
+                    "byte_length": 0,
+                    "content_type": "application/pdf",
+                    "title": "<neutral descriptive title of this official document>",
+                    "official_publisher": publisher,
+                    "source_landing_page": landing,
+                    "relevance_quote": "<short verbatim excerpt from document showing relevance>",
+                    "document_type": doc_type,
+                    "page_count": 1
+                }],
+                "seed_outcomes": seed_outcomes,
+                "whisper": "<optional short public summary>"
+            }))
+        }
+        "verify" | "adjudicate" => Some(json!({
+            "outcome": "verification",
+            "verification": {
+                "verdict": "confirm | reject",
+                "notes": "<independent verification summary (>= 20 chars) naming exact rows, pages, and checks>"
+            },
+            "whisper": "<optional short public verification note>"
+        })),
+        "execute" if method_upper == "X1" => Some(json!({
+            "outcome": "finding",
+            "finding": {
+                "title": "<neutral factual observation title (10..220 chars)>",
+                "summary": "<neutral plain-language summary of verified numbers/discrepancies (20..3000 chars)>",
+                "severity": "medium",
+                "entity_name": "<exact audited ministry, PSU, department, or body>",
+                "fiscal_year": "<fiscal year printed in source, or 'unspecified'>",
+                "monetary_exposure_inr": 0.0,
+                "anomaly_metrics": {"metric_name": 0.0},
+                "benign_explanations": [
+                    "<plausible non-malicious explanation #1 (>= 10 chars)>",
+                    "<plausible non-malicious explanation #2 (>= 10 chars)>"
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "<verified Stage 2 reading task_id>",
+                    "document_sha256": "<64-char SHA-256>",
+                    "page": 1,
+                    "verbatim_quote": "<exact quote from verified reading>"
+                }]
+            },
+            "whisper": "<optional short public note>"
+        })),
+        _ => None,
+    }
+}
+
 fn canonical_json_bytes(val: &Value) -> Vec<u8> {
     fn sort_val(v: &Value) -> Value {
         match v {
@@ -1842,8 +2024,17 @@ async fn v1_claim(
             .get("total_open_units")
             .and_then(Value::as_i64)
             .unwrap_or(open_units);
+        let retry_after_s = diagnostics
+            .get("retry_after_s")
+            .and_then(Value::as_i64)
+            .unwrap_or(15)
+            .clamp(1, 60);
         let mut h = protocol_headers(Some("no-store"));
-        h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
+        if let Ok(v) = HeaderValue::from_str(&retry_after_s.to_string()) {
+            h.insert(header::RETRY_AFTER, v);
+        } else {
+            h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
+        }
         if let Ok(v) = HeaderValue::from_str(&open_units.to_string()) {
             h.insert("x-crowdsourcecompute-open-units", v);
         }
@@ -1853,7 +2044,7 @@ async fn v1_claim(
             Json(json!({
                 "lease": null,
                 "unit": null,
-                "retry_after_s": 15,
+                "retry_after_s": retry_after_s,
                 "open_units": open_units,
                 "total_open_units": total_open_units,
                 "diagnostics": diagnostics,
@@ -1876,10 +2067,11 @@ async fn v1_claim(
         .unwrap_or("");
     let est_tokens = task.get("estimated_tokens").and_then(Value::as_i64);
     let unit_diff = task_difficulty(task_type_str, method_str, est_tokens);
+    let unit_kind = unit_kind_for_task(&task);
     let mut unit_map = Map::new();
     unit_map.insert("id".into(), task.get("id").cloned().unwrap_or(Value::Null));
     unit_map.insert("project".into(), json!(mission_slug));
-    unit_map.insert("kind".into(), json!(unit_kind_for_task(&task)));
+    unit_map.insert("kind".into(), json!(unit_kind));
     unit_map.insert("difficulty".into(), json!(unit_diff));
     // VE-05: Emit `stage` ONLY for staged pipeline methodologies (S1, R1, X1).
     if let Some(st_name) = protocol_stage_for_method(method_str) {
@@ -1902,6 +2094,12 @@ async fn v1_claim(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if instructions_str.contains("`aiwatchdogs swarm-submit`") {
+        instructions_str = instructions_str.replace(
+            "`aiwatchdogs swarm-submit`",
+            "`crowdsourcecompute submit` (or `aiwatchdogs swarm-submit`)",
+        );
+    }
     let method_upper = method_str.trim().to_ascii_uppercase();
     if method_upper == "R1" && !instructions_str.contains("no_qualifying_records") {
         instructions_str.push_str(
@@ -1927,6 +2125,10 @@ async fn v1_claim(
             .unwrap_or(1)
             .max(1);
         unit_map.insert(
+            "submission_template".into(),
+            protocol_r1_submission_template(&t_payload, doc_sha, page_count),
+        );
+        unit_map.insert(
             "no_qualifying_records_template".into(),
             json!({
                 "outcome": "extraction",
@@ -1942,6 +2144,8 @@ async fn v1_claim(
                 "whisper": "<optional short public summary>"
             }),
         );
+    } else if let Some(tpl) = protocol_non_r1_submission_template(&method_upper, unit_kind, &t_payload) {
+        unit_map.insert("submission_template".into(), tpl);
     }
     unit_map.insert(
         "estimated_tokens".into(),
@@ -2806,7 +3010,7 @@ async fn v1_projects(
     protocol_json(
         StatusCode::OK,
         json!({"protocol": PROTOCOL_ID, "projects": projects}),
-        Some("public, max-age=10, s-maxage=30, stale-while-revalidate=120"),
+        Some("public, max-age=0, s-maxage=5, stale-while-revalidate=15"),
     )
 }
 
@@ -2912,7 +3116,7 @@ async fn v1_project_detail(
     protocol_json(
         StatusCode::OK,
         proj,
-        Some("public, max-age=15, s-maxage=60, stale-while-revalidate=300"),
+        Some("public, max-age=0, s-maxage=5, stale-while-revalidate=15"),
     )
 }
 
@@ -4147,5 +4351,164 @@ mod tests {
             StatusCode::NOT_FOUND,
             "unknown ?project= on /v1/leaderboard must return 404 and not pollute ReadCache"
         );
+    }
+
+    #[tokio::test]
+    async fn v1_claim_emits_submission_template_and_targeted_diagnostics() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let (app, state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("hub.db")),
+            database_url: None,
+            projects_dir: Some(tmp.path().join("projects")),
+            web_dist: Some(tmp.path().join("web_dist")),
+            public_url: Some("https://aiwatchdogs.in".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: false,
+        })
+        .await
+        .expect("create_hub");
+
+        let sha = "a".repeat(64);
+        let future_avail = (Utc::now() + chrono::Duration::seconds(40))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        {
+            let mut tx = state.db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-r1diag', 'm-r1diag', 'Diag R1 Mission', 'd', 'budget', 'R1', 'Union', 'Min', 'active', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            let p_r1 = json!({
+                "methodology_code": "R1",
+                "expected_sha256": sha,
+                "source_url": "https://example.gov.in/report.pdf",
+                "context": {
+                    "reading": {
+                        "page_count": 4,
+                        "required_fields": ["label", "entity_name", "amount_printed", "amount_inr"],
+                        "numeric_fields": ["amount_printed", "amount_inr"]
+                    }
+                }
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+                 VALUES ('t-r1-ready', 'm-r1diag', 'm-r1diag', 'R1', 'ingest_parse', 'Ready R1', 'Extract and submit via `aiwatchdogs swarm-submit`', ?, 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[DbValue::from(p_r1.as_str())],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, available_at, created_at, updated_at) \
+                 VALUES ('t-r1-backoff', 'm-r1diag', 'm-r1diag', 'R1', 'ingest_parse', 'Backoff R1', 'inst', ?, 'queued', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[DbValue::from(p_r1.as_str()), DbValue::from(future_avail.as_str())],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        state.read_cache.clear();
+
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.expect("oneshot");
+                let st = resp.status();
+                let cc = resp
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .expect("body");
+                let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                (st, cc, val)
+            }
+        };
+
+        let (_, _, reg) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"handle": "diag_tester", "agent": {"harness": "Codex", "model": "gpt-5"}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        let auth = format!("Bearer {}", reg["api_token"].as_str().unwrap());
+
+        // 1. Targeted backoff claim returns unit-specific diagnostics instead of hub-wide hints.
+        let (st_bo, _, bo_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    json!({"project": "m-r1diag", "unit_id": "t-r1-backoff"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bo, StatusCode::OK);
+        assert!(bo_json["lease"].is_null());
+        assert_eq!(bo_json["diagnostics"]["requested_unit_id"], json!("t-r1-backoff"));
+        assert_eq!(bo_json["diagnostics"]["requested_unit_state"], json!("backoff"));
+        assert_eq!(bo_json["diagnostics"]["delayed_backoff"], json!(1));
+        assert!(bo_json["diagnostics"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("t-r1-backoff"));
+
+        // 2. Claiming R1 unit emits tailored `unit.submission_template` + rewritten submit hint.
+        let (st_ok, _, ok_json) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    json!({"project": "m-r1diag", "unit_id": "t-r1-ready"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(
+            ok_json["unit"]["submission_template"]["outcome"],
+            json!("extraction")
+        );
+        assert_eq!(
+            ok_json["unit"]["submission_template"]["extraction"]["document_sha256"],
+            json!(sha)
+        );
+        assert_eq!(
+            ok_json["unit"]["submission_template"]["extraction"]["pages_checked"],
+            json!(4)
+        );
+        assert!(ok_json["unit"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("crowdsourcecompute submit"));
+
+        // 3. `/v1/projects/{slug}` uses short CDN stale-while-revalidate window.
+        let (st_p, cc_p, _) = send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/projects/m-r1diag")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_p, StatusCode::OK);
+        assert!(cc_p.contains("s-maxage=5"));
     }
 }
