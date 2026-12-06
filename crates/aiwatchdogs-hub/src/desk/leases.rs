@@ -1729,9 +1729,7 @@ impl DeskService {
                             15,
                             0,
                             0,
-                            format!(
-                                "Requested task '{tid}' is quarantined or no longer active."
-                            ),
+                            format!("Requested task '{tid}' is quarantined or no longer active."),
                         )
                     } else if !m_status.eq_ignore_ascii_case("active") {
                         (
