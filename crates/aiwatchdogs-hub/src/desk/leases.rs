@@ -1856,11 +1856,7 @@ impl DeskService {
         if let Some(ref slug) = preferred_slug {
             agg_params.push(DbValue::from(slug.as_str()));
         }
-        let agg_row = read
-            .query_opt(&agg_sql, &agg_params)
-            .await
-            .ok()
-            .flatten();
+        let agg_row = read.query_opt(&agg_sql, &agg_params).await.ok().flatten();
         let total_open = agg_row
             .as_ref()
             .map(|r| r.get_i64("total_open"))
@@ -1983,7 +1979,10 @@ impl DeskService {
                 cd_params.push(DbValue::from(slug.as_str()));
             }
             cd_params.push(DbValue::from(now.as_str()));
-            let cd_rows = read.query_all(&cd_sql, &cd_params).await.unwrap_or_default();
+            let cd_rows = read
+                .query_all(&cd_sql, &cd_params)
+                .await
+                .unwrap_or_default();
             for r in cd_rows {
                 if is_handle_blocked_on_task_row(&r, &cand_handle, &cand_key, now_dt) {
                     in_cooldown_or_excluded += 1;
