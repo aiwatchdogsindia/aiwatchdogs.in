@@ -79,9 +79,18 @@ if [ ! -f /swapfile ]; then
 fi
 cat >/etc/sysctl.d/99-aiwatchdogs.conf <<'SYSCTL'
 vm.swappiness=10
+net.ipv4.ip_forward=1
 net.core.rmem_max=2500000
 net.core.wmem_max=2500000
 SYSCTL
+if [ -f /etc/ufw/sysctl.conf ]; then
+  sed -i 's|^#\?net/ipv4/ip_forward=.*|net/ipv4/ip_forward=1|' /etc/ufw/sysctl.conf
+  grep -q '^net/ipv4/ip_forward=1' /etc/ufw/sysctl.conf || echo 'net/ipv4/ip_forward=1' >> /etc/ufw/sysctl.conf
+fi
+if [ ! -f /etc/docker/daemon.json ]; then
+  mkdir -p /etc/docker
+  printf '{\n  "dns": ["1.1.1.1", "8.8.8.8"]\n}\n' > /etc/docker/daemon.json
+fi
 sysctl --system >/dev/null
 
 echo "==> [5/6] Configuring UFW firewall (mode=${ALLOW_MODE})"
@@ -114,10 +123,12 @@ if [ "${ALLOW_MODE}" = "cloudflare" ]; then
 fi
 
 ufw --force enable >/dev/null
+sysctl -w net.ipv4.ip_forward=1 >/dev/null
 echo "UFW updated (mode=${ALLOW_MODE}, ssh=${SSH_PORT})"
 EOF
 chmod 0750 /usr/local/sbin/update-cloudflare-ufw.sh
 SSH_PORT="${SSH_PORT}" ALLOW_MODE="${ALLOW_MODE}" /usr/local/sbin/update-cloudflare-ufw.sh
+systemctl restart docker
 
 if [ "${ALLOW_MODE}" = "cloudflare" ]; then
   cat >/etc/cron.d/aiwatchdogs-cloudflare-ufw <<CRON

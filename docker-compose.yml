@@ -126,7 +126,7 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    entrypoint: ["chown", "-R", "1000:1000", "/data", "/config"]
+    entrypoint: ["chown", "1000:1000", "/data", "/config"]
     volumes:
       - caddy_data:/data
       - caddy_config:/config
