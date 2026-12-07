@@ -118,20 +118,28 @@ def migrate(pg_url: str, sqlite_path: str, batch_size: int = 1000) -> None:
     sq = sqlite3.connect(sqlite_path)
     try:
         sq.execute("PRAGMA journal_mode = WAL")
-        sq.execute("PRAGMA synchronous = FULL")
+        sq.execute("PRAGMA synchronous = NORMAL")
+        sq.execute("PRAGMA cache_size = -64000")
+        sq.execute("PRAGMA temp_store = MEMORY")
         sq.execute("PRAGMA foreign_keys = OFF")
 
         pg_cur = pg.cursor()
-        pg_cur.execute("SET TRANSACTION READ ONLY")
+        pg_cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
         sq_tables = list_sqlite_tables(sq)
         pg_tables = list_pg_tables(pg_cur)
+
+        unmapped_pg_tables = sorted(pg_tables - set(sq_tables))
+        if unmapped_pg_tables:
+            raise SystemExit(
+                f"ERROR: PostgreSQL tables missing from target SQLite schema: {unmapped_pg_tables}"
+            )
 
         common_tables = [t for t in sq_tables if t in pg_tables]
         if not common_tables:
             raise SystemExit("ERROR: no overlapping tables found between Postgres and SQLite.")
 
-        print(f"Found {len(common_tables)} tables to migrate from PostgreSQL -> SQLite.")
+        print(f"Found {len(common_tables)} tables to migrate from PostgreSQL -> SQLite (0 unmapped PG tables).")
 
         # Clear any pre-seeded rows in target SQLite before importing exact Postgres state.
         with sq:
@@ -139,7 +147,7 @@ def migrate(pg_url: str, sqlite_path: str, batch_size: int = 1000) -> None:
                 sq.execute(f'DELETE FROM "{table}"')
 
         mismatches: list[str] = []
-        for table in common_tables:
+        for idx, table in enumerate(common_tables):
             sq_cols = list_sqlite_columns(sq, table)
             pg_cols = list_pg_columns(pg_cur, table)
             cols = [c for c in sq_cols if c in pg_cols]
@@ -150,22 +158,24 @@ def migrate(pg_url: str, sqlite_path: str, batch_size: int = 1000) -> None:
             placeholders = ", ".join("?" for _ in cols)
             insert_sql = f'INSERT INTO "{table}" ({col_sql}) VALUES ({placeholders})'
 
-            pg_cur.execute(f'SELECT {col_sql} FROM "{table}"')
             copied = 0
-            with sq:
-                while True:
-                    batch = pg_cur.fetchmany(batch_size)
-                    if not batch:
-                        break
-                    norm_batch = [tuple(normalize_cell(c) for c in row) for row in batch]
-                    sq.executemany(insert_sql, norm_batch)
-                    copied += len(norm_batch)
+            with pg.cursor(name=f"awd_migrate_{idx}") as stream_cur:
+                stream_cur.itersize = batch_size
+                stream_cur.execute(f'SELECT {col_sql} FROM "{table}"')
+                with sq:
+                    while True:
+                        batch = stream_cur.fetchmany(batch_size)
+                        if not batch:
+                            break
+                        norm_batch = [tuple(normalize_cell(c) for c in row) for row in batch]
+                        sq.executemany(insert_sql, norm_batch)
+                        copied += len(norm_batch)
 
             pg_cur.execute(f'SELECT COUNT(*) FROM "{table}"')
             pg_cnt = int(pg_cur.fetchone()[0])
             sq_cnt = int(sq.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
             status = "OK" if pg_cnt == sq_cnt else "MISMATCH"
-            print(f"  [{status}] {table:32s} pg={pg_cnt:8d}  sqlite={sq_cnt:8d}")
+            print(f"  [{status}] {table:32s} pg={pg_cnt:8d}  sqlite={sq_cnt:8d}", flush=True)
             if pg_cnt != sq_cnt:
                 mismatches.append(f"{table}: pg={pg_cnt} != sqlite={sq_cnt}")
 
@@ -178,6 +188,9 @@ def migrate(pg_url: str, sqlite_path: str, batch_size: int = 1000) -> None:
             ("findings", "id, mission_id, status, title, entity_name", "id"),
             ("missions", "id, slug, status, total_tasks", "id"),
             ("peer_verifications", "id, finding_id, verifier_handle, verdict", "id"),
+            ("finding_corrections", "id, finding_id, correction_type, new_status, summary", "id"),
+            ("site_counters", "counter_key, value", "counter_key"),
+            ("release_items", "id, feed_id, url, status", "id"),
             ("schema_migrations", "version, name", "version"),
         ]
         print("\nVerifying SHA-256 content parity on core tables:")
@@ -198,9 +211,10 @@ def migrate(pg_url: str, sqlite_path: str, batch_size: int = 1000) -> None:
                 raise SystemExit(
                     f"ERROR: SHA-256 parity mismatch on {table}: pg={pg_hash} != sqlite={sq_hash}"
                 )
-            print(f"  [SHA-256 OK] {table:22s} rows={len(sq_rows):7d} sha256={sq_hash[:16]}...")
+            print(f"  [SHA-256 OK] {table:22s} rows={len(sq_rows):7d} sha256={sq_hash[:16]}...", flush=True)
 
-        # Enforce foreign key & B-tree integrity checks + WAL checkpoint.
+        # Restore FULL durability, enforce foreign key & B-tree integrity checks + WAL checkpoint.
+        sq.execute("PRAGMA synchronous = FULL")
         sq.execute("PRAGMA foreign_keys = ON")
         fk_errors = sq.execute("PRAGMA foreign_key_check").fetchall()
         if fk_errors:
@@ -236,7 +250,7 @@ def main() -> int:
         required=True,
         help="Target Schema-v40-initialized SQLite database file path",
     )
-    parser.add_argument("--batch-size", type=int, default=1000)
+    parser.add_argument("--batch-size", type=int, default=2000)
     args = parser.parse_args()
     if not args.postgres_url:
         print("ERROR: --postgres-url (or DATABASE_URL env) is required.", file=sys.stderr)

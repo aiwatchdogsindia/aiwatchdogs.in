@@ -66,6 +66,8 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
+      caddy-init:
+        condition: service_completed_successfully
       hub:
         condition: service_healthy
     healthcheck:
@@ -131,6 +133,7 @@ services:
         max-file: "3"
     environment:
       LITESTREAM_R2_BUCKET: ${LITESTREAM_R2_BUCKET:-}
+      LITESTREAM_R2_PATH: ${LITESTREAM_R2_PATH:-prod/aiwatchdogs.db}
       LITESTREAM_R2_ENDPOINT: ${LITESTREAM_R2_ENDPOINT:-}
       LITESTREAM_ACCESS_KEY_ID: ${LITESTREAM_ACCESS_KEY_ID:-}
       LITESTREAM_SECRET_ACCESS_KEY: ${LITESTREAM_SECRET_ACCESS_KEY:-}

@@ -13,6 +13,7 @@
 #   LITESTREAM_ACCESS_KEY_ID
 #   LITESTREAM_SECRET_ACCESS_KEY
 # Optional:
+#   LITESTREAM_R2_PATH         (default: prod/aiwatchdogs.db; e.g. staging/aiwatchdogs.db)
 #   ALERT_DISCORD_WEBHOOK_URL  (alerted only if restore/verification fails)
 # ==============================================================================
 set -euo pipefail
@@ -50,6 +51,7 @@ if ! docker run --rm \
   --cap-drop=ALL \
   --security-opt no-new-privileges:true \
   -e LITESTREAM_R2_BUCKET \
+  -e LITESTREAM_R2_PATH="${LITESTREAM_R2_PATH:-prod/aiwatchdogs.db}" \
   -e LITESTREAM_R2_ENDPOINT \
   -e LITESTREAM_ACCESS_KEY_ID \
   -e LITESTREAM_SECRET_ACCESS_KEY \

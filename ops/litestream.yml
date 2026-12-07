@@ -12,7 +12,7 @@ dbs:
     replica:
       type: s3
       bucket: ${LITESTREAM_R2_BUCKET}
-      path: prod/aiwatchdogs.db
+      path: ${LITESTREAM_R2_PATH}
       endpoint: ${LITESTREAM_R2_ENDPOINT}
       region: auto
       force-path-style: true
