@@ -99,6 +99,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
           REPO: ${{ github.repository }}
           COMMIT_SHA: ${{ github.sha }}
           IMAGE_REF: ghcr.io/${{ github.repository_owner }}/aiwatchdogs-hub:${{ github.sha }}
@@ -151,22 +152,36 @@ jobs:
 
           post_status "pending" "Deploying ${COMMIT_SHA:0:7} to Option B VPS"
 
-          if ! ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" \
-            bash -s -- "${VPS_APP_DIR}" "${COMMIT_SHA}" "${IMAGE_REF}" "${DEPLOY_PROFILE}" <<'REMOTE'
-          set -euo pipefail
+          if ! [[ "${VPS_APP_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "ERROR: invalid VPS_APP_DIR '${VPS_APP_DIR}'" >&2
+            exit 1
+          fi
+          if ! [[ "${GH_ACTOR}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "ERROR: invalid GH_ACTOR '${GH_ACTOR}'" >&2
+            exit 1
+          fi
+
+          REMOTE_CMD='set -euo pipefail
           APP_DIR="$1"
           SHA="$2"
           IMG="$3"
           PROFILE="$4"
-
+          ACTOR="$5"
+          IFS= read -r REG_TOKEN
+          trap "docker logout ghcr.io >/dev/null 2>&1 || true" EXIT
+          printf "%s\n" "${REG_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin >/dev/null
+          unset REG_TOKEN
           cd "${APP_DIR}"
           git fetch origin main --depth=1
           git checkout -q --force FETCH_HEAD
           export AIWATCHDOGS_IMAGE="${IMG}"
           docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${PROFILE}" pull hub
           docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${PROFILE}" up -d --no-deps --wait hub
-          docker image prune -f --filter "until=72h" >/dev/null || true
-          REMOTE
+          docker image prune -f --filter "until=72h" >/dev/null || true'
+          REMOTE_B64="$(printf '%s' "${REMOTE_CMD}" | base64 -w0)"
+
+          if ! printf '%s\n' "${GH_TOKEN}" | ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" \
+            "bash -c \"\$(printf '%s' '${REMOTE_B64}' | base64 -d)\" _ '${VPS_APP_DIR}' '${COMMIT_SHA}' '${IMAGE_REF}' '${DEPLOY_PROFILE}' '${GH_ACTOR}'"
           then
             post_status "failure" "VPS rolling deploy failed for ${COMMIT_SHA:0:7}"
             exit 1
