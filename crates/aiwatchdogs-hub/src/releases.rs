@@ -1,10 +1,11 @@
-//! Official government release watcher (CAG, PIB, RBI, SEBI, data.gov.in):
-//! SSRF-safe async feed scanning, 0-item bootstrap guard, word-based English filtering,
-//! Stage 1 S1 task queuing into `just-released`, per-destination Discord/Telegram delivery state
-//! with retry, and live `task_status` joins.
+//! Official government release watcher (Union & State verified Wave-1 feeds):
+//! SSRF-safe async feed scanning with bounded concurrency, 0-item bootstrap guard,
+//! word-based English filtering, Stage 1 S1 task queuing into `just-released` (legacy 5 feeds)
+//! and dedicated auto-listed missions (Wave-1 Union & State feeds), per-feed/per-scan caps,
+//! per-destination Discord/Telegram delivery state with retry, and live `task_status` joins.
 
 use crate::db::{
-    dumps_json, loads_json, utc_now_iso, Database, DbError, DbValue,
+    dumps_json, loads_json, utc_now_iso, Database, DbError, DbTx, DbValue,
     PG_RELEASE_SCAN_ADVISORY_LOCK_KEY,
 };
 use crate::desk::{HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL};
@@ -12,15 +13,16 @@ use crate::feed::FeedEntry;
 use aiwatchdogs_core::safety::{
     compute_sha256, is_public_ip, scrub_pii, validate_safe_http_url_opts,
 };
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use base64::Engine as _;
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, Utc};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use url::Url;
 
@@ -32,6 +34,12 @@ pub const MAX_FEED_BYTES: usize = 3 * 1024 * 1024;
 pub const MAX_FEED_REDIRECTS: usize = 3;
 pub const MAX_ITEMS_PER_FEED: usize = 200;
 pub const MAX_TITLE_CHARS: usize = 300;
+pub const FEED_SCAN_CONCURRENCY: usize = 8;
+pub const FEED_FETCH_TIMEOUT_SECS: u64 = 9;
+pub const DEFAULT_RELEASE_DAILY_TASK_CAP: i64 = 120;
+pub const DEFAULT_RELEASE_PER_FEED_SCAN_CAP: usize = 5;
+pub const DEFAULT_RELEASE_SCAN_TASK_CAP: usize = 40;
+pub const AUTO_PROJECT_BOOTSTRAP_SEED_PER_FEED: usize = 2;
 pub const ALERT_BATCH_LIMIT_PER_CHANNEL: usize = 10;
 pub const MAX_ALERT_ATTEMPTS: u32 = 5;
 pub const ALERT_BACKOFF_BASE_SECS: i64 = 300;
@@ -52,16 +60,24 @@ pub const AUDITABLE_CATEGORIES: &[&str] = &["audit", "dataset", "bill"];
 
 /// Official CAG CloudFront PDF CDN domain permitted for `cag` feed S1 tasks.
 pub const CAG_PDF_CDN_HOST: &str = "d1jmc0u14z2tmp.cloudfront.net";
+/// Official Tamil Nadu Government CMS PDF host permitted for `tn-gos` S1 tasks.
+pub const TN_CMS_CDN_HOST: &str = "cms.tn.gov.in";
+/// Official Andhra Pradesh Finance CloudFront PDF CDN host permitted for `ap-finance-gos` S1 tasks.
+pub const AP_FINANCE_CDN_HOST: &str = "d1iqs11s118g8j.cloudfront.net";
+/// Official NIC S3WaaS PDF CDN host permitted for Haryana / Ladakh S1 tasks.
+pub const S3WAAS_CDN_HOST: &str = "cdnbbsr.s3waas.gov.in";
 
-/// Release feed hosts that currently block automated `/robots.txt` checks (HTTP 418 WAF) or
-/// serve F5/TSPD anti-bot JS challenges on PDFs. Releases from these hosts remain visible in
-/// `/api/releases` (`status = 'manual_only'`) for human inspection under our Zero Bypass Policy,
-/// without wasting automated S1 task slots that fail closed immediately.
+/// Release feed hosts that currently block automated `/robots.txt` checks (HTTP 418 WAF,
+/// HTML custom error pages on `/robots.txt`, or `Disallow: /`) or serve anti-bot challenges.
+/// Releases from these hosts remain visible in `/api/releases` (`status = 'manual_only'`)
+/// for human inspection under our Zero Bypass Policy, without wasting automated S1 task slots.
 pub const NON_AUTOMATABLE_RELEASE_HOSTS: &[&str] = &[
     "rbi.org.in",
     "www.rbi.org.in",
     "rbidocs.rbi.org.in",
     "goir.ap.gov.in",
+    "pib.gov.in",
+    "www.pib.gov.in",
 ];
 
 fn is_non_automatable_release_url(raw_url: &str) -> bool {
@@ -74,94 +90,632 @@ fn is_non_automatable_release_url(raw_url: &str) -> bool {
         .is_some_and(|h| NON_AUTOMATABLE_RELEASE_HOSTS.contains(&h.as_str()))
 }
 
+fn is_manual_only_release(feed_id: &str, raw_url: &str, has_datagovin_key: bool) -> bool {
+    if is_non_automatable_release_url(raw_url) {
+        return true;
+    }
+    if !has_datagovin_key {
+        if feed_id == "data-gov-in" {
+            return true;
+        }
+        if let Ok(parsed) = Url::parse(raw_url.trim()) {
+            if parsed
+                .host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                .as_deref()
+                == Some("api.data.gov.in")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Metadata used to auto-enlist a dedicated `listing_source = 'auto'` mission for Wave-1 feeds
+/// without modifying any manually curated `P1`–`P29` projects.
+#[derive(Debug, Clone, Copy)]
+pub struct AutoProjectMeta {
+    pub slug: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub jurisdiction: &'static str,
+    pub agency: &'static str,
+    pub category: &'static str,
+    pub priority: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReleaseFeed {
     pub id: &'static str,
     pub name: &'static str,
     pub publisher: &'static str,
     pub url: &'static str,
+    pub extra_urls: &'static [&'static str],
     pub kind: &'static str,
     pub category: &'static str,
     pub hosts: &'static [&'static str],
+    pub allowed_domains: &'static [&'static str],
     pub exclude_pattern: Option<&'static str>,
     pub requires_env: Option<&'static str>,
     pub classify_titles: bool,
+    pub auto_project: Option<AutoProjectMeta>,
 }
 
 pub const FEEDS: &[ReleaseFeed] = &[
+    // =========================================================================
+    // Legacy 5 Official Feeds -> Route to P28 `just-released` (untouched)
+    // =========================================================================
     ReleaseFeed {
         id: "pib",
-        name: "PIB press releases",
+        name: "PIB press releases (English)",
         publisher: "Press Information Bureau",
-        url: "https://pib.gov.in/RssMain.aspx?ModId=6&Lang=2&Regid=3",
-        kind: "rss",
+        url: "https://www.pib.gov.in/allRel.aspx?reg=3&lang=1",
+        extra_urls: &[],
+        kind: "pib_html",
         category: "press",
-        hosts: &["pib.gov.in", "www.pib.gov.in"],
+        hosts: &["www.pib.gov.in", "pib.gov.in", "static.pib.gov.in"],
+        allowed_domains: &["static.pib.gov.in"],
         exclude_pattern: None,
         requires_env: None,
         classify_titles: true,
+        auto_project: None,
     },
     ReleaseFeed {
         id: "cag",
-        name: "CAG audit reports",
+        name: "CAG audit reports (Union, States & Local Bodies)",
         publisher: "Comptroller and Auditor General of India",
-        url: "https://cag.gov.in/en/audit-report",
+        url: "https://cag.gov.in/en/audit-report?gt=50&page=1",
+        extra_urls: &[
+            "https://cag.gov.in/en/audit-report?gt=50&page=2",
+            "https://cag.gov.in/en/audit-report?gt=49&page=1",
+            "https://cag.gov.in/en/audit-report?gt=49&page=2",
+            "https://cag.gov.in/en/audit-report?gt=49&page=3",
+            "https://cag.gov.in/en/audit-report?gt=51&page=1",
+        ],
         kind: "cag_html",
         category: "audit",
         hosts: &["cag.gov.in", "www.cag.gov.in"],
+        allowed_domains: &["cag.gov.in", CAG_PDF_CDN_HOST],
         exclude_pattern: None,
         requires_env: None,
         classify_titles: false,
-    },
-    ReleaseFeed {
-        id: "rbi-press",
-        name: "RBI press releases",
-        publisher: "Reserve Bank of India",
-        url: "https://rbi.org.in/pressreleases_rss.xml",
-        kind: "rss",
-        category: "finance",
-        hosts: &["rbi.org.in", "www.rbi.org.in"],
-        exclude_pattern: None,
-        requires_env: None,
-        classify_titles: true,
+        auto_project: None,
     },
     ReleaseFeed {
         id: "rbi-publications",
         name: "RBI publications and data",
         publisher: "Reserve Bank of India",
         url: "https://rbi.org.in/Publication_rss.xml",
+        extra_urls: &[],
         kind: "rss",
         category: "dataset",
         hosts: &["rbi.org.in", "www.rbi.org.in"],
+        allowed_domains: &[],
         exclude_pattern: None,
         requires_env: None,
         classify_titles: false,
+        auto_project: None,
     },
     ReleaseFeed {
         id: "sebi",
         name: "SEBI circulars, reports and regulations",
         publisher: "Securities and Exchange Board of India",
         url: "https://www.sebi.gov.in/sebirss.xml",
+        extra_urls: &[],
         kind: "rss",
         category: "regulation",
-        hosts: &["sebi.gov.in", "www.sebi.gov.in"],
+        hosts: &["www.sebi.gov.in", "sebi.gov.in"],
+        allowed_domains: &["www.sebi.gov.in"],
         exclude_pattern: Some("/enforcement/"),
         requires_env: None,
         classify_titles: true,
+        auto_project: None,
     },
     ReleaseFeed {
         id: "data-gov-in",
         name: "New datasets on data.gov.in",
         publisher: "Open Government Data Platform India",
-        url: "https://api.data.gov.in/lists?format=json&limit=50&filters%5Bactive%5D=1&sort%5Bcreated%5D=desc",
+        url: "https://api.data.gov.in/lists?format=json&limit=25&filters%5Bactive%5D=1&sort%5Bcreated%5D=desc",
+        extra_urls: &[],
         kind: "datagovin",
         category: "dataset",
         hosts: &["api.data.gov.in", "data.gov.in", "www.data.gov.in"],
+        allowed_domains: &["api.data.gov.in"],
         exclude_pattern: None,
-        requires_env: Some("AIWATCHDOGS_DATA_GOV_IN_API_KEY"),
+        requires_env: None,
         classify_titles: false,
+        auto_project: None,
+    },
+    // =========================================================================
+    // Wave-1 Verified Union Parliament / Regulator / Statistics Feeds (Auto-listed)
+    // =========================================================================
+    ReleaseFeed {
+        id: "sebi-consultation-reports",
+        name: "SEBI consultation papers and reports",
+        publisher: "Securities and Exchange Board of India",
+        url: "https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=4&ssid=38&smid=0",
+        extra_urls: &[],
+        kind: "sebi_html",
+        category: "dataset",
+        hosts: &["www.sebi.gov.in", "sebi.gov.in"],
+        allowed_domains: &["www.sebi.gov.in"],
+        exclude_pattern: Some("/enforcement/"),
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "sebi-consultation-reports",
+            title: "SEBI Consultation Papers & Market Reports: Live Disclosure Audit",
+            description: "Continuously tracks official non-enforcement SEBI consultation papers and statistical reports published on www.sebi.gov.in, fingerprinting official PDFs and auditing disclosed market figures and institutional data tables.",
+            jurisdiction: "Union of India",
+            agency: "Securities and Exchange Board of India (SEBI)",
+            category: "disclosure",
+            priority: 101,
+        }),
+    },
+    ReleaseFeed {
+        id: "sansad-ls-questions",
+        name: "Lok Sabha Questions & Answers (18th LS)",
+        publisher: "Parliament of India (Lok Sabha)",
+        url: "https://sansad.in/api_ls/question/qetFilteredQuestionsAns?loksabhaNo=18&pageNo=1&locale=en&pageSize=25",
+        extra_urls: &[],
+        kind: "sansad_ls_questions",
+        category: "dataset",
+        hosts: &["sansad.in", "www.sansad.in"],
+        allowed_domains: &["sansad.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "sansad-lok-sabha-questions",
+            title: "18th Lok Sabha Questions & Answers: Parliamentary Data Tracker",
+            description: "Continuously ingests starred and unstarred 18th Lok Sabha ministerial answers from Digital Sansad (sansad.in), fingerprinting official answer PDFs and extracting structured ministry statistics, scheme allocations, and state-wise tables.",
+            jurisdiction: "Union of India",
+            agency: "Parliament of India (Lok Sabha Secretariat)",
+            category: "parliament",
+            priority: 102,
+        }),
+    },
+    ReleaseFeed {
+        id: "sansad-bills",
+        name: "Parliament of India Bills (Lok Sabha & Rajya Sabha)",
+        publisher: "Parliament of India (Digital Sansad)",
+        url: "https://sansad.in/api_rs/legislation/getBills?billYear=2026&pageNo=1&pageSize=25&locale=en",
+        extra_urls: &[],
+        kind: "sansad_bills",
+        category: "bill",
+        hosts: &["sansad.in", "www.sansad.in"],
+        allowed_domains: &["sansad.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "sansad-parliament-bills",
+            title: "Parliament of India Bills: Financial Memoranda & Legislative Audit",
+            description: "Continuously monitors Bills introduced, passed, and gazetted in Lok Sabha and Rajya Sabha via Digital Sansad (sansad.in), fingerprinting official legislative PDFs and auditing financial memoranda, fund commitments, and statutory penalties.",
+            jurisdiction: "Union of India",
+            agency: "Parliament of India (Digital Sansad)",
+            category: "parliament",
+            priority: 103,
+        }),
+    },
+    ReleaseFeed {
+        id: "cci-orders",
+        name: "CCI antitrust orders",
+        publisher: "Competition Commission of India",
+        url: "https://www.cci.gov.in/antitrust/orders/list?start=0&length=25",
+        extra_urls: &[],
+        kind: "cci_orders",
+        category: "audit",
+        hosts: &["www.cci.gov.in", "cci.gov.in"],
+        allowed_domains: &["www.cci.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "cci-antitrust-orders",
+            title: "CCI Antitrust Orders: Institutional Penalty & Market Conduct Audit",
+            description: "Continuously tracks official antitrust orders published by the Competition Commission of India (www.cci.gov.in), fingerprinting direct order PDFs and extracting institutional penalty figures, turnover bases, and compliance directions.",
+            jurisdiction: "Union of India",
+            agency: "Competition Commission of India (CCI)",
+            category: "audit",
+            priority: 104,
+        }),
+    },
+    ReleaseFeed {
+        id: "trai-reports",
+        name: "TRAI performance reports and press releases",
+        publisher: "Telecom Regulatory Authority of India",
+        url: "https://www.trai.gov.in/release-publication/reports/performance-indicators-reports",
+        extra_urls: &["https://www.trai.gov.in/notifications/press-release"],
+        kind: "html_pdfs",
+        category: "dataset",
+        hosts: &["www.trai.gov.in", "trai.gov.in"],
+        allowed_domains: &["www.trai.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "trai-telecom-reports",
+            title: "TRAI Performance Indicators & Subscription Data Releases",
+            description: "Continuously tracks TRAI Quarterly Performance Indicator Reports and official statistical press release PDFs from www.trai.gov.in, auditing telecom subscriber counts, AGR revenue totals, and service-quality metrics.",
+            jurisdiction: "Union of India",
+            agency: "Telecom Regulatory Authority of India (TRAI)",
+            category: "disclosure",
+            priority: 105,
+        }),
+    },
+    ReleaseFeed {
+        id: "mospi-microdata",
+        name: "MoSPI NSO Microdata survey releases",
+        publisher: "Ministry of Statistics & Programme Implementation (NSO)",
+        url: "https://microdata.gov.in/NADA/index.php/api/catalog/search?ps=25&sort_by=created&sort_order=desc",
+        extra_urls: &[],
+        kind: "mospi_nada",
+        category: "dataset",
+        hosts: &["microdata.gov.in", "www.microdata.gov.in"],
+        allowed_domains: &["microdata.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "mospi-nso-microdata",
+            title: "MoSPI NSO Microdata Catalog: National Statistical Survey Releases",
+            description: "Continuously monitors new National Statistical Office (NSO) survey catalog releases on microdata.gov.in (ASI, PLFS, HCES, NHTS), fingerprinting official survey metadata and public documentation.",
+            jurisdiction: "Union of India",
+            agency: "Ministry of Statistics & Programme Implementation (NSO)",
+            category: "disclosure",
+            priority: 106,
+        }),
+    },
+    ReleaseFeed {
+        id: "gst-council",
+        name: "GST Council meeting minutes and agendas",
+        publisher: "Goods and Services Tax Council",
+        url: "https://gstcouncil.gov.in/gst-council-meetings",
+        extra_urls: &[],
+        kind: "html_pdfs",
+        category: "audit",
+        hosts: &["gstcouncil.gov.in", "www.gstcouncil.gov.in"],
+        allowed_domains: &["gstcouncil.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "gst-council-meetings",
+            title: "GST Council Meetings: Minutes, Rate Decisions & Compensation Audit",
+            description: "Continuously monitors official GST Council meeting minutes and agenda PDFs published on gstcouncil.gov.in, tracking tax rate changes, IGST settlement figures, and state compensation decisions.",
+            jurisdiction: "Union of India",
+            agency: "Goods and Services Tax (GST) Council",
+            category: "budget",
+            priority: 107,
+        }),
+    },
+    ReleaseFeed {
+        id: "indiabudget",
+        name: "Union Budget documents and datasets",
+        publisher: "Ministry of Finance (India Budget)",
+        url: "https://www.indiabudget.gov.in/",
+        extra_urls: &[],
+        kind: "html_pdfs",
+        category: "dataset",
+        hosts: &["www.indiabudget.gov.in", "indiabudget.gov.in"],
+        allowed_domains: &["www.indiabudget.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: true,
+        auto_project: Some(AutoProjectMeta {
+            slug: "union-budget-releases",
+            title: "Union Budget & Economic Survey: Live Document Releases",
+            description: "Continuously monitors official Union Budget documents, Demand for Grants PDFs, Finance Bills, and open spreadsheets published on www.indiabudget.gov.in for live line-item verification.",
+            jurisdiction: "Union of India",
+            agency: "Ministry of Finance, Government of India",
+            category: "budget",
+            priority: 108,
+        }),
+    },
+    // =========================================================================
+    // Wave-1 Verified State / UT GO, Finance & DIPR Feeds (Auto-listed)
+    // =========================================================================
+    ReleaseFeed {
+        id: "tn-gos",
+        name: "Tamil Nadu Government Orders (GOs)",
+        publisher: "Government of Tamil Nadu",
+        url: "https://www.tn.gov.in/go.php?dep_id=OQ==&year=MjAyNg==",
+        extra_urls: &[
+            "https://www.tn.gov.in/go.php?dep_id=MTE=&year=MjAyNg==",
+            "https://www.tn.gov.in/go.php?dep_id=MjE=&year=MjAyNg==",
+        ],
+        kind: "tn_gos",
+        category: "dataset",
+        hosts: &["www.tn.gov.in", "tn.gov.in", TN_CMS_CDN_HOST],
+        allowed_domains: &["www.tn.gov.in", TN_CMS_CDN_HOST],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "tamil-nadu-government-orders",
+            title: "Tamil Nadu Government Orders (GOs): Finance, Health & Urban Spending",
+            description: "Continuously monitors official English Government Orders published by the Government of Tamil Nadu (www.tn.gov.in / cms.tn.gov.in) across Finance, Health, and Municipal Administration, extracting sanctioned funds and public project approvals.",
+            jurisdiction: "Tamil Nadu",
+            agency: "Government of Tamil Nadu",
+            category: "budget",
+            priority: 110,
+        }),
+    },
+    ReleaseFeed {
+        id: "ap-finance-gos",
+        name: "Andhra Pradesh Finance GOs and Budget",
+        publisher: "Finance Department, Government of Andhra Pradesh",
+        url: "https://apfinance.gov.in/",
+        extra_urls: &[],
+        kind: "html_pdfs",
+        category: "dataset",
+        hosts: &["apfinance.gov.in", "www.apfinance.gov.in", AP_FINANCE_CDN_HOST],
+        allowed_domains: &["apfinance.gov.in", AP_FINANCE_CDN_HOST],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "andhra-pradesh-finance-gos",
+            title: "Andhra Pradesh Finance GOs & Budget Release Orders",
+            description: "Continuously tracks official English Finance Department Government Orders, Budget Release Orders (BROs), and fiscal circulars from apfinance.gov.in and its verified CloudFront distribution.",
+            jurisdiction: "Andhra Pradesh",
+            agency: "Finance Department, Government of Andhra Pradesh",
+            category: "budget",
+            priority: 111,
+        }),
+    },
+    ReleaseFeed {
+        id: "tripura-dipr",
+        name: "Tripura DIPR English press releases",
+        publisher: "Information & Cultural Affairs Dept, Government of Tripura",
+        url: "https://ica.tripura.gov.in/press-release",
+        extra_urls: &[],
+        kind: "html_pdfs",
+        category: "press",
+        hosts: &["ica.tripura.gov.in"],
+        allowed_domains: &["ica.tripura.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: true,
+        auto_project: Some(AutoProjectMeta {
+            slug: "tripura-government-releases",
+            title: "Tripura Finance Notifications & Official Press Releases",
+            description: "Continuously monitors official English notifications, fiscal circulars, and statistical releases published by the Tripura Finance Department (finance.tripura.gov.in) and Information & Cultural Affairs Department (ica.tripura.gov.in).",
+            jurisdiction: "Tripura",
+            agency: "Government of Tripura (Finance & ICA)",
+            category: "budget",
+            priority: 112,
+        }),
+    },
+    ReleaseFeed {
+        id: "tripura-finance",
+        name: "Tripura Finance notifications",
+        publisher: "Finance Department, Government of Tripura",
+        url: "https://finance.tripura.gov.in/notifications",
+        extra_urls: &[],
+        kind: "html_pdfs",
+        category: "dataset",
+        hosts: &["finance.tripura.gov.in"],
+        allowed_domains: &["finance.tripura.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "tripura-government-releases",
+            title: "Tripura Finance Notifications & Official Press Releases",
+            description: "Continuously monitors official English notifications, fiscal circulars, and statistical releases published by the Tripura Finance Department (finance.tripura.gov.in) and Information & Cultural Affairs Department (ica.tripura.gov.in).",
+            jurisdiction: "Tripura",
+            agency: "Government of Tripura (Finance & ICA)",
+            category: "budget",
+            priority: 112,
+        }),
+    },
+    ReleaseFeed {
+        id: "meghalaya-notifications",
+        name: "Meghalaya government notifications and finance",
+        publisher: "Government of Meghalaya",
+        url: "https://www.meghalaya.gov.in/meghalaya/index.php/notifications",
+        extra_urls: &["https://megfinance.gov.in/"],
+        kind: "meghalaya_html",
+        category: "dataset",
+        hosts: &[
+            "www.meghalaya.gov.in",
+            "meghalaya.gov.in",
+            "megfinance.gov.in",
+            "www.megfinance.gov.in",
+        ],
+        allowed_domains: &[
+            "www.meghalaya.gov.in",
+            "meghalaya.gov.in",
+            "megfinance.gov.in",
+        ],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "meghalaya-government-notifications",
+            title: "Meghalaya Official Notifications, Debt Strategy & Budget Documents",
+            description: "Continuously tracks official English notifications and circulars on www.meghalaya.gov.in alongside Finance Department budget speeches and debt management reports on megfinance.gov.in.",
+            jurisdiction: "Meghalaya",
+            agency: "Government of Meghalaya",
+            category: "budget",
+            priority: 113,
+        }),
+    },
+    ReleaseFeed {
+        id: "haryana-finance",
+        name: "Haryana Finance budget and state orders",
+        publisher: "Finance Department, Government of Haryana",
+        url: "https://finhry.gov.in/budget-2026-27/",
+        extra_urls: &["https://www.haryana.gov.in/document-category/notifications-and-orders/"],
+        kind: "html_pdfs",
+        category: "dataset",
+        hosts: &[
+            "finhry.gov.in",
+            "www.finhry.gov.in",
+            "www.haryana.gov.in",
+            "haryana.gov.in",
+            S3WAAS_CDN_HOST,
+        ],
+        allowed_domains: &["finhry.gov.in", "www.haryana.gov.in", S3WAAS_CDN_HOST],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "haryana-finance-and-orders",
+            title: "Haryana State Budget & Official Government Orders",
+            description: "Continuously monitors Haryana Finance Department budget documents (finhry.gov.in) and official state notifications/orders (www.haryana.gov.in) hosted on NIC S3WaaS.",
+            jurisdiction: "Haryana",
+            agency: "Finance Department, Government of Haryana",
+            category: "budget",
+            priority: 114,
+        }),
+    },
+    ReleaseFeed {
+        id: "mizoram-dipr",
+        name: "Mizoram DIPR English press releases",
+        publisher: "Information & Public Relations Dept, Government of Mizoram",
+        url: "https://dipr.mizoram.gov.in/category/english-press-releases",
+        extra_urls: &[],
+        kind: "mizoram_html",
+        category: "press",
+        hosts: &["dipr.mizoram.gov.in"],
+        allowed_domains: &["dipr.mizoram.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: true,
+        auto_project: Some(AutoProjectMeta {
+            slug: "mizoram-dipr-releases",
+            title: "Mizoram Official DIPR Releases: Public Projects & Allocations",
+            description: "Continuously monitors official English DIPR releases from dipr.mizoram.gov.in, surfacing project completion figures, fiscal grants, and state regulatory advisories.",
+            jurisdiction: "Mizoram",
+            agency: "Information & Public Relations Dept, Government of Mizoram",
+            category: "disclosure",
+            priority: 115,
+        }),
+    },
+    ReleaseFeed {
+        id: "rajasthan-finance",
+        name: "Rajasthan Finance budget and rules",
+        publisher: "Finance Department, Government of Rajasthan",
+        url: "https://finance.rajasthan.gov.in/",
+        extra_urls: &[],
+        kind: "html_pdfs",
+        category: "dataset",
+        hosts: &["finance.rajasthan.gov.in"],
+        allowed_domains: &["finance.rajasthan.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "rajasthan-finance-releases",
+            title: "Rajasthan Finance Department: Budget Manuals, Rules & Circulars",
+            description: "Continuously monitors official English Finance Department PDFs, budget manuals, and fiscal rules published on finance.rajasthan.gov.in.",
+            jurisdiction: "Rajasthan",
+            agency: "Finance Department, Government of Rajasthan",
+            category: "budget",
+            priority: 116,
+        }),
+    },
+    ReleaseFeed {
+        id: "sikkim-dipr",
+        name: "Sikkim IPR bulletins and publications",
+        publisher: "Information & Public Relations Dept, Government of Sikkim",
+        url: "https://ipr.sikkim.gov.in/",
+        extra_urls: &[],
+        kind: "html_pdfs",
+        category: "press",
+        hosts: &["ipr.sikkim.gov.in"],
+        allowed_domains: &["ipr.sikkim.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: true,
+        auto_project: Some(AutoProjectMeta {
+            slug: "sikkim-ipr-releases",
+            title: "Sikkim IPR Bulletins & Official State Publications",
+            description: "Continuously monitors official English bulletins, almanacs, and government documents published by the Information & Public Relations Department of Sikkim (ipr.sikkim.gov.in).",
+            jurisdiction: "Sikkim",
+            agency: "Information & Public Relations Dept, Government of Sikkim",
+            category: "disclosure",
+            priority: 117,
+        }),
+    },
+    ReleaseFeed {
+        id: "wb-state",
+        name: "West Bengal official notices and reports",
+        publisher: "Government of West Bengal",
+        url: "https://wb.gov.in/",
+        extra_urls: &[],
+        kind: "html_pdfs",
+        category: "dataset",
+        hosts: &["wb.gov.in", "www.wb.gov.in"],
+        allowed_domains: &["wb.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "west-bengal-state-releases",
+            title: "West Bengal Official Portal: Scheme Reports & Public Notices",
+            description: "Continuously monitors official English reports, status bulletins, and government notices published as direct PDFs on wb.gov.in.",
+            jurisdiction: "West Bengal",
+            agency: "Government of West Bengal",
+            category: "disclosure",
+            priority: 118,
+        }),
+    },
+    ReleaseFeed {
+        id: "ladakh-press",
+        name: "UT Ladakh official orders and press releases",
+        publisher: "Administration of Union Territory of Ladakh",
+        url: "https://ladakh.gov.in/",
+        extra_urls: &["https://ladakh.gov.in/press-release/"],
+        kind: "html_pdfs",
+        category: "dataset",
+        hosts: &["ladakh.gov.in", "www.ladakh.gov.in", S3WAAS_CDN_HOST],
+        allowed_domains: &["ladakh.gov.in", S3WAAS_CDN_HOST],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "ladakh-ut-orders-and-releases",
+            title: "UT Ladakh Administration: Official Orders & Press Releases",
+            description: "Continuously monitors official English orders, audit review notifications, and press release PDFs published by the UT Administration of Ladakh (ladakh.gov.in / S3WaaS).",
+            jurisdiction: "Ladakh (UT)",
+            agency: "Administration of Union Territory of Ladakh",
+            category: "disclosure",
+            priority: 119,
+        }),
+    },
+    ReleaseFeed {
+        id: "jk-orders",
+        name: "Jammu & Kashmir official orders and DIPR documents",
+        publisher: "Government of Jammu & Kashmir",
+        url: "https://dipr.jk.gov.in/",
+        extra_urls: &["https://jkgad.nic.in/En/StatutoryOrders.aspx"],
+        kind: "html_pdfs",
+        category: "audit",
+        hosts: &["dipr.jk.gov.in", "jkgad.nic.in"],
+        allowed_domains: &["jkgad.nic.in", "dipr.jk.gov.in"],
+        exclude_pattern: None,
+        requires_env: None,
+        classify_titles: false,
+        auto_project: Some(AutoProjectMeta {
+            slug: "jammu-kashmir-orders-and-releases",
+            title: "Jammu & Kashmir Official Orders, Policies & DIPR Documents",
+            description: "Continuously monitors official English government orders, statutory circulars, and policy PDFs published on dipr.jk.gov.in and jkgad.nic.in.",
+            jurisdiction: "Jammu & Kashmir (UT)",
+            agency: "Government of Jammu & Kashmir",
+            category: "audit",
+            priority: 120,
+        }),
     },
 ];
+
+fn find_feed(feed_id: &str) -> Option<&'static ReleaseFeed> {
+    FEEDS.iter().find(|f| f.id == feed_id)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseItem {
@@ -186,6 +740,40 @@ pub struct FeedScanResult {
     pub items: Vec<ReleaseItem>,
     pub error: Option<String>,
     pub skipped: bool,
+    pub not_modified: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FeedConditionalHeaders {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+enum ConditionalFetchResult {
+    NotModified {
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    Modified {
+        bytes: Vec<u8>,
+        final_url: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+}
+
+fn sanitize_http_validator(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty()
+        || s.len() > 256
+        || s.bytes()
+            .any(|b| b < 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+    {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 static TAG_RE: OnceLock<Regex> = OnceLock::new();
@@ -194,6 +782,20 @@ static BILL_RE: OnceLock<Regex> = OnceLock::new();
 static DATA_RE: OnceLock<Regex> = OnceLock::new();
 static BRACKETED_RE: OnceLock<Regex> = OnceLock::new();
 static CAG_ANCHOR_RE: OnceLock<Regex> = OnceLock::new();
+static HTML_ANCHOR_RE: OnceLock<Regex> = OnceLock::new();
+static ATTR_HREF_RE: OnceLock<Regex> = OnceLock::new();
+static ATTR_ARIA_LABEL_RE: OnceLock<Regex> = OnceLock::new();
+static ATTR_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+static TR_RE: OnceLock<Regex> = OnceLock::new();
+static TD_RE: OnceLock<Regex> = OnceLock::new();
+static LI_RE: OnceLock<Regex> = OnceLock::new();
+static TN_GO_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+static MEGHALAYA_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+static MEGHALAYA_DATE_RE: OnceLock<Regex> = OnceLock::new();
+static SEBI_TITLE_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+static SEBI_COMMENT_LINK_RE: OnceLock<Regex> = OnceLock::new();
+static ARIA_OPENS_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+static ARIA_SIZE_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
 static SECRET_QUERY_RE: OnceLock<Regex> = OnceLock::new();
 static TELEGRAM_BOT_PATH_RE: OnceLock<Regex> = OnceLock::new();
 static DISCORD_WEBHOOK_RE: OnceLock<Regex> = OnceLock::new();
@@ -287,31 +889,185 @@ fn bracketed_re() -> &'static Regex {
 fn cag_anchor_re() -> &'static Regex {
     CAG_ANCHOR_RE.get_or_init(|| {
         Regex::new(
-            r#"(?is)<a\s+[^>]*href=["']([^"']+/audit-report/details/\d+[^"']*)["'][^>]*>(.*?)</a>"#,
+            r#"(?is)<a\s+[^>]*href=["']([^"']+/audit-report/details/\d+[^"']*)["'][^>]*>(.*?)</a\s*>"#,
+        )
+        .expect("regex")
+    })
+}
+fn html_anchor_re() -> &'static Regex {
+    HTML_ANCHOR_RE.get_or_init(|| Regex::new(r#"(?is)<a\s+([^>]*?)>(.*?)</a\s*>"#).expect("regex"))
+}
+fn attr_href_re() -> &'static Regex {
+    ATTR_HREF_RE
+        .get_or_init(|| Regex::new(r#"(?i)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("regex"))
+}
+fn attr_aria_label_re() -> &'static Regex {
+    ATTR_ARIA_LABEL_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\baria-label\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("regex")
+    })
+}
+fn attr_title_re() -> &'static Regex {
+    ATTR_TITLE_RE
+        .get_or_init(|| Regex::new(r#"(?i)\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("regex"))
+}
+fn tr_re() -> &'static Regex {
+    TR_RE.get_or_init(|| Regex::new(r"(?is)<tr\b[^>]*>(.*?)</tr>").expect("regex"))
+}
+fn td_re() -> &'static Regex {
+    TD_RE.get_or_init(|| Regex::new(r"(?is)<td\b[^>]*>(.*?)</td>").expect("regex"))
+}
+fn li_re() -> &'static Regex {
+    LI_RE.get_or_init(|| Regex::new(r"(?is)<li\b[^>]*>(.*?)</li>").expect("regex"))
+}
+fn tn_go_block_re() -> &'static Regex {
+    TN_GO_BLOCK_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<h4[^>]*class=["'][^"']*event-name[^"']*["'][^>]*>.*?<a[^>]*href=["']([^"']+\.pdf[^"']*)["'][^>]*>(.*?)</a\s*>.*?</h4>\s*<p[^>]*class=["'][^"']*event-detail[^"']*["'][^>]*>(.*?)</p>"#,
+        )
+        .expect("regex")
+    })
+}
+fn meghalaya_title_re() -> &'static Regex {
+    MEGHALAYA_TITLE_RE.get_or_init(|| {
+        Regex::new(r"(?is)views-field-title[^>]*>.*?<a[^>]*>(.*?)</a\s*>").expect("regex")
+    })
+}
+fn meghalaya_date_re() -> &'static Regex {
+    MEGHALAYA_DATE_RE
+        .get_or_init(|| Regex::new(r"(?is)Date\s+of\s+Released\s*:\s*([^<]+)").expect("regex"))
+}
+fn sebi_title_attr_re() -> &'static Regex {
+    SEBI_TITLE_ATTR_RE.get_or_init(|| Regex::new(r#"(?is)\btitle\s*=\s*"([^"<]+)"#).expect("regex"))
+}
+fn sebi_comment_link_re() -> &'static Regex {
+    SEBI_COMMENT_LINK_RE.get_or_init(|| {
+        Regex::new(r"(?is)<a\b[^>]*PublicCommentAction[^>]*>.*?</a\s*>").expect("regex")
+    })
+}
+fn aria_opens_suffix_re() -> &'static Regex {
+    ARIA_OPENS_SUFFIX_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\s*[,\-–—]?\s*opens\s+in\s+(?:a\s+)?new\s+(?:tab|window)\s*)+$")
+            .expect("regex")
+    })
+}
+fn aria_size_suffix_re() -> &'static Regex {
+    ARIA_SIZE_SUFFIX_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\s*[\-–—]\s*)?(?:\(\s*\d+(?:\.\d+)?\s*[KMGT]?B\s*\)|\bPDF\s+\d+(?:\.\d+)?\s*[KMGT]?B\b)\s*$",
         )
         .expect("regex")
     })
 }
 
-fn clean_text(raw: &str) -> String {
-    let stripped = tag_re().replace_all(raw, " ");
-    let collapsed = ws_re().replace_all(&stripped, " ");
-    // Replace `&amp;` LAST so double-encoded HTML tags (`&amp;lt;tag&amp;gt;`) decode to
-    // `&lt;tag&gt;` rather than literal `<tag>` after `tag_re()` already ran.
-    let unescaped = collapsed
+fn decode_numeric_html_entities(input: &str) -> String {
+    if !input.contains("&#") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' && i + 2 < bytes.len() && bytes[i + 1] == b'#' {
+            let max_end = (i + 12).min(bytes.len());
+            if let Some(rel_semi) = bytes[i + 2..max_end].iter().position(|&b| b == b';') {
+                let spec = &input[i + 2..i + 2 + rel_semi];
+                let parsed = if let Some(hex_digits) =
+                    spec.strip_prefix('x').or_else(|| spec.strip_prefix('X'))
+                {
+                    (!hex_digits.is_empty() && hex_digits.len() <= 6)
+                        .then(|| u32::from_str_radix(hex_digits, 16).ok())
+                        .flatten()
+                } else {
+                    (!spec.is_empty() && spec.len() <= 7)
+                        .then(|| spec.parse::<u32>().ok())
+                        .flatten()
+                };
+                if let Some(cp) = parsed {
+                    if cp != 0 && cp != 0xFFFE && cp != 0xFFFF {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                            i = i + 2 + rel_semi + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_named_html_entities_except_amp(input: &str) -> String {
+    input
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&#39;", "'")
+        .replace("&apos;", "'")
         .replace("&nbsp;", " ")
-        .replace("&amp;", "&");
-    let scrubbed = scrub_pii(unescaped.trim());
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+        .replace("&rsquo;", "'")
+        .replace("&lsquo;", "'")
+        .replace("&rdquo;", "\"")
+        .replace("&ldquo;", "\"")
+        .replace("&hellip;", "…")
+}
+
+fn strip_invisible_and_control_chars(input: &str, controls_to_space: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{00ad}'
+        ) {
+            continue;
+        }
+        if ch.is_control() {
+            if controls_to_space && matches!(ch, '\t' | '\n' | '\r') {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Decode HTML attribute values (notably `href` query params like `&amp;lang=1`),
+/// always decoding `&amp;` LAST to prevent double-unescaping.
+fn decode_html_attr(raw: &str) -> String {
+    let numeric = decode_numeric_html_entities(raw);
+    let named = decode_named_html_entities_except_amp(&numeric);
+    let unescaped = named.replace("&amp;", "&");
+    strip_invisible_and_control_chars(&unescaped, false)
+        .trim()
+        .to_string()
+}
+
+fn finalize_clean_text(raw_decoded: &str) -> String {
+    let stripped_inv = strip_invisible_and_control_chars(raw_decoded, true);
+    let collapsed = ws_re().replace_all(&stripped_inv, " ");
+    let scrubbed = scrub_pii(collapsed.trim());
     scrubbed
         .chars()
         .take(MAX_TITLE_CHARS)
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+fn clean_text(raw: &str) -> String {
+    let stripped_tags = tag_re().replace_all(raw, " ");
+    // Decode numeric & named HTML entities BEFORE `&amp;` so double-encoded HTML tags
+    // (`&amp;lt;tag&amp;gt;`) decode to `&lt;tag&gt;` rather than literal `<tag>` after
+    // `tag_re()` ran, and strip zero-width/control chars AFTER decoding `&#8203;` etc.
+    let numeric = decode_numeric_html_entities(&stripped_tags);
+    let named = decode_named_html_entities_except_amp(&numeric);
+    let unescaped = named.replace("&amp;", "&");
+    finalize_clean_text(&unescaped)
 }
 
 fn script_word_counts(text: &str) -> (usize, usize) {
@@ -382,6 +1138,14 @@ fn clean_link(raw: &str, base: &str, feed: &ReleaseFeed) -> Option<String> {
     if href.is_empty() {
         return None;
     }
+    let href_low = href.to_ascii_lowercase();
+    if href.starts_with('#')
+        || href_low.starts_with("javascript:")
+        || href_low.starts_with("mailto:")
+        || href_low.starts_with("tel:")
+    {
+        return None;
+    }
     // Some RSS feeds (notably SEBI) emit malformed absolute URLs with 1+ leading slashes,
     // e.g. `/https://www.sebi.gov.in/...` or `//https://www.sebi.gov.in/...`; strip leading slashes before scheme.
     let stripped = href.trim_start_matches('/');
@@ -390,7 +1154,31 @@ fn clean_link(raw: &str, base: &str, feed: &ReleaseFeed) -> Option<String> {
         href = stripped;
     }
     let base_url = Url::parse(base).ok()?;
-    let joined = base_url.join(href).ok()?;
+    let mut joined = base_url.join(href).ok()?;
+
+    // Unwrap double-origin URLs emitted by feeds like SEBI RSS, e.g.:
+    // `https://www.sebi.gov.in/https://www.sebi.gov.in/sebi_data/attachdocs/...pdf`
+    for _ in 0..3 {
+        let after_authority = &joined[url::Position::BeforePath..];
+        let trimmed_path = after_authority.trim_start_matches('/');
+        let low = trimmed_path.to_ascii_lowercase();
+        if low.starts_with("https://") || low.starts_with("http://") {
+            if let Ok(inner) = Url::parse(trimmed_path) {
+                joined = inner;
+                continue;
+            }
+        }
+        break;
+    }
+
+    // Canonicalize bare `sebi.gov.in` -> `www.sebi.gov.in` (bare host 301-redirects /robots.txt to `/`).
+    if joined
+        .host_str()
+        .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("sebi.gov.in"))
+    {
+        let _ = joined.set_host(Some("www.sebi.gov.in"));
+    }
+
     let mut url_str = joined.to_string();
     if let Some(rest) = url_str.strip_prefix("http://") {
         url_str = format!("https://{rest}");
@@ -405,11 +1193,174 @@ fn clean_link(raw: &str, base: &str, feed: &ReleaseFeed) -> Option<String> {
         return None;
     }
     if let Some(excl) = feed.exclude_pattern {
-        if safe.to_ascii_lowercase().contains(excl) {
+        let excl_low = excl.to_ascii_lowercase();
+        let mut check_variants = vec![
+            safe.to_ascii_lowercase().replace('\\', "/"),
+            parsed.path().to_ascii_lowercase().replace('\\', "/"),
+        ];
+        // Iteratively percent-decode URL and path (up to 3 passes) so single- or
+        // double-encoded path segments like `/%65nforcement/` or `/%2565nforcement/`
+        // cannot bypass DPDP exclusion filters (VB-M44).
+        let mut cur_url = safe.clone();
+        let mut cur_path = parsed.path().to_string();
+        for _ in 0..3 {
+            let dec_url = percent_encoding::percent_decode_str(&cur_url)
+                .decode_utf8_lossy()
+                .into_owned();
+            let dec_path = percent_encoding::percent_decode_str(&cur_path)
+                .decode_utf8_lossy()
+                .into_owned();
+            let changed = dec_url != cur_url || dec_path != cur_path;
+            check_variants.push(dec_url.to_ascii_lowercase().replace('\\', "/"));
+            check_variants.push(dec_path.to_ascii_lowercase().replace('\\', "/"));
+            cur_url = dec_url;
+            cur_path = dec_path;
+            if !changed {
+                break;
+            }
+        }
+        if check_variants.iter().any(|v| v.contains(&excl_low)) {
             return None;
         }
     }
     Some(safe)
+}
+
+/// Parse common official Indian portal date strings into RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+fn parse_release_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(
+            dt.with_timezone(&Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        return Some(
+            dt.with_timezone(&Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(
+                ndt.and_utc()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d",
+        "%d.%m.%Y",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%d %b, %Y",
+        "%d %B, %Y",
+    ] {
+        if let Ok(nd) = NaiveDate::parse_from_str(trimmed, fmt) {
+            if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+                return Some(
+                    ndt.and_utc()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn extract_attr(attrs: &str, re: &Regex) -> Option<String> {
+    re.captures(attrs).and_then(|c| {
+        c.get(1)
+            .or_else(|| c.get(2))
+            .map(|m| decode_html_attr(m.as_str()))
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn clean_aria_label_title(raw: &str) -> String {
+    let mut s = clean_text(raw);
+    for prefix in [
+        "Download PDF for ",
+        "Download file for ",
+        "Download ",
+        "View, ",
+        "View ",
+    ] {
+        if let Some(rest) = s
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+        {
+            s = rest.trim().to_string();
+            break;
+        }
+    }
+    s = aria_opens_suffix_re().replace(&s, "").trim().to_string();
+    s = aria_size_suffix_re().replace(&s, "").trim().to_string();
+    s = aria_opens_suffix_re().replace(&s, "").trim().to_string();
+    s.trim_end_matches(&['-', '–', '—', ',', ' '][..])
+        .trim()
+        .to_string()
+}
+
+fn is_generic_anchor_text(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    if low.len() < 6 {
+        return true;
+    }
+    if matches!(
+        low.as_str(),
+        "download" | "view" | "pdf" | "click here" | "read more" | "more" | "open" | "view pdf"
+    ) {
+        return true;
+    }
+    low.starts_with("download (")
+        || low.starts_with("download(")
+        || low.starts_with("pdf/")
+        || low.starts_with("view (")
+        || low.starts_with("click here")
+}
+
+fn is_external_link_warning(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("external website")
+        || low.contains("click ok to continue")
+        || low.contains("opens in a new window")
+        || low.contains("opens in new tab")
+}
+
+fn has_downloadable_doc_ext(href: &str) -> bool {
+    let without_frag = href.split('#').next().unwrap_or(href);
+    let path_only = without_frag.split('?').next().unwrap_or(without_frag);
+    let low = path_only.trim().to_ascii_lowercase();
+    [".pdf", ".xlsx", ".xls", ".csv", ".zip"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+}
+
+fn title_from_doc_filename(url: &str) -> String {
+    let Ok(parsed) = Url::parse(url) else {
+        return String::new();
+    };
+    let seg = parsed
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .unwrap_or("");
+    let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+    let stem = decoded.rsplit_once('.').map(|(s, _)| s).unwrap_or(&decoded);
+    clean_text(&stem.replace(['_', '-'], " "))
 }
 
 fn bytes_contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -465,17 +1416,106 @@ fn adopt_atom_link(
     }
 }
 
+fn escape_bare_xml_ampersands(body: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !body.contains(&b'&') {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut out = Vec::with_capacity(body.len() + 32);
+    let mut i = 0usize;
+    while i < body.len() {
+        if body[i..].starts_with(b"<![CDATA[") {
+            if let Some(rel_end) = body[i + 9..].windows(3).position(|w| w == b"]]>") {
+                let end = i + 9 + rel_end + 3;
+                out.extend_from_slice(&body[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if body[i] == b'&' {
+            let max_end = (i + 18).min(body.len());
+            let valid_ref = body[i + 1..max_end]
+                .iter()
+                .position(|&b| b == b';')
+                .is_some_and(|rel_semi| {
+                    let spec = &body[i + 1..i + 1 + rel_semi];
+                    if spec.is_empty() {
+                        return false;
+                    }
+                    if spec[0] == b'#' {
+                        let rest = &spec[1..];
+                        if rest.starts_with(b"x") || rest.starts_with(b"X") {
+                            let hex = &rest[1..];
+                            !hex.is_empty()
+                                && hex.len() <= 6
+                                && hex.iter().all(|b| b.is_ascii_hexdigit())
+                        } else {
+                            !rest.is_empty()
+                                && rest.len() <= 7
+                                && rest.iter().all(|b| b.is_ascii_digit())
+                        }
+                    } else {
+                        spec[0].is_ascii_alphabetic()
+                            && spec.len() <= 16
+                            && spec
+                                .iter()
+                                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                    }
+                });
+            if valid_ref {
+                out.push(b'&');
+            } else {
+                out.extend_from_slice(b"&amp;");
+            }
+            i += 1;
+        } else {
+            out.push(body[i]);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn resolve_rss_general_ref(name: &str) -> String {
+    if let Some(resolved) = quick_xml::escape::resolve_xml_entity(name) {
+        return resolved.to_string();
+    }
+    match name {
+        "nbsp" => " ".to_string(),
+        "ndash" => "–".to_string(),
+        "mdash" => "—".to_string(),
+        "rsquo" | "lsquo" => "'".to_string(),
+        "rdquo" | "ldquo" => "\"".to_string(),
+        "hellip" => "…".to_string(),
+        "copy" => "©".to_string(),
+        "reg" => "®".to_string(),
+        "trade" => "™".to_string(),
+        other => format!("&{other};"),
+    }
+}
+
 pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, String> {
+    parse_rss_with_base(body, feed.url, feed)
+}
+
+pub fn parse_rss_with_base(
+    body: &[u8],
+    base_url: &str,
+    feed: &ReleaseFeed,
+) -> Result<Vec<ReleaseItem>, String> {
     // HC-13: Scan full buffer case-insensitively without allocating a 3 MB lowercase string
     // and without a 4 KB bypass window for `<!DOCTYPE`.
     if bytes_contains_ascii_ci(body, b"<!doctype") || bytes_contains_ascii_ci(body, b"<!entity") {
         return Err("feed declares a DOCTYPE/ENTITY; refusing to parse".to_string());
     }
-    let mut reader = Reader::from_reader(body);
-    reader.config_mut().trim_text(true);
+    let sanitized = escape_bare_xml_ampersands(body);
+    let mut reader = Reader::from_reader(sanitized.as_ref());
+    // VB-M45: Do NOT set `trim_text(true)` — trimming each XML text node collapses spaces
+    // around entity references like `Finance &amp; Planning` -> `Finance&Planning`.
     let mut buf = Vec::new();
     let mut in_item = false;
-    let mut tag_stack: Vec<String> = Vec::new();
+    // Track `(is_default_or_atom_ns, is_unprefixed, local_name)` on the tag stack so foreign
+    // extension tags (e.g. `<media:title>`, `<dc:title>`) never overwrite canonical fields.
+    let mut tag_stack: Vec<(bool, bool, String)> = Vec::new();
     let mut title = String::new();
     let mut link = String::new();
     let mut link_is_alternate = false;
@@ -485,12 +1525,16 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
     let mut atom_published = String::new();
     let mut atom_updated = String::new();
     let mut items = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                let prefix = e.name().prefix().map(|p| p.as_ref().to_ascii_lowercase());
+                let is_unprefixed = prefix.is_none();
+                let is_atom_or_default = is_unprefixed || prefix.as_deref() == Some(b"atom");
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                if !in_item && (name == "item" || name == "entry") {
+                if !in_item && is_atom_or_default && (name == "item" || name == "entry") {
                     in_item = true;
                     tag_stack.clear();
                     title.clear();
@@ -502,19 +1546,23 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                     atom_published.clear();
                     atom_updated.clear();
                 } else if in_item {
-                    tag_stack.push(name.clone());
-                    // Only capture direct-child `<link href="...">` of `<item>`/`<entry>` (depth == 1).
-                    if tag_stack.len() == 1 && name == "link" {
+                    tag_stack.push((is_atom_or_default, is_unprefixed, name.clone()));
+                    // Only capture direct-child `<link href="...">` (or `<atom:link>` when not rel="self").
+                    if tag_stack.len() == 1 && is_atom_or_default && name == "link" {
                         current_link_text.clear();
                         let (href_opt, rel_opt) = extract_link_href_and_rel(&e);
+                        let skip_prefixed_self =
+                            !is_unprefixed && rel_opt.as_deref() == Some("self");
                         if let Some(href) = href_opt {
                             current_link_has_href = true;
-                            adopt_atom_link(
-                                &mut link,
-                                &mut link_is_alternate,
-                                href,
-                                rel_opt.as_deref(),
-                            );
+                            if !skip_prefixed_self {
+                                adopt_atom_link(
+                                    &mut link,
+                                    &mut link_is_alternate,
+                                    href,
+                                    rel_opt.as_deref(),
+                                );
+                            }
                         } else {
                             current_link_has_href = false;
                         }
@@ -522,57 +1570,87 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 }
             }
             Ok(Event::Empty(e)) if in_item => {
+                let prefix = e.name().prefix().map(|p| p.as_ref().to_ascii_lowercase());
+                let is_unprefixed = prefix.is_none();
+                let is_atom_or_default = is_unprefixed || prefix.as_deref() == Some(b"atom");
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                if tag_stack.is_empty() && name == "link" {
+                if tag_stack.is_empty() && is_atom_or_default && name == "link" {
                     let (href_opt, rel_opt) = extract_link_href_and_rel(&e);
+                    let skip_prefixed_self = !is_unprefixed && rel_opt.as_deref() == Some("self");
                     if let Some(href) = href_opt {
-                        adopt_atom_link(
-                            &mut link,
-                            &mut link_is_alternate,
-                            href,
-                            rel_opt.as_deref(),
-                        );
+                        if !skip_prefixed_self {
+                            adopt_atom_link(
+                                &mut link,
+                                &mut link_is_alternate,
+                                href,
+                                rel_opt.as_deref(),
+                            );
+                        }
                     }
                 }
             }
             Ok(Event::Text(e)) if in_item && tag_stack.len() == 1 => {
+                let Some((is_atom_or_default, is_unprefixed, tag)) = tag_stack.last() else {
+                    buf.clear();
+                    continue;
+                };
                 let txt = e.decode().map(|c| c.into_owned()).unwrap_or_default();
-                match tag_stack.last().map(String::as_str).unwrap_or("") {
-                    "title" => title.push_str(&txt),
-                    "link" if !current_link_has_href => current_link_text.push_str(&txt),
-                    "pubdate" => rss_pub_date.push_str(&txt),
-                    "published" => atom_published.push_str(&txt),
-                    "updated" => atom_updated.push_str(&txt),
+                match tag.as_str() {
+                    // VB2-AWD-M15 / HR-13: Accept both unprefixed and `atom:`-prefixed title,
+                    // published, and updated elements while excluding foreign prefixes (media:/dc:).
+                    "title" if *is_atom_or_default => title.push_str(&txt),
+                    "link" if *is_atom_or_default && !current_link_has_href => {
+                        current_link_text.push_str(&txt);
+                    }
+                    "pubdate" if *is_unprefixed => rss_pub_date.push_str(&txt),
+                    "published" if *is_atom_or_default => atom_published.push_str(&txt),
+                    "updated" if *is_atom_or_default => atom_updated.push_str(&txt),
                     _ => {}
                 }
             }
             Ok(Event::GeneralRef(e)) if in_item && tag_stack.len() == 1 => {
+                let Some((is_atom_or_default, is_unprefixed, tag)) = tag_stack.last() else {
+                    buf.clear();
+                    continue;
+                };
                 let txt = if let Ok(Some(ch)) = e.resolve_char_ref() {
                     ch.to_string()
                 } else if let Ok(name) = e.decode() {
-                    quick_xml::escape::resolve_xml_entity(&name)
-                        .unwrap_or_default()
-                        .to_string()
+                    resolve_rss_general_ref(&name)
                 } else {
                     String::new()
                 };
-                match tag_stack.last().map(String::as_str).unwrap_or("") {
-                    "title" => title.push_str(&txt),
-                    "link" if !current_link_has_href => current_link_text.push_str(&txt),
-                    "pubdate" => rss_pub_date.push_str(&txt),
-                    "published" => atom_published.push_str(&txt),
-                    "updated" => atom_updated.push_str(&txt),
+                match tag.as_str() {
+                    "title" if *is_atom_or_default => title.push_str(&txt),
+                    "link" if *is_atom_or_default && !current_link_has_href => {
+                        current_link_text.push_str(&txt);
+                    }
+                    "pubdate" if *is_unprefixed => rss_pub_date.push_str(&txt),
+                    "published" if *is_atom_or_default => atom_published.push_str(&txt),
+                    "updated" if *is_atom_or_default => atom_updated.push_str(&txt),
                     _ => {}
                 }
             }
             Ok(Event::CData(e)) if in_item && tag_stack.len() == 1 => {
-                let txt = String::from_utf8_lossy(&e).into_owned();
-                match tag_stack.last().map(String::as_str).unwrap_or("") {
-                    "title" => title.push_str(&txt),
-                    "link" if !current_link_has_href => current_link_text.push_str(&txt),
-                    "pubdate" => rss_pub_date.push_str(&txt),
-                    "published" => atom_published.push_str(&txt),
-                    "updated" => atom_updated.push_str(&txt),
+                let Some((is_atom_or_default, is_unprefixed, tag)) = tag_stack.last() else {
+                    buf.clear();
+                    continue;
+                };
+                let raw_cdata = String::from_utf8_lossy(&e).into_owned();
+                match tag.as_str() {
+                    // CDATA in RSS titles frequently contains inline HTML tags/entities.
+                    "title" if *is_atom_or_default => {
+                        let stripped = tag_re().replace_all(&raw_cdata, " ");
+                        let numeric = decode_numeric_html_entities(&stripped);
+                        let named = decode_named_html_entities_except_amp(&numeric);
+                        title.push_str(&named.replace("&amp;", "&"));
+                    }
+                    "link" if *is_atom_or_default && !current_link_has_href => {
+                        current_link_text.push_str(&raw_cdata);
+                    }
+                    "pubdate" if *is_unprefixed => rss_pub_date.push_str(&raw_cdata),
+                    "published" if *is_atom_or_default => atom_published.push_str(&raw_cdata),
+                    "updated" if *is_atom_or_default => atom_updated.push_str(&raw_cdata),
                     _ => {}
                 }
             }
@@ -580,43 +1658,51 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
                 if in_item && tag_stack.is_empty() && (name == "item" || name == "entry") {
                     in_item = false;
-                    let cleaned_title = clean_text(&title);
+                    // VB-M45: Finalize without re-running `tag_re()` over XML-entity-decoded
+                    // text (so `&lt; 100 Cr &gt;` stays intact; CDATA HTML was already stripped).
+                    let cleaned_title = finalize_clean_text(&title);
                     if cleaned_title.len() >= 6 && is_english_title(&cleaned_title) {
-                        if let Some(url) = clean_link(&link, feed.url, feed) {
-                            let category = classify(feed, &cleaned_title);
-                            let id = ReleaseItem::compute_id(&url);
-                            let published_at = [
-                                atom_published.trim(),
-                                rss_pub_date.trim(),
-                                atom_updated.trim(),
-                            ]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .find_map(|raw| {
-                                chrono::DateTime::parse_from_rfc2822(raw)
-                                    .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
-                                    .ok()
-                                    .map(|dt| {
-                                        dt.with_timezone(&chrono::Utc)
-                                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                                    })
-                            });
-                            items.push(ReleaseItem {
-                                id,
-                                feed_id: feed.id.to_string(),
-                                category,
-                                title: cleaned_title,
-                                url,
-                                publisher: feed.publisher.to_string(),
-                                published_at,
-                            });
-                            if items.len() >= MAX_ITEMS_PER_FEED {
-                                break;
+                        if let Some(url) = clean_link(&link, base_url, feed) {
+                            // Deduplicate BEFORE applying `MAX_ITEMS_PER_FEED` (VB-M45).
+                            if seen_urls.insert(url.clone()) {
+                                let category = classify(feed, &cleaned_title);
+                                let id = ReleaseItem::compute_id(&url);
+                                let published_at = [
+                                    atom_published.trim(),
+                                    rss_pub_date.trim(),
+                                    atom_updated.trim(),
+                                ]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .find_map(|raw| {
+                                    chrono::DateTime::parse_from_rfc2822(raw)
+                                        .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
+                                        .ok()
+                                        .map(|dt| {
+                                            dt.with_timezone(&chrono::Utc)
+                                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                                        })
+                                });
+                                items.push(ReleaseItem {
+                                    id,
+                                    feed_id: feed.id.to_string(),
+                                    category,
+                                    title: cleaned_title,
+                                    url,
+                                    publisher: feed.publisher.to_string(),
+                                    published_at,
+                                });
+                                if items.len() >= MAX_ITEMS_PER_FEED {
+                                    break;
+                                }
                             }
                         }
                     }
                 } else if in_item {
-                    if tag_stack.len() == 1 && tag_stack.last().map(String::as_str) == Some("link")
+                    if tag_stack.len() == 1
+                        && tag_stack.last().is_some_and(|(is_atom_or_default, _, t)| {
+                            *is_atom_or_default && t == "link"
+                        })
                     {
                         if !current_link_has_href {
                             let trimmed = current_link_text.trim();
@@ -640,18 +1726,18 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
     Ok(items)
 }
 
-fn parse_cag_html(body: &[u8], feed: &ReleaseFeed) -> Vec<ReleaseItem> {
+fn parse_cag_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<ReleaseItem> {
     let html = String::from_utf8_lossy(body);
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     for caps in cag_anchor_re().captures_iter(&html) {
-        let href = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let href = decode_html_attr(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
         let raw_title = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         let title = clean_text(raw_title);
         if title.len() < 6 || !is_english_title(&title) {
             continue;
         }
-        let Some(url) = clean_link(href, feed.url, feed) else {
+        let Some(url) = clean_link(&href, base_url, feed) else {
             continue;
         };
         if !seen.insert(url.clone()) {
@@ -684,24 +1770,652 @@ fn parse_datagovin(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, 
         .cloned()
         .unwrap_or_default();
     let mut items = Vec::new();
-    for rec in records.into_iter().take(MAX_ITEMS_PER_FEED) {
+    let mut seen = HashSet::new();
+    for rec in records {
         let title_raw = rec
             .get("title")
-            .or_else(|| rec.get("name"))
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                rec.get("desc")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| rec.get("name").and_then(Value::as_str))
             .unwrap_or("");
         let title = clean_text(title_raw);
-        let raw_url = rec
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        let synthesized = rec
+            .get("index_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.contains(char::is_whitespace)
+                    && !s.contains('/')
+                    && !s.contains('?')
+                    && !s.contains('#')
+            })
+            .map(|idx| format!("https://api.data.gov.in/resource/{idx}"));
+        let fallback_url = rec
             .get("url")
             .or_else(|| rec.get("catalog_url"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let raw_url = synthesized.as_deref().unwrap_or(fallback_url);
+        let Some(url) = clean_link(raw_url, "https://api.data.gov.in/", feed) else {
+            continue;
+        };
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let published_at = rec
+            .get("created_date")
+            .and_then(Value::as_str)
+            .and_then(parse_release_date)
+            .or_else(|| {
+                rec.get("updated_date")
+                    .and_then(Value::as_str)
+                    .and_then(parse_release_date)
+            })
+            .or_else(|| {
+                rec.get("created")
+                    .or_else(|| rec.get("updated"))
+                    .and_then(Value::as_i64)
+                    .and_then(|ts| DateTime::from_timestamp(ts, 0))
+                    .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            });
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category: feed.category.to_string(),
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+fn parse_pib_english_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<ReleaseItem> {
+    let html = String::from_utf8_lossy(body);
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in html_anchor_re().captures_iter(&html) {
+        let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let Some(href) = extract_attr(attrs, attr_href_re()) else {
+            continue;
+        };
+        let href_low = href.to_ascii_lowercase();
+        if !(href_low.contains("pressreleasedetail.aspx")
+            || href_low.contains("pressreleasepage.aspx"))
+            || !href_low.contains("prid=")
+        {
+            continue;
+        }
+        let title = clean_text(inner);
         if title.len() < 6 || !is_english_title(&title) {
             continue;
         }
-        let Some(url) = clean_link(raw_url, "https://data.gov.in/", feed) else {
+        let Some(url) = clean_link(&href, base_url, feed) else {
             continue;
         };
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let category = classify(feed, &title);
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category,
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at: None,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    items
+}
+
+fn parse_sebi_listing_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<ReleaseItem> {
+    let html = String::from_utf8_lossy(body);
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for tr_caps in tr_re().captures_iter(&html) {
+        let row_html = tr_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let cells: Vec<&str> = td_re()
+            .captures_iter(row_html)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+        if cells.len() < 2 {
+            continue;
+        }
+        let published_at = parse_release_date(&clean_text(cells[0]));
+        let cell_html = cells[1];
+
+        // Find the first non-comment-form href in the title cell.
+        let mut chosen_href: Option<String> = None;
+        for hcaps in attr_href_re().captures_iter(cell_html) {
+            let candidate = hcaps
+                .get(1)
+                .or_else(|| hcaps.get(2))
+                .map(|m| decode_html_attr(m.as_str()))
+                .unwrap_or_default();
+            if candidate.is_empty()
+                || candidate
+                    .to_ascii_lowercase()
+                    .contains("publiccommentaction")
+            {
+                continue;
+            }
+            chosen_href = Some(candidate);
+            break;
+        }
+        let Some(href) = chosen_href else {
+            continue;
+        };
+
+        // SEBI often embeds a nested `<a ...PublicCommentAction...>Click here...</a>` inside both
+        // the `title="..."` attribute and inner text. Prefer the clean prefix before `<a`, with
+        // fallback to stripped cell text.
+        let raw_title = sebi_title_attr_re()
+            .captures(cell_html)
+            .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+            .unwrap_or_else(|| {
+                sebi_comment_link_re()
+                    .replace_all(cell_html, " ")
+                    .into_owned()
+            });
+        let mut title = clean_text(&raw_title);
+        if let Some(idx) = title
+            .to_ascii_lowercase()
+            .find("click here to provide your comments")
+        {
+            title = title[..idx].trim().to_string();
+        }
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        let Some(url) = clean_link(&href, base_url, feed) else {
+            continue;
+        };
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let category = classify(feed, &title);
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category,
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    items
+}
+
+fn parse_sansad_ls_questions(
+    body: &[u8],
+    base_url: &str,
+    feed: &ReleaseFeed,
+) -> Result<Vec<ReleaseItem>, String> {
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|e| format!("JSON parse error: {e}"))?;
+    let mut questions: Vec<&Value> = Vec::new();
+    match &parsed {
+        Value::Array(arr) => {
+            for elem in arr {
+                if let Some(list) = elem.get("listOfQuestions").and_then(Value::as_array) {
+                    questions.extend(list.iter());
+                } else if elem.is_object() && elem.get("questionsFilePath").is_some() {
+                    questions.push(elem);
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(list) = map
+                .get("listOfQuestions")
+                .or_else(|| map.get("records"))
+                .or_else(|| map.get("data"))
+                .and_then(Value::as_array)
+            {
+                questions.extend(list.iter());
+            }
+        }
+        _ => {}
+    }
+
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for q in questions {
+        let raw_url = q
+            .get("questionsFilePath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_url.is_empty() {
+            continue;
+        }
+        let subject = q
+            .get("subjects")
+            .or_else(|| q.get("subject"))
+            .and_then(Value::as_str)
+            .map(clean_text)
+            .unwrap_or_default();
+        if subject.is_empty() {
+            continue;
+        }
+        let qno = q.get("quesNo").and_then(|v| match v {
+            Value::Number(n) => Some(n.to_string()),
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        });
+        let ministry = q
+            .get("ministry")
+            .and_then(Value::as_str)
+            .map(clean_text)
+            .filter(|s| !s.is_empty());
+        let raw_title = match (qno, ministry) {
+            (Some(n), Some(m)) => format!("LS Q.{n} ({m}): {subject}"),
+            (Some(n), None) => format!("LS Q.{n}: {subject}"),
+            (None, Some(m)) => format!("LS Question ({m}): {subject}"),
+            (None, None) => subject,
+        };
+        let title = clean_text(&raw_title);
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        let Some(url) = clean_link(raw_url, base_url, feed) else {
+            continue;
+        };
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let published_at = q
+            .get("date")
+            .and_then(Value::as_str)
+            .and_then(parse_release_date);
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category: feed.category.to_string(),
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+fn parse_sansad_bills(
+    body: &[u8],
+    base_url: &str,
+    feed: &ReleaseFeed,
+) -> Result<Vec<ReleaseItem>, String> {
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|e| format!("JSON parse error: {e}"))?;
+    let records: Vec<&Value> = match &parsed {
+        Value::Object(map) => map
+            .get("records")
+            .or_else(|| map.get("data"))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().collect())
+            .unwrap_or_default(),
+        Value::Array(arr) => arr.iter().collect(),
+        _ => Vec::new(),
+    };
+
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for rec in records {
+        let title_raw = rec
+            .get("billName")
+            .or_else(|| rec.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let title = clean_text(title_raw);
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        let mut raw_url = [
+            "billGazettedFile",
+            "billPassedInBothHousesFile",
+            "billPassedInLSFile",
+            "billPassedInRSFile",
+            "billIntroducedFile",
+        ]
+        .into_iter()
+        .find_map(|k| {
+            rec.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+        if raw_url.is_empty() {
+            continue;
+        }
+        if raw_url.to_ascii_lowercase().contains("/getfile/")
+            && !raw_url.to_ascii_lowercase().contains("source=")
+        {
+            if raw_url.contains('?') {
+                raw_url.push_str("&source=legislation");
+            } else {
+                raw_url.push_str("?source=legislation");
+            }
+        }
+        let Some(url) = clean_link(&raw_url, base_url, feed) else {
+            continue;
+        };
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let published_at = [
+            "billGazettedDate",
+            "billPassedInBothHousesDate",
+            "billPassedInLSDate",
+            "billPassedInRSDate",
+            "billIntroducedDate",
+        ]
+        .into_iter()
+        .find_map(|k| {
+            rec.get(k)
+                .and_then(Value::as_str)
+                .and_then(parse_release_date)
+        });
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category: feed.category.to_string(),
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+fn parse_cci_orders(
+    body: &[u8],
+    base_url: &str,
+    feed: &ReleaseFeed,
+) -> Result<Vec<ReleaseItem>, String> {
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|e| format!("JSON parse error: {e}"))?;
+    let records = parsed
+        .get("data")
+        .or_else(|| parsed.get("records"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for rec in records {
+        if let Some(lang) = rec.get("lang").and_then(Value::as_str) {
+            let l = lang.trim().to_ascii_lowercase();
+            if !l.is_empty() && l != "en" {
+                continue;
+            }
+        }
+
+        // Primary: direct PDF path inside HTML-entity-escaped JSON `file_content`.
+        let mut raw_url: Option<String> =
+            rec.get("file_content")
+                .and_then(Value::as_str)
+                .and_then(|fc| {
+                    let decoded = fc.replace("&quot;", "\"").replace("&amp;", "&");
+                    let arr = serde_json::from_str::<Value>(&decoded).ok()?;
+                    arr.as_array()?.iter().find_map(|entry| {
+                        entry
+                            .get("file_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| {
+                                if s.starts_with("http://")
+                                    || s.starts_with("https://")
+                                    || s.starts_with('/')
+                                {
+                                    s.to_string()
+                                } else {
+                                    format!("/{s}")
+                                }
+                            })
+                    })
+                });
+
+        // Fallback: href embedded in `files` HTML snippet or order details route.
+        if raw_url.is_none() {
+            raw_url = rec
+                .get("files")
+                .and_then(Value::as_str)
+                .and_then(|html| extract_attr(html, attr_href_re()));
+        }
+        if raw_url.is_none() {
+            if let Some(id_val) = rec.get("id").and_then(|v| match v {
+                Value::Number(n) => Some(n.to_string()),
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            }) {
+                raw_url = Some(format!(
+                    "https://www.cci.gov.in/antitrust/orders/details/{id_val}/0"
+                ));
+            }
+        }
+        let Some(raw_u) = raw_url else {
+            continue;
+        };
+
+        let section = rec
+            .get("title")
+            .and_then(Value::as_str)
+            .map(clean_text)
+            .unwrap_or_default();
+        let case_no = rec
+            .get("case_no")
+            .and_then(Value::as_str)
+            .map(clean_text)
+            .unwrap_or_default();
+        let order_type = rec
+            .get("type")
+            .and_then(Value::as_str)
+            .map(clean_text)
+            .unwrap_or_default();
+        let desc = rec
+            .get("description")
+            .and_then(Value::as_str)
+            .map(clean_text)
+            .unwrap_or_default();
+
+        let mut meta_parts = Vec::new();
+        if !case_no.is_empty() {
+            meta_parts.push(format!("Case {case_no}"));
+        }
+        if !section.is_empty() {
+            meta_parts.push(section);
+        }
+        let prefix = if meta_parts.is_empty() {
+            "CCI Antitrust Order".to_string()
+        } else {
+            format!("CCI Antitrust Order ({})", meta_parts.join(", "))
+        };
+        let suffix = match (order_type.is_empty(), desc.is_empty()) {
+            (false, false) => format!("{order_type} — {desc}"),
+            (false, true) => order_type,
+            (true, false) => desc,
+            (true, true) => String::new(),
+        };
+        let combined = if suffix.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}: {suffix}")
+        };
+        let title = clean_text(&combined);
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        let Some(url) = clean_link(&raw_u, base_url, feed) else {
+            continue;
+        };
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let published_at = rec
+            .get("order_date")
+            .and_then(Value::as_str)
+            .and_then(parse_release_date)
+            .or_else(|| {
+                rec.get("main_order_date")
+                    .and_then(Value::as_str)
+                    .and_then(parse_release_date)
+            });
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category: feed.category.to_string(),
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+fn parse_mospi_nada(
+    body: &[u8],
+    base_url: &str,
+    feed: &ReleaseFeed,
+) -> Result<Vec<ReleaseItem>, String> {
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|e| format!("JSON parse error: {e}"))?;
+    let rows = parsed
+        .pointer("/result/rows")
+        .or_else(|| parsed.get("rows"))
+        .or_else(|| parsed.get("records"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        let title_raw = row.get("title").and_then(Value::as_str).unwrap_or("");
+        let title = clean_text(title_raw);
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        let fallback_url = row.get("id").and_then(|v| match v {
+            Value::String(s) if !s.trim().is_empty() => Some(format!(
+                "https://microdata.gov.in/NADA/index.php/catalog/{}",
+                s.trim()
+            )),
+            Value::Number(n) => Some(format!(
+                "https://microdata.gov.in/NADA/index.php/catalog/{n}"
+            )),
+            _ => None,
+        });
+        let raw_url = row
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(fallback_url)
+            .unwrap_or_default();
+        let Some(url) = clean_link(&raw_url, base_url, feed) else {
+            continue;
+        };
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let published_at = row
+            .get("created")
+            .and_then(Value::as_str)
+            .and_then(parse_release_date)
+            .or_else(|| {
+                row.get("changed")
+                    .and_then(Value::as_str)
+                    .and_then(parse_release_date)
+            });
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category: feed.category.to_string(),
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+fn parse_tn_gos_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<ReleaseItem> {
+    let html = String::from_utf8_lossy(body);
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in tn_go_block_re().captures_iter(&html) {
+        let href = decode_html_attr(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+        let go_no = clean_text(caps.get(2).map(|m| m.as_str()).unwrap_or(""));
+        let detail = clean_text(caps.get(3).map(|m| m.as_str()).unwrap_or(""));
+        let combined = match (go_no.is_empty(), detail.is_empty()) {
+            (false, false) => format!("{go_no} — {detail}"),
+            (false, true) => go_no,
+            (true, false) => detail,
+            (true, true) => String::new(),
+        };
+        let title = clean_text(&combined);
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        let Some(url) = clean_link(&href, base_url, feed) else {
+            continue;
+        };
+        if !url.to_ascii_lowercase().contains(TN_CMS_CDN_HOST) {
+            continue;
+        }
+        if !seen.insert(url.clone()) {
+            continue;
+        }
         let id = ReleaseItem::compute_id(&url);
         items.push(ReleaseItem {
             id,
@@ -712,18 +2426,284 @@ fn parse_datagovin(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, 
             publisher: feed.publisher.to_string(),
             published_at: None,
         });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
     }
-    Ok(items)
+    if items.is_empty() {
+        return parse_html_pdf_links(body, base_url, feed)
+            .into_iter()
+            .filter(|i| i.url.to_ascii_lowercase().contains(TN_CMS_CDN_HOST))
+            .collect();
+    }
+    items
 }
 
-/// Validate URL policy and resolve DNS via `tokio::net::lookup_host`, requiring EVERY
-/// resolved IP address to pass `is_public_ip` unless `allow_private` is `true` (test-only).
-async fn resolve_and_validate_url(
+fn parse_meghalaya_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<ReleaseItem> {
+    let html = String::from_utf8_lossy(body);
+    if !html.contains("views-field-title") {
+        return parse_html_pdf_links(body, base_url, feed);
+    }
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for li_caps in li_re().captures_iter(&html) {
+        let li_html = li_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let Some(t_caps) = meghalaya_title_re().captures(li_html) else {
+            continue;
+        };
+        let title = clean_text(t_caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        let pdf_href = html_anchor_re().captures_iter(li_html).find_map(|ac| {
+            let attrs = ac.get(1).map(|m| m.as_str()).unwrap_or("");
+            let href = extract_attr(attrs, attr_href_re())?;
+            has_downloadable_doc_ext(&href).then_some(href)
+        });
+        let Some(href) = pdf_href else {
+            continue;
+        };
+        let Some(url) = clean_link(&href, base_url, feed) else {
+            continue;
+        };
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let published_at = meghalaya_date_re()
+            .captures(li_html)
+            .and_then(|c| c.get(1).map(|m| m.as_str()))
+            .and_then(|s| parse_release_date(&clean_text(s)));
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category: feed.category.to_string(),
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    if items.is_empty() {
+        return parse_html_pdf_links(body, base_url, feed);
+    }
+    items
+}
+
+fn parse_mizoram_dipr_html(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<ReleaseItem> {
+    let html = String::from_utf8_lossy(body);
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in html_anchor_re().captures_iter(&html) {
+        let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let Some(href) = extract_attr(attrs, attr_href_re()) else {
+            continue;
+        };
+        if !href.to_ascii_lowercase().contains("/post/") {
+            continue;
+        }
+        let title = clean_text(inner);
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        let Some(url) = clean_link(&href, base_url, feed) else {
+            continue;
+        };
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let category = classify(feed, &title);
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category,
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at: None,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    items
+}
+
+/// Generic HTML document link extractor for official portals publishing direct PDF/XLS/CSV/ZIP links
+/// (TRAI, GST Council, India Budget, AP Finance, Tripura, Meghalaya Finance, Haryana, Rajasthan,
+/// Sikkim, West Bengal, Ladakh, Jammu & Kashmir). Prefers rich `aria-label` when inner text is generic
+/// (`View`, `Download (2.5 MB)`, etc.) and falls back cleanly to inner text, `title`, or filename stem.
+fn parse_html_pdf_links(body: &[u8], base_url: &str, feed: &ReleaseFeed) -> Vec<ReleaseItem> {
+    let html = String::from_utf8_lossy(body);
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in html_anchor_re().captures_iter(&html) {
+        let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let Some(href) = extract_attr(attrs, attr_href_re()) else {
+            continue;
+        };
+        if !has_downloadable_doc_ext(&href) {
+            continue;
+        }
+        let Some(url) = clean_link(&href, base_url, feed) else {
+            continue;
+        };
+
+        let inner_clean = clean_text(inner);
+        let aria_clean = extract_attr(attrs, attr_aria_label_re())
+            .map(|a| clean_aria_label_title(&a))
+            .unwrap_or_default();
+        let title_attr_clean = extract_attr(attrs, attr_title_re())
+            .map(|t| clean_text(&t))
+            .filter(|t| !is_external_link_warning(t))
+            .unwrap_or_default();
+
+        let title = if aria_clean.len() >= 6
+            && (is_generic_anchor_text(&inner_clean) || aria_clean.len() > inner_clean.len() + 8)
+        {
+            aria_clean
+        } else if !is_generic_anchor_text(&inner_clean) {
+            inner_clean
+        } else if title_attr_clean.len() >= 6 && !is_generic_anchor_text(&title_attr_clean) {
+            title_attr_clean
+        } else if aria_clean.len() >= 6 {
+            aria_clean
+        } else {
+            title_from_doc_filename(&url)
+        };
+
+        if title.len() < 6 || !is_english_title(&title) {
+            continue;
+        }
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let category = classify(feed, &title);
+        let id = ReleaseItem::compute_id(&url);
+        items.push(ReleaseItem {
+            id,
+            feed_id: feed.id.to_string(),
+            category,
+            title,
+            url,
+            publisher: feed.publisher.to_string(),
+            published_at: None,
+        });
+        if items.len() >= MAX_ITEMS_PER_FEED {
+            break;
+        }
+    }
+    items
+}
+
+struct SsrfValidatingDnsResolver {
+    allow_private: bool,
+}
+
+impl reqwest::dns::Resolve for SsrfValidatingDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_private = self.allow_private;
+        let host_nodot = name
+            .as_str()
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        Box::pin(async move {
+            if host_nodot.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid URL: missing hostname",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = host_nodot.parse::<IpAddr>() {
+                if !allow_private && !is_public_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("SSRF blocked: refused non-public IP address '{ip}'."),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            let lookup_iter = tokio::net::lookup_host((host_nodot.as_str(), 0))
+                .await
+                .map_err(|e| {
+                    Box::new(std::io::Error::new(
+                        e.kind(),
+                        format!("DNS resolution failed for '{host_nodot}': {e}"),
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?;
+            let mut addrs: Vec<SocketAddr> = Vec::new();
+            for addr in lookup_iter {
+                if !allow_private && !is_public_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "SSRF blocked: hostname '{host_nodot}' resolved to non-public IP '{}'.",
+                            addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("DNS resolution returned no addresses for '{host_nodot}'."),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            addrs.sort_by_key(|a| a.is_ipv6());
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+static PUBLIC_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+static PRIVATE_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+/// Shared pooled `reqwest::Client` reusing TLS root store & connections while enforcing
+/// SSRF IP validation inside `reqwest::dns::Resolve` at connect time (VB-L33).
+fn shared_http_client(allow_private: bool) -> Result<&'static reqwest::Client, String> {
+    let cell = if allow_private {
+        &PRIVATE_HTTP_CLIENT
+    } else {
+        &PUBLIC_HTTP_CLIENT
+    };
+    cell.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(USER_AGENT)
+            .dns_resolver(Arc::new(SsrfValidatingDnsResolver { allow_private }))
+            .build()
+            .map_err(|e| format!("HTTP client error: {}", sanitize_reqwest_error(e, &[])))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+/// Validate URL policy and literal IP safety before handing to the pooled DNS-validating client.
+fn validate_url_policy(
     raw_url: &str,
     require_https: bool,
     allow_private: bool,
     secrets: &[&str],
-) -> Result<(Url, String, Vec<SocketAddr>), String> {
+) -> Result<(Url, String), String> {
     let cleaned = validate_safe_http_url_opts(raw_url, require_https, allow_private, 2048)
         .map_err(|e| format!("SSRF blocked: {}", redact_release_secrets(&e, secrets)))?;
     let parsed = Url::parse(&cleaned).map_err(|e| {
@@ -744,68 +2724,46 @@ async fn resolve_and_validate_url(
     if host_nodot.is_empty() {
         return Err("Invalid URL: missing hostname".to_string());
     }
-    let port = parsed.port_or_known_default().unwrap_or(443);
-
     if let Ok(ip) = host_nodot.parse::<IpAddr>() {
         if !allow_private && !is_public_ip(ip) {
             return Err(format!(
                 "SSRF blocked: refused non-public IP address '{ip}'."
             ));
         }
-        return Ok((parsed, host_nodot, vec![SocketAddr::new(ip, port)]));
     }
-
-    let lookup_iter = tokio::net::lookup_host((host_nodot.as_str(), port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for '{host_nodot}': {e}"))?;
-
-    let mut addrs: Vec<SocketAddr> = Vec::new();
-    for addr in lookup_iter {
-        if !allow_private && !is_public_ip(addr.ip()) {
-            return Err(format!(
-                "SSRF blocked: hostname '{host_nodot}' resolved to non-public IP '{}'.",
-                addr.ip()
-            ));
-        }
-        if !addrs.contains(&addr) {
-            addrs.push(addr);
-        }
-    }
-    if addrs.is_empty() {
-        return Err(format!(
-            "DNS resolution returned no addresses for '{host_nodot}'."
-        ));
-    }
-    addrs.sort_by_key(|a| a.is_ipv6());
-    Ok((parsed, host_nodot, addrs))
+    Ok((parsed, host_nodot))
 }
 
-fn build_pinned_client(
-    parsed: &Url,
-    host_nodot: &str,
-    addrs: &[SocketAddr],
-    timeout: Duration,
-) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout.max(Duration::from_millis(50)))
-        .user_agent(USER_AGENT);
+fn remaining_before(deadline: tokio::time::Instant) -> Result<Duration, String> {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Err("Request timed out".to_string());
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
 
-    if host_nodot.parse::<IpAddr>().is_err() {
-        if let Some(raw_host) = parsed.host_str() {
-            builder = builder.resolve_to_addrs(raw_host, addrs);
-            if raw_host != host_nodot {
-                builder = builder.resolve_to_addrs(host_nodot, addrs);
-            }
-        } else {
-            builder = builder.resolve_to_addrs(host_nodot, addrs);
+/// Parse HTTP `Retry-After` header (integer/float delta seconds or RFC 2822 HTTP-date),
+/// clamped to `1..=ALERT_BACKOFF_MAX_SECS`.
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            let ceil = secs.ceil().clamp(1.0, ALERT_BACKOFF_MAX_SECS as f64) as u64;
+            return Some(ceil);
         }
     }
-
-    builder
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", sanitize_reqwest_error(e, &[])))
+    if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
+        let delta = (dt.with_timezone(&Utc) - Utc::now()).num_seconds();
+        return Some(delta.clamp(1, ALERT_BACKOFF_MAX_SECS) as u64);
+    }
+    None
 }
 
 /// Perform an SSRF-safe, DNS-pinned GET validating EVERY redirect hop against public IP rules
@@ -846,11 +2804,73 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts(
     secrets: &[&str],
     allowed_hosts: Option<&[&str]>,
 ) -> Result<Vec<u8>, String> {
+    fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
+        initial_url,
+        max_bytes,
+        timeout,
+        max_redirects,
+        require_https,
+        allow_private,
+        secrets,
+        allowed_hosts,
+    )
+    .await
+    .map(|(bytes, _)| bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
+    initial_url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    max_redirects: usize,
+    require_https: bool,
+    allow_private: bool,
+    secrets: &[&str],
+    allowed_hosts: Option<&[&str]>,
+) -> Result<(Vec<u8>, String), String> {
+    match fetch_url_ssrf_safe_conditional(
+        initial_url,
+        max_bytes,
+        timeout,
+        max_redirects,
+        require_https,
+        allow_private,
+        secrets,
+        allowed_hosts,
+        None,
+    )
+    .await?
+    {
+        ConditionalFetchResult::Modified {
+            bytes, final_url, ..
+        } => Ok((bytes, final_url)),
+        ConditionalFetchResult::NotModified { .. } => Err("Unexpected HTTP 304".to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_url_ssrf_safe_conditional(
+    initial_url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    max_redirects: usize,
+    require_https: bool,
+    allow_private: bool,
+    secrets: &[&str],
+    allowed_hosts: Option<&[&str]>,
+    cond: Option<&FeedConditionalHeaders>,
+) -> Result<ConditionalFetchResult, String> {
+    // VB-M48: Enforce ONE overall wall-clock deadline spanning DNS, every redirect hop,
+    // response headers, and streaming body chunks.
+    let deadline = tokio::time::Instant::now() + timeout.max(Duration::from_millis(50));
+    let client = shared_http_client(allow_private)?;
     let mut current_url = initial_url.to_string();
 
     for hop in 0..=max_redirects {
-        let (parsed, host_nodot, addrs) =
-            resolve_and_validate_url(&current_url, require_https, allow_private, secrets).await?;
+        let rem = remaining_before(deadline)?;
+        let (parsed, host_nodot) =
+            validate_url_policy(&current_url, require_https, allow_private, secrets)?;
         if let Some(hosts) = allowed_hosts {
             let host_low = host_nodot.to_ascii_lowercase();
             if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host_low)) {
@@ -859,11 +2879,18 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts(
                 ));
             }
         }
-        let client = build_pinned_client(&parsed, &host_nodot, &addrs, timeout)?;
-        let mut resp = client
-            .get(parsed.clone())
-            .send()
+        let mut req = client.get(parsed.clone()).timeout(rem);
+        if let Some(c) = cond {
+            if let Some(ref etag) = c.etag {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(ref lm) = c.last_modified {
+                req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+            }
+        }
+        let mut resp = tokio::time::timeout(rem, req.send())
             .await
+            .map_err(|_| "Fetch timed out".to_string())?
             .map_err(|e| format!("Fetch failed: {}", sanitize_reqwest_error(e, secrets)))?;
 
         let status = resp.status().as_u16();
@@ -885,6 +2912,24 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts(
             continue;
         }
 
+        let resp_etag = sanitize_http_validator(
+            resp.headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+        );
+        let resp_lm = sanitize_http_validator(
+            resp.headers()
+                .get(reqwest::header::LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok()),
+        );
+
+        if status == 304 && cond.is_some() {
+            return Ok(ConditionalFetchResult::NotModified {
+                etag: resp_etag.or_else(|| cond.and_then(|c| c.etag.clone())),
+                last_modified: resp_lm.or_else(|| cond.and_then(|c| c.last_modified.clone())),
+            });
+        }
+
         if !resp.status().is_success() {
             return Err(format!("HTTP {status}"));
         }
@@ -900,23 +2945,64 @@ async fn fetch_url_ssrf_safe_bounded_with_hosts(
             .map(|cl| (cl as usize).min(max_bytes).min(64 * 1024))
             .unwrap_or(0);
         let mut buf: Vec<u8> = Vec::with_capacity(init_cap);
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("Body read failed: {}", sanitize_reqwest_error(e, secrets)))?
-        {
+        loop {
+            let chunk_rem = remaining_before(deadline)?;
+            let next_chunk = tokio::time::timeout(chunk_rem, resp.chunk())
+                .await
+                .map_err(|_| "Body read timed out".to_string())?
+                .map_err(|e| format!("Body read failed: {}", sanitize_reqwest_error(e, secrets)))?;
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err("Response exceeded MAX_FEED_BYTES".to_string());
             }
             buf.extend_from_slice(&chunk);
         }
-        return Ok(buf);
+        return Ok(ConditionalFetchResult::Modified {
+            bytes: buf,
+            final_url: parsed.to_string(),
+            etag: resp_etag,
+            last_modified: resp_lm,
+        });
     }
 
     Err(format!("Too many redirects (max {max_redirects})"))
 }
 
-/// Perform an SSRF-safe, DNS-pinned JSON POST with redirects disabled (`Policy::none()`).
+/// Perform an SSRF-safe, DNS-validated JSON POST with redirects disabled (`Policy::none()`),
+/// returning `(status_code, optional_retry_after_secs)` under a single overall deadline.
+async fn post_json_ssrf_safe_detailed(
+    target_url: &str,
+    payload: &Value,
+    timeout: Duration,
+    require_https: bool,
+    allow_private: bool,
+    secrets: &[&str],
+) -> Result<(u16, Option<u64>), String> {
+    let eff_timeout = timeout.max(Duration::from_millis(50));
+    let (parsed, _) = validate_url_policy(target_url, require_https, allow_private, secrets)?;
+    let client = shared_http_client(allow_private)?;
+    let resp = tokio::time::timeout(
+        eff_timeout,
+        client
+            .post(parsed)
+            .timeout(eff_timeout)
+            .json(payload)
+            .send(),
+    )
+    .await
+    .map_err(|_| "Webhook POST timed out".to_string())?
+    .map_err(|e| sanitize_reqwest_error(e, secrets))?;
+    let status = resp.status().as_u16();
+    let retry_after = (status == 429)
+        .then(|| parse_retry_after_secs(resp.headers()))
+        .flatten();
+    Ok((status, retry_after))
+}
+
+/// Perform an SSRF-safe, DNS-validated JSON POST with redirects disabled (`Policy::none()`).
+#[cfg_attr(not(test), allow(dead_code))]
 async fn post_json_ssrf_safe(
     target_url: &str,
     payload: &Value,
@@ -925,37 +3011,149 @@ async fn post_json_ssrf_safe(
     allow_private: bool,
     secrets: &[&str],
 ) -> Result<u16, String> {
-    let (parsed, host_nodot, addrs) =
-        resolve_and_validate_url(target_url, require_https, allow_private, secrets).await?;
-    let client = build_pinned_client(&parsed, &host_nodot, &addrs, timeout)?;
-    let resp = client
-        .post(parsed)
-        .json(payload)
-        .send()
-        .await
-        .map_err(|e| sanitize_reqwest_error(e, secrets))?;
-    Ok(resp.status().as_u16())
+    post_json_ssrf_safe_detailed(
+        target_url,
+        payload,
+        timeout,
+        require_https,
+        allow_private,
+        secrets,
+    )
+    .await
+    .map(|(code, _)| code)
 }
 
-/// Asynchronously scan all configured official feeds with SSRF-safe DNS-pinned per-hop redirect
+fn resolve_feed_urls(feed: &ReleaseFeed) -> Vec<String> {
+    let now = Utc::now();
+    let current_year = now.year().max(2026);
+    let current_fy_start = if now.month() >= 4 {
+        now.year()
+    } else {
+        now.year() - 1
+    }
+    .max(2026);
+    let current_fy_end_short = (current_fy_start + 1) % 100;
+    let mut urls = Vec::with_capacity(1 + feed.extra_urls.len());
+    for &raw in std::iter::once(&feed.url).chain(feed.extra_urls.iter()) {
+        let resolved = if feed.id == "sansad-bills" && raw.contains("billYear=2026") {
+            raw.replace("billYear=2026", &format!("billYear={current_year}"))
+        } else if feed.id == "tn-gos" && raw.contains("year=MjAyNg==") {
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(current_year.to_string());
+            raw.replace("year=MjAyNg==", &format!("year={encoded}"))
+        } else if feed.id == "haryana-finance" && raw.contains("/budget-2026-27/") {
+            raw.replace(
+                "/budget-2026-27/",
+                &format!("/budget-{current_fy_start}-{current_fy_end_short:02}/"),
+            )
+        } else {
+            raw.to_string()
+        };
+        urls.push(resolved);
+    }
+    urls
+}
+
+fn parse_feed_body(
+    feed: &ReleaseFeed,
+    bytes: &[u8],
+    base_url: &str,
+) -> Result<Vec<ReleaseItem>, String> {
+    match feed.kind {
+        "rss" => parse_rss_with_base(bytes, base_url, feed),
+        "cag_html" => Ok(parse_cag_html(bytes, base_url, feed)),
+        "datagovin" => parse_datagovin(bytes, feed),
+        "pib_html" => Ok(parse_pib_english_html(bytes, base_url, feed)),
+        "sebi_html" => Ok(parse_sebi_listing_html(bytes, base_url, feed)),
+        "sansad_ls_questions" => parse_sansad_ls_questions(bytes, base_url, feed),
+        "sansad_bills" => parse_sansad_bills(bytes, base_url, feed),
+        "cci_orders" => parse_cci_orders(bytes, base_url, feed),
+        "mospi_nada" => parse_mospi_nada(bytes, base_url, feed),
+        "tn_gos" => Ok(parse_tn_gos_html(bytes, base_url, feed)),
+        "meghalaya_html" => Ok(parse_meghalaya_html(bytes, base_url, feed)),
+        "mizoram_html" => Ok(parse_mizoram_dipr_html(bytes, base_url, feed)),
+        "html_pdfs" => Ok(parse_html_pdf_links(bytes, base_url, feed)),
+        _ => Err(format!("Unsupported feed kind {}", feed.kind)),
+    }
+}
+
+/// Asynchronously scan all configured official feeds with bounded concurrency (`FEED_SCAN_CONCURRENCY`),
+/// tight per-request timeouts (`FEED_FETCH_TIMEOUT_SECS`), SSRF-safe DNS-pinned per-hop redirect
 /// validation, bounded streaming reads, and credential-redacted error recording.
 pub async fn scan_feeds() -> Vec<FeedScanResult> {
-    let mut handles = Vec::new();
-    for feed in FEEDS {
-        handles.push(tokio::spawn(async move { scan_single_feed(feed).await }));
-    }
-
-    let mut results = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(res) = h.await {
-            results.push(res);
-        }
-    }
-    results
+    scan_feeds_with_conditions(&HashMap::new()).await
 }
 
-async fn scan_single_feed(feed: &ReleaseFeed) -> FeedScanResult {
-    let mut url = feed.url.to_string();
+/// Same as `scan_feeds`, pre-loading stored `ETag` / `Last-Modified` validators from
+/// `release_feed_status` so unchanged single-URL feeds short-circuit via HTTP `304 Not Modified`.
+pub async fn scan_feeds_with_db(db: &Database) -> Vec<FeedScanResult> {
+    let mut cond_map: HashMap<String, FeedConditionalHeaders> = HashMap::new();
+    {
+        let read = db.read().await;
+        if let Ok(rows) = read
+            .query_all(
+                "SELECT feed_id, etag, last_modified, last_ok_at, total_items \
+                 FROM release_feed_status",
+                &[],
+            )
+            .await
+        {
+            for r in rows {
+                let has_baseline =
+                    r.get_opt_str("last_ok_at").is_some() && r.get_i64("total_items") > 0;
+                if !has_baseline {
+                    continue;
+                }
+                let etag = sanitize_http_validator(r.get_opt_str("etag").as_deref());
+                let last_modified =
+                    sanitize_http_validator(r.get_opt_str("last_modified").as_deref());
+                if etag.is_some() || last_modified.is_some() {
+                    cond_map.insert(
+                        r.get_str("feed_id"),
+                        FeedConditionalHeaders {
+                            etag,
+                            last_modified,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    scan_feeds_with_conditions(&cond_map).await
+}
+
+async fn scan_feeds_with_conditions(
+    conditions: &HashMap<String, FeedConditionalHeaders>,
+) -> Vec<FeedScanResult> {
+    let sem = Arc::new(tokio::sync::Semaphore::new(FEED_SCAN_CONCURRENCY));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, feed) in FEEDS.iter().enumerate() {
+        let sem_c = Arc::clone(&sem);
+        let cond = if feed.extra_urls.is_empty() {
+            conditions.get(feed.id).cloned()
+        } else {
+            None
+        };
+        join_set.spawn(async move { (idx, scan_single_feed(feed, sem_c, cond).await) });
+    }
+
+    let mut ordered: Vec<(usize, FeedScanResult)> = Vec::with_capacity(FEEDS.len());
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(pair) => ordered.push(pair),
+            Err(je) => tracing::error!(error = %je, "release feed scan worker failed"),
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    ordered.into_iter().map(|(_, res)| res).collect()
+}
+
+async fn scan_single_feed(
+    feed: &'static ReleaseFeed,
+    sem: Arc<tokio::sync::Semaphore>,
+    cond: Option<FeedConditionalHeaders>,
+) -> FeedScanResult {
+    let mut urls = resolve_feed_urls(feed);
     let mut api_key_secret = String::new();
     if let Some(env_var) = feed.requires_env {
         let val = std::env::var(env_var).unwrap_or_default();
@@ -963,108 +3161,194 @@ async fn scan_single_feed(feed: &ReleaseFeed) -> FeedScanResult {
         if trimmed.is_empty() {
             return FeedScanResult {
                 feed_id: feed.id.to_string(),
-                items: Vec::new(),
-                error: None,
                 skipped: true,
+                ..Default::default()
             };
         }
         api_key_secret = trimmed.to_string();
-        if let Ok(mut parsed_feed_url) = Url::parse(&url) {
-            parsed_feed_url
-                .query_pairs_mut()
-                .append_pair("api-key", trimmed);
-            url = parsed_feed_url.to_string();
-        } else {
-            return FeedScanResult {
-                feed_id: feed.id.to_string(),
-                items: Vec::new(),
-                error: Some("Invalid configured feed URL".to_string()),
-                skipped: false,
-            };
+        for u in &mut urls {
+            if let Ok(mut parsed_feed_url) = Url::parse(u) {
+                parsed_feed_url
+                    .query_pairs_mut()
+                    .append_pair("api-key", trimmed);
+                *u = parsed_feed_url.to_string();
+            } else {
+                return FeedScanResult {
+                    feed_id: feed.id.to_string(),
+                    error: Some("Invalid configured feed URL".to_string()),
+                    ..Default::default()
+                };
+            }
         }
     }
 
-    let secrets: Vec<&str> = if api_key_secret.is_empty() {
-        Vec::new()
-    } else {
-        vec![api_key_secret.as_str()]
-    };
-
-    let bytes = match fetch_url_ssrf_safe_bounded_with_hosts(
-        &url,
-        MAX_FEED_BYTES,
-        Duration::from_secs(12),
-        MAX_FEED_REDIRECTS,
-        true,
-        false,
-        &secrets,
-        Some(feed.hosts),
-    )
-    .await
-    {
-        Ok(b) => b,
-        Err(e) => {
-            return FeedScanResult {
+    // Fast path for single-URL feeds: supports HTTP 304 Not Modified and captures ETag / Last-Modified.
+    if urls.len() == 1 {
+        let page_url = urls.remove(0);
+        let _permit = sem.acquire_owned().await;
+        let secrets: Vec<&str> = if api_key_secret.is_empty() {
+            Vec::new()
+        } else {
+            vec![api_key_secret.as_str()]
+        };
+        return match fetch_url_ssrf_safe_conditional(
+            &page_url,
+            MAX_FEED_BYTES,
+            Duration::from_secs(FEED_FETCH_TIMEOUT_SECS),
+            MAX_FEED_REDIRECTS,
+            true,
+            false,
+            &secrets,
+            Some(feed.hosts),
+            cond.as_ref(),
+        )
+        .await
+        {
+            Ok(ConditionalFetchResult::NotModified {
+                etag,
+                last_modified,
+            }) => FeedScanResult {
                 feed_id: feed.id.to_string(),
-                items: Vec::new(),
+                not_modified: true,
+                etag,
+                last_modified,
+                ..Default::default()
+            },
+            Ok(ConditionalFetchResult::Modified {
+                bytes,
+                final_url,
+                etag,
+                last_modified,
+            }) => match parse_feed_body(feed, &bytes, &final_url) {
+                Ok(mut items) => {
+                    let mut seen: HashSet<String> = HashSet::new();
+                    items.retain(|it| seen.insert(it.url.clone()));
+                    items.truncate(MAX_ITEMS_PER_FEED);
+                    FeedScanResult {
+                        feed_id: feed.id.to_string(),
+                        items,
+                        etag,
+                        last_modified,
+                        ..Default::default()
+                    }
+                }
+                Err(e) => FeedScanResult {
+                    feed_id: feed.id.to_string(),
+                    error: Some(redact_release_secrets(&e, &secrets)),
+                    ..Default::default()
+                },
+            },
+            Err(e) => FeedScanResult {
+                feed_id: feed.id.to_string(),
                 error: Some(redact_release_secrets(&e, &secrets)),
-                skipped: false,
+                ..Default::default()
+            },
+        };
+    }
+
+    let api_key_arc = Arc::new(api_key_secret);
+    let mut page_set = tokio::task::JoinSet::new();
+    for (page_idx, page_url) in urls.into_iter().enumerate() {
+        let sem_c = Arc::clone(&sem);
+        let key_c = Arc::clone(&api_key_arc);
+        page_set.spawn(async move {
+            let _permit = sem_c.acquire_owned().await;
+            let secrets: Vec<&str> = if key_c.is_empty() {
+                Vec::new()
+            } else {
+                vec![key_c.as_str()]
             };
-        }
-    };
+            let res = fetch_url_ssrf_safe_bounded_with_hosts_and_final_url(
+                &page_url,
+                MAX_FEED_BYTES,
+                Duration::from_secs(FEED_FETCH_TIMEOUT_SECS),
+                MAX_FEED_REDIRECTS,
+                true,
+                false,
+                &secrets,
+                Some(feed.hosts),
+            )
+            .await
+            .and_then(|(bytes, final_url)| parse_feed_body(feed, &bytes, &final_url))
+            .map_err(|e| redact_release_secrets(&e, &secrets));
+            (page_idx, res)
+        });
+    }
 
-    match feed.kind {
-        "rss" => match parse_rss(&bytes, feed) {
-            Ok(items) => FeedScanResult {
-                feed_id: feed.id.to_string(),
-                items,
-                error: None,
-                skipped: false,
-            },
-            Err(e) => FeedScanResult {
-                feed_id: feed.id.to_string(),
-                items: Vec::new(),
-                error: Some(redact_release_secrets(&e, &secrets)),
-                skipped: false,
-            },
-        },
-        "cag_html" => FeedScanResult {
+    let mut page_outcomes: Vec<(usize, Result<Vec<ReleaseItem>, String>)> = Vec::new();
+    while let Some(joined) = page_set.join_next().await {
+        match joined {
+            Ok(outcome) => page_outcomes.push(outcome),
+            Err(je) => {
+                tracing::error!(feed_id = feed.id, error = %je, "multi-URL feed page worker failed")
+            }
+        }
+    }
+    page_outcomes.sort_by_key(|(idx, _)| *idx);
+
+    let mut combined: Vec<ReleaseItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut any_ok = false;
+    let mut failed_pages = 0usize;
+    let mut first_err: Option<String> = None;
+
+    for (_, outcome) in page_outcomes {
+        match outcome {
+            Ok(page_items) => {
+                any_ok = true;
+                for item in page_items {
+                    if combined.len() >= MAX_ITEMS_PER_FEED {
+                        break;
+                    }
+                    if seen.insert(item.url.clone()) {
+                        combined.push(item);
+                    }
+                }
+            }
+            Err(e) => {
+                failed_pages += 1;
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if any_ok {
+        if failed_pages > 0 {
+            tracing::warn!(
+                feed_id = feed.id,
+                failed_pages,
+                sample_error = first_err.as_deref().unwrap_or(""),
+                "multi-URL release feed had partial page failures; preserving succeeded items"
+            );
+        }
+        FeedScanResult {
             feed_id: feed.id.to_string(),
-            items: parse_cag_html(&bytes, feed),
-            error: None,
-            skipped: false,
-        },
-        "datagovin" => match parse_datagovin(&bytes, feed) {
-            Ok(items) => FeedScanResult {
-                feed_id: feed.id.to_string(),
-                items,
-                error: None,
-                skipped: false,
-            },
-            Err(e) => FeedScanResult {
-                feed_id: feed.id.to_string(),
-                items: Vec::new(),
-                error: Some(redact_release_secrets(&e, &secrets)),
-                skipped: false,
-            },
-        },
-        _ => FeedScanResult {
+            items: combined,
+            ..Default::default()
+        }
+    } else {
+        FeedScanResult {
             feed_id: feed.id.to_string(),
-            items: Vec::new(),
-            error: Some(format!("Unsupported feed kind {}", feed.kind)),
-            skipped: false,
-        },
+            error: first_err.or_else(|| Some("No feed URLs configured".to_string())),
+            ..Default::default()
+        }
     }
 }
 
 /// Store scanned feed items with 0-item bootstrap guard: the first successful scan with >0 items
 /// records a baseline (`baseline = true`) and emits zero alerts so new feeds never flood channels.
+///
+/// Batches URL existence checks and inserts, aggregates per-feed totals in one grouped query,
+/// persists conditional HTTP validators (`etag`/`last_modified`), and only bumps `ReadCache`
+/// generation when new items or feed status changes occurred.
 pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<Value, DbError> {
     let now = utc_now_iso();
     let mut new_items: Vec<Value> = Vec::new();
     let mut feed_summaries: Vec<Value> = Vec::new();
 
-    let mut tx = db.tx().await?;
+    let mut tx = db.tx_no_bump().await?;
     if tx.is_postgres() {
         tx.query_opt(
             "SELECT pg_advisory_xact_lock(?)",
@@ -1073,27 +3357,83 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         .await?;
     }
 
+    // Pre-load all existing feed statuses in a single round-trip instead of N per-feed queries.
+    struct ExistingFeedMeta {
+        prev_ok: bool,
+        prev_total: i64,
+        prev_error: Option<String>,
+        prev_etag: Option<String>,
+        prev_last_modified: Option<String>,
+    }
+    let existing_rows = tx
+        .query_all(
+            "SELECT feed_id, last_ok_at, last_error, total_items, etag, last_modified \
+             FROM release_feed_status",
+            &[],
+        )
+        .await?;
+    let mut existing_by_feed: HashMap<String, ExistingFeedMeta> =
+        HashMap::with_capacity(existing_rows.len());
+    for r in existing_rows {
+        existing_by_feed.insert(
+            r.get_str("feed_id"),
+            ExistingFeedMeta {
+                prev_ok: r.get_opt_str("last_ok_at").is_some(),
+                prev_total: r.get_i64("total_items"),
+                prev_error: r.get_opt_str("last_error"),
+                prev_etag: r.get_opt_str("etag"),
+                prev_last_modified: r.get_opt_str("last_modified"),
+            },
+        );
+    }
+
+    // Track URLs inserted in earlier feeds within this transaction to avoid cross-feed duplicates.
+    let mut seen_urls_in_tx: HashSet<String> = HashSet::new();
+    let mut any_mutated = false;
+
+    struct PendingOkFeed<'a> {
+        res: &'a FeedScanResult,
+        is_bootstrap: bool,
+        inserted_for_feed: i64,
+        prev_ok: bool,
+        prev_total: i64,
+        prev_error: Option<String>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    }
+    let mut ok_feeds: Vec<PendingOkFeed<'_>> = Vec::with_capacity(results.len());
+    let mut needs_count_refresh = false;
+
     for res in results {
         if res.skipped {
             continue;
         }
-        let existing_status = tx
-            .query_opt(
-                "SELECT last_ok_at, total_items FROM release_feed_status WHERE feed_id = ?",
-                &[DbValue::from(res.feed_id.as_str())],
-            )
-            .await?;
-        let prev_total = existing_status
-            .as_ref()
-            .map(|r| r.get_i64("total_items"))
-            .unwrap_or(0);
-        let prev_ok = existing_status
-            .as_ref()
-            .and_then(|r| r.get_opt_str("last_ok_at"))
-            .is_some();
+        let meta = existing_by_feed.get(&res.feed_id);
+        let prev_total = meta.map(|m| m.prev_total).unwrap_or(0);
+        let prev_ok = meta.map(|m| m.prev_ok).unwrap_or(false);
+        let prev_error = meta.and_then(|m| m.prev_error.clone());
+        let eff_etag = if res.not_modified {
+            res.etag
+                .clone()
+                .or_else(|| meta.and_then(|m| m.prev_etag.clone()))
+        } else {
+            // VB-M51: On a fresh 200 OK response, overwrite stored validators directly
+            // (including clearing them to NULL if the origin dropped ETag/Last-Modified).
+            res.etag.clone()
+        };
+        let eff_lm = if res.not_modified {
+            res.last_modified
+                .clone()
+                .or_else(|| meta.and_then(|m| m.prev_last_modified.clone()))
+        } else {
+            res.last_modified.clone()
+        };
 
         if let Some(ref err) = res.error {
             let safe_err = redact_release_secrets(err, &[]);
+            if prev_error.as_deref() != Some(safe_err.as_str()) {
+                any_mutated = true;
+            }
             tx.execute(
                 "INSERT INTO release_feed_status (feed_id, last_checked_at, last_error, last_new_count, total_items) \
                  VALUES (?, ?, ?, 0, ?) \
@@ -1116,85 +3456,219 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
             continue;
         }
 
+        if res.not_modified && prev_ok && prev_total > 0 {
+            if prev_error.is_some() {
+                any_mutated = true;
+            }
+            ok_feeds.push(PendingOkFeed {
+                res,
+                is_bootstrap: false,
+                inserted_for_feed: 0,
+                prev_ok,
+                prev_total,
+                prev_error,
+                etag: eff_etag,
+                last_modified: eff_lm,
+            });
+            continue;
+        }
+
         // 0-item bootstrap guard: never mark baseline established until a feed actually returns >= 1 item!
         let is_bootstrap = (!prev_ok) || (prev_total == 0);
-        let mut inserted_for_feed = 0i64;
+        let status_val = if is_bootstrap { "baseline" } else { "new" };
+
+        // Deduplicate items within this feed & transaction before querying DB.
+        let mut unique_items: Vec<&ReleaseItem> = Vec::with_capacity(res.items.len());
+        let mut local_seen: HashSet<&str> = HashSet::with_capacity(res.items.len());
         for item in &res.items {
-            let status_val = if is_bootstrap { "baseline" } else { "new" };
-            let affected = tx
-                .execute(
-                    "INSERT INTO release_items \
-                     (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(url) DO NOTHING",
-                    &[
-                        DbValue::from(item.id.as_str()),
-                        DbValue::from(item.feed_id.as_str()),
-                        DbValue::from(item.category.as_str()),
-                        DbValue::from(item.title.as_str()),
-                        DbValue::from(item.url.as_str()),
-                        DbValue::from(item.publisher.as_str()),
-                        DbValue::from(item.published_at.as_deref()),
-                        DbValue::from(now.as_str()),
-                        DbValue::from(status_val),
-                    ],
-                )
-                .await?;
-            if affected > 0 {
-                inserted_for_feed += 1;
-                if !is_bootstrap {
-                    new_items.push(json!({
-                        "id": item.id,
-                        "feed_id": item.feed_id,
-                        "category": item.category,
-                        "title": item.title,
-                        "url": item.url,
-                        "publisher": item.publisher,
-                        "published_at": item.published_at,
-                        "first_seen_at": now,
-                    }));
+            if !seen_urls_in_tx.contains(&item.url) && local_seen.insert(item.url.as_str()) {
+                unique_items.push(item);
+            }
+        }
+
+        // Batch-check existing URLs in chunks of 100 so steady-state scans execute 0 INSERTs.
+        let mut existing_urls: HashSet<String> = HashSet::new();
+        for chunk in unique_items.chunks(100) {
+            let ph = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT url FROM release_items WHERE url IN ({ph})");
+            let params: Vec<DbValue> = chunk
+                .iter()
+                .map(|it| DbValue::from(it.url.as_str()))
+                .collect();
+            let rows = tx.query_all(&sql, &params).await?;
+            for r in rows {
+                existing_urls.insert(r.get_str("url"));
+            }
+        }
+
+        let to_insert: Vec<&ReleaseItem> = unique_items
+            .into_iter()
+            .filter(|it| !existing_urls.contains(&it.url))
+            .collect();
+
+        let mut inserted_for_feed = 0i64;
+        for chunk in to_insert.chunks(50) {
+            let row_tuples = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "INSERT INTO release_items \
+                 (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                 VALUES {row_tuples} ON CONFLICT(url) DO NOTHING"
+            );
+            let mut params: Vec<DbValue> = Vec::with_capacity(chunk.len() * 9);
+            for item in chunk {
+                params.push(DbValue::from(item.id.as_str()));
+                params.push(DbValue::from(item.feed_id.as_str()));
+                params.push(DbValue::from(item.category.as_str()));
+                params.push(DbValue::from(item.title.as_str()));
+                params.push(DbValue::from(item.url.as_str()));
+                params.push(DbValue::from(item.publisher.as_str()));
+                params.push(DbValue::from(item.published_at.as_deref()));
+                params.push(DbValue::from(now.as_str()));
+                params.push(DbValue::from(status_val));
+            }
+            let affected = tx.execute(&sql, &params).await?;
+            if affected == chunk.len() as u64 {
+                for item in chunk {
+                    seen_urls_in_tx.insert(item.url.clone());
+                    inserted_for_feed += 1;
+                    if !is_bootstrap {
+                        new_items.push(json!({
+                            "id": item.id,
+                            "feed_id": item.feed_id,
+                            "category": item.category,
+                            "title": item.title,
+                            "url": item.url,
+                            "publisher": item.publisher,
+                            "published_at": item.published_at,
+                            "first_seen_at": now,
+                        }));
+                    }
+                }
+            } else if affected > 0 {
+                // Rare conflict fallback: verify which chunk rows were inserted with this timestamp.
+                let ph = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let check_sql = format!(
+                    "SELECT url FROM release_items WHERE first_seen_at = ? AND url IN ({ph})"
+                );
+                let mut check_params = Vec::with_capacity(chunk.len() + 1);
+                check_params.push(DbValue::from(now.as_str()));
+                for item in chunk {
+                    check_params.push(DbValue::from(item.url.as_str()));
+                }
+                let inserted_urls: HashSet<String> = tx
+                    .query_all(&check_sql, &check_params)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.get_str("url"))
+                    .collect();
+                for item in chunk {
+                    if inserted_urls.contains(&item.url) {
+                        seen_urls_in_tx.insert(item.url.clone());
+                        inserted_for_feed += 1;
+                        if !is_bootstrap {
+                            new_items.push(json!({
+                                "id": item.id,
+                                "feed_id": item.feed_id,
+                                "category": item.category,
+                                "title": item.title,
+                                "url": item.url,
+                                "publisher": item.publisher,
+                                "published_at": item.published_at,
+                                "first_seen_at": now,
+                            }));
+                        }
+                    }
                 }
             }
         }
 
-        let cnt_row = tx
-            .query_opt(
-                "SELECT COUNT(*) AS c FROM release_items WHERE feed_id = ? AND status != ?",
-                &[
-                    DbValue::from(res.feed_id.as_str()),
-                    DbValue::from(NON_ENGLISH_STATUS),
-                ],
-            )
-            .await?;
-        let new_total = cnt_row.map(|r| r.get_i64("c")).unwrap_or(0);
-        let eff_last_ok = if new_total > 0 || prev_ok {
+        if inserted_for_feed > 0 || prev_total == 0 || !prev_ok {
+            needs_count_refresh = true;
+        }
+        if inserted_for_feed > 0 || prev_error.is_some() {
+            any_mutated = true;
+        }
+
+        ok_feeds.push(PendingOkFeed {
+            res,
+            is_bootstrap,
+            inserted_for_feed,
+            prev_ok,
+            prev_total,
+            prev_error,
+            etag: eff_etag,
+            last_modified: eff_lm,
+        });
+    }
+
+    // One grouped COUNT(*) query across all feeds instead of 25 sequential full-table scans.
+    let feed_counts: HashMap<String, i64> = if needs_count_refresh {
+        tx.query_all(
+            "SELECT feed_id, COUNT(*) AS c FROM release_items WHERE status != ? GROUP BY feed_id",
+            &[DbValue::from(NON_ENGLISH_STATUS)],
+        )
+        .await?
+        .into_iter()
+        .map(|r| (r.get_str("feed_id"), r.get_i64("c")))
+        .collect()
+    } else {
+        HashMap::new()
+    };
+
+    for pf in ok_feeds {
+        let new_total = if needs_count_refresh {
+            feed_counts.get(&pf.res.feed_id).copied().unwrap_or(0)
+        } else {
+            pf.prev_total
+        };
+        if new_total != pf.prev_total || pf.prev_error.is_some() {
+            any_mutated = true;
+        }
+        let eff_last_ok = if new_total > 0 || pf.prev_ok {
             Some(now.as_str())
         } else {
             None
         };
         tx.execute(
-            "INSERT INTO release_feed_status (feed_id, last_checked_at, last_ok_at, last_error, last_new_count, total_items) \
-             VALUES (?, ?, ?, NULL, ?, ?) \
+            "INSERT INTO release_feed_status \
+             (feed_id, last_checked_at, last_ok_at, last_error, last_new_count, total_items, etag, last_modified) \
+             VALUES (?, ?, ?, NULL, ?, ?, ?, ?) \
              ON CONFLICT(feed_id) DO UPDATE SET last_checked_at = excluded.last_checked_at, \
              last_ok_at = COALESCE(excluded.last_ok_at, release_feed_status.last_ok_at), \
-             last_error = NULL, last_new_count = excluded.last_new_count, total_items = excluded.total_items",
+             last_error = NULL, last_new_count = excluded.last_new_count, \
+             total_items = excluded.total_items, \
+             etag = excluded.etag, \
+             last_modified = excluded.last_modified",
             &[
-                DbValue::from(res.feed_id.as_str()),
+                DbValue::from(pf.res.feed_id.as_str()),
                 DbValue::from(now.as_str()),
                 DbValue::from(eff_last_ok),
-                DbValue::Int(if is_bootstrap { 0 } else { inserted_for_feed }),
+                DbValue::Int(if pf.is_bootstrap { 0 } else { pf.inserted_for_feed }),
                 DbValue::Int(new_total),
+                DbValue::from(pf.etag.as_deref()),
+                DbValue::from(pf.last_modified.as_deref()),
             ],
         )
         .await?;
         feed_summaries.push(json!({
-            "feed_id": res.feed_id,
+            "feed_id": pf.res.feed_id,
             "ok": true,
-            "baseline": is_bootstrap,
-            "new": if is_bootstrap { 0 } else { inserted_for_feed },
+            "baseline": pf.is_bootstrap,
+            "not_modified": pf.res.not_modified,
+            "new": if pf.is_bootstrap { 0 } else { pf.inserted_for_feed },
             "total": new_total,
         }));
     }
 
+    if any_mutated {
+        tx.mark_mutated();
+    }
     tx.commit().await?;
     Ok(json!({
         "scanned_at": now,
@@ -1204,27 +3678,314 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
     }))
 }
 
-/// Queue Stage 1 S1 tasks in `just-released` for newly seen auditable releases.
+fn is_inherently_official_domain(host: &str) -> bool {
+    let low = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    low == "sansad.in"
+        || low.ends_with(".gov.in")
+        || low.ends_with(".nic.in")
+        || low.ends_with(".parliament.in")
+        || low.ends_with(".sansad.in")
+}
+
+fn build_s1_allowed_domains(feed_id: &str, url: &str) -> Vec<String> {
+    let mut domains: Vec<String> = Vec::new();
+    let mut push_unique = |dom: &str| {
+        let norm = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !norm.is_empty() && !domains.contains(&norm) {
+            domains.push(norm);
+        }
+    };
+
+    if let Some(feed) = find_feed(feed_id) {
+        for &d in feed.allowed_domains {
+            push_unique(d);
+        }
+    }
+
+    let url_host = Url::parse(url).ok().and_then(|u| {
+        u.host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    });
+
+    let is_cag = feed_id == "cag"
+        || url_host
+            .as_deref()
+            .is_some_and(|h| h == "cag.gov.in" || h == "www.cag.gov.in");
+    if is_cag {
+        push_unique("cag.gov.in");
+        push_unique(CAG_PDF_CDN_HOST);
+    }
+
+    if let Some(host) = url_host {
+        push_unique(&host);
+    }
+
+    domains
+}
+
+async fn missions_has_listing_source_col(tx: &mut DbTx<'_>) -> Result<bool, DbError> {
+    let sql = if tx.is_postgres() {
+        "SELECT 1 AS present FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'missions' AND column_name = 'listing_source' \
+         LIMIT 1"
+    } else {
+        "SELECT 1 AS present FROM pragma_table_info('missions') WHERE name = 'listing_source' LIMIT 1"
+    };
+    Ok(tx.query_opt(sql, &[]).await?.is_some())
+}
+
+async fn ensure_auto_project_mission(
+    tx: &mut DbTx<'_>,
+    feed: &ReleaseFeed,
+    meta: &AutoProjectMeta,
+    has_listing_source_col: bool,
+    now: &str,
+) -> Result<(Option<String>, bool), DbError> {
+    if let Some(existing) = tx
+        .query_opt(
+            "SELECT id, status FROM missions WHERE slug = ?",
+            &[DbValue::from(meta.slug)],
+        )
+        .await?
+    {
+        if existing.get_str("status") == "archived" {
+            return Ok((None, false));
+        }
+        return Ok((Some(existing.get_str("id")), false));
+    }
+
+    let mid = format!("mis-auto-{}", meta.slug);
+    let anchors = json!([
+        "RTI-Act-2005-Sec-4",
+        "National-Data-Sharing-and-Accessibility-Policy-2012"
+    ]);
+    // VB-L33: Aggregate URLs across ALL feeds sharing this auto-project slug (e.g.
+    // `tripura-dipr` + `tripura-finance` -> `tripura-government-releases`).
+    let mut sources: Vec<Value> = Vec::new();
+    let mut seen_source_urls: HashSet<&str> = HashSet::new();
+    let mut push_feed_sources = |f: &ReleaseFeed| {
+        if seen_source_urls.insert(f.url) {
+            sources.push(json!({
+                "name": f.name,
+                "publisher": f.publisher,
+                "url": f.url,
+            }));
+        }
+        for &extra in f.extra_urls.iter().take(2) {
+            if seen_source_urls.insert(extra) {
+                sources.push(json!({
+                    "name": f.name,
+                    "publisher": f.publisher,
+                    "url": extra,
+                }));
+            }
+        }
+    };
+    push_feed_sources(feed);
+    for other in FEEDS {
+        if other.id != feed.id && other.auto_project.is_some_and(|m| m.slug == meta.slug) {
+            push_feed_sources(other);
+        }
+    }
+    let scope_obj = json!({
+        "scope": [
+            format!("Official English documents and datasets published by {} ({}).", meta.agency, meta.jurisdiction),
+            "Strict three-stage swarm verification: S1 source fingerprinting, dual-model R1 extraction, and peer-verified X1 cross-checks."
+        ],
+        "out_of_scope": [
+            "Any private individual, beneficiary, or named officer (strict DPDP Act 2023 zero-PII rule; institutional entities only).",
+            "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting only).",
+            "Any gated, paywalled, CAPTCHA-protected, or non-official source (IT Act 2000 Sec 43 public records only)."
+        ]
+    });
+
+    let inserted = if has_listing_source_col {
+        tx.execute(
+            "INSERT INTO missions (\
+                id, slug, title, description, pillar, methodology_code, jurisdiction, \
+                ministry_or_authority, statutory_anchors_json, data_mode, status, priority, \
+                posted_by_name, posted_by_handle, posted_by_url, \
+                project_sources_json, project_scope_json, listing_source, created_at\
+             ) VALUES (?, ?, ?, ?, ?, 'S1', ?, ?, ?, 'live_public', 'active', ?, \
+                       'AI Watchdogs Release Watcher', '@aiwatchdogs', 'https://aiwatchdogs.in/releases', \
+                       ?, ?, 'auto', ?) \
+             ON CONFLICT(slug) DO NOTHING",
+            &[
+                DbValue::from(mid.as_str()),
+                DbValue::from(meta.slug),
+                DbValue::from(meta.title),
+                DbValue::from(meta.description),
+                DbValue::from(meta.category),
+                DbValue::from(meta.jurisdiction),
+                DbValue::from(meta.agency),
+                DbValue::from(dumps_json(&anchors)),
+                DbValue::Int(meta.priority),
+                DbValue::from(dumps_json(&Value::Array(sources))),
+                DbValue::from(dumps_json(&scope_obj)),
+                DbValue::from(now),
+            ],
+        )
+        .await?
+            > 0
+    } else {
+        tx.execute(
+            "INSERT INTO missions (\
+                id, slug, title, description, pillar, methodology_code, jurisdiction, \
+                ministry_or_authority, statutory_anchors_json, data_mode, status, priority, \
+                posted_by_name, posted_by_handle, posted_by_url, \
+                project_sources_json, project_scope_json, created_at\
+             ) VALUES (?, ?, ?, ?, ?, 'S1', ?, ?, ?, 'live_public', 'active', ?, \
+                       'AI Watchdogs Release Watcher', '@aiwatchdogs', 'https://aiwatchdogs.in/releases', \
+                       ?, ?, ?) \
+             ON CONFLICT(slug) DO NOTHING",
+            &[
+                DbValue::from(mid.as_str()),
+                DbValue::from(meta.slug),
+                DbValue::from(meta.title),
+                DbValue::from(meta.description),
+                DbValue::from(meta.category),
+                DbValue::from(meta.jurisdiction),
+                DbValue::from(meta.agency),
+                DbValue::from(dumps_json(&anchors)),
+                DbValue::Int(meta.priority),
+                DbValue::from(dumps_json(&Value::Array(sources))),
+                DbValue::from(dumps_json(&scope_obj)),
+                DbValue::from(now),
+            ],
+        )
+        .await?
+            > 0
+    };
+
+    let resolved = tx
+        .query_opt(
+            "SELECT id, status FROM missions WHERE slug = ?",
+            &[DbValue::from(meta.slug)],
+        )
+        .await?;
+    let resolved_id = resolved.and_then(|r| {
+        if r.get_str("status") == "archived" {
+            None
+        } else {
+            Some(r.get_str("id"))
+        }
+    });
+    Ok((resolved_id, inserted))
+}
+
+#[derive(Debug, Clone)]
+struct QueueCandidate {
+    id: String,
+    feed_id: String,
+    category: String,
+    title: String,
+    url: String,
+    publisher: String,
+    bootstrap_seed: bool,
+}
+
+/// Fairly select up to `total_cap` items across feeds using round-robin passes, capping each
+/// `feed_id` to at most `per_feed_cap` items so no single bursty feed starves other portals.
+fn select_fair_per_feed(
+    candidates: Vec<QueueCandidate>,
+    per_feed_cap: usize,
+    total_cap: usize,
+) -> Vec<QueueCandidate> {
+    if per_feed_cap == 0 || total_cap == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut by_feed: BTreeMap<String, Vec<QueueCandidate>> = BTreeMap::new();
+    for c in candidates {
+        let bucket = by_feed.entry(c.feed_id.clone()).or_default();
+        if bucket.len() < per_feed_cap {
+            bucket.push(c);
+        }
+    }
+    let mut feed_order: Vec<String> = FEEDS
+        .iter()
+        .map(|f| f.id.to_string())
+        .filter(|id| by_feed.contains_key(id))
+        .collect();
+    for k in by_feed.keys() {
+        if !feed_order.contains(k) {
+            feed_order.push(k.clone());
+        }
+    }
+
+    let mut selected = Vec::with_capacity(total_cap);
+    for round in 0..per_feed_cap {
+        let mut progressed = false;
+        for fid in &feed_order {
+            if selected.len() >= total_cap {
+                return selected;
+            }
+            if let Some(bucket) = by_feed.get(fid) {
+                if let Some(item) = bucket.get(round) {
+                    selected.push(item.clone());
+                    progressed = true;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    selected
+}
+
+/// Queue Stage 1 S1 tasks for newly seen auditable releases:
+/// - Legacy 5 feeds (`pib`, `cag`, `rbi-publications`, `sebi`, `data-gov-in`) route to `just-released`.
+/// - Wave-1 Union & State feeds auto-upsert dedicated `listing_source = 'auto'` missions and route there.
+/// - Enforces per-feed cap (`DEFAULT_RELEASE_PER_FEED_SCAN_CAP`), per-scan total cap
+///   (`DEFAULT_RELEASE_SCAN_TASK_CAP`), and daily cap (`DEFAULT_RELEASE_DAILY_TASK_CAP`) so deploy
+///   scans never spike Postgres while continuously feeding fresh work every 15 minutes.
 pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
-    if matches!(
-        std::env::var("AIWATCHDOGS_DISABLE_RELEASE_TASKS")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    ) {
+    if crate::env_truthy("AIWATCHDOGS_DISABLE_RELEASE_TASKS") {
         return Ok(json!({"queued": [], "queued_count": 0, "disabled": true}));
     }
 
-    let now = utc_now_iso();
     let daily_cap: i64 = std::env::var("AIWATCHDOGS_RELEASE_DAILY_TASK_CAP")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(20)
-        .clamp(1, 200);
+        .unwrap_or(DEFAULT_RELEASE_DAILY_TASK_CAP)
+        .clamp(1, 500);
+    let per_feed_cap: usize = std::env::var("AIWATCHDOGS_RELEASE_PER_FEED_SCAN_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_RELEASE_PER_FEED_SCAN_CAP)
+        .clamp(1, 50);
+    let scan_cap: usize = std::env::var("AIWATCHDOGS_RELEASE_SCAN_TASK_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_RELEASE_SCAN_TASK_CAP)
+        .clamp(1, 100);
+    let has_datagovin_key = !std::env::var("AIWATCHDOGS_DATA_GOV_IN_API_KEY")
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
 
-    let mut tx = db.tx().await?;
+    queue_release_tasks_inner(db, daily_cap, per_feed_cap, scan_cap, has_datagovin_key).await
+}
+
+async fn queue_release_tasks_inner(
+    db: &Database,
+    daily_cap: i64,
+    per_feed_cap: usize,
+    scan_cap: usize,
+    has_datagovin_key: bool,
+) -> Result<Value, DbError> {
+    let now_dt = Utc::now();
+    let now = now_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let today_start = format!("{}T00:00:00Z", now_dt.format("%Y-%m-%d"));
+    let tomorrow_start = format!(
+        "{}T00:00:00Z",
+        (now_dt.date_naive() + ChronoDuration::days(1)).format("%Y-%m-%d")
+    );
+
+    // VB-M41: Use `tx_no_bump()` and only call `tx.mark_mutated()` when rows actually change
+    // so steady-state 304/empty release scans never invalidate `ReadCache`.
+    let mut tx = db.tx_no_bump().await?;
+    let mut any_mutated = false;
     if tx.is_postgres() {
         tx.query_opt(
             "SELECT pg_advisory_xact_lock(?)",
@@ -1232,96 +3993,268 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
         )
         .await?;
     }
-    let Some(mission) = tx
+
+    let just_released_mission_id = tx
         .query_opt(
-            "SELECT id, slug FROM missions WHERE slug = ? AND status != 'archived'",
+            "SELECT id FROM missions WHERE slug = ? AND status != 'archived'",
             &[DbValue::from(RELEASES_PROJECT_SLUG)],
         )
         .await?
-    else {
-        tx.commit().await?;
-        return Ok(json!({"queued": [], "queued_count": 0}));
-    };
-    let mission_id = mission.get_str("id");
-    let today_prefix = &now[..10];
+        .map(|r| r.get_str("id"));
+
+    // VB-L34: Sargable UTC day range predicate instead of `queued_at LIKE 'YYYY-MM-DD%'`.
     let already_today = tx
         .query_opt(
-            "SELECT COUNT(*) AS c FROM release_items WHERE queued_at LIKE ?",
-            &[DbValue::from(format!("{today_prefix}%"))],
+            "SELECT COUNT(*) AS c FROM release_items WHERE queued_at >= ? AND queued_at < ?",
+            &[
+                DbValue::from(today_start.as_str()),
+                DbValue::from(tomorrow_start.as_str()),
+            ],
         )
         .await?
         .map(|r| r.get_i64("c"))
         .unwrap_or(0);
-    let remaining = (daily_cap - already_today).max(0);
-    if remaining == 0 {
+    let remaining_daily = (daily_cap - already_today).max(0) as usize;
+    if remaining_daily == 0 {
         tx.commit().await?;
         return Ok(json!({"queued": [], "queued_count": 0, "capped": true}));
     }
+    let effective_budget = remaining_daily.min(scan_cap);
 
-    // Mark non-automatable release items (e.g. RBI hosts returning HTTP 418 on /robots.txt or
-    // F5/TSPD anti-bot JS challenges) as `manual_only` so they remain visible on `/releases`
-    // without consuming automated S1 task slots or starving CAG/SEBI/data.gov.in releases.
+    // Mark non-automatable release items (RBI HTTP 418 WAF, PIB HTML /robots.txt, keyless
+    // data.gov.in /resource/*) as `manual_only` in bounded chunks (VB-M49) so they stay
+    // visible on `/releases` without burning automated S1 task retries.
     let pending_new = tx
         .query_all(
-            "SELECT id, url FROM release_items WHERE status = 'new' AND task_id IS NULL \
-             AND category IN ('audit', 'dataset', 'bill')",
+            "SELECT id, feed_id, url FROM release_items WHERE status = 'new' AND task_id IS NULL \
+             AND category IN ('audit', 'dataset', 'bill') \
+             ORDER BY first_seen_at ASC, id ASC LIMIT 500",
             &[],
         )
         .await?;
-    for nr in pending_new {
-        let nr_url = nr.get_str("url");
-        if is_non_automatable_release_url(&nr_url) {
-            let nr_id = nr.get_str("id");
-            tx.execute(
-                "UPDATE release_items SET status = 'manual_only' WHERE id = ? AND status = 'new' AND task_id IS NULL",
-                &[DbValue::from(nr_id.as_str())],
-            )
-            .await?;
+    let manual_only_ids: Vec<String> = pending_new
+        .into_iter()
+        .filter_map(|nr| {
+            let nr_feed = nr.get_str("feed_id");
+            let nr_url = nr.get_str("url");
+            is_manual_only_release(&nr_feed, &nr_url, has_datagovin_key).then(|| nr.get_str("id"))
+        })
+        .collect();
+    for chunk in manual_only_ids.chunks(100) {
+        let ph = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "UPDATE release_items SET status = 'manual_only' \
+             WHERE status = 'new' AND task_id IS NULL AND id IN ({ph})"
+        );
+        let params: Vec<DbValue> = chunk.iter().map(|id| DbValue::from(id.as_str())).collect();
+        if tx.execute(&sql, &params).await? > 0 {
+            any_mutated = true;
         }
     }
 
-    let rows = tx
+    // Fetch recent eligible 'new' rows across all feeds and apply fair round-robin per-feed cap.
+    let new_rows = tx
         .query_all(
-            "SELECT id, feed_id, category, title, url, publisher, published_at, first_seen_at \
+            "SELECT id, feed_id, category, title, url, publisher \
              FROM release_items WHERE status = 'new' AND task_id IS NULL \
              AND category IN ('audit', 'dataset', 'bill') \
-             ORDER BY first_seen_at ASC LIMIT ?",
-            &[DbValue::Int(remaining)],
+             ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id ASC \
+             LIMIT 1000",
+            &[],
         )
         .await?;
+    // VB2-AWD-L06 / HR-16: Exclude feeds whose dedicated auto-project mission is archived BEFORE
+    // fair-share candidate selection so archived auto-projects never burn per-scan task budget slots.
+    let archived_slug_rows = tx
+        .query_all("SELECT slug FROM missions WHERE status = 'archived'", &[])
+        .await?;
+    let archived_mission_slugs: HashSet<String> = archived_slug_rows
+        .into_iter()
+        .map(|r| r.get_str("slug"))
+        .collect();
 
-    let mut queued = Vec::new();
-    for r in rows {
-        let rid = r.get_str("id");
-        let feed_id = r.get_str("feed_id");
-        let title = r.get_str("title");
+    let mut raw_candidates: Vec<QueueCandidate> = Vec::new();
+    for r in new_rows {
+        let fid = r.get_str("feed_id");
         let url = r.get_str("url");
-        let publisher = r.get_str("publisher");
-        let category = r.get_str("category");
-        let is_cag_release = feed_id == "cag"
-            || Url::parse(&url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                .is_some_and(|h| h == "cag.gov.in" || h == "www.cag.gov.in");
-        // HC-22: Use full 24-hex (96-bit) release ID instead of truncated 12-hex prefix to eliminate
-        // collision stranding, and reconcile cleanly if a matching task row already exists.
-        let mut task_id = format!("tsk-sw-s1-rel-{}", &rid[..rid.len().min(24)]);
+        if is_manual_only_release(&fid, &url, has_datagovin_key) {
+            continue;
+        }
+        let auto_slug = find_feed(&fid).and_then(|f| f.auto_project.as_ref().map(|p| p.slug));
+        if let Some(slug) = auto_slug {
+            if archived_mission_slugs.contains(slug) {
+                continue;
+            }
+        } else if just_released_mission_id.is_none() {
+            continue;
+        }
+        raw_candidates.push(QueueCandidate {
+            id: r.get_str("id"),
+            feed_id: fid,
+            category: r.get_str("category"),
+            title: r.get_str("title"),
+            url,
+            publisher: r.get_str("publisher"),
+            bootstrap_seed: false,
+        });
+    }
+    let mut selected = select_fair_per_feed(raw_candidates, per_feed_cap, effective_budget);
+
+    // Bootstrap seeding for brand-new Wave-1 auto-project feeds: single window-function query
+    // across all unseeded auto-project feeds (VB-M49) instead of 20 per-feed round-trips.
+    if selected.len() < effective_budget {
+        let seeded_rows = tx
+            .query_all(
+                "SELECT DISTINCT feed_id FROM release_items WHERE task_id IS NOT NULL",
+                &[],
+            )
+            .await?;
+        let mut already_seeded_feeds: HashSet<String> = seeded_rows
+            .into_iter()
+            .map(|r| r.get_str("feed_id"))
+            .collect();
+        for c in &selected {
+            already_seeded_feeds.insert(c.feed_id.clone());
+        }
+        let seed_limit_per_feed = AUTO_PROJECT_BOOTSTRAP_SEED_PER_FEED.min(per_feed_cap);
+        let unseeded_feeds: Vec<&'static str> = FEEDS
+            .iter()
+            .filter(|f| {
+                f.auto_project
+                    .as_ref()
+                    .is_some_and(|p| !archived_mission_slugs.contains(p.slug))
+                    && !already_seeded_feeds.contains(f.id)
+            })
+            .map(|f| f.id)
+            .collect();
+        let mut bootstrap_candidates: Vec<QueueCandidate> = Vec::new();
+        if !unseeded_feeds.is_empty() && seed_limit_per_feed > 0 {
+            let ph = std::iter::repeat_n("?", unseeded_feeds.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let window_sql = format!(
+                "SELECT id, feed_id, category, title, url, publisher FROM ( \
+                   SELECT id, feed_id, category, title, url, publisher, \
+                          ROW_NUMBER() OVER ( \
+                            PARTITION BY feed_id \
+                            ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id ASC \
+                          ) AS rn \
+                   FROM release_items \
+                   WHERE status = 'baseline' AND task_id IS NULL \
+                     AND category IN ('audit', 'dataset', 'bill') \
+                     AND feed_id IN ({ph}) \
+                 ) ranked \
+                 WHERE rn <= ? \
+                 ORDER BY feed_id ASC, rn ASC"
+            );
+            let mut params: Vec<DbValue> = unseeded_feeds
+                .iter()
+                .map(|fid| DbValue::from(*fid))
+                .collect();
+            let window_cap = ((seed_limit_per_feed as i64) * 4).max(8);
+            params.push(DbValue::Int(window_cap));
+            let b_rows = tx.query_all(&window_sql, &params).await?;
+            for r in b_rows {
+                let fid = r.get_str("feed_id");
+                let url = r.get_str("url");
+                if is_manual_only_release(&fid, &url, has_datagovin_key) {
+                    continue;
+                }
+                bootstrap_candidates.push(QueueCandidate {
+                    id: r.get_str("id"),
+                    feed_id: fid,
+                    category: r.get_str("category"),
+                    title: r.get_str("title"),
+                    url,
+                    publisher: r.get_str("publisher"),
+                    bootstrap_seed: true,
+                });
+            }
+        }
+        let rem_budget = effective_budget.saturating_sub(selected.len());
+        let seeded_pick =
+            select_fair_per_feed(bootstrap_candidates, seed_limit_per_feed, rem_budget);
+        selected.extend(seeded_pick);
+    }
+
+    if selected.is_empty() {
+        if any_mutated {
+            tx.mark_mutated();
+        }
+        tx.commit().await?;
+        return Ok(json!({"queued": [], "queued_count": 0}));
+    }
+
+    let has_listing_source_col = missions_has_listing_source_col(&mut tx).await?;
+    let mut auto_mission_cache: HashMap<&'static str, Option<String>> = HashMap::new();
+    let mut touched_mission_ids: HashSet<String> = HashSet::new();
+    let mut queued = Vec::new();
+
+    for cand in selected {
+        let (target_mission_id, target_mission_slug) = if let Some(feed) = find_feed(&cand.feed_id)
+        {
+            if let Some(ref meta) = feed.auto_project {
+                let cached = if let Some(entry) = auto_mission_cache.get(meta.slug) {
+                    entry.clone()
+                } else {
+                    let (resolved, inserted_mission) = ensure_auto_project_mission(
+                        &mut tx,
+                        feed,
+                        meta,
+                        has_listing_source_col,
+                        &now,
+                    )
+                    .await?;
+                    if inserted_mission {
+                        any_mutated = true;
+                    }
+                    auto_mission_cache.insert(meta.slug, resolved.clone());
+                    resolved
+                };
+                let Some(mid) = cached else {
+                    continue;
+                };
+                (mid, meta.slug)
+            } else {
+                let Some(ref jr_id) = just_released_mission_id else {
+                    continue;
+                };
+                (jr_id.clone(), RELEASES_PROJECT_SLUG)
+            }
+        } else {
+            let Some(ref jr_id) = just_released_mission_id else {
+                continue;
+            };
+            (jr_id.clone(), RELEASES_PROJECT_SLUG)
+        };
+
+        let rid = cand.id;
+        let feed_id = cand.feed_id;
+        let title = cand.title;
+        let url = cand.url;
+        let publisher = cand.publisher;
+        let category = cand.category;
+
+        // HC-22 / VB-L34: Char-safe 24-char prefix (no UTF-8 byte-slice panic on non-ASCII IDs).
+        let rid_prefix_24: String = rid.chars().take(24).collect();
+        let mut task_id = format!("tsk-sw-s1-rel-{rid_prefix_24}");
+        let allowed_domains = build_s1_allowed_domains(&feed_id, &url);
         let mut discovery_ctx = json!({
             "seed_urls": [url],
             "publisher": publisher,
             "release_title": title,
         });
-        if is_cag_release {
+        if !allowed_domains.is_empty() {
             if let Some(dobj) = discovery_ctx.as_object_mut() {
-                dobj.insert(
-                    "allowed_domains".into(),
-                    json!(["cag.gov.in", CAG_PDF_CDN_HOST]),
-                );
+                dobj.insert("allowed_domains".into(), json!(allowed_domains));
             }
         }
         let payload = json!({
             "hub_spawned": true,
             "release_id": rid,
+            "release_feed_id": feed_id,
             "release_url": url,
             "release_category": category,
             "official_publisher": publisher,
@@ -1329,9 +4262,19 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
                 "source_discovery": discovery_ctx
             }
         });
-        let instructions = if is_cag_release {
+        let extra_cdn_hosts: Vec<&str> = allowed_domains
+            .iter()
+            .map(String::as_str)
+            .filter(|h| !is_inherently_official_domain(h))
+            .collect();
+        let instructions = if !extra_cdn_hosts.is_empty() {
+            let allow_flags = extra_cdn_hosts
+                .iter()
+                .map(|h| format!("--allow-domain {h}"))
+                .collect::<Vec<_>>()
+                .join(" ");
             format!(
-                "Locate and fingerprint official downloadable PDF documents for '{title}' ({url}) published by {publisher} using `aiwatchdogs fetch-source --allow-domain {CAG_PDF_CDN_HOST} '<PDF_URL>'`."
+                "Locate and fingerprint official downloadable PDF documents for '{title}' ({url}) published by {publisher} using `aiwatchdogs fetch-source {allow_flags} '<PDF_URL>'`."
             )
         } else {
             format!(
@@ -1348,8 +4291,8 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
                  ON CONFLICT(id) DO NOTHING",
                 &[
                     DbValue::from(task_id.as_str()),
-                    DbValue::from(mission_id.as_str()),
-                    DbValue::from(RELEASES_PROJECT_SLUG),
+                    DbValue::from(target_mission_id.as_str()),
+                    DbValue::from(target_mission_slug),
                     DbValue::from(format!("Discover official files: {title}")),
                     DbValue::from(instructions.as_str()),
                     DbValue::from(dumps_json(&payload)),
@@ -1374,9 +4317,9 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
                 linked_existing = true;
             } else {
                 // Disambiguate rare task-ID collision so the release item never remains stuck in `'new'`.
+                let rid_prefix_16: String = rid.chars().take(16).collect();
                 task_id = format!(
-                    "tsk-sw-s1-rel-{}-{:08x}",
-                    &rid[..rid.len().min(16)],
+                    "tsk-sw-s1-rel-{rid_prefix_16}-{:08x}",
                     rand::random::<u32>()
                 );
                 affected = tx
@@ -1389,8 +4332,8 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
                          ON CONFLICT(id) DO NOTHING",
                         &[
                             DbValue::from(task_id.as_str()),
-                            DbValue::from(mission_id.as_str()),
-                            DbValue::from(RELEASES_PROJECT_SLUG),
+                            DbValue::from(target_mission_id.as_str()),
+                            DbValue::from(target_mission_slug),
                             DbValue::from(format!("Discover official files: {title}")),
                             DbValue::from(instructions.as_str()),
                             DbValue::from(dumps_json(&payload)),
@@ -1402,18 +4345,40 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
             }
         }
         if affected > 0 || linked_existing {
-            tx.execute(
-                "UPDATE release_items SET status = 'queued', task_id = ?, queued_at = ? WHERE id = ?",
-                &[
-                    DbValue::from(task_id.as_str()),
-                    DbValue::from(now.as_str()),
-                    DbValue::from(rid.as_str()),
-                ],
-            )
-            .await?;
+            any_mutated = true;
+            if cand.bootstrap_seed {
+                tx.execute(
+                    "UPDATE release_items \
+                     SET status = 'queued', task_id = ?, queued_at = ?, \
+                         discord_notified_at = COALESCE(discord_notified_at, ?), \
+                         telegram_notified_at = COALESCE(telegram_notified_at, ?) \
+                     WHERE id = ?",
+                    &[
+                        DbValue::from(task_id.as_str()),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(rid.as_str()),
+                    ],
+                )
+                .await?;
+            } else {
+                tx.execute(
+                    "UPDATE release_items SET status = 'queued', task_id = ?, queued_at = ? WHERE id = ?",
+                    &[
+                        DbValue::from(task_id.as_str()),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(rid.as_str()),
+                    ],
+                )
+                .await?;
+            }
             if affected > 0 {
+                touched_mission_ids.insert(target_mission_id.clone());
                 queued.push(json!({
                     "id": rid,
+                    "feed_id": feed_id,
+                    "mission_slug": target_mission_slug,
                     "task_id": task_id,
                     "category": category,
                     "title": title,
@@ -1424,25 +4389,31 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
         }
     }
 
-    if !queued.is_empty() {
+    if !touched_mission_ids.is_empty() {
+        any_mutated = true;
         let cnt_sql = format!(
             "SELECT COUNT(*) AS c FROM tasks t \
              WHERE t.mission_id = ? AND t.task_type != 'peer_verify' \
              AND t.status NOT IN ('retired', 'quarantined') \
              AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
         );
-        let cnt = tx
-            .query_opt(&cnt_sql, &[DbValue::from(mission_id.as_str())])
-            .await?
-            .map(|r| r.get_i64("c"))
-            .unwrap_or(0);
-        tx.execute(
-            "UPDATE missions SET total_tasks = ? WHERE id = ?",
-            &[DbValue::Int(cnt), DbValue::from(mission_id.as_str())],
-        )
-        .await?;
+        for mid in touched_mission_ids {
+            let cnt = tx
+                .query_opt(&cnt_sql, &[DbValue::from(mid.as_str())])
+                .await?
+                .map(|r| r.get_i64("c"))
+                .unwrap_or(0);
+            tx.execute(
+                "UPDATE missions SET total_tasks = ? WHERE id = ?",
+                &[DbValue::Int(cnt), DbValue::from(mid.as_str())],
+            )
+            .await?;
+        }
     }
 
+    if any_mutated {
+        tx.mark_mutated();
+    }
     tx.commit().await?;
     Ok(json!({
         "queued": queued,
@@ -1542,11 +4513,79 @@ struct AlertDeliveryConfig {
 /// - non-overwriting `COALESCE(*_notified_at, ?)` updates (committed timestamps can never be clobbered),
 /// - independent per-channel fair FIFO retry scheduling with exponential backoff & dead-letter cap,
 /// - SSRF-safe DNS-pinned HTTP POSTs with redirects disabled and credential-stripped error records.
+fn resolve_discord_webhook_url_from<F>(mut get_env: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for key in [
+        "AIWATCHDOGS_DISCORD_WEBHOOK_URL",
+        "AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK",
+    ] {
+        if let Some(val) = get_env(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+static TELEGRAM_BOT_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+fn is_valid_telegram_bot_token(token: &str) -> bool {
+    let re = TELEGRAM_BOT_TOKEN_RE
+        .get_or_init(|| Regex::new(r"^[0-9]{5,16}:[A-Za-z0-9_-]{20,128}$").expect("tg token re"));
+    re.is_match(token.trim())
+}
+
+fn is_valid_discord_webhook_url(url: &str, require_https: bool, allow_private: bool) -> bool {
+    let Ok(cleaned) = validate_safe_http_url_opts(url, require_https, allow_private, 2048) else {
+        return false;
+    };
+    if require_https && !allow_private {
+        let Ok(parsed) = Url::parse(&cleaned) else {
+            return false;
+        };
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let allowed_host = matches!(
+            host.as_str(),
+            "discord.com" | "discordapp.com" | "ptb.discord.com" | "canary.discord.com"
+        );
+        if !allowed_host || !parsed.path().starts_with("/api/webhooks/") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Clamp Discord webhook `content` strictly to `<= 2_000` Unicode scalar chars (VB-M47),
+/// reserving room for the release URL when truncating long titles.
+fn format_discord_alert_content(publisher: &str, title: &str, url: &str) -> String {
+    const DISCORD_MAX_CHARS: usize = 2_000;
+    let prefix = format!("[AI Watchdogs India] New release ({publisher}): ");
+    let suffix = format!("\n{url}");
+    let full = format!("{prefix}{title}{suffix}");
+    if full.chars().count() <= DISCORD_MAX_CHARS {
+        return full;
+    }
+    let fixed_len = prefix.chars().count() + suffix.chars().count() + 1;
+    if fixed_len < DISCORD_MAX_CHARS {
+        let avail = DISCORD_MAX_CHARS - fixed_len;
+        let truncated_title: String = title.chars().take(avail).collect();
+        return format!("{prefix}{truncated_title}…{suffix}");
+    }
+    let mut out: String = full.chars().take(DISCORD_MAX_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
 pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
-    let discord_url = std::env::var("AIWATCHDOGS_DISCORD_WEBHOOK_URL")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let discord_url = resolve_discord_webhook_url_from(|k| std::env::var(k).ok());
     let tg_token = std::env::var("AIWATCHDOGS_TELEGRAM_BOT_TOKEN")
         .unwrap_or_default()
         .trim()
@@ -1555,9 +4594,17 @@ pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
         .unwrap_or_default()
         .trim()
         .to_string();
-    let has_discord = !discord_url.is_empty()
-        && validate_safe_http_url_opts(&discord_url, true, false, 2048).is_ok();
-    let has_telegram = !tg_token.is_empty() && !tg_chat.is_empty();
+    // VB-L34: Validate Discord webhook host/path and Telegram bot token syntax before dispatch.
+    let has_discord =
+        !discord_url.is_empty() && is_valid_discord_webhook_url(&discord_url, true, false);
+    if !discord_url.is_empty() && !has_discord {
+        tracing::warn!("ignoring invalid Discord release webhook URL (must be https://discord.com/api/webhooks/...)");
+    }
+    let has_telegram =
+        !tg_token.is_empty() && !tg_chat.is_empty() && is_valid_telegram_bot_token(&tg_token);
+    if !tg_token.is_empty() && !tg_chat.is_empty() && !has_telegram {
+        tracing::warn!("ignoring malformed AIWATCHDOGS_TELEGRAM_BOT_TOKEN");
+    }
     if !has_discord && !has_telegram {
         return Ok(json!({"discord_sent": 0, "telegram_sent": 0, "configured": false}));
     }
@@ -1577,6 +4624,168 @@ pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
     send_or_retry_alerts_with_config(db, &cfg).await
 }
 
+struct ChannelCandidate {
+    id: String,
+    title: String,
+    url: String,
+    publisher: String,
+    first_seen_at: String,
+    delivery: Map<String, Value>,
+    sort_key: (u32, i64),
+}
+
+/// Independently scan eligible pending alert rows for ONE channel (`"discord"` or `"telegram"`),
+/// excluding dead-lettered and already-succeeded rows directly in SQL (VB-H25) so neither a
+/// 50k+ dead-letter backlog nor the other channel's retry queue can starve deliveries.
+async fn scan_channel_candidates(
+    tx: &mut DbTx<'_>,
+    channel: &'static str,
+    now: DateTime<Utc>,
+    batch_cap: usize,
+    max_candidates_in_tx: usize,
+) -> Result<(Vec<ChannelCandidate>, usize, usize), DbError> {
+    let notified_col = if channel == "discord" {
+        "discord_notified_at"
+    } else {
+        "telegram_notified_at"
+    };
+    let dl_filter_sql = if tx.is_postgres() {
+        format!(
+            "AND ( \
+                alert_delivery_json IS NULL \
+                OR LEFT(LTRIM(alert_delivery_json), 1) != '{{' \
+                OR ( \
+                    COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'dead_letter'), 'false') != 'true' \
+                    AND COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'ok'), 'false') != 'true' \
+                    AND COALESCE( \
+                        CASE WHEN (alert_delivery_json::jsonb->'{channel}'->>'attempts') ~ '^[0-9]+$' \
+                             THEN (alert_delivery_json::jsonb->'{channel}'->>'attempts')::integer \
+                             ELSE 0 END, \
+                        0 \
+                    ) < ? \
+                ) \
+             )"
+        )
+    } else {
+        format!(
+            "AND ( \
+                alert_delivery_json IS NULL \
+                OR NOT json_valid(alert_delivery_json) \
+                OR ( \
+                    COALESCE(json_extract(alert_delivery_json, '$.{channel}.dead_letter'), 0) != 1 \
+                    AND COALESCE(json_extract(alert_delivery_json, '$.{channel}.ok'), 0) != 1 \
+                    AND COALESCE(CAST(json_extract(alert_delivery_json, '$.{channel}.attempts') AS INTEGER), 0) < ? \
+                ) \
+             )"
+        )
+    };
+
+    let sql_first = format!(
+        "SELECT id, title, url, publisher, first_seen_at, \
+         {notified_col} AS notified_at, alert_delivery_json \
+         FROM release_items \
+         WHERE status = 'queued' AND {notified_col} IS NULL \
+         {dl_filter_sql} \
+         ORDER BY first_seen_at ASC, id ASC LIMIT ?"
+    );
+    let sql_next = format!(
+        "SELECT id, title, url, publisher, first_seen_at, \
+         {notified_col} AS notified_at, alert_delivery_json \
+         FROM release_items \
+         WHERE status = 'queued' AND {notified_col} IS NULL \
+         {dl_filter_sql} \
+         AND (first_seen_at > ? OR (first_seen_at = ? AND id > ?)) \
+         ORDER BY first_seen_at ASC, id ASC LIMIT ?"
+    );
+
+    let mut candidates: Vec<ChannelCandidate> = Vec::new();
+    let mut skipped_backoff = 0usize;
+    let mut dead_lettered = 0usize;
+    let page_size: i64 = 500;
+    let max_pages: usize = 100;
+    let mut fresh_found: usize = 0;
+    let mut cursor: Option<(String, String)> = None;
+
+    for _ in 0..max_pages {
+        let rows = if let Some((ref seen_at, ref item_id)) = cursor {
+            tx.query_all(
+                &sql_next,
+                &[
+                    DbValue::Int(MAX_ALERT_ATTEMPTS as i64),
+                    DbValue::from(seen_at.as_str()),
+                    DbValue::from(seen_at.as_str()),
+                    DbValue::from(item_id.as_str()),
+                    DbValue::Int(page_size),
+                ],
+            )
+            .await?
+        } else {
+            tx.query_all(
+                &sql_first,
+                &[
+                    DbValue::Int(MAX_ALERT_ATTEMPTS as i64),
+                    DbValue::Int(page_size),
+                ],
+            )
+            .await?
+        };
+        let fetched = rows.len() as i64;
+        let mut next_cursor: Option<(String, String)> = None;
+        for r in rows {
+            next_cursor = Some((r.get_str("first_seen_at"), r.get_str("id")));
+            let delivery = loads_json(r.get_opt_str("alert_delivery_json").as_deref(), json!({}))
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let notified = r.get_opt_str("notified_at");
+            let state = parse_channel_state(&delivery, channel);
+            let eligible = is_channel_eligible(notified.as_deref(), &state, now);
+            if notified.is_none() && !eligible {
+                if state.dead_letter || state.attempts >= MAX_ALERT_ATTEMPTS {
+                    dead_lettered += 1;
+                } else if state.next_attempt_at.is_some_and(|t| t > now) {
+                    skipped_backoff += 1;
+                }
+                continue;
+            }
+            if eligible {
+                if state.attempts == 0 {
+                    fresh_found += 1;
+                }
+                candidates.push(ChannelCandidate {
+                    id: r.get_str("id"),
+                    title: r.get_str("title"),
+                    url: r.get_str("url"),
+                    publisher: r.get_str("publisher"),
+                    first_seen_at: r.get_str("first_seen_at"),
+                    delivery,
+                    sort_key: (
+                        state.attempts,
+                        state.next_attempt_at.map(|dt| dt.timestamp()).unwrap_or(0),
+                    ),
+                });
+            }
+        }
+        if fresh_found >= batch_cap
+            || candidates.len() >= max_candidates_in_tx
+            || fetched < page_size
+            || next_cursor.is_none()
+        {
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    candidates.sort_by(|a, b| {
+        a.sort_key
+            .cmp(&b.sort_key)
+            .then_with(|| a.first_seen_at.cmp(&b.first_seen_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    candidates.truncate(batch_cap);
+    Ok((candidates, skipped_backoff, dead_lettered))
+}
+
 async fn send_or_retry_alerts_with_config(
     db: &Database,
     cfg: &AlertDeliveryConfig,
@@ -1589,15 +4798,14 @@ async fn send_or_retry_alerts_with_config(
 
     let now = cfg.now;
     let batch_cap = cfg.batch_limit_per_channel.max(1);
-    // HC-07: Scale in-flight claim TTL safely above worst-case Phase 2 webhook timeout budget
-    // (concurrent 4-way dispatch finishes 20 calls in <= 40s, plus wide safety margin).
+    // HC-07: Scale in-flight claim TTL safely above worst-case Phase 2 webhook timeout budget.
     let effective_claim_ttl_secs = ALERT_CLAIM_TTL_SECS.max(((batch_cap as i64) * 16) + 60);
     let in_flight_until_iso = (now + ChronoDuration::seconds(effective_claim_ttl_secs))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let claim_id = format!("clm-{:016x}", rand::random::<u64>());
 
-    // Phase 1: Atomically select & lease eligible per-channel items inside a locked DB transaction
-    // so concurrent scans never dispatch duplicate alerts and failing items cannot starve older ones.
+    // Phase 1: Independently scan & lease eligible items per channel inside a locked transaction
+    // so dead-lettered rows (even >50k) and one channel's backlog never starve the other (VB-H25).
     let mut skipped_backoff = 0usize;
     let mut dead_lettered = 0usize;
     let mut claimed_items: Vec<ClaimedAlert> = Vec::new();
@@ -1611,180 +4819,83 @@ async fn send_or_retry_alerts_with_config(
             .await?;
         }
 
-        // Scan queued pending items in FIFO order (oldest first) across bounded pages so
-        // dead-lettered or backed-off items never block older or newer pending deliveries.
-        struct Candidate {
+        let max_candidates_in_tx: usize = 2_000;
+        let discord_picked = if has_discord {
+            let (cands, sb, dl) =
+                scan_channel_candidates(&mut tx, "discord", now, batch_cap, max_candidates_in_tx)
+                    .await?;
+            skipped_backoff += sb;
+            dead_lettered += dl;
+            cands
+        } else {
+            Vec::new()
+        };
+        let telegram_picked = if has_telegram {
+            let (cands, sb, dl) =
+                scan_channel_candidates(&mut tx, "telegram", now, batch_cap, max_candidates_in_tx)
+                    .await?;
+            skipped_backoff += sb;
+            dead_lettered += dl;
+            cands
+        } else {
+            Vec::new()
+        };
+
+        struct MergedClaim {
             id: String,
             title: String,
             url: String,
             publisher: String,
-            first_seen_at: String,
             delivery: Map<String, Value>,
-            discord_attempts: Option<(u32, i64)>,
-            telegram_attempts: Option<(u32, i64)>,
+            claim_discord: bool,
+            claim_telegram: bool,
+        }
+        let mut merged_order: Vec<String> = Vec::new();
+        let mut merged: HashMap<String, MergedClaim> = HashMap::new();
+        for c in discord_picked {
+            if !merged.contains_key(&c.id) {
+                merged_order.push(c.id.clone());
+                merged.insert(
+                    c.id.clone(),
+                    MergedClaim {
+                        id: c.id,
+                        title: c.title,
+                        url: c.url,
+                        publisher: c.publisher,
+                        delivery: c.delivery,
+                        claim_discord: true,
+                        claim_telegram: false,
+                    },
+                );
+            } else if let Some(entry) = merged.get_mut(&c.id) {
+                entry.claim_discord = true;
+            }
+        }
+        for c in telegram_picked {
+            if !merged.contains_key(&c.id) {
+                merged_order.push(c.id.clone());
+                merged.insert(
+                    c.id.clone(),
+                    MergedClaim {
+                        id: c.id,
+                        title: c.title,
+                        url: c.url,
+                        publisher: c.publisher,
+                        delivery: c.delivery,
+                        claim_discord: false,
+                        claim_telegram: true,
+                    },
+                );
+            } else if let Some(entry) = merged.get_mut(&c.id) {
+                entry.claim_telegram = true;
+            }
         }
 
-        let mut candidates: Vec<Candidate> = Vec::new();
-        let page_size: i64 = 500;
-        let max_pages: usize = 100;
-        let max_candidates_in_tx: usize = 2_000;
-        let mut fresh_discord_found: usize = 0;
-        let mut fresh_telegram_found: usize = 0;
-        let mut cursor: Option<(String, String)> = None;
-        for _ in 0..max_pages {
-            let rows = if let Some((ref seen_at, ref item_id)) = cursor {
-                tx.query_all(
-                    "SELECT id, title, url, publisher, first_seen_at, \
-                     discord_notified_at, telegram_notified_at, alert_delivery_json \
-                     FROM release_items WHERE status = 'queued' \
-                     AND ((? = 1 AND discord_notified_at IS NULL) OR (? = 1 AND telegram_notified_at IS NULL)) \
-                     AND (first_seen_at > ? OR (first_seen_at = ? AND id > ?)) \
-                     ORDER BY first_seen_at ASC, id ASC LIMIT ?",
-                    &[
-                        DbValue::from(has_discord),
-                        DbValue::from(has_telegram),
-                        DbValue::from(seen_at.as_str()),
-                        DbValue::from(seen_at.as_str()),
-                        DbValue::from(item_id.as_str()),
-                        DbValue::Int(page_size),
-                    ],
-                )
-                .await?
-            } else {
-                tx.query_all(
-                    "SELECT id, title, url, publisher, first_seen_at, \
-                     discord_notified_at, telegram_notified_at, alert_delivery_json \
-                     FROM release_items WHERE status = 'queued' \
-                     AND ((? = 1 AND discord_notified_at IS NULL) OR (? = 1 AND telegram_notified_at IS NULL)) \
-                     ORDER BY first_seen_at ASC, id ASC LIMIT ?",
-                    &[
-                        DbValue::from(has_discord),
-                        DbValue::from(has_telegram),
-                        DbValue::Int(page_size),
-                    ],
-                )
-                .await?
-            };
-            let fetched = rows.len() as i64;
-            let mut next_cursor: Option<(String, String)> = None;
-            for r in rows {
-                next_cursor = Some((r.get_str("first_seen_at"), r.get_str("id")));
-                let delivery =
-                    loads_json(r.get_opt_str("alert_delivery_json").as_deref(), json!({}))
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
-                let d_notified = r.get_opt_str("discord_notified_at");
-                let t_notified = r.get_opt_str("telegram_notified_at");
-                let d_state = parse_channel_state(&delivery, "discord");
-                let t_state = parse_channel_state(&delivery, "telegram");
-
-                let d_eligible =
-                    has_discord && is_channel_eligible(d_notified.as_deref(), &d_state, now);
-                let t_eligible =
-                    has_telegram && is_channel_eligible(t_notified.as_deref(), &t_state, now);
-
-                if has_discord && d_notified.is_none() && !d_eligible {
-                    if d_state.dead_letter || d_state.attempts >= MAX_ALERT_ATTEMPTS {
-                        dead_lettered += 1;
-                    } else if d_state.next_attempt_at.is_some_and(|t| t > now) {
-                        skipped_backoff += 1;
-                    }
-                }
-                if has_telegram && t_notified.is_none() && !t_eligible {
-                    if t_state.dead_letter || t_state.attempts >= MAX_ALERT_ATTEMPTS {
-                        dead_lettered += 1;
-                    } else if t_state.next_attempt_at.is_some_and(|t| t > now) {
-                        skipped_backoff += 1;
-                    }
-                }
-
-                if d_eligible || t_eligible {
-                    if d_eligible && d_state.attempts == 0 {
-                        fresh_discord_found += 1;
-                    }
-                    if t_eligible && t_state.attempts == 0 {
-                        fresh_telegram_found += 1;
-                    }
-                    candidates.push(Candidate {
-                        id: r.get_str("id"),
-                        title: r.get_str("title"),
-                        url: r.get_str("url"),
-                        publisher: r.get_str("publisher"),
-                        first_seen_at: r.get_str("first_seen_at"),
-                        delivery,
-                        discord_attempts: d_eligible.then_some((
-                            d_state.attempts,
-                            d_state
-                                .next_attempt_at
-                                .map(|dt| dt.timestamp())
-                                .unwrap_or(0),
-                        )),
-                        telegram_attempts: t_eligible.then_some((
-                            t_state.attempts,
-                            t_state
-                                .next_attempt_at
-                                .map(|dt| dt.timestamp())
-                                .unwrap_or(0),
-                        )),
-                    });
-                }
-            }
-            // HC-22: Stop scanning inside the write transaction as soon as every enabled channel
-            // already has `batch_cap` fresh 0-attempt FIFO items (or memory cap reached).
-            let discord_saturated = !has_discord || fresh_discord_found >= batch_cap;
-            let telegram_saturated = !has_telegram || fresh_telegram_found >= batch_cap;
-            if (discord_saturated && telegram_saturated)
-                || candidates.len() >= max_candidates_in_tx
-                || fetched < page_size
-                || next_cursor.is_none()
-            {
-                break;
-            }
-            cursor = next_cursor;
-        }
-
-        // Fair per-channel prioritization: fresh items (0 attempts) first, then fewest attempts,
-        // then earliest due time, then oldest first_seen_at. Channels are selected independently
-        // so failures on one channel never starve deliveries on the other channel.
-        let mut discord_order: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| c.discord_attempts.map(|_| i))
-            .collect();
-        discord_order.sort_by(|&a, &b| {
-            let ca = &candidates[a];
-            let cb = &candidates[b];
-            ca.discord_attempts
-                .cmp(&cb.discord_attempts)
-                .then_with(|| ca.first_seen_at.cmp(&cb.first_seen_at))
-                .then_with(|| ca.id.cmp(&cb.id))
-        });
-        let discord_selected: HashSet<usize> = discord_order.into_iter().take(batch_cap).collect();
-
-        let mut telegram_order: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| c.telegram_attempts.map(|_| i))
-            .collect();
-        telegram_order.sort_by(|&a, &b| {
-            let ca = &candidates[a];
-            let cb = &candidates[b];
-            ca.telegram_attempts
-                .cmp(&cb.telegram_attempts)
-                .then_with(|| ca.first_seen_at.cmp(&cb.first_seen_at))
-                .then_with(|| ca.id.cmp(&cb.id))
-        });
-        let telegram_selected: HashSet<usize> =
-            telegram_order.into_iter().take(batch_cap).collect();
-
-        for (idx, mut cand) in candidates.into_iter().enumerate() {
-            let claim_d = discord_selected.contains(&idx);
-            let claim_t = telegram_selected.contains(&idx);
-            if !claim_d && !claim_t {
+        for id in merged_order {
+            let Some(mut cand) = merged.remove(&id) else {
                 continue;
-            }
-            if claim_d {
+            };
+            if cand.claim_discord {
                 let mut obj = cand
                     .delivery
                     .get("discord")
@@ -1795,7 +4906,7 @@ async fn send_or_retry_alerts_with_config(
                 obj.insert("claim_id".into(), json!(claim_id));
                 cand.delivery.insert("discord".into(), Value::Object(obj));
             }
-            if claim_t {
+            if cand.claim_telegram {
                 let mut obj = cand
                     .delivery
                     .get("telegram")
@@ -1819,8 +4930,8 @@ async fn send_or_retry_alerts_with_config(
                 title: cand.title,
                 url: cand.url,
                 publisher: cand.publisher,
-                claim_discord: claim_d,
-                claim_telegram: claim_t,
+                claim_discord: cand.claim_discord,
+                claim_telegram: cand.claim_telegram,
             });
         }
 
@@ -1831,13 +4942,18 @@ async fn send_or_retry_alerts_with_config(
     let mut telegram_sent = 0usize;
     let mut newly_dead_lettered = 0usize;
 
-    // Phase 2: Dispatch external HTTP POSTs outside any DB lock with bounded concurrency (4 workers,
-    // Discord + Telegram concurrent per item) so worst-case wall time stays far below claim TTL (HC-07).
+    // Phase 2: Dispatch external HTTP POSTs outside any DB lock with bounded concurrency (4 workers)
+    // and serialized + paced Discord webhook sends (`allowed_mentions: {parse: []}`, <=2000 chars,
+    // Retry-After handling; VB-M47).
     let phase2_start = std::time::Instant::now();
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let discord_pace_lock =
+        std::sync::Arc::new(tokio::sync::Mutex::new(None::<tokio::time::Instant>));
+    let pace_discord_prod = cfg.require_https && !cfg.allow_private;
     let mut join_set = tokio::task::JoinSet::new();
     for item in claimed_items {
         let sem_c = std::sync::Arc::clone(&sem);
+        let discord_lock_c = std::sync::Arc::clone(&discord_pace_lock);
         let discord_url = cfg.discord_url.clone();
         let telegram_url = cfg.telegram_url.clone();
         let telegram_chat_id = cfg.telegram_chat_id.clone();
@@ -1846,25 +4962,39 @@ async fn send_or_retry_alerts_with_config(
         let allow_private = cfg.allow_private;
         join_set.spawn(async move {
             let _permit = sem_c.acquire_owned().await;
-            let msg = format!(
+            let discord_msg = format_discord_alert_content(&item.publisher, &item.title, &item.url);
+            let telegram_msg = format!(
                 "[AI Watchdogs India] New release ({}): {}\n{}",
                 item.publisher, item.title, item.url
             );
             let discord_fut = async {
                 if item.claim_discord {
                     if let Some(ref d_url) = discord_url {
+                        let mut last_send = discord_lock_c.lock().await;
+                        if pace_discord_prod {
+                            if let Some(prev) = *last_send {
+                                let elapsed = prev.elapsed();
+                                let min_gap = Duration::from_millis(250);
+                                if elapsed < min_gap {
+                                    tokio::time::sleep(min_gap - elapsed).await;
+                                }
+                            }
+                        }
                         let secrets = [d_url.as_str()];
-                        Some(
-                            post_json_ssrf_safe(
-                                d_url,
-                                &json!({"content": msg}),
-                                Duration::from_secs(8),
-                                require_https,
-                                allow_private,
-                                &secrets,
-                            )
-                            .await,
+                        let res = post_json_ssrf_safe_detailed(
+                            d_url,
+                            &json!({
+                                "content": discord_msg,
+                                "allowed_mentions": { "parse": [] }
+                            }),
+                            Duration::from_secs(8),
+                            require_https,
+                            allow_private,
+                            &secrets,
                         )
+                        .await;
+                        *last_send = Some(tokio::time::Instant::now());
+                        Some(res)
                     } else {
                         None
                     }
@@ -1882,11 +5012,11 @@ async fn send_or_retry_alerts_with_config(
                             secrets.push(tok.as_str());
                         }
                         Some(
-                            post_json_ssrf_safe(
+                            post_json_ssrf_safe_detailed(
                                 tg_url,
                                 &json!({
                                     "chat_id": tg_chat,
-                                    "text": msg,
+                                    "text": telegram_msg,
                                     "disable_web_page_preview": true
                                 }),
                                 Duration::from_secs(8),
@@ -1910,13 +5040,14 @@ async fn send_or_retry_alerts_with_config(
 
     let mut dispatched = Vec::new();
     while let Some(joined) = join_set.join_next().await {
-        if let Ok(res) = joined {
-            dispatched.push(res);
+        match joined {
+            Ok(res) => dispatched.push(res),
+            Err(je) => tracing::error!(error = %je, "alert dispatch worker failed"),
         }
     }
 
     // Phase 3: Merge outcomes atomically, verifying `fresh["claim_id"] == claim_id` before
-    // overwriting non-success state and computing retry backoff from post-HTTP elapsed time (HC-07).
+    // overwriting non-success state and honoring HTTP 429 `Retry-After` without dead-lettering (VB-M47).
     for (item, discord_outcome, telegram_outcome) in dispatched {
         let mut tx = db.tx_no_bump().await?;
         if tx.is_postgres() {
@@ -1965,7 +5096,7 @@ async fn send_or_retry_alerts_with_config(
                 let claim_owned = fresh_claim_id == Some(claim_id.as_str());
                 let prev = parse_channel_state(&delivery, "discord");
                 match outcome {
-                    Ok(code) if (200..300).contains(&code) => {
+                    Ok((code, _)) if (200..300).contains(&code) => {
                         set_discord_at = Some(eff_now_iso.clone());
                         delivery.insert(
                             "discord".into(),
@@ -1977,7 +5108,32 @@ async fn send_or_retry_alerts_with_config(
                         );
                         discord_sent += 1;
                     }
-                    Ok(code) if claim_owned => {
+                    Ok((429, retry_after_secs)) if claim_owned => {
+                        let delay = retry_after_secs
+                            .map(|s| s as i64)
+                            .unwrap_or_else(|| {
+                                compute_retry_backoff_secs(
+                                    prev.attempts.saturating_add(1),
+                                    cfg.backoff_base_secs,
+                                )
+                            })
+                            .clamp(1, ALERT_BACKOFF_MAX_SECS);
+                        let next_at = (eff_now + ChronoDuration::seconds(delay))
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        delivery.insert(
+                            "discord".into(),
+                            json!({
+                                "ok": false,
+                                "status": 429,
+                                "rate_limited": true,
+                                "at": eff_now_iso,
+                                "attempts": prev.attempts,
+                                "dead_letter": false,
+                                "next_attempt_at": next_at,
+                            }),
+                        );
+                    }
+                    Ok((code, _)) if claim_owned => {
                         let attempts = prev.attempts + 1;
                         let is_dl = attempts >= MAX_ALERT_ATTEMPTS;
                         if is_dl {
@@ -2039,7 +5195,7 @@ async fn send_or_retry_alerts_with_config(
                 let claim_owned = fresh_claim_id == Some(claim_id.as_str());
                 let prev = parse_channel_state(&delivery, "telegram");
                 match outcome {
-                    Ok(code) if (200..300).contains(&code) => {
+                    Ok((code, _)) if (200..300).contains(&code) => {
                         set_telegram_at = Some(eff_now_iso.clone());
                         delivery.insert(
                             "telegram".into(),
@@ -2051,7 +5207,32 @@ async fn send_or_retry_alerts_with_config(
                         );
                         telegram_sent += 1;
                     }
-                    Ok(code) if claim_owned => {
+                    Ok((429, retry_after_secs)) if claim_owned => {
+                        let delay = retry_after_secs
+                            .map(|s| s as i64)
+                            .unwrap_or_else(|| {
+                                compute_retry_backoff_secs(
+                                    prev.attempts.saturating_add(1),
+                                    cfg.backoff_base_secs,
+                                )
+                            })
+                            .clamp(1, ALERT_BACKOFF_MAX_SECS);
+                        let next_at = (eff_now + ChronoDuration::seconds(delay))
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        delivery.insert(
+                            "telegram".into(),
+                            json!({
+                                "ok": false,
+                                "status": 429,
+                                "rate_limited": true,
+                                "at": eff_now_iso,
+                                "attempts": prev.attempts,
+                                "dead_letter": false,
+                                "next_attempt_at": next_at,
+                            }),
+                        );
+                    }
+                    Ok((code, _)) if claim_owned => {
                         let attempts = prev.attempts + 1;
                         let is_dl = attempts >= MAX_ALERT_ATTEMPTS;
                         if is_dl {
@@ -2142,38 +5323,59 @@ pub async fn list_releases(
     let eff_offset = offset.min(50_000) as i64;
     let read = db.read().await;
 
-    let mut clauses = vec!["r.status != ?".to_string()];
-    let mut params: Vec<DbValue> = vec![DbValue::from(NON_ENGLISH_STATUS)];
-    if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+    // VB2-AWD-M16 / HR-14: Use literal `r.status != 'non_english'` (matching NON_ENGLISH_STATUS)
+    // so SQLite & PostgreSQL query planners can use partial expression indexes defined with
+    // `WHERE status != 'non_english'` instead of full table scans + temp B-tree sorts.
+    let mut clauses = vec![format!("r.status != '{NON_ENGLISH_STATUS}'")];
+    let mut params: Vec<DbValue> = Vec::new();
+    // VB2-AWD-H04: Normalize category/feed case defensively in the DB layer as well.
+    let norm_cat = category
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let norm_fid = feed_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref cat) = norm_cat {
         clauses.push("r.category = ?".to_string());
-        params.push(DbValue::from(cat));
+        params.push(DbValue::from(cat.as_str()));
     }
-    if let Some(fid) = feed_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref fid) = norm_fid {
         clauses.push("r.feed_id = ?".to_string());
-        params.push(DbValue::from(fid));
+        params.push(DbValue::from(fid.as_str()));
     }
     let where_sql = clauses.join(" AND ");
 
-    let count_sql = format!("SELECT COUNT(*) AS c FROM release_items r WHERE {where_sql}");
-    let total = read
-        .query_opt(&count_sql, &params)
-        .await?
-        .map(|r| r.get_i64("c"))
-        .unwrap_or(0);
-
-    let mut page_params = params;
+    // VB-L33 / VB2-AWD-H14 (HR-06): Compute filtered total via `COUNT(*) OVER()` on the page
+    // query, and filter joined tasks through `TASK_NOT_QUARANTINED_SQL` while suppressing
+    // `task_id`/`task_status` on quarantined or `manual_only` releases so public UI never displays
+    // quarantined task IDs or mislabels them as "Queued for audit".
+    let mut page_params = params.clone();
     page_params.push(DbValue::Int(eff_limit));
     page_params.push(DbValue::Int(eff_offset));
     let query_sql = format!(
         "SELECT r.id, r.feed_id, r.category, r.title, r.url, r.publisher, r.published_at, \
-         r.first_seen_at, r.status, r.task_id, t.status AS task_status \
+         r.first_seen_at, r.status, \
+         CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN r.task_id ELSE NULL END AS task_id, \
+         CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN t.status ELSE NULL END AS task_status, \
+         COUNT(*) OVER() AS total_count \
          FROM release_items r \
-         LEFT JOIN tasks t ON t.id = r.task_id \
+         LEFT JOIN tasks t ON t.id = r.task_id AND {TASK_NOT_QUARANTINED_SQL} \
          WHERE {where_sql} \
          ORDER BY COALESCE(r.published_at, r.first_seen_at) DESC, r.first_seen_at DESC, r.id DESC \
          LIMIT ? OFFSET ?"
     );
     let rows = read.query_all(&query_sql, &page_params).await?;
+    let total = if let Some(first) = rows.first() {
+        first.get_i64("total_count")
+    } else if eff_offset > 0 {
+        let count_sql = format!("SELECT COUNT(*) AS c FROM release_items r WHERE {where_sql}");
+        read.query_opt(&count_sql, &params)
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -2195,8 +5397,11 @@ pub async fn list_releases(
 
     let cat_rows = read
         .query_all(
-            "SELECT category, COUNT(*) AS c FROM release_items WHERE status != ? GROUP BY category",
-            &[DbValue::from(NON_ENGLISH_STATUS)],
+            &format!(
+                "SELECT category, COUNT(*) AS c FROM release_items \
+                 WHERE status != '{NON_ENGLISH_STATUS}' GROUP BY category"
+            ),
+            &[],
         )
         .await?;
     let cat_counts: HashMap<String, i64> = cat_rows
@@ -2266,6 +5471,7 @@ pub async fn feed_statuses(db: &Database, sanitize_errors: bool) -> Result<Vec<V
                 "configured": configured,
                 "enabled": configured,
                 "source_url": f.url,
+                "auto_project_slug": f.auto_project.map(|p| p.slug),
                 "last_checked_at": st.and_then(|m| m.get("last_checked_at")).cloned().unwrap_or(Value::Null),
                 "last_ok_at": st.and_then(|m| m.get("last_ok_at")).cloned().unwrap_or(Value::Null),
                 "last_error": st.and_then(|m| m.get("last_error")).cloned().unwrap_or(Value::Null),
@@ -2281,13 +5487,13 @@ pub async fn atom_entries(db: &Database, limit: usize) -> Result<Vec<FeedEntry>,
     let read = db.read().await;
     let rows = read
         .query_all(
-            "SELECT id, category, title, url, publisher, published_at, first_seen_at \
-             FROM release_items WHERE status != ? \
-             ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC LIMIT ?",
-            &[
-                DbValue::from(NON_ENGLISH_STATUS),
-                DbValue::Int(limit.clamp(1, 200) as i64),
-            ],
+            &format!(
+                "SELECT id, category, title, url, publisher, published_at, first_seen_at \
+                 FROM release_items WHERE status != '{NON_ENGLISH_STATUS}' \
+                 ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id DESC \
+                 LIMIT ?"
+            ),
+            &[DbValue::Int(limit.clamp(1, 200) as i64)],
         )
         .await?;
     Ok(rows
@@ -2342,6 +5548,7 @@ mod tests {
                 items: vec![],
                 error: None,
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -2356,6 +5563,7 @@ mod tests {
                 items: vec![item],
                 error: None,
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -2379,6 +5587,7 @@ mod tests {
                 items: vec![item2],
                 error: None,
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -2429,6 +5638,7 @@ mod tests {
                         .into(),
                 ),
                 skipped: false,
+                ..Default::default()
             }],
         )
         .await
@@ -2801,12 +6011,15 @@ mod tests {
             name: "Test Atom",
             publisher: "RBI",
             url: "https://www.rbi.org.in/rss.xml",
+            extra_urls: &[],
             kind: "atom",
             category: "circular",
             hosts: &["rbi.org.in"],
+            allowed_domains: &[],
             exclude_pattern: None,
             requires_env: None,
             classify_titles: false,
+            auto_project: None,
         };
         let xml = br#"<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -3095,12 +6308,15 @@ mod tests {
             name: "SEBI test",
             publisher: "SEBI",
             url: "https://www.sebi.gov.in/sebirss.xml",
+            extra_urls: &[],
             kind: "rss",
             category: "regulation",
             hosts: &["www.sebi.gov.in"],
+            allowed_domains: &["www.sebi.gov.in"],
             exclude_pattern: None,
             requires_env: None,
             classify_titles: false,
+            auto_project: None,
         };
         let atom_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -3209,6 +6425,1109 @@ mod tests {
         assert_eq!(
             total_tasks, 1,
             "missions.total_tasks must exclude non_english hidden tasks and quarantined-finding tasks"
+        );
+    }
+
+    #[test]
+    fn wave1_feeds_registry_invariants_and_s1_allowed_domains_zero_policy_blocked() {
+        use aiwatchdogs_verifiers::swarm_verifier::is_official_public_record_url;
+        use std::collections::BTreeSet;
+
+        assert_eq!(FEEDS.len(), 25, "expected 5 legacy + 20 Wave-1 feeds");
+        let mut ids = HashSet::new();
+        for f in FEEDS {
+            assert!(ids.insert(f.id), "duplicate feed id {}", f.id);
+        }
+
+        // RBI press dropped; only rbi-publications remains.
+        assert!(find_feed("rbi-press").is_none());
+        assert!(find_feed("rbi-publications").is_some());
+
+        // Legacy 5 feeds stay on `just-released` (`auto_project: None`).
+        for legacy in ["pib", "cag", "rbi-publications", "sebi", "data-gov-in"] {
+            let f = find_feed(legacy).unwrap_or_else(|| panic!("missing legacy feed {legacy}"));
+            assert!(
+                f.auto_project.is_none(),
+                "legacy feed {legacy} must route to just-released"
+            );
+        }
+
+        // data-gov-in keyless catalog discovery
+        assert_eq!(find_feed("data-gov-in").unwrap().requires_env, None);
+
+        // PIB switched to English HTML & web host is manual_only (static.pib.gov.in allowed)
+        let pib = find_feed("pib").unwrap();
+        assert_eq!(pib.url, "https://www.pib.gov.in/allRel.aspx?reg=3&lang=1");
+        assert_eq!(pib.kind, "pib_html");
+        assert!(is_non_automatable_release_url(
+            "https://www.pib.gov.in/PressReleaseDetail.aspx?PRID=2346154"
+        ));
+        assert!(is_non_automatable_release_url(
+            "https://pib.gov.in/PressReleaseDetail.aspx?PRID=2346154"
+        ));
+        assert!(!is_non_automatable_release_url(
+            "https://static.pib.gov.in/WriteReadData/specificdocs/documents/2026/oct/doc.pdf"
+        ));
+
+        // CAG spans Union (gt=50 pp 1-2), State (gt=49 pp 1-3), Local Bodies (gt=51 p 1)
+        let cag = find_feed("cag").unwrap();
+        let cag_urls = resolve_feed_urls(cag);
+        assert_eq!(cag_urls.len(), 6);
+        assert!(cag_urls.iter().any(|u| u.contains("gt=50&page=1")));
+        assert!(cag_urls.iter().any(|u| u.contains("gt=50&page=2")));
+        assert!(cag_urls.iter().any(|u| u.contains("gt=49&page=1")));
+        assert!(cag_urls.iter().any(|u| u.contains("gt=49&page=2")));
+        assert!(cag_urls.iter().any(|u| u.contains("gt=49&page=3")));
+        assert!(cag_urls.iter().any(|u| u.contains("gt=51&page=1")));
+
+        // Every non-legacy Wave-1 feed has valid auto-project metadata with priority >= 100
+        // and EVERY feed's primary/extra/CDN host passes `is_official_public_record_url`
+        // under its S1 `allowed_domains` so agents never hit `policy_blocked`.
+        let mut auto_count = 0usize;
+        for f in FEEDS {
+            if !matches!(
+                f.id,
+                "pib" | "cag" | "rbi-publications" | "sebi" | "data-gov-in"
+            ) {
+                let meta = f
+                    .auto_project
+                    .unwrap_or_else(|| panic!("Wave-1 feed {} missing auto_project", f.id));
+                assert!(meta.priority >= 100, "{} priority < 100", f.id);
+                assert_ne!(meta.slug, RELEASES_PROJECT_SLUG);
+                assert!(!meta.title.is_empty());
+                assert!(!meta.description.is_empty());
+                assert!(!meta.jurisdiction.is_empty());
+                assert!(!meta.agency.is_empty());
+                assert!(!meta.category.is_empty());
+                auto_count += 1;
+            }
+            let allowed: BTreeSet<String> =
+                build_s1_allowed_domains(f.id, f.url).into_iter().collect();
+            for host in f.hosts {
+                let probe_url = format!("https://{host}/sample.pdf");
+                assert!(
+                    is_official_public_record_url(&probe_url, &allowed),
+                    "feed {} host {host} would hit policy_blocked under allowed_domains={allowed:?}",
+                    f.id
+                );
+            }
+        }
+        assert_eq!(auto_count, 20);
+    }
+
+    #[test]
+    fn wave1_parse_datagovin_synthesizes_index_name_and_parses_dates() {
+        let feed = find_feed("data-gov-in").expect("data-gov-in");
+        let payload = r#"{
+          "status": "ok",
+          "records": [
+            {
+              "index_name": "4c6a8969-bc9b-47cc-a86b-20820e1d437a",
+              "title": "District-wise Monthly Health Expenditure FY 2025-26",
+              "desc": "Fallback description",
+              "created_date": "2026-11-12T07:28:32Z",
+              "updated_date": "2026-11-19T11:13:56Z"
+            },
+            {
+              "index_name": "99999999-aaaa-bbbb-cccc-111111111111",
+              "title": "",
+              "desc": "State Budget Receipts Dataset via Desc Field",
+              "created": 1764547200
+            },
+            {
+              "index_name": "4c6a8969-bc9b-47cc-a86b-20820e1d437a",
+              "title": "Duplicate Index Name Must Be Deduped",
+              "created_date": "2026-11-12T07:28:32Z"
+            },
+            {
+              "index_name": "hindi-only-id",
+              "title": "राष्ट्रीय स्वास्थ्य डेटा सेट",
+              "created_date": "2026-11-12T07:28:32Z"
+            }
+          ]
+        }"#
+        .as_bytes();
+        let items = parse_datagovin(payload, feed).expect("parse_datagovin");
+        assert_eq!(items.len(), 2, "got {items:?}");
+        assert_eq!(
+            items[0].url,
+            "https://api.data.gov.in/resource/4c6a8969-bc9b-47cc-a86b-20820e1d437a"
+        );
+        assert_eq!(
+            items[0].published_at.as_deref(),
+            Some("2026-11-12T07:28:32Z")
+        );
+        assert_eq!(
+            items[1].title,
+            "State Budget Receipts Dataset via Desc Field"
+        );
+        assert_eq!(
+            items[1].url,
+            "https://api.data.gov.in/resource/99999999-aaaa-bbbb-cccc-111111111111"
+        );
+        assert!(items[1].published_at.is_some());
+    }
+
+    #[test]
+    fn wave1_parse_pib_english_html_and_sebi_double_origin_and_consultation_listing() {
+        // 1. PIB English allRel.aspx parser
+        let pib = find_feed("pib").expect("pib");
+        let pib_html = r#"<html lang="en"><body>
+          <a href="/PressReleaseDetail.aspx?PRID=2346163">AB PM-JAY Achieves Milestone of 50 Crore Ayushman Cards</a>
+          <a href="/PressReleaseDetail.aspx?PRID=2346170">MoSPI Releases Provisional GDP Estimates and CPI Inflation Index</a>
+          <a href="/PressReleaseDetail.aspx?PRID=2346171">प्रधानमंत्री ने नई योजना का उद्घाटन किया</a>
+          <a href="https://static.pib.gov.in/WriteReadData/doc.pdf">Fact Check in Numbers</a>
+        </body></html>"#
+        .as_bytes();
+        let pib_items = parse_pib_english_html(pib_html, pib.url, pib);
+        assert_eq!(pib_items.len(), 2, "got {pib_items:?}");
+        assert_eq!(
+            pib_items[0].url,
+            "https://www.pib.gov.in/PressReleaseDetail.aspx?PRID=2346163"
+        );
+        assert_eq!(pib_items[0].category, "press");
+        assert_eq!(
+            pib_items[1].category, "dataset",
+            "PIB data release title must classify as dataset"
+        );
+
+        // 2. SEBI double-origin URL fix, bare host canonicalization, /enforcement/ exclusion, and evil inner host rejection
+        let sebi = find_feed("sebi").expect("sebi");
+        assert_eq!(
+            clean_link(
+                "https://www.sebi.gov.in/https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/sample.pdf",
+                sebi.url,
+                sebi
+            )
+            .as_deref(),
+            Some("https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/sample.pdf")
+        );
+        assert_eq!(
+            clean_link(
+                "https://sebi.gov.in/sebi_data/attachdocs/dec-2026/bare.pdf",
+                sebi.url,
+                sebi
+            )
+            .as_deref(),
+            Some("https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/bare.pdf")
+        );
+        assert_eq!(
+            clean_link(
+                "https://www.sebi.gov.in/enforcement/recovery-proceedings/nov-2026/person-pan.html",
+                sebi.url,
+                sebi
+            ),
+            None,
+            "SEBI /enforcement/ must stay excluded (DPDP PII)"
+        );
+        assert_eq!(
+            clean_link(
+                "https://www.sebi.gov.in/https://evil.example/steal.pdf",
+                sebi.url,
+                sebi
+            ),
+            None,
+            "double-origin unwrapping must still enforce feed.hosts allowlist"
+        );
+
+        // 3. SEBI Consultation Papers & Reports HTML listing parser (handles nested PublicCommentAction <a> inside title attr)
+        let sebi_consult = find_feed("sebi-consultation-reports").expect("sebi-consult");
+        let consult_html = br#"<table><tbody>
+          <tr role='row' class='odd'>
+            <td>Nov 25, 2026</td>
+            <td><a href="https://www.sebi.gov.in/reports-and-statistics/reports/nov-2026/consultation-paper-on-epo_105850.html" target="_blank" title="Consultation paper on Early Pay Out (EPO) of funds for FPOs&#8203;<a href='https://www.sebi.gov.in/sebiweb/publiccommentv2/PublicCommentAction.do?doPublicComments=yes'> Click here to provide your comments </a>" class="points">Consultation paper on Early Pay Out (EPO) of funds for FPOs<a href='https://www.sebi.gov.in/sebiweb/publiccommentv2/PublicCommentAction.do?doPublicComments=yes'> Click here to provide your comments </a></a></td>
+          </tr>
+        </tbody></table>"#;
+        let consult_items = parse_sebi_listing_html(consult_html, sebi_consult.url, sebi_consult);
+        assert_eq!(consult_items.len(), 1, "got {consult_items:?}");
+        assert_eq!(
+            consult_items[0].url,
+            "https://www.sebi.gov.in/reports-and-statistics/reports/nov-2026/consultation-paper-on-epo_105850.html"
+        );
+        assert_eq!(
+            consult_items[0].published_at.as_deref(),
+            Some("2026-11-25T00:00:00Z")
+        );
+        assert!(
+            !consult_items[0]
+                .title
+                .to_ascii_lowercase()
+                .contains("click here to provide"),
+            "got title: {}",
+            consult_items[0].title
+        );
+        assert!(
+            !consult_items[0].title.contains("&#8203;")
+                && !consult_items[0].title.contains('\u{200b}'),
+            "VB-L30/T-1: numeric zero-width entity must be decoded and stripped, got: {:?}",
+            consult_items[0].title
+        );
+    }
+
+    #[test]
+    fn wave1_parse_union_json_apis_sansad_cci_and_mospi() {
+        // 1. Sansad 18th Lok Sabha Questions
+        let ls = find_feed("sansad-ls-questions").expect("sansad-ls-questions");
+        let ls_json = br#"[{
+          "listOfQuestions": [
+            {
+              "quesNo": 360,
+              "subjects": "Nuclear Power Generation under Atomic Energy Programme",
+              "ministry": "ATOMIC ENERGY",
+              "date": "12.08.2026",
+              "questionsFilePath": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AS360_7GaY3g.pdf?source=lsapps"
+            }
+          ]
+        }]"#;
+        let ls_items = parse_sansad_ls_questions(ls_json, ls.url, ls).expect("ls");
+        assert_eq!(ls_items.len(), 1);
+        assert_eq!(
+            ls_items[0].title,
+            "LS Q.360 (ATOMIC ENERGY): Nuclear Power Generation under Atomic Energy Programme"
+        );
+        assert_eq!(
+            ls_items[0].url,
+            "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AS360_7GaY3g.pdf?source=lsapps"
+        );
+        assert_eq!(
+            ls_items[0].published_at.as_deref(),
+            Some("2026-08-12T00:00:00Z")
+        );
+
+        // 2. Sansad Bills
+        let bills = find_feed("sansad-bills").expect("sansad-bills");
+        let bills_json = br#"{
+          "_metadata": {"totalElements": 2},
+          "records": [
+            {
+              "billName": "The Public Financial Accountability Bill, 2026 ",
+              "billIntroducedDate": "2026-03-13 00:00:00.0",
+              "billIntroducedFile": "https://sansad.in/getFile/BillsTexts/RSBillTexts/Asintroduced/intro.pdf?source=legislation",
+              "billPassedInLSFile": "https://sansad.in/getFile/BillsTexts/LSBillTexts/PassedLoksabha/passed.pdf"
+            }
+          ]
+        }"#;
+        let bill_items = parse_sansad_bills(bills_json, bills.url, bills).expect("bills");
+        assert_eq!(bill_items.len(), 1);
+        assert_eq!(
+            bill_items[0].url,
+            "https://sansad.in/getFile/BillsTexts/LSBillTexts/PassedLoksabha/passed.pdf?source=legislation"
+        );
+        assert_eq!(
+            bill_items[0].published_at.as_deref(),
+            Some("2026-03-13T00:00:00Z")
+        );
+
+        // 3. CCI Antitrust Orders
+        let cci = find_feed("cci-orders").expect("cci-orders");
+        let cci_json = br#"{
+          "data": [
+            {
+              "id": 1289,
+              "lang": "en",
+              "case_no": "02/2026",
+              "type": "Anti-trust Section 19 (1)",
+              "description": "Public Procurement Cartel Inquiry",
+              "order_date": "10/09/2026",
+              "title": "<span class=\"blue\">Section 26(1)</span>",
+              "file_content": "[{&quot;title&quot;:&quot;Order&quot;,&quot;file_name&quot;:&quot;images\\/antitrustorder\\/en\\/order1789038268.pdf&quot;}]"
+            }
+          ]
+        }"#;
+        let cci_items = parse_cci_orders(cci_json, cci.url, cci).expect("cci");
+        assert_eq!(cci_items.len(), 1);
+        assert_eq!(
+            cci_items[0].url,
+            "https://www.cci.gov.in/images/antitrustorder/en/order1789038268.pdf"
+        );
+        assert_eq!(
+            cci_items[0].published_at.as_deref(),
+            Some("2026-09-10T00:00:00Z")
+        );
+        assert!(cci_items[0].title.contains("Case 02/2026"));
+        assert!(cci_items[0].title.contains("Section 26(1)"));
+
+        // 4. MoSPI Microdata NADA
+        let mospi = find_feed("mospi-microdata").expect("mospi-microdata");
+        let mospi_json = br#"{
+          "result": {
+            "rows": [
+              {
+                "id": "310",
+                "title": "National Household Travel Survey July 2025-June 2026",
+                "created": "2026-11-05T11:53:38+00:00",
+                "url": "https://microdata.gov.in/NADA/index.php/catalog/310"
+              }
+            ]
+          }
+        }"#;
+        let mospi_items = parse_mospi_nada(mospi_json, mospi.url, mospi).expect("mospi");
+        assert_eq!(mospi_items.len(), 1);
+        assert_eq!(
+            mospi_items[0].url,
+            "https://microdata.gov.in/NADA/index.php/catalog/310"
+        );
+        assert_eq!(
+            mospi_items[0].published_at.as_deref(),
+            Some("2026-11-05T11:53:38Z")
+        );
+    }
+
+    #[test]
+    fn wave1_parse_state_and_union_html_pdf_extractors() {
+        // 1. TN GOs combines GO number + <p class="event-detail"> and skips non-cms PDFs
+        let tn = find_feed("tn-gos").expect("tn-gos");
+        let tn_html = br#"
+          <a href="sites/default/new_images/tamilthaivazhthusong.pdf">Tamil Song</a>
+          <div class="event-info">
+            <h4 class="event-name"><a href="https://cms.tn.gov.in/cms_migrated/document/GO/hfw_e_427_MS_2026.pdf">G.O.(MS)No.427</a></h4>
+            <p class="event-detail">National Health Mission Tamil Nadu engagement of 1695 staff nurses</p>
+          </div>"#;
+        let tn_items = parse_tn_gos_html(tn_html, tn.url, tn);
+        assert_eq!(tn_items.len(), 1);
+        assert_eq!(
+            tn_items[0].url,
+            "https://cms.tn.gov.in/cms_migrated/document/GO/hfw_e_427_MS_2026.pdf"
+        );
+        assert!(tn_items[0].title.starts_with("G.O.(MS)No.427"));
+        assert!(tn_items[0].title.contains("1695 staff nurses"));
+
+        // 2. Meghalaya notifications (<li> block + date) AND megfinance (`</a >` whitespace closing tag)
+        let meg = find_feed("meghalaya-notifications").expect("meghalaya");
+        let meg_html = br#"<ul>
+          <li>
+            <span class="views-field views-field-title"><span class="field-content"><a href="/meghalaya/index.php/notifications/content/52443">Appointment of Sixth Pay Commission Secretary</a></span></span>
+            <span class="views-field views-field-field-date1"><small>Date of Released: 02 Dec 2026</small></span>
+            <span class="views-field views-field-nothing"><a href="https://meghalaya.gov.in/meghalaya/sites/default/files/circulars/PER_36.pdf"><small>pdf/208.19 KB</small></a></span>
+          </li>
+        </ul>"#;
+        let meg_items = parse_meghalaya_html(meg_html, meg.url, meg);
+        assert_eq!(meg_items.len(), 1);
+        assert_eq!(
+            meg_items[0].title,
+            "Appointment of Sixth Pay Commission Secretary"
+        );
+        assert_eq!(
+            meg_items[0].published_at.as_deref(),
+            Some("2026-12-02T00:00:00Z")
+        );
+        assert_eq!(
+            meg_items[0].url,
+            "https://meghalaya.gov.in/meghalaya/sites/default/files/circulars/PER_36.pdf"
+        );
+
+        let megfin_html = br#"<ul>
+          <li><a href="assets/docs/MTDS.pdf" target="_blank">Medium-Term Debt Management Strategy 2027-30</a ></li>
+          <li><a href="budget_documents/budget_speech.pdf" target="_blank">Budget Speech 2026-2027</a ></li>
+        </ul>"#;
+        let megfin_items = parse_meghalaya_html(megfin_html, "https://megfinance.gov.in/", meg);
+        assert_eq!(megfin_items.len(), 2);
+        assert_eq!(
+            megfin_items[0].title,
+            "Medium-Term Debt Management Strategy 2027-30"
+        );
+
+        // 3. TRAI & Ladakh & Haryana aria-label cleaning + AP Finance CloudFront + Tripura uppercase .PDF + Rajasthan relative ../docs + India Budget skips .php
+        let trai = find_feed("trai-reports").expect("trai");
+        let trai_html = br#"<a href="/sites/default/files/2026-12/QPIR_01122026.pdf" aria-label="Download PDF for The Indian Telecom Services Performance Indicators July - September, 2026 - (2.5 MB), opens in new tab">Download<br>(2.5 MB)</a>"#;
+        let trai_items = parse_html_pdf_links(trai_html, trai.url, trai);
+        assert_eq!(trai_items.len(), 1);
+        assert_eq!(
+            trai_items[0].title,
+            "The Indian Telecom Services Performance Indicators July - September, 2026"
+        );
+
+        let ap = find_feed("ap-finance-gos").expect("ap-finance-gos");
+        let ap_html = br#"<a href="https://d1iqs11s118g8j.cloudfront.net/uploads/GO%27s/2026FIN_MS168_E.pdf">Budget Estimates 2027-28 Comprehensive Instructions</a>"#;
+        let ap_items = parse_html_pdf_links(ap_html, ap.url, ap);
+        assert_eq!(ap_items.len(), 1);
+        assert_eq!(
+            ap_items[0].url,
+            "https://d1iqs11s118g8j.cloudfront.net/uploads/GO%27s/2026FIN_MS168_E.pdf"
+        );
+
+        let tripura = find_feed("tripura-finance").expect("tripura-finance");
+        let tripura_html = br#"<a href="/sites/default/files/File_28.PDF">Tripura State Civil Services Leave Rules 2026</a>"#;
+        let tripura_items = parse_html_pdf_links(tripura_html, tripura.url, tripura);
+        assert_eq!(tripura_items.len(), 1);
+        assert_eq!(
+            tripura_items[0].url,
+            "https://finance.tripura.gov.in/sites/default/files/File_28.PDF"
+        );
+
+        let raj = find_feed("rajasthan-finance").expect("rajasthan-finance");
+        let raj_html =
+            br#"<a href="../docs/rules/rsr/rsrrules.pdf">Rajasthan Service Rules Volume I</a>"#;
+        let raj_items =
+            parse_html_pdf_links(raj_html, "https://finance.rajasthan.gov.in/website/", raj);
+        assert_eq!(raj_items.len(), 1);
+        assert_eq!(
+            raj_items[0].url,
+            "https://finance.rajasthan.gov.in/docs/rules/rsr/rsrrules.pdf"
+        );
+
+        let ladakh = find_feed("ladakh-press").expect("ladakh-press");
+        let ladakh_html = br#"<a href="https://cdnbbsr.s3waas.gov.in/s395192c98732387165bf8e396c0f2dad2/uploads/2026/12/20261203286102531.pdf" aria-label="View, Order No. 758-F of 2026:-Constitution of the Internal Audit Review Committee (IARC). PDF 1 MB - opens in a new window">View</a>"#;
+        let ladakh_items = parse_html_pdf_links(ladakh_html, ladakh.url, ladakh);
+        assert_eq!(ladakh_items.len(), 1);
+        assert_eq!(
+            ladakh_items[0].title,
+            "Order No. 758-F of 2026:-Constitution of the Internal Audit Review Committee (IARC)."
+        );
+
+        let budget = find_feed("indiabudget").expect("indiabudget");
+        let budget_html = br#"
+          <a href="downloadapp.php">Download Mobile Application</a>
+          <a href="doc/bh1.pdf">Budget Highlights Key Features of Union Budget 2026</a>
+          <a href="doc/fbill.pdf">The Finance Bill 2026</a>"#;
+        let budget_items = parse_html_pdf_links(budget_html, budget.url, budget);
+        assert_eq!(budget_items.len(), 2);
+        assert_eq!(budget_items[0].category, "dataset");
+        assert_eq!(budget_items[1].category, "bill");
+
+        let miz = find_feed("mizoram-dipr").expect("mizoram-dipr");
+        let miz_html = br#"<a href="/post/nec-releases-funds">NEC Releases Data &ndash; 25 Projects Completed in November 2026</a>"#;
+        let miz_items = parse_mizoram_dipr_html(miz_html, miz.url, miz);
+        assert_eq!(miz_items.len(), 1);
+        assert_eq!(
+            miz_items[0].title,
+            "NEC Releases Data – 25 Projects Completed in November 2026"
+        );
+        assert_eq!(miz_items[0].category, "dataset");
+    }
+
+    #[tokio::test]
+    async fn wave1_per_feed_cap_auto_projects_listing_source_and_manual_only_guards() {
+        let db = Database::open_in_memory().await.expect("db");
+
+        // Simulate post-migration schema having `listing_source` column so we verify `'auto'` write!
+        {
+            let mut tx = db.tx().await.expect("tx");
+            if !missions_has_listing_source_col(&mut tx).await.expect("col") {
+                tx.execute(
+                    "ALTER TABLE missions ADD COLUMN listing_source TEXT NOT NULL DEFAULT 'manual'",
+                    &[],
+                )
+                .await
+                .expect("add listing_source");
+            }
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, priority, listing_source, created_at) \
+                 VALUES ('mis-jr', 'just-released', 'Just Released', 'desc', 'disclosure', 'S1', 'Union of India', 'CAG', 1, 'manual', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("insert just-released");
+
+            // 1. Keyless data-gov-in item -> must become manual_only when has_datagovin_key=false
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                 VALUES ('rel-dg-1', 'data-gov-in', 'dataset', 'OGD Health Resource', 'https://api.data.gov.in/resource/abc-123', 'OGD', '2026-12-06T01:00:00Z', 'new')",
+                &[],
+            )
+            .await
+            .expect("insert dg");
+
+            // 2. PIB web page (dataset via title classifier) -> manual_only; static.pib.gov.in PDF -> automatable into just-released!
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                 VALUES ('rel-pib-web', 'pib', 'dataset', 'PIB CPI Inflation Data', 'https://www.pib.gov.in/PressReleaseDetail.aspx?PRID=123', 'PIB', '2026-12-06T01:01:00Z', 'new')",
+                &[],
+            )
+            .await
+            .expect("insert pib web");
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                 VALUES ('rel-pib-pdf', 'pib', 'dataset', 'PIB Statistical Bulletin 2026', 'https://static.pib.gov.in/WriteReadData/stat2026.pdf', 'PIB', '2026-12-06T01:02:00Z', 'new')",
+                &[],
+            )
+            .await
+            .expect("insert pib pdf");
+
+            // 3. 10 new TN GOs -> must be capped at per_feed_cap=3 and route to auto-listed `tamil-nadu-government-orders`!
+            for i in 0..10 {
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                     VALUES (?, 'tn-gos', 'dataset', ?, ?, 'Government of Tamil Nadu', ?, '2026-12-06T01:05:00Z', 'new')",
+                    &[
+                        DbValue::from(format!("rel-tn-{i:02}")),
+                        DbValue::from(format!("G.O.(MS)No.{i} — Health Allocation {i}")),
+                        DbValue::from(format!("https://cms.tn.gov.in/cms_migrated/document/GO/go_{i}.pdf")),
+                        DbValue::from(format!("2026-12-06T01:{i:02}:00Z")),
+                    ],
+                )
+                .await
+                .expect("insert tn");
+            }
+
+            // 4. 2 new AP Finance GOs -> route to auto-listed `andhra-pradesh-finance-gos` with CloudFront allowed_domains + --allow-domain!
+            for i in 0..2 {
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                     VALUES (?, 'ap-finance-gos', 'dataset', ?, ?, 'Finance Department AP', '2026-12-06T01:06:00Z', 'new')",
+                    &[
+                        DbValue::from(format!("rel-ap-{i:02}")),
+                        DbValue::from(format!("AP Budget Release Order {i}")),
+                        DbValue::from(format!("https://d1iqs11s118g8j.cloudfront.net/uploads/GO/ap_{i}.pdf")),
+                    ],
+                )
+                .await
+                .expect("insert ap");
+            }
+
+            // 5. 4 baseline CCI orders (first-scan bootstrap) -> must seed up to 2 without flooding alerts!
+            for i in 0..4 {
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                     VALUES (?, 'cci-orders', 'audit', ?, ?, 'CCI', ?, '2026-12-06T01:07:00Z', 'baseline')",
+                    &[
+                        DbValue::from(format!("rel-cci-{i:02}")),
+                        DbValue::from(format!("CCI Antitrust Order Case 0{i}/2026")),
+                        DbValue::from(format!("https://www.cci.gov.in/images/antitrustorder/en/o{i}.pdf")),
+                        DbValue::from(format!("2026-12-06T02:{i:02}:00Z")),
+                    ],
+                )
+                .await
+                .expect("insert cci");
+            }
+
+            tx.commit().await.expect("commit");
+        }
+
+        // Run with per_feed_cap=3, scan_cap=40, daily_cap=120, has_datagovin_key=false
+        let res = queue_release_tasks_inner(&db, 120, 3, 40, false)
+            .await
+            .expect("queue");
+        // Expected: 1 (pib static pdf) + 3 (tn-gos capped from 10) + 2 (ap-finance-gos) + 2 (cci bootstrap seed) = 8!
+        assert_eq!(res["queued_count"], json!(8), "res={res}");
+
+        let read = db.read().await;
+        // data-gov-in & pib web marked manual_only
+        assert_eq!(
+            read.query_opt(
+                "SELECT status FROM release_items WHERE id = 'rel-dg-1'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status"),
+            "manual_only"
+        );
+        assert_eq!(
+            read.query_opt(
+                "SELECT status FROM release_items WHERE id = 'rel-pib-web'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status"),
+            "manual_only"
+        );
+
+        // Verify just-released stayed untouched (`listing_source='manual'`, only 1 task from static PIB PDF)
+        let jr = read
+            .query_opt(
+                "SELECT listing_source, total_tasks FROM missions WHERE slug = 'just-released'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(jr.get_str("listing_source"), "manual");
+        assert_eq!(jr.get_i64("total_tasks"), 1);
+
+        // Verify TN GOs auto-listed mission created with listing_source='auto', priority>=100, total_tasks=3 (most recent 3!)
+        let tn_mis = read
+            .query_opt(
+                "SELECT listing_source, priority, total_tasks FROM missions WHERE slug = 'tamil-nadu-government-orders'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("tn auto mission");
+        assert_eq!(tn_mis.get_str("listing_source"), "auto");
+        assert!(tn_mis.get_i64("priority") >= 100);
+        assert_eq!(tn_mis.get_i64("total_tasks"), 3);
+        let tn_task = read
+            .query_opt(
+                "SELECT payload_json, mission_slug FROM tasks WHERE id = 'tsk-sw-s1-rel-rel-tn-09'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("most recent TN GO must be queued first");
+        assert_eq!(
+            tn_task.get_str("mission_slug"),
+            "tamil-nadu-government-orders"
+        );
+        assert!(tn_task.get_str("payload_json").contains(TN_CMS_CDN_HOST));
+
+        // Verify AP Finance GOs auto-listed mission & CloudFront allowed_domains + --allow-domain flag
+        let ap_task = read
+            .query_opt(
+                "SELECT payload_json, instructions, mission_slug FROM tasks WHERE id = 'tsk-sw-s1-rel-rel-ap-00'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("ap task");
+        assert_eq!(
+            ap_task.get_str("mission_slug"),
+            "andhra-pradesh-finance-gos"
+        );
+        assert!(ap_task
+            .get_str("payload_json")
+            .contains(AP_FINANCE_CDN_HOST));
+        assert!(ap_task
+            .get_str("instructions")
+            .contains(&format!("--allow-domain {AP_FINANCE_CDN_HOST}")));
+
+        // Verify CCI bootstrap seed created auto-listed mission with 2 tasks and suppressed alert timestamps
+        let cci_mis = read
+            .query_opt(
+                "SELECT listing_source, total_tasks FROM missions WHERE slug = 'cci-antitrust-orders'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("cci auto mission");
+        assert_eq!(cci_mis.get_str("listing_source"), "auto");
+        assert_eq!(cci_mis.get_i64("total_tasks"), 2);
+        let cci_seeded = read
+            .query_opt(
+                "SELECT status, discord_notified_at, telegram_notified_at FROM release_items WHERE id = 'rel-cci-03'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("cci seeded");
+        assert_eq!(cci_seeded.get_str("status"), "queued");
+        assert!(cci_seeded.get_opt_str("discord_notified_at").is_some());
+        assert!(cci_seeded.get_opt_str("telegram_notified_at").is_some());
+
+        // Verify data-gov-in DOES queue when has_datagovin_key=true
+        {
+            let mut tx = db.tx().await.expect("tx2");
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                 VALUES ('rel-dg-2', 'data-gov-in', 'dataset', 'OGD Keyed Dataset', 'https://api.data.gov.in/resource/def-456', 'OGD', '2026-12-06T03:00:00Z', 'new')",
+                &[],
+            )
+            .await
+            .expect("insert dg2");
+            tx.commit().await.expect("commit2");
+        }
+        let res2 = queue_release_tasks_inner(&db, 120, 1, 2, true)
+            .await
+            .expect("queue2");
+        assert_eq!(
+            res2["queued_count"],
+            json!(2),
+            "scan_cap=2 + per_feed_cap=1 must cap total queued cleanly: {res2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pr2_store_results_304_no_bump_and_discord_webhook_fallback() {
+        // Discord webhook fallback: primary var wins, fallback to AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK works.
+        assert_eq!(
+            resolve_discord_webhook_url_from(|k| match k {
+                "AIWATCHDOGS_DISCORD_WEBHOOK_URL" =>
+                    Some("https://discord.com/api/webhooks/1/primary".into()),
+                "AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK" =>
+                    Some("https://discord.com/api/webhooks/2/fallback".into()),
+                _ => None,
+            }),
+            "https://discord.com/api/webhooks/1/primary"
+        );
+        assert_eq!(
+            resolve_discord_webhook_url_from(|k| match k {
+                "AIWATCHDOGS_DISCORD_WEBHOOK_URL" => Some("   ".into()),
+                "AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK" =>
+                    Some("https://discord.com/api/webhooks/2/fallback".into()),
+                _ => None,
+            }),
+            "https://discord.com/api/webhooks/2/fallback"
+        );
+
+        let db = Database::open_in_memory().await.expect("db");
+        let item = ReleaseItem {
+            id: ReleaseItem::compute_id("https://cag.gov.in/en/audit-report/details/777"),
+            feed_id: "cag".into(),
+            category: "audit".into(),
+            title: "Union Government Audit Report No. 7 of 2026".into(),
+            url: "https://cag.gov.in/en/audit-report/details/777".into(),
+            publisher: "CAG".into(),
+            published_at: Some("2026-12-01T00:00:00Z".into()),
+        };
+
+        // Baseline scan stores etag/last_modified and bumps generation
+        let gen0 = db.write_generation();
+        let r1 = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                items: vec![item.clone()],
+                etag: Some("\"etag-cag-1\"".into()),
+                last_modified: Some("Mon, 01 Dec 2026 00:00:00 GMT".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("baseline");
+        assert_eq!(r1["new_count"], json!(0));
+        assert!(db.write_generation() > gen0);
+
+        // Steady-state 304 Not Modified preserves total & validators WITHOUT bumping ReadCache generation!
+        let gen1 = db.write_generation();
+        let r304 = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                not_modified: true,
+                etag: Some("\"etag-cag-1\"".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("304");
+        assert_eq!(r304["new_count"], json!(0));
+        assert_eq!(r304["feeds"][0]["not_modified"], json!(true));
+        assert_eq!(r304["feeds"][0]["total"], json!(1));
+        assert_eq!(
+            db.write_generation(),
+            gen1,
+            "unchanged 304 release scan must not invalidate ReadCache"
+        );
+        // VB-M41/T-2: Subsequent no-op `queue_release_tasks` after 304 must also keep generation intact.
+        let q304 = queue_release_tasks_inner(&db, 120, 5, 40, false)
+            .await
+            .expect("queue after 304");
+        assert_eq!(q304["queued_count"], json!(0));
+        assert_eq!(
+            db.write_generation(),
+            gen1,
+            "no-op queue_release_tasks after 304 must not bump ReadCache generation"
+        );
+
+        // Duplicate-item scan with 0 new rows also preserves generation
+        let r_dup = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                items: vec![item],
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("dup");
+        assert_eq!(r_dup["new_count"], json!(0));
+        assert_eq!(db.write_generation(), gen1);
+    }
+
+    #[tokio::test]
+    async fn vb_h25_m46_m47_l30_l33_l34_releases_alert_isolation_and_helpers() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // VB-M46: HTML attribute &amp; entity unescaping in extract_attr & parse_sebi_listing_html
+        let sebi_html = br#"<table><tr><td>01 Dec 2026</td><td><a href="/legal/circulars/dec-2026/notice_1.html?a=1&amp;lang=en">SEBI Circular on Mutual Fund Disclosures</a></td></tr></table>"#;
+        let sebi_feed = FEEDS
+            .iter()
+            .find(|f| f.id == "sebi-consultation-reports")
+            .expect("sebi feed");
+        let sebi_items = parse_sebi_listing_html(sebi_html, sebi_feed.url, sebi_feed);
+        assert_eq!(sebi_items.len(), 1);
+        assert_eq!(
+            sebi_items[0].url,
+            "https://www.sebi.gov.in/legal/circulars/dec-2026/notice_1.html?a=1&lang=en",
+            "VB-M46: HTML &amp; in href must unescape cleanly"
+        );
+
+        // VB-L30: Numeric entities & zero-width strip & &amp; decoded last in clean_text
+        assert_eq!(
+            clean_text("Budget &#x20B9;100 &amp;lt;tag&amp;gt;\u{200B}  Report &#8212; 2026"),
+            "Budget ₹100 &lt;tag&gt; Report — 2026"
+        );
+
+        // VB-M47: Discord alert content strictly <= 2,000 Unicode chars while preserving URL
+        let long_title = "₹".repeat(2500);
+        let msg = format_discord_alert_content("CAG", &long_title, "https://cag.gov.in/report.pdf");
+        assert!(msg.chars().count() <= 2000);
+        assert!(msg.ends_with("\nhttps://cag.gov.in/report.pdf"));
+
+        // VB-L34: Webhook host/path & Telegram bot token syntax validation
+        assert!(is_valid_discord_webhook_url(
+            "https://discord.com/api/webhooks/123456/abcdef",
+            true,
+            false
+        ));
+        assert!(!is_valid_discord_webhook_url(
+            "https://evil.example.com/api/webhooks/123/abc",
+            true,
+            false
+        ));
+        assert!(!is_valid_discord_webhook_url(
+            "https://discord.com/other/path",
+            true,
+            false
+        ));
+        assert!(is_valid_telegram_bot_token(
+            "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"
+        ));
+        assert!(!is_valid_telegram_bot_token("not-a-valid-token"));
+
+        // VB-L33: Multi-feed auto-project aggregates both Tripura feeds & haryana-finance rotates FY
+        let haryana = FEEDS
+            .iter()
+            .find(|f| f.id == "haryana-finance")
+            .expect("haryana feed");
+        let h_urls = resolve_feed_urls(haryana);
+        assert!(!h_urls.is_empty());
+        assert!(h_urls[0].contains("/budget-20"));
+
+        // VB-H25 & VB-M47: Independent Discord vs Telegram scanning + SQL dead-letter exclusion +
+        // Discord `allowed_mentions: {parse: []}` + HTTP 429 `Retry-After` without dead-lettering!
+        let discord_payloads: Arc<parking_lot::Mutex<Vec<Value>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let discord_hits = Arc::new(AtomicUsize::new(0));
+        let tg_hits = Arc::new(AtomicUsize::new(0));
+
+        let dp = discord_payloads.clone();
+        let dh = discord_hits.clone();
+        let th = tg_hits.clone();
+        let mock = Router::new()
+            .route(
+                "/discord",
+                post(move |Json(body): Json<Value>| {
+                    let dp = dp.clone();
+                    let dh = dh.clone();
+                    async move {
+                        dp.lock().push(body);
+                        let n = dh.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(axum::http::header::RETRY_AFTER, "45")],
+                                "rate limited",
+                            )
+                        } else {
+                            (
+                                StatusCode::NO_CONTENT,
+                                [(axum::http::header::RETRY_AFTER, "0")],
+                                "",
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/telegram",
+                post(move |Json(_body): Json<Value>| {
+                    let th = th.clone();
+                    async move {
+                        th.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "ok")
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let db = Database::open_in_memory().await.expect("db");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            // Row 1: Discord is dead-lettered, Telegram is STILL pending -> VB-H25 must deliver Telegram!
+            let dl_json = json!({
+                "discord": {"ok": false, "attempts": 8, "dead_letter": true}
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status, alert_delivery_json) \
+                 VALUES ('rel-dl-discord', 'cag', 'audit', 'Dead-lettered on Discord Only', 'https://cag.gov.in/1.pdf', 'CAG', '2026-12-01T00:00:00Z', 'queued', ?)",
+                &[DbValue::from(dl_json.as_str())],
+            )
+            .await
+            .unwrap();
+            // Row 2: Eligible on Discord (will hit 429 Retry-After: 45 on first hit) and Telegram
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                 VALUES ('rel-fresh-429', 'cag', 'audit', '@everyone Fresh Audit Report', 'https://cag.gov.in/2.pdf', 'CAG', '2026-12-01T00:01:00Z', 'queued')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let cfg = AlertDeliveryConfig {
+            discord_url: Some(format!("http://{addr}/discord")),
+            telegram_url: Some(format!("http://{addr}/telegram")),
+            telegram_chat_id: Some("-10012345".into()),
+            telegram_secret: Some("secret-tok".into()),
+            require_https: false,
+            allow_private: true,
+            batch_limit_per_channel: 5,
+            backoff_base_secs: 60,
+            now: Utc::now(),
+        };
+        let res = send_or_retry_alerts_with_config(&db, &cfg)
+            .await
+            .expect("send alerts");
+        // Telegram succeeded for BOTH rows even though Row 1 was dead-lettered on Discord!
+        assert_eq!(res["telegram_sent"], json!(2), "VB-H25: {res}");
+        assert_eq!(tg_hits.load(Ordering::SeqCst), 2);
+        // Discord attempted ONLY Row 2 (skipped Row 1 in SQL!) and received 429 Retry-After: 45
+        assert_eq!(discord_hits.load(Ordering::SeqCst), 1);
+        {
+            let payloads = discord_payloads.lock();
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(
+                payloads[0]["allowed_mentions"],
+                json!({"parse": []}),
+                "VB-M47: Discord payload must include allowed_mentions.parse=[]"
+            );
+        }
+        // Verify HTTP 429 scheduled next_attempt_at WITHOUT burning attempts or dead-lettering!
+        let r = db.read().await;
+        let row2 = r
+            .query_opt(
+                "SELECT discord_notified_at, telegram_notified_at, alert_delivery_json FROM release_items WHERE id = 'rel-fresh-429'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row2.get_opt_str("discord_notified_at").is_none());
+        assert!(row2.get_opt_str("telegram_notified_at").is_some());
+        let delivery = loads_json(
+            row2.get_opt_str("alert_delivery_json").as_deref(),
+            json!({}),
+        );
+        assert_eq!(delivery["discord"]["attempts"], json!(0));
+        assert_eq!(delivery["discord"]["dead_letter"], json!(false));
+        assert_eq!(delivery["discord"]["rate_limited"], json!(true));
+        assert!(delivery["discord"]["next_attempt_at"].as_str().is_some());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn w2_l06_m15_archived_auto_project_budget_and_atom_prefixed_rss() {
+        // VB2-AWD-M15 (HR-13): `atom:`-prefixed Atom feeds must parse title/published/updated
+        // cleanly while continuing to ignore foreign prefixes (`media:`, `dc:`).
+        let feed = &FEEDS[0];
+        let atom_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"
+           xmlns:media="http://search.yahoo.com/mrss/"
+           xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <atom:title>Feed Root Title</atom:title>
+  <atom:entry>
+    <atom:title>Prefixed Atom Annual Audit Report &amp; Data</atom:title>
+    <media:title>Foreign Media Title</media:title>
+    <dc:title>Foreign DC Title</dc:title>
+    <atom:link rel="alternate" href="/reports/2026/audit-prefixed.pdf"/>
+    <atom:published>2026-12-02T10:15:00Z</atom:published>
+  </atom:entry>
+  <atom:entry>
+    <atom:title>Prefixed Atom Updated Only</atom:title>
+    <atom:link href="https://pib.gov.in/PressReleasePage.aspx?PRID=999111"/>
+    <atom:updated>2026-12-03T08:00:00Z</atom:updated>
+  </atom:entry>
+</atom:feed>"#;
+        let parsed = parse_rss_with_base(atom_xml, "https://pib.gov.in/feed.xml", feed)
+            .expect("parse atom:-prefixed feed");
+        assert_eq!(parsed.len(), 2, "HR-13: both atom:entry items must parse");
+        assert_eq!(parsed[0].title, "Prefixed Atom Annual Audit Report & Data");
+        assert_eq!(
+            parsed[0].url,
+            "https://pib.gov.in/reports/2026/audit-prefixed.pdf"
+        );
+        assert_eq!(
+            parsed[0].published_at.as_deref(),
+            Some("2026-12-02T10:15:00Z")
+        );
+        assert_eq!(parsed[1].title, "Prefixed Atom Updated Only");
+        assert_eq!(
+            parsed[1].published_at.as_deref(),
+            Some("2026-12-03T08:00:00Z")
+        );
+
+        // VB2-AWD-L06 (HR-16): Archived auto-project feeds must be excluded BEFORE fair-share
+        // candidate budget selection so active feeds receive the full scan_cap budget.
+        let db = Database::open_in_memory().await.expect("db");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            // Archive `sebi-consultation-reports` auto-project mission.
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, listing_source, created_at) \
+                 VALUES ('m-sebi-arch', 'sebi-consultation-reports', 'Archived SEBI', 'd', 'disclosure', 'S1', 'Union', 'SEBI', 'archived', 'auto', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            // Insert 3 newer `new` items for the archived feed + 3 items for an active auto-project feed.
+            for i in 1..=3 {
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                     VALUES (?, 'sebi-consultation-reports', 'dataset', ?, ?, 'SEBI', ?, ?, 'new')",
+                    &[
+                        DbValue::from(format!("rel-sebi-arch-{i}")),
+                        DbValue::from(format!("Archived SEBI Report {i}")),
+                        DbValue::from(format!("https://www.sebi.gov.in/reports/arch-{i}.pdf")),
+                        DbValue::from(format!("2026-12-07T1{i}:00:00Z")),
+                        DbValue::from(format!("2026-12-07T1{i}:00:00Z")),
+                    ],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                     VALUES (?, 'sansad-ls-questions', 'dataset', ?, ?, 'Lok Sabha', ?, ?, 'new')",
+                    &[
+                        DbValue::from(format!("rel-sansad-act-{i}")),
+                        DbValue::from(format!("Active Sansad Question {i}")),
+                        DbValue::from(format!("https://sansad.in/ls/q/act-{i}.pdf")),
+                        DbValue::from(format!("2026-12-06T1{i}:00:00Z")),
+                        DbValue::from(format!("2026-12-06T1{i}:00:00Z")),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        // With scan_cap = 3 and per_feed_cap = 3, ALL 3 slots must go to `sansad-ls-questions`,
+        // zero slots wasted on archived `sebi-consultation-reports`.
+        let queued = queue_release_tasks_inner(&db, 50, 3, 3, false)
+            .await
+            .expect("queue_release_tasks_inner");
+        assert_eq!(
+            queued["queued_count"],
+            json!(3),
+            "HR-16: active feed must receive full scan_cap=3 without budget lost to archived auto-project: {queued}"
+        );
+        let queued_feeds: Vec<&str> = queued["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["feed_id"].as_str())
+            .collect();
+        assert_eq!(
+            queued_feeds,
+            vec![
+                "sansad-ls-questions",
+                "sansad-ls-questions",
+                "sansad-ls-questions"
+            ]
         );
     }
 }

@@ -42,6 +42,7 @@ pub const IN_REVIEW_FINDING_STATUSES: &[&str] = &["peer_review", "raw_lead", "ne
 pub const RESOLVED_REVIEW_FINDING_STATUSES: &[&str] = &[
     "verified",
     "rti_filed",
+    "corrected",
     "official_response_logged",
     "disputed",
     "retracted",
@@ -177,14 +178,27 @@ impl Drop for TestAttributionOverrideGuard {
     }
 }
 
+fn is_strict_production_or_postgres_required() -> bool {
+    let require_pg = matches!(
+        std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    );
+    aiwatchdogs_core::safety::is_production_env()
+        || aiwatchdogs_core::safety::is_strict_production_env()
+        || require_pg
+}
+
 /// Return `true` when strict harness/model attribution is enforced for peer reviews.
 pub fn is_attribution_required() -> bool {
     #[cfg(test)]
     if let Some(override_val) = TEST_REQUIRE_ATTRIBUTION_OVERRIDE.with(|c| c.get()) {
         return override_val;
     }
-    let strict_prod = aiwatchdogs_core::safety::is_production_env()
-        || aiwatchdogs_core::safety::is_strict_production_env();
+    let strict_prod = is_strict_production_or_postgres_required();
     if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_ATTRIBUTION") {
         let low = explicit.trim().to_lowercase();
         if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
@@ -207,16 +221,6 @@ pub fn is_attribution_required() -> bool {
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    if matches!(
-        std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    ) {
-        return true;
-    }
     let has_pg_url = !std::env::var("DATABASE_URL")
         .unwrap_or_default()
         .trim()
@@ -230,8 +234,7 @@ pub fn is_attribution_required() -> bool {
 
 /// Return `true` when participants must carry either a registration IP hash or a verified GitHub ID.
 pub fn is_strict_sybil_identity_required() -> bool {
-    let strict_prod = aiwatchdogs_core::safety::is_production_env()
-        || aiwatchdogs_core::safety::is_strict_production_env();
+    let strict_prod = is_strict_production_or_postgres_required();
     if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_IP_HASH_OR_GITHUB") {
         let low = explicit.trim().to_lowercase();
         if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
@@ -321,6 +324,9 @@ pub fn normalize_checks(
     }
     for &canon in CANONICAL_CHECKS {
         if let Some(v) = obj.get(canon) {
+            if v.is_null() && result.get(canon).is_some_and(|cur| cur != "unrecorded") {
+                continue;
+            }
             let state = normalize_check_state(Some(v), canon, strict)?;
             result.insert(canon.to_string(), state);
         }
@@ -456,15 +462,40 @@ pub fn check_pairwise_verifier_independence(
                 "Duplicate verification prohibited: agent '{cand_handle_raw}' shares a verified GitHub account with another unattributed reviewer on finding '{finding_id}'."
             ));
         }
-        if same_ip_sybil_conflict(
-            candidate.github_verified,
-            &cand_gh_uid,
-            &cand_ip,
-            other.github_verified,
-            &o_gh_uid,
-            &o_ip,
-            enforce_sybil_id,
-        ) {
+        // Historical pre-IP-hashing accounts (joined before `registered_ip_hash` existed,
+        // `o_ip == ""` and `!other.github_verified`) that declared a non-empty `coding_agent`
+        // harness without a `coding_agent_model` would otherwise fail `other_has_id` and
+        // permanently deadlock ALL downstream `-r2` / `peer_verify` work for every contributor.
+        // When `candidate` IS a GitHub-verified, fully-attributed, distinct-handle (and distinct
+        // canonical handle), distinct-harness peer and `other` has no recorded IP collision
+        // (`o_ip.is_empty()`), enforce candidate identity + harness/model separation without
+        // deadlocking on the historical account's missing IP hash. Completely unattributed
+        // accounts (`o_harness == ""`), unverified candidates, same-handle/canonical-handle
+        // accounts, same-harness accounts, and any non-empty same-IP pair STILL fail closed.
+        let o_harness = norm_harness(&other.coding_agent);
+        let cand_canon = aiwatchdogs_core::canonical_handle_key(&cand_handle);
+        let o_canon = aiwatchdogs_core::canonical_handle_key(&o_handle);
+        let legacy_pre_ip_partial_harness_exempt = o_ip.is_empty()
+            && !other.github_verified
+            && !o_harness.is_empty()
+            && cand_has_full_attr
+            && candidate.github_verified
+            && !cand_gh_uid.is_empty()
+            && cand_harness != o_harness
+            && !cand_canon.is_empty()
+            && cand_canon != o_canon;
+
+        if !legacy_pre_ip_partial_harness_exempt
+            && same_ip_sybil_conflict(
+                candidate.github_verified,
+                &cand_gh_uid,
+                &cand_ip,
+                other.github_verified,
+                &o_gh_uid,
+                &o_ip,
+                enforce_sybil_id,
+            )
+        {
             return Some(format!(
                 "Sybil independence guard: unattributed/unverified accounts from the same network cannot peer-verify finding '{finding_id}'. Declare distinct coding_agent and coding_agent_model or run `aiwatchdogs verify-github`."
             ));
@@ -614,7 +645,7 @@ pub fn evaluate_pairwise_quorum(
     require_attribution_override: Option<bool>,
     require_sybil_id_override: Option<bool>,
 ) -> QuorumEvaluation {
-    let author_h_raw = author.handle.trim().to_string();
+    let author_h_norm = norm_attr(&author.handle);
     let enforce_attr = require_attribution_override.unwrap_or_else(is_attribution_required);
     let enforce_sybil_id =
         require_sybil_id_override.unwrap_or_else(is_strict_sybil_identity_required);
@@ -627,8 +658,8 @@ pub fn evaluate_pairwise_quorum(
     let mut raw_vote_count = 0usize;
     let mut counted_verdicts: Vec<String> = Vec::new();
     let mut voter_handles: HashSet<String> = HashSet::new();
-    if !author_h_raw.is_empty() {
-        voter_handles.insert(author_h_raw);
+    if !author_h_norm.is_empty() {
+        voter_handles.insert(author_h_norm);
     }
 
     for v in votes {
@@ -641,12 +672,10 @@ pub fn evaluate_pairwise_quorum(
         }
         raw_vote_count += 1;
         let raw_handle = extract_participant_handle(&v.verifier_handle, &v.contributor_id);
-        if !raw_handle.is_empty() {
-            voter_handles.insert(raw_handle.clone());
-        }
         if raw_handle.is_empty() {
             continue;
         }
+        let handle_norm = norm_attr(&raw_handle);
 
         if require_github_verified && !v.github_verified {
             continue;
@@ -684,6 +713,9 @@ pub fn evaluate_pairwise_quorum(
                 continue;
             }
             qualified_confirms += 1;
+            if !handle_norm.is_empty() {
+                voter_handles.insert(handle_norm);
+            }
             accepted_participants.push(cand);
             counted_verdicts.push(v_verdict);
         } else if KNOWN_DISPUTE_VERDICTS.contains(&v_verdict.as_str()) {
@@ -698,6 +730,9 @@ pub fn evaluate_pairwise_quorum(
             .is_some()
             {
                 continue;
+            }
+            if !handle_norm.is_empty() {
+                voter_handles.insert(handle_norm);
             }
             accepted_participants.push(cand);
             let v_checks = normalize_checks(Some(&v.checks), false).unwrap_or_default();
@@ -810,7 +845,7 @@ pub fn compute_project_progress(
             eff_slots_done = eff_slots_required.saturating_sub(1);
         }
     } else if eff_slots_required == 0 && in_review_findings > 0 {
-        eff_slots_required = in_review_findings * eff_required_reviews;
+        eff_slots_required = in_review_findings.saturating_mul(eff_required_reviews);
         eff_slots_done = 0;
     }
 
@@ -849,7 +884,7 @@ pub fn compute_project_progress(
         if has_incomplete_work {
             let p1 = round_dp(raw_total_pct, 1).min(99.9);
             let p2 = round_dp(raw_total_pct, 2).min(99.9);
-            let tp = round_dp(raw_task_pct, 2);
+            let tp = round_dp(raw_task_pct, 2).min(p2);
             let rp = if has_review_phase {
                 round_dp(p2 - tp, 2).max(0.0)
             } else {
@@ -1471,5 +1506,159 @@ mod tests {
             evaluate_pairwise_quorum(&author, &failed_nr_3_1, true, Some(true), Some(true));
         assert!(eval_fnr.has_substantive_dispute);
         assert!(!eval_fnr.qualifies_for_auto_verification(3));
+    }
+
+    #[test]
+    fn legacy_pre_ip_partial_harness_unblocks_verified_distinct_peer_without_weakening_sybil_guards(
+    ) {
+        // Pre-Nov-28 unverified historical account (`cynathor`-class): declared harness
+        // `Claude Code` without `coding_agent_model` and lacks `registered_ip_hash`.
+        let legacy_partial_author = ParticipantIdentity {
+            source_label: "upstream".into(),
+            handle: "cynathor".into(),
+            coding_agent: "Claude Code".into(),
+            coding_agent_model: String::new(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: String::new(),
+        };
+
+        // 1. GitHub-verified, fully-attributed, distinct-handle, distinct-harness peer -> ALLOWED
+        let verified_distinct = ParticipantIdentity {
+            source_label: "candidate".into(),
+            handle: "piyushbodaa".into(),
+            coding_agent: "Antigravity".into(),
+            coding_agent_model: "Gemini 4 Neon".into(),
+            github_verified: true,
+            github_user_id: "gh-101".into(),
+            registered_ip_hash: "ip_piyush".into(),
+        };
+        assert_eq!(
+            check_pairwise_verifier_independence(
+                "tsk-sw-r1-024ca52eae42-r2",
+                &verified_distinct,
+                &legacy_partial_author,
+                &[],
+                Some(true),
+                Some(true),
+            ),
+            None,
+            "GitHub-verified distinct-harness peer must NOT be permanently deadlocked by pre-IP partial-harness upstream"
+        );
+
+        // 2. Same-harness peer (even GitHub-verified external handle) -> STILL BLOCKED
+        let same_harness_ext = ParticipantIdentity {
+            source_label: "candidate".into(),
+            handle: "so309dnskn".into(),
+            coding_agent: "Claude Code".into(),
+            coding_agent_model: "claude-sonnet-5-5".into(),
+            github_verified: true,
+            github_user_id: "gh-202".into(),
+            registered_ip_hash: "ip_ext".into(),
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "tsk-sw-r1-024ca52eae42-r2",
+                &same_harness_ext,
+                &legacy_partial_author,
+                &[],
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "same harness (Claude Code) must stay blocked"
+        );
+
+        // 3. Unverified distinct-harness peer (`cursor-agent`) -> STILL BLOCKED
+        let unverified_distinct = ParticipantIdentity {
+            source_label: "candidate".into(),
+            handle: "cursor-agent".into(),
+            coding_agent: "Cursor".into(),
+            coding_agent_model: "Composer".into(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: "ip_cursor".into(),
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "tsk-sw-r1-024ca52eae42-r2",
+                &unverified_distinct,
+                &legacy_partial_author,
+                &[],
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "unverified candidate must NOT bypass missing-IP Sybil guard against unverified legacy upstream"
+        );
+
+        // 4. Same handle or same canonical handle (`cyn-athor`) -> STILL BLOCKED
+        let same_handle = ParticipantIdentity {
+            handle: "cynathor".into(),
+            ..verified_distinct.clone()
+        };
+        assert!(check_pairwise_verifier_independence(
+            "tsk-sw-r1-024ca52eae42-r2",
+            &same_handle,
+            &legacy_partial_author,
+            &[],
+            Some(true),
+            Some(true),
+        )
+        .is_some());
+        let same_canon = ParticipantIdentity {
+            handle: "cyn-athor".into(),
+            ..verified_distinct.clone()
+        };
+        assert!(check_pairwise_verifier_independence(
+            "tsk-sw-r1-024ca52eae42-r2",
+            &same_canon,
+            &legacy_partial_author,
+            &[],
+            Some(true),
+            Some(true),
+        )
+        .is_some());
+
+        // 5. Non-empty same-IP partial-harness alt -> STILL BLOCKED
+        let same_ip_partial = ParticipantIdentity {
+            registered_ip_hash: "ip_piyush".into(),
+            ..legacy_partial_author.clone()
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "tsk-sw-r1-024ca52eae42-r2",
+                &verified_distinct,
+                &same_ip_partial,
+                &[],
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "known same-IP unverified partial-harness account must remain Sybil-blocked"
+        );
+
+        // 6. Completely unattributed pre-IP account (`o_harness == ""`, e.g. `piyushbodaa-2` / `rahz`) -> STILL BLOCKED
+        let fully_unattributed_pre_ip = ParticipantIdentity {
+            source_label: "upstream".into(),
+            handle: "rahz".into(),
+            coding_agent: String::new(),
+            coding_agent_model: String::new(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: String::new(),
+        };
+        assert!(
+            check_pairwise_verifier_independence(
+                "tsk-unattr-r2",
+                &verified_distinct,
+                &fully_unattributed_pre_ip,
+                &[],
+                Some(true),
+                Some(true),
+            )
+            .is_some(),
+            "completely unattributed pre-IP account (empty harness and model) must stay fail-closed"
+        );
     }
 }

@@ -1,5 +1,7 @@
 import { ArrowLeft, ChevronLeft, ChevronRight, ExternalLink, ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import '../styles/finding-badges.css';
+import '../styles/projects.css';
 import { api } from '../api/client';
 import { FindingCard } from '../components/FindingCard';
 import { JoinOneLineButton } from '../components/JoinOneLineButton';
@@ -23,11 +25,12 @@ import type {
 import {
   METHODOLOGY_DESCRIPTIONS,
   buildCanonicalJoinPrompt,
-  buildProjectJoinPrompt,
-  buildTaskJoinPrompt,
+  safeBuildProjectJoinPrompt,
+  safeBuildTaskJoinPrompt,
   copyToClipboard,
   formatSeconds,
   formatTokens,
+  isAutoListedMission,
   nextProjectCode,
   pillarLabel,
   projectCodeFor,
@@ -72,6 +75,19 @@ const TASK_INITIAL_SIZE = 6;
 const TASK_TABLE_PAGE_SIZE = 25;
 const FINDINGS_PAGE_SIZE = 6;
 const MAX_TASK_SEARCH_LENGTH = 120;
+export const MIN_SERVER_TASK_SEARCH_CHARS = 2;
+
+/**
+ * Normalize a server-paged task search query against the Hub's 2-character minimum
+ * (`GET /api/missions/:slug/tasks?q=` rejects 1-char queries with HTTP 422).
+ * Returns `null` when the user has typed only 1 character so callers hold off firing a request.
+ */
+export function normalizeServerTaskSearchQuery(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return '';
+  if (Array.from(trimmed).length < MIN_SERVER_TASK_SEARCH_CHARS) return null;
+  return trimmed;
+}
 
 function isPopulatedSummaryObject(val: unknown): boolean {
   return Boolean(val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0);
@@ -138,19 +154,58 @@ function webMcpFieldAttrs(toolparamdescription: string): Record<string, string> 
   return { toolparamdescription };
 }
 
+export type ListingSourceFilter = 'all' | 'manual' | 'auto';
+
+const SOURCE_FILTER_OPTIONS: ReadonlyArray<{
+  id: ListingSourceFilter;
+  label: string;
+  title: string;
+}> = [
+  {
+    id: 'all',
+    label: 'All',
+    title: 'Show all audit projects',
+  },
+  {
+    id: 'manual',
+    label: 'Manually listed',
+    title: 'Show manually curated and community-submitted projects',
+  },
+  {
+    id: 'auto',
+    label: 'Auto-listed',
+    title: 'Show projects auto-enlisted from live Union and State government feeds',
+  },
+];
+
+export function parseListingSourceParam(search: string): ListingSourceFilter {
+  const raw = (new URLSearchParams(search).get('source') || '').trim().toLowerCase();
+  if (raw === 'manual' || raw === 'auto') return raw;
+  return 'all';
+}
+
 interface MissionsPageProps {
   slug?: string;
+  initialMissions?: MissionItem[];
   onSelectFinding: (id: string | number) => void;
   refreshTick: number;
 }
 
-export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPageProps) {
-  const { navigate } = useRouter();
+export function MissionsPage({
+  slug,
+  initialMissions,
+  onSelectFinding,
+  refreshTick,
+}: MissionsPageProps) {
+  const { pathname, search, hash, navigate } = useRouter();
   const toast = useToast();
 
   const [missions, setMissions] = useState<MissionItem[]>([]);
   const [detail, setDetail] = useState<MissionItem | null>(null);
   const [resolvedForSlug, setResolvedForSlug] = useState<string | null>(null);
+  const [sourceFilter, setSourceFilter] = useState<ListingSourceFilter>(() =>
+    parseListingSourceParam(search),
+  );
   const [pillarFilter, setPillarFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -161,11 +216,46 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
   const [showAllFindings, setShowAllFindings] = useState(false);
   const [taskFilterRequest, setTaskFilterRequest] = useState<TaskFilterRequest | null>(null);
 
+  const prevSearchRef = useRef(search);
+  const mountedRef = useRef(true);
   const projectCopyTimerRef = useRef<number | null>(null);
   const taskCopyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    if (slug) return;
+    if (search !== prevSearchRef.current) {
+      prevSearchRef.current = search;
+      setSourceFilter(parseListingSourceParam(search));
+    }
+  }, [slug, search]);
+
+  const handleSelectSource = useCallback(
+    (nextSource: ListingSourceFilter) => {
+      setSourceFilter(nextSource);
+      if (slug) return;
+      const sp = new URLSearchParams(search);
+      if (nextSource === 'all') {
+        sp.delete('source');
+      } else {
+        sp.set('source', nextSource);
+      }
+      const nextQs = sp.toString();
+      const nextSearch = nextQs ? `?${nextQs}` : '';
+      if (nextSearch !== search) {
+        prevSearchRef.current = nextSearch;
+        navigate(`${pathname}${nextSearch}${hash || ''}`, {
+          replace: true,
+          preserveScroll: true,
+        });
+      }
+    },
+    [slug, search, pathname, hash, navigate],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (projectCopyTimerRef.current !== null) window.clearTimeout(projectCopyTimerRef.current);
       if (taskCopyTimerRef.current !== null) window.clearTimeout(taskCopyTimerRef.current);
     };
@@ -173,6 +263,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
 
@@ -181,9 +272,9 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
         prev && prev.slug.toLowerCase() === slug.toLowerCase() ? prev : null,
       );
       api
-        .getMissionDetail(slug)
+        .getMissionDetail(slug, { signal: controller.signal })
         .then((d) => {
-          if (cancelled) return;
+          if (cancelled || controller.signal.aborted) return;
           setDetail(d);
           setResolvedForSlug(slug);
           // Accept canonical slug redirects (e.g. metro-police-finances -> police-finances)
@@ -193,37 +284,48 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
           }
         })
         .catch((err) => {
-          if (!cancelled) {
+          if (!cancelled && !controller.signal.aborted) {
             setDetail(null);
             setResolvedForSlug(null);
             setError(err instanceof Error ? err.message : 'Project not found');
           }
         })
         .finally(() => {
-          if (!cancelled) setLoading(false);
+          if (!cancelled && !controller.signal.aborted) setLoading(false);
         });
     } else {
       setDetail(null);
       setResolvedForSlug(null);
+      if (initialMissions && initialMissions.length > 0 && refreshTick === 0 && retryTick === 0) {
+        setMissions(initialMissions);
+        setLoading(false);
+        return () => {
+          cancelled = true;
+          controller.abort();
+        };
+      }
       api
-        .getMissions()
+        .getMissions({ signal: controller.signal })
         .then((list) => {
-          if (!cancelled) {
+          if (!cancelled && !controller.signal.aborted) {
             setMissions(list);
           }
         })
         .catch((err) => {
-          if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load projects');
+          if (!cancelled && !controller.signal.aborted) {
+            setError(err instanceof Error ? err.message : 'Failed to load projects');
+          }
         })
         .finally(() => {
-          if (!cancelled) setLoading(false);
+          if (!cancelled && !controller.signal.aborted) setLoading(false);
         });
     }
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [slug, refreshTick, retryTick, navigate]);
+  }, [slug, initialMissions, refreshTick, retryTick, navigate]);
 
   useEffect(() => {
     setTaskFilterRequest(null);
@@ -238,35 +340,45 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
   }, []);
 
   const handleCopyProject = useCallback(
-    async (mission: MissionItem) => {
-      const prompt = buildProjectJoinPrompt(mission.slug, mission.methodology_code);
+    async (mission: MissionItem): Promise<boolean> => {
+      const prompt = safeBuildProjectJoinPrompt(mission.slug, mission.methodology_code);
       const ok = await copyToClipboard(prompt);
+      if (!mountedRef.current) return ok;
       if (ok) {
         setCopiedProjectSlug(mission.slug);
         toast(`Copied 1-line join prompt for ${mission.slug}`);
         if (projectCopyTimerRef.current !== null) window.clearTimeout(projectCopyTimerRef.current);
-        projectCopyTimerRef.current = window.setTimeout(() => setCopiedProjectSlug(null), 2000);
+        projectCopyTimerRef.current = window.setTimeout(() => {
+          projectCopyTimerRef.current = null;
+          if (mountedRef.current) setCopiedProjectSlug(null);
+        }, 2000);
       } else {
         toast('Could not access clipboard automatically.');
       }
+      return ok;
     },
     [toast],
   );
 
   const handleCopyTask = useCallback(
-    async (taskId: string | number, taskTitle?: string) => {
-      if (!detail) return;
+    async (taskId: string | number, taskTitle?: string): Promise<boolean> => {
+      if (!detail) return false;
       const idStr = String(taskId);
-      const prompt = buildTaskJoinPrompt(detail.slug, idStr, detail.methodology_code);
+      const prompt = safeBuildTaskJoinPrompt(detail.slug, idStr, detail.methodology_code);
       const ok = await copyToClipboard(prompt);
+      if (!mountedRef.current) return ok;
       if (ok) {
         setCopiedTaskId(idStr);
         toast(`Copied 1-line prompt for ${taskTitle || idStr}`);
         if (taskCopyTimerRef.current !== null) window.clearTimeout(taskCopyTimerRef.current);
-        taskCopyTimerRef.current = window.setTimeout(() => setCopiedTaskId(null), 2000);
+        taskCopyTimerRef.current = window.setTimeout(() => {
+          taskCopyTimerRef.current = null;
+          if (mountedRef.current) setCopiedTaskId(null);
+        }, 2000);
       } else {
         toast('Could not access clipboard automatically.');
       }
+      return ok;
     },
     [detail, toast],
   );
@@ -303,7 +415,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
         : projectAllAgents.length
       : 0;
     const projectJoinPrompt = activeDetail
-      ? buildProjectJoinPrompt(activeDetail.slug, activeDetail.methodology_code)
+      ? safeBuildProjectJoinPrompt(activeDetail.slug, activeDetail.methodology_code)
       : buildCanonicalJoinPrompt();
 
     const projectLeaderboardSubtitle = activeDetail
@@ -425,7 +537,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
 
               <div className="project-resource-links">
                 <a href={`/projects/${encodeURIComponent(detail.slug)}.md`}>View .md</a>
-                {detail.is_community_project && (
+                {(detail.is_community_project || detail.listing_source === 'auto') && (
                   <a href={`/feeds/${encodeURIComponent(detail.slug)}.atom`}>
                     Follow by RSS
                   </a>
@@ -906,17 +1018,35 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
   // PROJECTS INDEX VIEW (/projects)
   // =========================================================================
   const orderedMissions = sortProjectsDescending(missions);
-  const { active: activeMissions, proposals: proposalMissions } = splitActiveAndProposalProjects(orderedMissions);
+  const autoMissions = orderedMissions.filter(isAutoListedMission);
+  const manualMissions = orderedMissions.filter((m) => !isAutoListedMission(m));
+  const sourceCounts: Record<ListingSourceFilter, number> = {
+    all: orderedMissions.length,
+    manual: manualMissions.length,
+    auto: autoMissions.length,
+  };
+  const showSourceCounts = (!loading && !error) || orderedMissions.length > 0;
+  const sourceFilteredMissions =
+    sourceFilter === 'all'
+      ? orderedMissions
+      : sourceFilter === 'auto'
+        ? autoMissions
+        : manualMissions;
+  const { active: activeMissions, proposals: proposalMissions } =
+    splitActiveAndProposalProjects(sourceFilteredMissions);
   const nextCode = nextProjectCode(orderedMissions);
-  const pillars = ['all', ...Array.from(new Set(orderedMissions.map((m) => m.pillar)))];
+  const pillars = ['all', ...Array.from(new Set(sourceFilteredMissions.map((m) => m.pillar)))];
+  const effectivePillarFilter = pillars.includes(pillarFilter) ? pillarFilter : 'all';
   const visible =
-    pillarFilter === 'all'
+    effectivePillarFilter === 'all'
       ? activeMissions
-      : activeMissions.filter((m) => m.pillar === pillarFilter);
+      : activeMissions.filter((m) => m.pillar === effectivePillarFilter);
   const visibleProposals =
-    pillarFilter === 'all'
+    effectivePillarFilter === 'all'
       ? proposalMissions
-      : proposalMissions.filter((m) => m.pillar === pillarFilter);
+      : proposalMissions.filter((m) => m.pillar === effectivePillarFilter);
+  const showAutoEmptyState =
+    !loading && !error && sourceFilter === 'auto' && visible.length === 0 && visibleProposals.length === 0;
 
   return (
     <div>
@@ -946,13 +1076,74 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
           </div>
         </div>
 
+        <div className="project-source-controls">
+          <div
+            className="segmented project-source-toggle"
+            role="tablist"
+            aria-label="Filter projects by listing source"
+          >
+            {SOURCE_FILTER_OPTIONS.map((opt, tabIdx) => {
+              const isSelected = sourceFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  id={`projects-source-tab-${opt.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  aria-controls="projects-index-tabpanel"
+                  tabIndex={isSelected ? 0 : -1}
+                  title={opt.title}
+                  className={`segmented-btn${isSelected ? ' active' : ''}`}
+                  onClick={() => handleSelectSource(opt.id)}
+                  onKeyDown={(e) => {
+                    let nextIdx: number | null = null;
+                    if (e.key === 'ArrowRight') {
+                      nextIdx = (tabIdx + 1) % SOURCE_FILTER_OPTIONS.length;
+                    } else if (e.key === 'ArrowLeft') {
+                      nextIdx =
+                        (tabIdx - 1 + SOURCE_FILTER_OPTIONS.length) %
+                        SOURCE_FILTER_OPTIONS.length;
+                    } else if (e.key === 'Home') {
+                      nextIdx = 0;
+                    } else if (e.key === 'End') {
+                      nextIdx = SOURCE_FILTER_OPTIONS.length - 1;
+                    }
+                    if (nextIdx === null) return;
+                    e.preventDefault();
+                    handleSelectSource(SOURCE_FILTER_OPTIONS[nextIdx].id);
+                    const siblings =
+                      e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
+                        '[role="tab"]',
+                      );
+                    siblings?.[nextIdx]?.focus();
+                  }}
+                >
+                  <span>{opt.label}</span>
+                  {showSourceCounts ? (
+                    <span className="project-source-count tabular">
+                      {sourceCounts[opt.id].toLocaleString('en-IN')}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div
+          id="projects-index-tabpanel"
+          role="tabpanel"
+          aria-labelledby={`projects-source-tab-${sourceFilter}`}
+        >
         {pillars.length > 2 && (
           <div className="filter-bar project-pillar-filter">
             {pillars.map((p) => (
               <button
                 key={p}
                 type="button"
-                className={`btn btn-xs ${pillarFilter === p ? 'btn-primary' : 'btn-ghost'}`}
+                aria-pressed={effectivePillarFilter === p}
+                className={`btn btn-xs ${effectivePillarFilter === p ? 'btn-primary' : 'btn-ghost'}`}
                 onClick={() => setPillarFilter(p)}
               >
                 {p === 'all' ? 'All areas' : pillarLabel(p)}
@@ -980,11 +1171,22 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
           </div>
         )}
 
-        <div className="project-index-list">
-          <ListProjectRow nextCode={!loading && !error ? nextCode : undefined} variant="paper" />
+        {showAutoEmptyState ? (
+          <div className="state-banner project-empty-state" role="status">
+            <p className="project-empty-state-title">No auto-listed projects yet</p>
+            <p className="project-empty-state-copy">
+              Live Union and State government feeds automatically enlist new audit projects here as
+              soon as the first feed scan populates auditable releases.
+            </p>
+          </div>
+        ) : sourceFilter !== 'auto' || (!loading && !error && visible.length > 0) ? (
+          <div className="project-index-list">
+            {sourceFilter !== 'auto' && (
+              <ListProjectRow nextCode={!loading && !error ? nextCode : undefined} variant="paper" />
+            )}
 
-          {!loading && !error
-            ? visible.map((m) => {
+            {!loading && !error
+              ? visible.map((m) => {
                 const projectHref = `/projects/${encodeURIComponent(m.slug)}`;
                 const claimed = m.claimed_tasks ?? 0;
                 const queued =
@@ -997,6 +1199,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     className="project-index-card"
                     style={{ cursor: 'pointer' }}
                     onClick={(e) => {
+                      if (window.getSelection?.()?.toString()) return;
                       const target = e.target as HTMLElement | null;
                       if (target?.closest('a, button')) return;
                       navigate(projectHref);
@@ -1071,7 +1274,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                             e.stopPropagation();
                             void handleCopyProject(m);
                           }}
-                          title={buildProjectJoinPrompt(m.slug, m.methodology_code)}
+                          title={safeBuildProjectJoinPrompt(m.slug, m.methodology_code)}
                           aria-label={`Join ${m.title}: copy one line`}
                         />
                       )}
@@ -1080,7 +1283,8 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                 );
               })
             : null}
-        </div>
+          </div>
+        ) : null}
 
         {!loading && !error && visibleProposals.length > 0 && (
           <div id="proposals" style={{ marginTop: 36 }}>
@@ -1102,6 +1306,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                     className="project-index-card"
                     style={{ cursor: 'pointer' }}
                     onClick={(e) => {
+                      if (window.getSelection?.()?.toString()) return;
                       const target = e.target as HTMLElement | null;
                       if (target?.closest('a, button')) return;
                       navigate(projectHref);
@@ -1150,6 +1355,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
             </div>
           </div>
         )}
+        </div>
 
         <p className="project-dash-note">
           The copied line works in Claude Code, Codex, Antigravity, Gemini CLI, Cursor, or any
@@ -1260,7 +1466,7 @@ function pickerFilterPlaceholder(methodologyCode: string): string {
 interface ProjectComputeProps {
   detail: MissionItem;
   copiedTaskId: string | null;
-  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<void>;
+  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<boolean | void>;
   filterRequest?: TaskFilterRequest | null;
 }
 
@@ -1323,7 +1529,7 @@ interface TaskPickerProps {
   /** True when `claimableTasks` is only a slice of the open tasks. */
   capped: boolean;
   copiedTaskId: string | null;
-  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<void>;
+  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<boolean | void>;
   /** Optional server-backed open-task pagination/search for large projects (>200 tasks). */
   serverBacked?: boolean;
   loading?: boolean;
@@ -1380,7 +1586,7 @@ function TaskPicker({
         : '';
   const pickedTask = filteredTasks.find((t) => String(t.id) === effectivePickedId) ?? null;
   const pickedPrompt = pickedTask
-    ? buildTaskJoinPrompt(detail.slug, String(pickedTask.id), detail.methodology_code)
+    ? safeBuildTaskJoinPrompt(detail.slug, String(pickedTask.id), detail.methodology_code)
     : '';
   const isPickedCopied = Boolean(pickedTask && copiedTaskId === String(pickedTask.id));
 
@@ -1393,6 +1599,11 @@ function TaskPicker({
   const sliceStart = serverBacked ? page * pageSize + 1 : 1;
   const sliceEnd = serverBacked ? page * pageSize + filteredTasks.length : filteredTasks.length;
   const showFilterInput = serverBacked || (!capped && claimableTasks.length > PICKER_MAX_OPTIONS);
+  const isPickerQueryTooShort =
+    serverBacked && normalizeServerTaskSearchQuery(pickerQuery) === null;
+  const activeServerPickerQuery = serverBacked
+    ? normalizeServerTaskSearchQuery(pickerQuery) ?? ''
+    : pickerQuery.trim();
   const showHint = capped || (serverBacked && matchingCount > pageSize);
 
   return (
@@ -1417,6 +1628,7 @@ function TaskPicker({
           className="input-field project-task-picker-filter"
           placeholder={pickerFilterPlaceholder(detail.methodology_code)}
           aria-label="Filter open tasks in picker"
+          aria-describedby={isPickerQueryTooShort ? 'project-task-picker-min-hint' : undefined}
           maxLength={MAX_TASK_SEARCH_LENGTH}
           value={pickerQuery}
           onChange={(e) => setPickerQuery(e.target.value.slice(0, MAX_TASK_SEARCH_LENGTH))}
@@ -1472,6 +1684,16 @@ function TaskPicker({
           </div>
         </div>
       )}
+      {isPickerQueryTooShort && (
+        <div
+          id="project-task-picker-min-hint"
+          className="project-task-picker-hint"
+          role="status"
+          aria-live="polite"
+        >
+          Type at least {MIN_SERVER_TASK_SEARCH_CHARS} characters to search open tasks.
+        </div>
+      )}
       {showHint && !error && (
         <div
           id="project-task-picker-hint"
@@ -1480,7 +1702,7 @@ function TaskPicker({
         >
           <span>
             {serverBacked && filteredTasks.length > 0
-              ? `Showing open tasks ${sliceStart.toLocaleString('en-IN')}–${sliceEnd.toLocaleString('en-IN')} of ${matchingCount.toLocaleString('en-IN')}${pickerQuery.trim() ? ' matching' : ''}.`
+              ? `Showing open tasks ${sliceStart.toLocaleString('en-IN')}–${sliceEnd.toLocaleString('en-IN')} of ${matchingCount.toLocaleString('en-IN')}${activeServerPickerQuery ? ' matching' : ''}.`
               : `This menu lists ${filteredTasks.length.toLocaleString('en-IN')} of ${openTotal.toLocaleString('en-IN')} open tasks. Search above or use the task table below to pick any task.`}
           </span>
           {serverBacked && onPageChange && totalPickerPages > 1 && (
@@ -1543,7 +1765,7 @@ function TaskRow({
   detail: MissionItem;
   task: MissionTask;
   copiedTaskId: string | null;
-  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<void>;
+  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<boolean | void>;
 }) {
   const u = t.usage;
   const secs = u?.agent_seconds ?? u?.hub_seconds;
@@ -1660,7 +1882,7 @@ function TaskRow({
             copied={isRowCopied}
             data-task-id={String(t.id)}
             onClick={() => void onCopyTask(t.id, t.title)}
-            title={buildTaskJoinPrompt(detail.slug, String(t.id), detail.methodology_code)}
+            title={safeBuildTaskJoinPrompt(detail.slug, String(t.id), detail.methodology_code)}
             aria-label={`Copy 1-line prompt for ${t.title || String(t.id)}`}
           />
         ) : (
@@ -2020,10 +2242,10 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   }, [detail.slug]);
 
   useEffect(() => {
-    const trimmed = pickerQuery.trim();
-    if (trimmed === debouncedPickerQuery) return;
+    const next = normalizeServerTaskSearchQuery(pickerQuery);
+    if (next === null || next === debouncedPickerQuery) return;
     const id = window.setTimeout(() => {
-      setDebouncedPickerQuery(trimmed);
+      setDebouncedPickerQuery(next);
       setPickerPage(0);
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(id);
@@ -2032,16 +2254,17 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   useEffect(() => {
     if (!filterRequest) return;
     setQuery(filterRequest.text);
-    setDebouncedQuery(filterRequest.text.trim());
+    const next = normalizeServerTaskSearchQuery(filterRequest.text);
+    setDebouncedQuery(next ?? '');
     setStatus('all');
     setPage(0);
   }, [filterRequest]);
 
   useEffect(() => {
-    const trimmed = query.trim();
-    if (trimmed === debouncedQuery) return;
+    const next = normalizeServerTaskSearchQuery(query);
+    if (next === null || next === debouncedQuery) return;
     const id = window.setTimeout(() => {
-      setDebouncedQuery(trimmed);
+      setDebouncedQuery(next);
       setPage(0);
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(id);
@@ -2049,6 +2272,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
 
   // `detail` changes on every live refresh of the page, which re-reads the current page.
   useEffect(() => {
+    const safeQ = normalizeServerTaskSearchQuery(debouncedQuery) ?? '';
     const controller = new AbortController();
     setLoading(true);
     setError(null);
@@ -2057,7 +2281,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         detail.slug,
         {
           status,
-          q: debouncedQuery,
+          q: safeQ,
           kind: 'all',
           offset: page * TASK_TABLE_PAGE_SIZE,
           limit: TASK_TABLE_PAGE_SIZE,
@@ -2067,7 +2291,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
       .then((res) => {
         if (!controller.signal.aborted) {
           setResult(res);
-          if (!debouncedQuery) {
+          if (!safeQ) {
             setUnfilteredOpenTotal(res.counts.open);
           }
         }
@@ -2086,7 +2310,8 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   const pickerOpenTotal = unfilteredOpenTotal ?? sc?.queued ?? detail.queued_tasks ?? 0;
 
   useEffect(() => {
-    if (pickerOpenTotal <= 0 && !debouncedPickerQuery) {
+    const safePickerQ = normalizeServerTaskSearchQuery(debouncedPickerQuery) ?? '';
+    if (pickerOpenTotal <= 0 && !safePickerQ) {
       setPickerResult(null);
       setPickerError(null);
       setPickerLoading(false);
@@ -2100,7 +2325,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         detail.slug,
         {
           status: 'open',
-          q: debouncedPickerQuery,
+          q: safePickerQ,
           kind: 'all',
           offset: pickerPage * PICKER_MAX_OPTIONS,
           limit: PICKER_MAX_OPTIONS,
@@ -2146,6 +2371,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   const pageStart = result?.offset ?? page * TASK_TABLE_PAGE_SIZE;
   const pageEnd = pageStart + rows.length;
   const search = taskSearchCopy(detail.methodology_code);
+  const isQueryTooShort = normalizeServerTaskSearchQuery(query) === null;
 
   return (
     <section id={PROJECT_TASKS_SECTION_ID} aria-label="Project tasks">
@@ -2170,10 +2396,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         error={pickerError}
         onRetry={() => setPickerRetryTick((n) => n + 1)}
         searchValue={pickerQuery}
-        onSearchChange={(q) => {
-          setPickerQuery(q);
-          setPickerPage(0);
-        }}
+        onSearchChange={(q) => setPickerQuery(q)}
         page={pickerPage}
         pageSize={PICKER_MAX_OPTIONS}
         totalMatching={pickerMatchingTotal}
@@ -2189,8 +2412,11 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         )}
         onSubmit={(e) => {
           e.preventDefault();
-          setDebouncedQuery(query.trim());
-          setPage(0);
+          const next = normalizeServerTaskSearchQuery(query);
+          if (next !== null) {
+            setDebouncedQuery(next);
+            setPage(0);
+          }
         }}
       >
         {SERVER_STATUS_TABS.map(([key, label]) => (
@@ -2213,11 +2439,23 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
           className="input-field task-search"
           placeholder={search.placeholder}
           aria-label={search.label}
+          aria-describedby={isQueryTooShort ? 'project-task-search-hint' : undefined}
           maxLength={MAX_TASK_SEARCH_LENGTH}
           value={query}
           onChange={(e) => setQuery(e.target.value.slice(0, MAX_TASK_SEARCH_LENGTH))}
           {...webMcpFieldAttrs('Search term matching task title or task ID')}
         />
+        {isQueryTooShort && (
+          <span
+            id="project-task-search-hint"
+            className="task-search-min-hint"
+            role="status"
+            aria-live="polite"
+            style={{ fontSize: 12.5, color: 'var(--ink-3)' }}
+          >
+            Type at least {MIN_SERVER_TASK_SEARCH_CHARS} characters
+          </span>
+        )}
         {query.length >= MAX_TASK_SEARCH_LENGTH - 25 && (
           <span
             className="font-mono tabular"
