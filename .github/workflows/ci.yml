@@ -775,94 +775,30 @@ jobs:
       - name: Boot hardened Option B VPS container (Dockerfile.vps) and verify /health?live=1, /join.sh & CrowdsourceCompute endpoints
         shell: bash
         run: |
-          set -euo pipefail
-          docker run -d --name awd-ci-vps -p 18002:8000 \
-            --cap-drop=ALL \
+          bash ops/ci-smoke-container.sh awd-ci-vps 18002:8000 '/health?live=1' \
             --security-opt no-new-privileges:true \
-            --read-only \
             --tmpfs /tmp:noexec,nosuid,size=64m \
-            --memory 768m \
             -v /app/data \
-            -e AIWATCHDOGS_ENV=production \
-            -e AIWATCHDOGS_TOKEN_PEPPER=ci-smoke-token-pepper-0123456789abcdef \
-            -e AIWATCHDOGS_IP_HASH_SECRET=ci-smoke-ip-hash-secret-0123456789abcdef \
-            -e AIWATCHDOGS_VOTE_SALT=ci-smoke-vote-salt-0123456789abcdef \
             aiwatchdogs-hub:vps-ci
-          trap 'docker logs awd-ci-vps || true; docker rm -fv awd-ci-vps || true' EXIT
-          for _ in $(seq 1 60); do
-            if curl -fsS "http://127.0.0.1:18002/health?live=1" | grep -q '"db_ok":true'; then
-              JOIN_SH="$(curl -fsS http://127.0.0.1:18002/join.sh)"
-              test -n "$JOIN_SH"
-              printf '%s\n' "$JOIN_SH" | sh -n
-              curl -fsS http://127.0.0.1:18002/.well-known/crowdsourcecompute.json | grep -q '"protocol"'
-              curl -fsS http://127.0.0.1:18002/v1/projects | grep -q '"projects"'
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "Option B VPS container failed /health?live=1 readiness check"
-          exit 1
 
       - name: Boot hardened self-host container and verify /health, /join.sh & CrowdsourceCompute endpoints
         shell: bash
         run: |
-          set -euo pipefail
-          docker run -d --name awd-ci-hub -p 18000:8000 \
-            --cap-drop=ALL \
+          bash ops/ci-smoke-container.sh awd-ci-hub 18000:8000 /health \
             --security-opt no-new-privileges:true \
-            --read-only \
             --tmpfs /tmp:noexec,nosuid,size=64m \
-            --memory 768m \
             -v /app/data \
-            -e AIWATCHDOGS_ENV=production \
-            -e AIWATCHDOGS_TOKEN_PEPPER=ci-smoke-token-pepper-0123456789abcdef \
-            -e AIWATCHDOGS_IP_HASH_SECRET=ci-smoke-ip-hash-secret-0123456789abcdef \
-            -e AIWATCHDOGS_VOTE_SALT=ci-smoke-vote-salt-0123456789abcdef \
             aiwatchdogs-hub:ci
-          trap 'docker logs awd-ci-hub || true; docker rm -fv awd-ci-hub || true' EXIT
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18000/health | grep -q '"db_ok":true'; then
-              JOIN_SH="$(curl -fsS http://127.0.0.1:18000/join.sh)"
-              test -n "$JOIN_SH"
-              printf '%s\n' "$JOIN_SH" | sh -n
-              curl -fsS http://127.0.0.1:18000/.well-known/crowdsourcecompute.json | grep -q '"protocol"'
-              curl -fsS http://127.0.0.1:18000/v1/projects | grep -q '"projects"'
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "Self-host container failed /health readiness check"
-          exit 1
 
       - name: Boot hardened Vercel container (Dockerfile.vercel) as non-root and verify /health, /join.sh & CrowdsourceCompute endpoints
         shell: bash
         run: |
-          set -euo pipefail
-          # Drop all Linux capabilities except NET_BIND_SERVICE so non-root aiwatchdogs can bind PORT=80
-          # via the file capability setcap cap_net_bind_service=+ep (no-new-privileges would suppress file caps).
-          docker run -d --name awd-ci-vercel -p 18080:80 \
-            --cap-drop=ALL \
+          # The non-root Hub needs its file capability to bind port 80.
+          # The cold SQLite database and WAL outgrow the 256 MiB /tmp tmpfs.
+          # The anonymous home volume is writable by UID 1000 and removed at cleanup.
+          bash ops/ci-smoke-container.sh awd-ci-vercel 18080:80 /health \
             --cap-add=NET_BIND_SERVICE \
-            --read-only \
             --tmpfs /tmp:noexec,nosuid,size=256m \
-            --memory 768m \
-            -e AIWATCHDOGS_ENV=production \
-            -e AIWATCHDOGS_DB_PATH=/tmp/vercel-smoke.db \
-            -e AIWATCHDOGS_TOKEN_PEPPER=ci-smoke-token-pepper-0123456789abcdef \
-            -e AIWATCHDOGS_IP_HASH_SECRET=ci-smoke-ip-hash-secret-0123456789abcdef \
-            -e AIWATCHDOGS_VOTE_SALT=ci-smoke-vote-salt-0123456789abcdef \
+            -v /home/aiwatchdogs \
+            -e AIWATCHDOGS_DB_PATH=/home/aiwatchdogs/vercel-smoke.db \
             aiwatchdogs-hub:vercel-ci
-          trap 'docker logs awd-ci-vercel || true; docker rm -fv awd-ci-vercel || true' EXIT
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18080/health | grep -q '"db_ok":true'; then
-              JOIN_SH="$(curl -fsS http://127.0.0.1:18080/join.sh)"
-              test -n "$JOIN_SH"
-              printf '%s\n' "$JOIN_SH" | sh -n
-              curl -fsS http://127.0.0.1:18080/.well-known/crowdsourcecompute.json | grep -q '"protocol"'
-              curl -fsS http://127.0.0.1:18080/v1/projects | grep -q '"projects"'
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "Vercel container failed /health readiness check"
-          exit 1
