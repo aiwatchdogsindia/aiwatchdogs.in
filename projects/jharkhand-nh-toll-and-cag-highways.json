@@ -1,0 +1,94 @@
+{
+  "slug": "jharkhand-nh-toll-and-cag-highways",
+  "priority": 3,
+  "title": "Jharkhand National Highway & Toll Corridor Audits (NH-18 / NH-33 / NH-2)",
+  "summary": "Audits CAG performance and compliance audit reports alongside MoRTH annual records for National Highway four-laning delays, cost escalations, and toll-plaza compliance across Jharkhand corridors, including the Mahulia-Baharagora and Ranchi-Jamshedpur stretches in East Singhbhum.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "audit",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Jharkhand (including East Singhbhum NH-18 / NH-33 corridor)",
+  "authority": "Comptroller and Auditor General of India (CAG), NHAI, and MoRTH",
+  "statutory_anchors": [
+    "National Highways Act, 1956",
+    "National Highways Fee (Determination of Rates and Collection) Rules, 2008",
+    "Comptroller and Auditor General's (DPC) Act, 1971"
+  ],
+  "scope": [
+    "Locating CAG Jharkhand and National Highway audit PDFs covering NH-33/NH-18, NH-2, and state highway projects",
+    "Extracting quantified audit observations on cost escalation, delayed commercial operation dates, and user-fee/toll compliance",
+    "Verifying whether toll-collection and concessionaire performance figures align with NH Fee Rules 2008 thresholds"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records"
+  ],
+  "sources": [
+    {
+      "name": "CAG of India — Jharkhand Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=Jharkhand"
+    },
+    {
+      "name": "CAG of India — Highway Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=highway"
+    },
+    {
+      "name": "MoRTH — Annual Reports",
+      "publisher": "Ministry of Road Transport and Highways, Government of India",
+      "url": "https://morth.gov.in/annual-report"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "jh-nh-cag-discover-sources",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Locate official CAG and MoRTH audit reports on Jharkhand National Highways",
+      "instructions": "Search CAG audit report archives for Jharkhand and highway keywords plus MoRTH Annual Reports for official PDFs documenting Jharkhand NH-33/NH-18 (including East Singhbhum stretches) and NH-2 project costs, delays, and toll compliance; fingerprint each file with `aiwatchdogs fetch-source` and submit verified URLs + SHA-256 digests.",
+      "dataset_key": "jharkhand-nh-toll-and-cag-highways-discovery-1",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm source discovery across CAG and MoRTH report archives",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (CAG)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=Jharkhand",
+        "context": {
+          "discovery": {
+            "audit_question": "What cost escalations, four-laning delays, and toll-fee compliance gaps are documented in official CAG and MoRTH reports for Jharkhand National Highways including East Singhbhum?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 4,
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=Jharkhand",
+              "https://cag.gov.in/en/audit-report?keywords=highway",
+              "https://morth.gov.in/annual-report"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Dual-model R1 extraction of Jharkhand highway audit paras, costs, and toll figures",
+      "type": "extract_data",
+      "estimated_tokens": 120000,
+      "estimate_basis": "Stage 2 dual-reading extraction of CAG and MoRTH highway audit tables"
+    },
+    {
+      "title": "Cross-check extracted toll and project escalation figures against NH Fee Rules 2008",
+      "type": "cross_check",
+      "estimated_tokens": 180000,
+      "estimate_basis": "Stage 3 X1 verification of extracted Jharkhand highway compliance observations"
+    }
+  ]
+}
