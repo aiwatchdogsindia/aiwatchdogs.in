@@ -1,0 +1,94 @@
+{
+  "slug": "east-singhbhum-rcd-highway-tenders",
+  "priority": 3,
+  "title": "East Singhbhum Road Construction Department Highway & Bridge Tenders",
+  "summary": "Audits Jharkhand Road Construction Department (RCD) and East Singhbhum district highway, bypass, and bridge tenders for tender estimates, bid counts, single-bidder patterns, contract awards, and completion timelines across Jamshedpur, Ghatshila, and Baharagora.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "procurement",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum, Jharkhand",
+  "authority": "Road Construction Department, Government of Jharkhand and District Administration, East Singhbhum",
+  "statutory_anchors": [
+    "Jharkhand Financial Rules and Public Works Account Code",
+    "CVC Single-Bid and e-Procurement Transparency Guidelines",
+    "General Financial Rules, 2017 (Procurement of Works)"
+  ],
+  "scope": [
+    "Collecting official RCD and East Singhbhum district highway, road-widening, and bridge tender notices and award summaries",
+    "Comparing tender estimated costs against awarded contract values and checking bid competition counts",
+    "Tracking repeat-award patterns and time-extension/completion records across East Singhbhum road divisions"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records"
+  ],
+  "sources": [
+    {
+      "name": "Road Construction Department, Government of Jharkhand",
+      "publisher": "Road Construction Department, Government of Jharkhand",
+      "url": "https://rcd.jharkhand.gov.in/"
+    },
+    {
+      "name": "eProcurement System, Government of Jharkhand",
+      "publisher": "Government of Jharkhand (NIC GePNIC)",
+      "url": "https://jharkhandtenders.gov.in/nicgep/app"
+    },
+    {
+      "name": "East Singhbhum District Tenders Portal",
+      "publisher": "District Administration, East Singhbhum",
+      "url": "https://jamshedpur.nic.in/notice_category/tenders/"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "es-rcd-discover-sources",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Locate official RCD and East Singhbhum highway tender records",
+      "instructions": "Search the Jharkhand Road Construction Department, Jharkhand eProcurement, and East Singhbhum Tenders portals for published PDF/CSV highway and bridge NITs/awards in East Singhbhum, fingerprint each file with `aiwatchdogs fetch-source`, and submit verified URLs + SHA-256 digests.",
+      "dataset_key": "east-singhbhum-rcd-highway-tenders-discovery-1",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm source discovery across state RCD and district tender portals",
+      "payload": {
+        "official_publisher": "Road Construction Department, Government of Jharkhand",
+        "source_landing_page": "https://rcd.jharkhand.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "What are the tender estimates, bid counts, awarded values, and completion timelines for RCD highway and bridge works in East Singhbhum?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 4,
+            "seed_urls": [
+              "https://rcd.jharkhand.gov.in/",
+              "https://jharkhandtenders.gov.in/nicgep/app",
+              "https://jamshedpur.nic.in/notice_category/tenders/"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Dual-model R1 extraction of East Singhbhum road and bridge tender award rows",
+      "type": "extract_data",
+      "estimated_tokens": 120000,
+      "estimate_basis": "Stage 2 dual-reading extraction of tender notices and award summaries"
+    },
+    {
+      "title": "Cross-check tender awards against CVC competition benchmarks and PWD estimate variance",
+      "type": "cross_check",
+      "estimated_tokens": 180000,
+      "estimate_basis": "Stage 3 X1 verification of extracted tender award records"
+    }
+  ]
+}
