@@ -1,0 +1,94 @@
+{
+  "slug": "east-singhbhum-highway-blackspots-safety",
+  "priority": 3,
+  "title": "East Singhbhum National & State Highway Blackspots and Road Safety Works",
+  "summary": "Audits identified highway accident blackspots, rectification engineering works, signage/lighting tenders, and official road-fatality statistics across NH-18 (NH-33), NH-220 (Hata-Chaibasa), and East Singhbhum corridors using District Road Safety Committee and MoRTH publications.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "infra",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum, Jharkhand",
+  "authority": "District Road Safety Committee (East Singhbhum), NHAI, and MoRTH",
+  "statutory_anchors": [
+    "Motor Vehicles Act, 1988 Section 198A (Road Safety & Engineering Standards)",
+    "MoRTH Blackspot Identification & Permanent Rectification Guidelines",
+    "National Highways Act, 1956"
+  ],
+  "scope": [
+    "Tracking published accident blackspot lists and rectification status along NH-18 (NH-33), NH-220, and East Singhbhum arterial highways",
+    "Reconciling District Road Safety Committee minutes/notices against MoRTH Road Accidents in India Jharkhand tables",
+    "Verifying whether short-term and permanent engineering safety measures have documented completion records"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals, accident victims, or personal vehicle/license identifiers",
+    "Investigations beyond published public records"
+  ],
+  "sources": [
+    {
+      "name": "East Singhbhum District Road Safety Portal",
+      "publisher": "District Administration, East Singhbhum",
+      "url": "https://jamshedpur.nic.in/road-safety/"
+    },
+    {
+      "name": "MoRTH — Road Accidents in India Publications",
+      "publisher": "Ministry of Road Transport and Highways, Government of India",
+      "url": "https://morth.gov.in/road-accident-in-india"
+    },
+    {
+      "name": "MoRTH — Annual Reports",
+      "publisher": "Ministry of Road Transport and Highways, Government of India",
+      "url": "https://morth.gov.in/annual-report"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "es-hbs-discover-sources",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Locate official road safety and blackspot records for East Singhbhum highways",
+      "instructions": "Search the East Singhbhum Road Safety portal and MoRTH Road Accidents publications for official PDF/CSV records on Jharkhand and East Singhbhum highway blackspots, fatality counts, and rectification works, fingerprint each file with `aiwatchdogs fetch-source`, and submit verified URLs + SHA-256 digests.",
+      "dataset_key": "east-singhbhum-highway-blackspots-safety-discovery-1",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm source discovery across district road safety and MoRTH portals",
+      "payload": {
+        "official_publisher": "District Administration, East Singhbhum",
+        "source_landing_page": "https://jamshedpur.nic.in/road-safety/",
+        "context": {
+          "discovery": {
+            "audit_question": "How many highway accident blackspots are identified in East Singhbhum and Jharkhand, and which corridors have documented permanent engineering rectification?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 4,
+            "seed_urls": [
+              "https://jamshedpur.nic.in/road-safety/",
+              "https://morth.gov.in/road-accident-in-india",
+              "https://morth.gov.in/annual-report"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Dual-model R1 extraction of blackspot locations, crash counts, and rectification status",
+      "type": "extract_data",
+      "estimated_tokens": 120000,
+      "estimate_basis": "Stage 2 dual-reading extraction of published road safety tables"
+    },
+    {
+      "title": "Cross-check blackspot rectification progress against MoRTH safety timelines",
+      "type": "cross_check",
+      "estimated_tokens": 180000,
+      "estimate_basis": "Stage 3 X1 verification of road safety compliance records"
+    }
+  ]
+}
