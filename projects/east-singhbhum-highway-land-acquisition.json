@@ -1,0 +1,88 @@
+{
+  "slug": "east-singhbhum-highway-land-acquisition",
+  "priority": 3,
+  "title": "East Singhbhum Highway Land Acquisition, 3A/3D Notifications & Compensation",
+  "summary": "Audits public land acquisition notifications (NH Act 1956 Sections 3A, 3D, and 3G), award disbursements, and pending compensation aggregates across NH-33 (Rargaon-Mahulia, Mahulia-Baharagora), NH-6 (Baharagora-Jamshola), and bypass road corridors in East Singhbhum, Jharkhand, scrubbing all personal PII.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "infra",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum, Jharkhand",
+  "authority": "District Land Acquisition Office, East Singhbhum and MoRTH / NHAI (BhoomiRashi)",
+  "statutory_anchors": [
+    "National Highways Act, 1956 Sections 3A, 3D, 3G and 3H",
+    "Right to Fair Compensation and Transparency in Land Acquisition, Rehabilitation and Resettlement Act, 2013",
+    "Digital Personal Data Protection Act, 2023 (Aggregate-Only Non-PII Reporting)"
+  ],
+  "scope": [
+    "Tracking published Section 3A/3D/3G highway land acquisition notifications and corridor-wise land area in East Singhbhum",
+    "Reconciling sanctioned compensation deposits against disbursed and pending institutional aggregates by highway stretch",
+    "Checking R&R and bypass acquisition timelines for NH-33, NH-6, and district highway approach corridors without exposing personal landowner PII"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals, personal names, Aadhaar, PAN, bank details, or plot-level personal PII",
+    "Investigations beyond published public records"
+  ],
+  "sources": [
+    {
+      "name": "East Singhbhum District Land Acquisition Notices",
+      "publisher": "District Administration, East Singhbhum",
+      "url": "https://jamshedpur.nic.in/land-acquisition/"
+    },
+    {
+      "name": "BhoomiRashi — MoRTH National Highway Land Acquisition Portal",
+      "publisher": "Ministry of Road Transport and Highways, Government of India",
+      "url": "https://bhoomirashi.gov.in/"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "es-hla-discover-sources",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Locate official highway land acquisition records for East Singhbhum",
+      "instructions": "Search the East Singhbhum Land Acquisition portal and BhoomiRashi for published PDF/CSV public notifications covering NH-33, NH-6, and bypass land acquisition in East Singhbhum, fingerprint each file with `aiwatchdogs fetch-source`, and submit verified URLs + SHA-256 digests.",
+      "dataset_key": "east-singhbhum-highway-land-acquisition-discovery-1",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "payload": {
+        "official_publisher": "District Administration, East Singhbhum",
+        "source_landing_page": "https://jamshedpur.nic.in/land-acquisition/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which NH-33, NH-6, and bypass highway land acquisition notifications and institutional compensation aggregates are published for East Singhbhum, and what gaps appear between awards declared and disbursed?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 4,
+            "seed_urls": [
+              "https://jamshedpur.nic.in/land-acquisition/",
+              "https://bhoomirashi.gov.in/"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Dual-model R1 extraction of aggregate highway acquisition area and compensation totals",
+      "type": "extract_data",
+      "estimated_tokens": 120000,
+      "estimate_basis": "Stage 2 dual-reading extraction with strict PII scrubbing"
+    },
+    {
+      "title": "Cross-check acquisition timelines and aggregate disbursements against NH Act 1956 norms",
+      "type": "cross_check",
+      "estimated_tokens": 180000,
+      "estimate_basis": "Stage 3 X1 verification of aggregate compensation records"
+    }
+  ]
+}
