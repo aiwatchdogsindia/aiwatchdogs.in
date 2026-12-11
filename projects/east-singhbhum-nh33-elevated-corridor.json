@@ -1,0 +1,94 @@
+{
+  "slug": "east-singhbhum-nh33-elevated-corridor",
+  "priority": 3,
+  "title": "East Singhbhum NH-33 Elevated Corridor (Kalimandir-Baliguma) Cost & Milestones",
+  "summary": "Audits sanctioned EPC contract costs, revised estimates, physical milestone progress, and Dalma Wildlife Sanctuary edge mitigation compliances for the 10.021 km Kalimandir-Dimna Chowk-Baliguma elevated corridor on NH-33 (New NH-18) in East Singhbhum, Jharkhand, using published NHAI, MoRTH, and CAG records.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "infra",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum, Jharkhand",
+  "authority": "National Highways Authority of India (NHAI) and Ministry of Road Transport and Highways (MoRTH)",
+  "statutory_anchors": [
+    "National Highways Act, 1956",
+    "General Financial Rules, 2017 (Capital Works & Cost Escalation Norms)",
+    "Wildlife (Protection) Act, 1972 (NBWL Standing Committee Conditions)"
+  ],
+  "scope": [
+    "Reconciliation of sanctioned EPC cost against revised cost estimates and variation orders on the NH-33 (NH-18) Jamshedpur elevated corridor",
+    "Tracking physical completion milestones, extension-of-time approvals, and wildlife underpass/mitigation conditions near Dalma Wildlife Sanctuary",
+    "Cross-checking published MoRTH, NHAI, and CAG infrastructure audit figures for the Jamshedpur-Ranchi corridor"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records"
+  ],
+  "sources": [
+    {
+      "name": "National Highways Authority of India (NHAI) Official Portal",
+      "publisher": "National Highways Authority of India, MoRTH",
+      "url": "https://nhai.gov.in/"
+    },
+    {
+      "name": "East Singhbhum District Official Portal",
+      "publisher": "District Administration, East Singhbhum",
+      "url": "https://jamshedpur.nic.in/"
+    },
+    {
+      "name": "CAG of India — Highway & Infrastructure Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=highway"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "es-nh33-elevated-discover-sources",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Locate official public records for East Singhbhum NH-33 elevated corridor",
+      "instructions": "Search the seed official portals for published PDF/CSV/JSON public records on the NH-33 (New NH-18) Kalimandir-Dimna-Baliguma elevated corridor costs, milestones, and wildlife clearances, fingerprint each file with `aiwatchdogs fetch-source`, and submit verified URLs + SHA-256 digests.",
+      "dataset_key": "east-singhbhum-nh33-elevated-corridor-discovery-1",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm source discovery across official NHAI, district, and CAG portals",
+      "payload": {
+        "official_publisher": "National Highways Authority of India (NHAI)",
+        "source_landing_page": "https://nhai.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "What are the sanctioned vs. revised EPC costs, completion milestones, and Dalma-edge mitigation compliances for the NH-33 (NH-18) Kalimandir-Dimna Chowk-Baliguma elevated corridor in East Singhbhum?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 4,
+            "seed_urls": [
+              "https://nhai.gov.in/",
+              "https://jamshedpur.nic.in/",
+              "https://cag.gov.in/en/audit-report?keywords=highway"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Dual-model R1 extraction of NH-33 elevated corridor cost, length, and milestone records",
+      "type": "extract_data",
+      "estimated_tokens": 120000,
+      "estimate_basis": "Stage 2 dual-reading extraction of sanctioned and revised project figures"
+    },
+    {
+      "title": "Cross-check extracted EPC milestones and cost variations against statutory benchmarks",
+      "type": "cross_check",
+      "estimated_tokens": 180000,
+      "estimate_basis": "Stage 3 X1 verification across verified NHAI, MoRTH, and CAG documents"
+    }
+  ]
+}
