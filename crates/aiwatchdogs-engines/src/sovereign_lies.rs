@@ -14,7 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::parse_decimal;
 use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
+use aiwatchdogs_verifiers::reading_verifier::{try_amount_unit_cell, try_unit_to_inr_multiplier};
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -123,11 +125,24 @@ static MULTI_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("valid static regex"));
 static NON_ALNUM_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9\s]+").expect("valid static regex"));
+const SCALE_WORD: &str =
+    r"(?:crores?|crs?|lakhs?|lacs?|thousands?|hundreds?|billions?|bn|millions?|mn)";
+static SCALE_IN_LABEL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?i)\b{SCALE_WORD}\b")).expect("valid amount scale"));
 static EXPOSURE_CURRENCY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)(?:(\b(?:rs\.?|inr|rupees?)|₹)\s*|\b)([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)(?:[ \t]*({SCALE_WORD}(?:[ \t]+{SCALE_WORD})*))?\b"
+    )).expect("valid exposure amount")
+});
+static OTHER_CURRENCY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:(?:\b(?:rs\.?|inr|rupees?)|₹)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|thousands?|billions?|bn|millions?|mn)?\b|\b([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?)\b)",
+        r"(?i)(?:\b(?:usd|eur|gbp|aud|cad|dollars?|euros?|pounds?|pkr|bdt|npr|yen)\b|[$€£¥])",
     )
-    .expect("valid EXPOSURE_CURRENCY_RE")
+    .expect("valid currency marker")
+});
+static EXPOSURE_NON_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:%|\b(?:pct|percent|percentage|ratio|count|number|serial|year)\b)")
+        .expect("valid non-amount marker")
 });
 static MONETARY_COL_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -1125,96 +1140,89 @@ fn extract_num_or_nil_cells(text: &str) -> Vec<String> {
     out
 }
 
-fn inline_scale_multiplier(unit: Option<&str>) -> f64 {
-    let u = unit.unwrap_or("").trim().to_ascii_lowercase();
-    if u.starts_with("crore") || u.starts_with("cr") {
-        10_000_000.0
-    } else if u.starts_with("lakh") || u.starts_with("lac") {
-        100_000.0
-    } else if u.starts_with("billion") || u == "bn" {
-        1_000_000_000.0
-    } else if u.starts_with("million") || u == "mn" {
-        1_000_000.0
-    } else if u.starts_with("thousand") {
-        1_000.0
-    } else {
-        1.0
+fn monetary_metric_unit_multiplier(unit: &str) -> Option<f64> {
+    let norm = unit.replace(['_', '/', '-'], " ").replace('₹', " inr ");
+    if OTHER_CURRENCY_RE.is_match(&norm)
+        || NON_MONETARY_UNIT_NOUN_RE.is_match(&norm) && !MONETARY_COL_KEY_RE.is_match(&norm)
+    {
+        return None;
     }
+    try_unit_to_inr_multiplier(&norm)
 }
 
-fn monetary_metric_unit_multiplier(unit: &str) -> Option<f64> {
-    let norm = unit
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['_', '/', '-'], " ")
-        .replace('₹', " inr ");
-    let tokens: Vec<&str> = norm
-        .split_whitespace()
-        .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return None;
+/// In text, require a currency marker or an Indian monetary scale. Check
+/// the entire amount, including compound scales such as lakh crore.
+fn inline_exposure(text: &str, matches_val: impl Fn(f64) -> bool) -> bool {
+    EXPOSURE_CURRENCY_RE.captures_iter(text).any(|caps| {
+        let Some(full) = caps.get(0) else {
+            return false;
+        };
+        let prefix = &text[..full.start()];
+        let suffix = &text[full.end()..];
+        let before = prefix.trim_end();
+        if before.ends_with(['-', '−'])
+            || prefix.ends_with(['.', ','])
+                && prefix
+                    .trim_end_matches(['.', ','])
+                    .ends_with(|c: char| c.is_ascii_digit())
+            || suffix.starts_with(['.', ','])
+                && suffix
+                    .trim_start_matches(['.', ','])
+                    .starts_with(|c: char| c.is_ascii_digit())
+            || suffix.trim_start().starts_with('%')
+        {
+            return false;
+        }
+        if caps.get(1).is_none() && caps.get(3).is_none() {
+            return false;
+        }
+        let Some(base) = parse_decimal(&caps[2]) else {
+            return false;
+        };
+        let mult = if let Some(unit) = caps.get(3) {
+            let Some(mult) = try_amount_unit_cell(unit.as_str()) else {
+                return false;
+            };
+            mult
+        } else {
+            1.0
+        };
+        if caps.get(1).is_none()
+            && (!matches!(mult, 1e5 | 1e7 | 1e10 | 1e12)
+                || TRAILING_NON_MONETARY_NOUN_RE.is_match(suffix)
+                || suffix
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|s| OTHER_CURRENCY_RE.is_match(s))
+                || before
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|s| OTHER_CURRENCY_RE.is_match(s)))
+        {
+            return false;
+        }
+        matches_val(base * mult)
+    })
+}
+
+/// A scaled column is one amount. Never retry the same cell as unscaled
+/// rupees. An explicit unit inside the cell takes precedence.
+fn exposure_cell_value(value: &Value, multiplier: f64) -> Option<f64> {
+    if let Some(num) = value.as_f64() {
+        return Some(num * multiplier);
     }
-    let has_currency = tokens
-        .iter()
-        .any(|t| matches!(*t, "inr" | "rs" | "rupee" | "rupees"));
-    if !has_currency && NON_MONETARY_UNIT_NOUN_RE.is_match(&norm) {
-        return None;
-    }
-    let is_bare_scale = tokens.len() == 1
-        && matches!(
-            tokens[0],
-            "crore"
-                | "crores"
-                | "cr"
-                | "crs"
-                | "lakh"
-                | "lakhs"
-                | "lac"
-                | "lacs"
-                | "thousand"
-                | "thousands"
-                | "million"
-                | "millions"
-                | "mn"
-                | "billion"
-                | "billions"
-                | "bn"
-        );
-    if !has_currency && !is_bare_scale {
-        return None;
-    }
-    if tokens
-        .iter()
-        .any(|t| matches!(*t, "crore" | "crores" | "cr" | "crs"))
-    {
-        Some(10_000_000.0)
-    } else if tokens
-        .iter()
-        .any(|t| matches!(*t, "lakh" | "lakhs" | "lac" | "lacs"))
-    {
-        Some(100_000.0)
-    } else if tokens
-        .iter()
-        .any(|t| matches!(*t, "billion" | "billions" | "bn"))
-    {
-        Some(1_000_000_000.0)
-    } else if tokens
-        .iter()
-        .any(|t| matches!(*t, "million" | "millions" | "mn"))
-    {
-        Some(1_000_000.0)
-    } else if tokens
-        .iter()
-        .any(|t| matches!(*t, "thousand" | "thousands"))
-    {
-        Some(1_000.0)
-    } else if has_currency {
-        Some(1.0)
+    let raw = value.as_str()?.trim();
+    let scalar = strip_currency_prefix(raw).trim_end_matches("/-").trim_end();
+    let split = scalar
+        .find(|c: char| c.is_alphabetic())
+        .unwrap_or(scalar.len());
+    let (num, unit) = scalar.split_at(split);
+    let mult = if unit.is_empty() {
+        multiplier
     } else {
-        None
-    }
+        try_amount_unit_cell(unit)?
+    };
+    Some(parse_decimal(num)? * mult)
 }
 
 fn strip_currency_prefix(raw: &str) -> &str {
@@ -1343,36 +1351,20 @@ fn verify_exposure_inr_in_sources(
     records: &[Record],
     metric_unit: &str,
 ) -> bool {
-    if !(exposure_inr.is_finite() && exposure_inr > 0.0) {
+    if !exposure_inr.is_finite() || exposure_inr < 0.0 {
         return false;
     }
-    let tol = (exposure_inr * 0.005).max(1.0);
-    let matches_val = |v: f64| v.is_finite() && (v - exposure_inr).abs() <= tol;
-    for seg in segments {
-        for caps in EXPOSURE_CURRENCY_RE.captures_iter(&seg.raw_text) {
-            let Some(full) = caps.get(0) else { continue };
-            let is_currency_less = caps.get(3).is_some();
-            if is_currency_less
-                && TRAILING_NON_MONETARY_NOUN_RE.is_match(&seg.raw_text[full.end()..])
-            {
-                continue;
-            }
-            let num_str = caps
-                .get(1)
-                .or_else(|| caps.get(3))
-                .map(|m| m.as_str().replace(',', ""));
-            let unit_str = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
-            if let Some(base) = num_str.and_then(|s| s.parse::<f64>().ok()) {
-                if matches_val(base * inline_scale_multiplier(unit_str)) {
-                    return true;
-                }
-            }
+    let matches_val =
+        |v: f64| v.is_finite() && v >= 0.0 && (v - exposure_inr).abs() <= exposure_inr * 0.005;
+    for seg in segments.iter().filter(|seg| seg.is_page_text) {
+        if inline_exposure(&seg.raw_text, matches_val) {
+            return true;
         }
         // Support PDF table-header currency scale (e.g. "(Rs. in Crore)" / "(INR in Lakhs)") on page-text segments only.
         if seg.is_page_text {
             let header_scales: Vec<f64> = PDF_HEADER_CURRENCY_SCALE_RE
                 .captures_iter(&seg.raw_text)
-                .filter_map(|c| c.get(1).map(|m| inline_scale_multiplier(Some(m.as_str()))))
+                .filter_map(|c| c.get(1).and_then(|m| try_amount_unit_cell(m.as_str())))
                 .filter(|&m| m > 1.0)
                 .collect();
             if !header_scales.is_empty() {
@@ -1381,7 +1373,7 @@ fn verify_exposure_inr_in_sources(
                         continue;
                     }
                     let raw_tok = m.as_str();
-                    if let Ok(base) = raw_tok.replace(',', "").parse::<f64>() {
+                    if let Some(base) = parse_decimal(raw_tok) {
                         // Skip plain 4-digit calendar years (1900..=2099) without decimals/commas.
                         if !raw_tok.contains('.')
                             && !raw_tok.contains(',')
@@ -1398,6 +1390,8 @@ fn verify_exposure_inr_in_sources(
         }
     }
     let unit_mult = monetary_metric_unit_multiplier(metric_unit);
+    let invalid_metric_unit = unit_mult.is_none()
+        && (OTHER_CURRENCY_RE.is_match(metric_unit) || SCALE_IN_LABEL_RE.is_match(metric_unit));
     for row in records {
         if is_page_text_record(row) {
             continue;
@@ -1407,24 +1401,28 @@ fn verify_exposure_inr_in_sources(
                 continue;
             }
             let k_spaced = k.replace(['_', '/', '-'], " ").to_ascii_lowercase();
-            let col_mult = monetary_metric_unit_multiplier(k);
-            if !is_monetary_exposure_col(&k_spaced, col_mult) {
+            if OTHER_CURRENCY_RE.is_match(&k_spaced) || EXPOSURE_NON_AMOUNT_RE.is_match(&k_spaced) {
                 continue;
             }
-            let effective_mult = col_mult.or(unit_mult);
-            let parsed_f = v.as_f64().or_else(|| {
-                v.as_str().and_then(|s| {
-                    strip_currency_prefix(s)
-                        .replace(',', "")
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                })
-            });
-            if let Some(f) = parsed_f {
-                if matches_val(f) || effective_mult.is_some_and(|m| m > 1.0 && matches_val(f * m)) {
+            let col_mult = monetary_metric_unit_multiplier(k);
+            if !is_monetary_exposure_col(&k_spaced, col_mult) {
+                // Search narrative fields on their own. Flattening a row here can
+                // join a currency marker from one field to a number in another.
+                if !NON_MONETARY_UNIT_NOUN_RE.is_match(&k_spaced)
+                    && v.as_str()
+                        .is_some_and(|text| inline_exposure(text, matches_val))
+                {
                     return true;
                 }
+                continue;
+            }
+            if col_mult.is_none() && (SCALE_IN_LABEL_RE.is_match(&k_spaced) || invalid_metric_unit)
+            {
+                continue;
+            }
+            let effective_mult = col_mult.or(unit_mult).unwrap_or(1.0);
+            if exposure_cell_value(v, effective_mult).is_some_and(matches_val) {
+                return true;
             }
         }
     }
@@ -3208,34 +3206,27 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let s = clean_scheme_text(&val_to_str(spec.get("exposure_basis")), Some(200));
         (!s.is_empty()).then_some(s)
     };
-    let all_verified_exposure_segments: Vec<TextSegment> = promise_segments
-        .iter()
-        .cloned()
-        .chain(walkback_segments.iter().cloned())
-        .collect();
-    let all_verified_exposure_records: Vec<Record> = primary_records
-        .iter()
-        .cloned()
-        .chain(secondary_records.iter().cloned())
-        .collect();
     let (
         estimated_exposure_inr,
         estimated_exposure_inr_verified,
         unverified_estimated_exposure_claimed,
     ) = match explicit_exposure_inr {
-        Some(c) if c > 0.0 => {
+        Some(c)
             if verify_exposure_inr_in_sources(
                 c,
-                &all_verified_exposure_segments,
-                &all_verified_exposure_records,
+                &primary_segments,
+                &primary_records,
                 &metric_unit,
-            ) {
-                (Some(c), true, None)
-            } else {
-                (None, false, Some(c))
-            }
+            ) || verify_exposure_inr_in_sources(
+                c,
+                &secondary_segments,
+                &secondary_records,
+                &metric_unit,
+            ) =>
+        {
+            (Some(c), true, None)
         }
-        Some(c) => (Some(c), true, None),
+        Some(c) => (None, false, Some(c)),
         None => (None, false, None),
     };
     let audited_inr = clamp_nonneg_finite(estimated_exposure_inr.unwrap_or(0.0));
@@ -3947,6 +3938,96 @@ mod tests {
         assert_eq!(
             out2.engine_meta.get("reason"),
             Some(&json!("primary_sha256_mismatch"))
+        );
+    }
+
+    #[test]
+    fn exposure_cells_must_match_their_declared_scale_once() {
+        for (col, val, unit, amount) in [
+            ("amount_inr_crore", json!(12.5), "INR lakh", 125_000_000.0),
+            ("amount_lakh", json!("12.5"), "", 1_250_000.0),
+            (
+                "pending_amount",
+                json!(12.5),
+                "INR lakh crore",
+                12_500_000_000_000.0,
+            ),
+            ("amount", json!("Rs. 12.5 lakh"), "INR crore", 1_250_000.0),
+        ] {
+            let rows = vec![rec(json!({(col):val}))];
+            let segs = build_segments(&rows, "primary");
+            assert!(
+                !verify_exposure_inr_in_sources(12.5, &segs, &rows, unit),
+                "{col}"
+            );
+            assert!(
+                verify_exposure_inr_in_sources(amount, &segs, &rows, unit),
+                "{col}"
+            );
+        }
+        for (col, val, unit, amount) in [
+            ("amount_inr", json!("12,34"), "", 1234.0),
+            ("amount_usd", json!(25), "INR", 25.0),
+            ("amount_inr", json!(25), "INR crore", 250_000_000.0),
+            ("amount_inr_lakh_million", json!(25), "INR", 2_500_000.0),
+            ("amount", json!(25), "USD million", 25.0),
+            ("amount_inr", json!(0), "", 1.0),
+        ] {
+            let rows = vec![rec(json!({(col):val}))];
+            let segs = build_segments(&rows, "primary");
+            assert!(
+                !verify_exposure_inr_in_sources(amount, &segs, &rows, unit),
+                "{col}"
+            );
+        }
+    }
+
+    #[test]
+    fn exposure_amounts_require_complete_numbers_and_units() {
+        let matches = |text: &str, amount: f64| {
+            let rows = [rec(json!({"page":1,"raw_text":text}))];
+            verify_exposure_inr_in_sources(amount, &build_segments(&rows, "primary"), &rows, "")
+        };
+        for (text, amount) in [
+            ("INR 2 lakh crore", 200_000.0),
+            ("Rs. 3 thousand crore", 3000.0),
+            ("INR 4 crore lakh", 40_000_000.0),
+            ("Rs. 12,34 lakh", 123_400_000.0),
+            ("Rs. 0", 1.0),
+            ("Rs. 5.2.1 crore", 10_000_000.0),
+            ("USD 25 lakh", 2_500_000.0),
+            ("25 lakh USD", 2_500_000.0),
+            ("Rs. 12,,345 crore", 3_450_000_000.0),
+            ("Rs. 12,,345 crore", 12.0),
+            ("-25 lakh", 2_500_000.0),
+        ] {
+            assert!(!matches(text, amount), "{text}");
+        }
+        for (text, amount) in [
+            ("INR 2 lakh crore", 2_000_000_000_000.0),
+            ("Rs. 3 thousand crore", 30_000_000_000.0),
+            ("₹12,34,567.89", 1_234_567.89),
+            ("Rs. 1,234,567.89", 1_234_567.89),
+            ("Released ₹25, and another ₹30.", 25.0),
+            ("₹0.50", 0.50),
+        ] {
+            assert!(matches(text, amount), "{text}");
+        }
+    }
+
+    #[test]
+    fn exposure_zero_is_verified_only_with_source_support() {
+        let (mut rows, mut ctx) = dated_scheme_case();
+        ctx["sovereign_lies"]["estimated_exposure_inr"] = json!(0.0);
+        let out = run_p8(&rows, &ctx).unwrap();
+        let metrics = &out.leads[0].anomaly_metrics;
+        assert_eq!(metrics["estimated_exposure_inr_verified"], false);
+        assert!(metrics["estimated_exposure_inr"].is_null());
+        rows[0].insert("raw_text".into(),json!("Tax relief for registered subscribers. The amendment narrowed eligibility. Financial exposure was INR 0."));
+        let out = run_p8(&rows, &ctx).unwrap();
+        assert_eq!(
+            out.leads[0].anomaly_metrics["estimated_exposure_inr_verified"],
+            true
         );
     }
 
