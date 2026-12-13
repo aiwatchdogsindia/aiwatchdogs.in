@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use aiwatchdogs_core::safety::{scrub_pii, truncate_preserving_redaction_tokens};
 use aiwatchdogs_engines::{verify_document_extraction, VerificationOutcome};
+use aiwatchdogs_projects::reading::reading_settings;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -457,14 +458,7 @@ pub fn build_budget_reading_prompt(
         .get("payload")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let ctx = payload
-        .get("context")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let reading_ctx = ctx
-        .get("reading")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
+    let reading_ctx = &reading_settings(payload);
 
     let expected_gt = sanitize_expected_grand_total(reading_ctx.get("expected_grand_total"));
     let column_keys: Vec<String> = if !expected_gt.is_empty() {
@@ -637,14 +631,7 @@ pub fn build_generalized_reading_prompt(
         .get("payload")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let ctx = payload
-        .get("context")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let reading_ctx = ctx
-        .get("reading")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
+    let reading_ctx = &reading_settings(payload);
 
     let raw_doc_type = reading_ctx
         .get("document_type")
@@ -812,9 +799,10 @@ pub fn build_reading_prompt_for_task(
 ) -> (String, String) {
     let doc_type = task
         .get("payload")
-        .and_then(|p| p.get("context"))
-        .and_then(|c| c.get("reading"))
-        .and_then(|r| r.get("document_type"))
+        .and_then(Value::as_object)
+        .map(reading_settings)
+        .unwrap_or_default()
+        .get("document_type")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
@@ -858,14 +846,7 @@ where
         .get("payload")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let ctx = payload
-        .get("context")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let reading_ctx = ctx
-        .get("reading")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
+    let reading_ctx = &reading_settings(payload);
     let doc_type = reading_ctx
         .get("document_type")
         .and_then(Value::as_str)
@@ -1800,14 +1781,7 @@ pub fn build_coding_agent_reading_bundle_with_meta(
         .get("payload")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let ctx = payload
-        .get("context")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let reading_ctx = ctx
-        .get("reading")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
+    let reading_ctx = &reading_settings(payload);
 
     let raw_doc_type = reading_ctx
         .get("document_type")
@@ -2687,6 +2661,66 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_schema_dispatch_agrees_for_nested_and_legacy_discoveries() {
+        let mut task = json!({
+            "id": "r1-1",
+            "payload": {
+                "hub_spawned": true,
+                "discovered_by_task_id": "s1-1",
+                "context": {"reading": {"extraction_schema": {
+                    "document_type": "district_roster",
+                    "required_fields": ["district"],
+                    "numeric_fields": ["count"],
+                    "min_rows": 2,
+                    "extraction_goal": "Read published district counts.",
+                    "page_texts_path": "unrelated.json"
+                }}}
+            }
+        });
+        let sha = "a".repeat(64);
+        let pages = BTreeMap::from([(1, "Official district roster".to_string())]);
+        let bundle_for = |t: &Value| {
+            build_coding_agent_reading_bundle(&json!({"task": t}), &pages, &sha, &BTreeMap::new())
+        };
+        let (_, prompt) = build_reading_prompt_for_task(&task, &pages, &sha, None);
+        assert!(prompt.contains("Document type: district_roster"));
+        assert!(prompt.contains("Minimum rows expected: 2"));
+        let bundle = bundle_for(&task);
+        assert_eq!(
+            bundle["reading_context"]["document_type"],
+            "district_roster"
+        );
+        assert_eq!(
+            bundle["reading_context"]["required_fields"],
+            json!(["district"])
+        );
+        assert!(bundle["reading_context"].get("extraction_goal").is_none());
+        assert_eq!(
+            bundle["untrusted_source_metadata"]["extraction_goal"],
+            "Read published district counts."
+        );
+        assert_eq!(bundle["extraction_template"]["rows"][0]["count"], 0.0);
+        assert!(bundle["extraction_template"]
+            .get("printed_grand_total")
+            .is_none());
+        task["payload"]["context"]["reading"] = json!({});
+        let (_, prompt) = build_reading_prompt_for_task(&task, &pages, &sha, None);
+        assert!(prompt.contains("Document type: public_record"));
+        let bundle = bundle_for(&task);
+        assert_eq!(bundle["reading_context"]["document_type"], "public_record");
+        assert!(bundle["extraction_template"]["rows"][0]
+            .get("line_number")
+            .is_none());
+        task["payload"]["context"]["reading"] = json!({
+            "document_type":"union_budget_sbe",
+            "extraction_schema":{"document_type":"public_record"}
+        });
+        assert!(bundle_for(&task)["extraction_template"]["rows"][0]
+            .get("line_number")
+            .is_some());
+    }
 
     #[test]
     fn d47_resolve_writable_bundle_target_normalizes_bare_filename() {

@@ -3878,10 +3878,12 @@ impl DeskService {
             }
         }
 
-        let reading_ctx = task_payload
-            .pointer("/context/reading")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let reading_ctx = Value::Object(
+            task_payload
+                .as_object()
+                .map(aiwatchdogs_projects::reading::reading_settings)
+                .unwrap_or_default(),
+        );
 
         // D-22 + VB-L18: If the task pins a checked-in page_texts_path JSON under projects_dir, FAIL CLOSED
         // on any path, I/O, checksum, JSON parse, or empty-pages error; use preloaded pages when available.
@@ -4098,6 +4100,7 @@ impl DeskService {
             .and_then(Value::as_str)
             .unwrap_or("Official Publisher");
 
+        let settings = aiwatchdogs_projects::reading::discovery_reading_settings(s1_payload);
         for (idx, src) in verified_sources.iter().enumerate() {
             let url = src
                 .get("url")
@@ -4157,10 +4160,15 @@ impl DeskService {
                             "second_model_for_task_id": sibling_id,
                             "source_url": url,
                             "document_title": doc_title,
-                            "min_rows": 1,
                         }
                     }
                 });
+                if let Some(reading) = r_payload["context"]["reading"].as_object_mut() {
+                    reading.extend(settings.clone());
+                    if let Some(quote) = src.get("relevance_quote").and_then(Value::as_str) {
+                        reading.insert("relevance_quote".into(), json!(quote));
+                    }
+                }
                 if let Some(rid) = s1_payload.get("release_id").cloned() {
                     if let Some(obj) = r_payload.as_object_mut() {
                         obj.insert("release_id".into(), rid);
@@ -4419,10 +4427,12 @@ impl DeskService {
         source_release_task_id: Option<&str>,
         now: &str,
     ) -> Result<ReadingPipelineAdvance, DbError> {
-        let reading_ctx = r1_payload
-            .pointer("/context/reading")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let reading_ctx = Value::Object(
+            r1_payload
+                .as_object()
+                .map(aiwatchdogs_projects::reading::reading_settings)
+                .unwrap_or_default(),
+        );
 
         // Subcase 2B: Tie-breaker 3rd reading (`prior_reading_task_ids`) completes.
         let prior_ids: Vec<String> = r1_payload

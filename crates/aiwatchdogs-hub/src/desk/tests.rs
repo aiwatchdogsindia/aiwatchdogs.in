@@ -2677,6 +2677,38 @@ async fn m5_f003_r1_disagreement_spawns_r3_and_f018_structural_only_no_bonus() {
     std::fs::write(&pt_path, &pt_bytes).expect("write pt");
     let pt_sha = compute_sha256(&pt_bytes);
 
+    let extraction_schema = json!({
+        "document_type": "demand_table",
+        "extraction_goal": "Read the expenditure figures in each statement.",
+        "required_fields": ["label", "be"],
+        "numeric_fields": ["be", "re", "actual"],
+        "min_rows": 1,
+        "spawn_cross_check": true,
+        "slot": 99,
+        "page_texts_path": "not-from-a-discovery-task.json",
+        "second_model_for_task_id": "unrelated-task"
+    });
+    let check_schema = |claim: &Value, slot: i64| {
+        let reading = &claim["task"]["payload"]["context"]["reading"];
+        for key in [
+            "document_type",
+            "extraction_goal",
+            "required_fields",
+            "numeric_fields",
+            "min_rows",
+            "spawn_cross_check",
+        ] {
+            assert_eq!(reading[key], extraction_schema[key], "{key} on pass {slot}");
+        }
+        assert!(reading["audit_question"]
+            .as_str()
+            .unwrap()
+            .starts_with("Locate Demand"));
+        assert_eq!(reading["slot"], slot);
+        assert_ne!(reading["second_model_for_task_id"], "unrelated-task");
+        assert!(reading.get("page_texts_path").is_none());
+    };
+
     write_manifest(
         &pdir,
         "swarm-f003",
@@ -2695,6 +2727,7 @@ async fn m5_f003_r1_disagreement_spawns_r3_and_f018_structural_only_no_bonus() {
                 "source_landing_page": "https://www.indiabudget.gov.in/",
                 "context": {
                     "discovery": {
+                        "extraction_schema": extraction_schema,
                         "audit_question": "Locate Demand 42 expenditure budget statements on indiabudget.gov.in.",
                         "seed_urls": ["https://www.indiabudget.gov.in/"],
                         "allowed_domains": ["indiabudget.gov.in"]
@@ -2842,6 +2875,7 @@ async fn m5_f003_r1_disagreement_spawns_r3_and_f018_structural_only_no_bonus() {
         .await
         .unwrap()
         .unwrap();
+    check_schema(&c_r1, 1);
     let r1_tid = c_r1["task"]["id"].as_str().unwrap().to_string();
     let sub_r1 = desk
         .submit_task(
@@ -2881,6 +2915,7 @@ async fn m5_f003_r1_disagreement_spawns_r3_and_f018_structural_only_no_bonus() {
         .await
         .unwrap()
         .unwrap();
+    check_schema(&c_r2, 2);
     let sub_r2 = desk
         .submit_task(
             &json!({
@@ -2971,6 +3006,7 @@ async fn m5_f003_r1_disagreement_spawns_r3_and_f018_structural_only_no_bonus() {
         .await
         .unwrap()
         .expect("claim -r3 tiebreaker");
+    check_schema(&c_r3, 3);
     assert!(c_r3["task"]["id"].as_str().unwrap().ends_with("-r3"));
     desk.submit_task(
         &json!({

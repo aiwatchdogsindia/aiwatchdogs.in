@@ -81,41 +81,25 @@ fn non_empty_str_vec(val: Option<&Value>) -> Vec<String> {
 
 fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u64) -> Value {
     let reading_ctx = payload
-        .pointer("/context/reading")
-        .and_then(Value::as_object);
-    let schema_ctx = payload
-        .pointer("/context/reading/extraction_schema")
-        .and_then(Value::as_object);
+        .as_object()
+        .map(aiwatchdogs_projects::reading::reading_settings)
+        .unwrap_or_default();
     let doc_type = reading_ctx
-        .and_then(|r| r.get("document_type"))
-        .or_else(|| schema_ctx.and_then(|s| s.get("document_type")))
+        .get("document_type")
         .and_then(Value::as_str)
         .unwrap_or("public_record");
-    // Emit `0.0` placeholder values per expected grand-total key instead of copying ground truth.
+    // Emit placeholders instead of copying the expected answers.
     let exp_gt_src = reading_ctx
-        .and_then(|r| r.get("expected_grand_total"))
-        .and_then(Value::as_object)
-        .filter(|m| !m.is_empty())
-        .or_else(|| {
-            schema_ctx
-                .and_then(|s| s.get("expected_grand_total"))
-                .and_then(Value::as_object)
-                .filter(|m| !m.is_empty())
-        });
+        .get("expected_grand_total")
+        .and_then(Value::as_object);
     let mut exp_gt_placeholder = Map::new();
     if let Some(gt_map) = exp_gt_src {
         for k in gt_map.keys() {
             exp_gt_placeholder.insert(k.clone(), json!(0.0));
         }
     }
-    let mut req_fields = non_empty_str_vec(reading_ctx.and_then(|r| r.get("required_fields")));
-    if req_fields.is_empty() {
-        req_fields = non_empty_str_vec(schema_ctx.and_then(|s| s.get("required_fields")));
-    }
-    let mut num_fields = non_empty_str_vec(reading_ctx.and_then(|r| r.get("numeric_fields")));
-    if num_fields.is_empty() {
-        num_fields = non_empty_str_vec(schema_ctx.and_then(|s| s.get("numeric_fields")));
-    }
+    let req_fields = non_empty_str_vec(reading_ctx.get("required_fields"));
+    let num_fields = non_empty_str_vec(reading_ctx.get("numeric_fields"));
 
     let mut sample_row = Map::new();
     sample_row.insert("page".into(), json!(1));

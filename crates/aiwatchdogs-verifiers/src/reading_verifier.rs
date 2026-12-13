@@ -18,7 +18,7 @@ use crate::VerificationOutcome;
 
 pub const DEFAULT_ABS_TOLERANCE: f64 = 0.05;
 pub const DEFAULT_REL_TOLERANCE: f64 = 0.001;
-pub(crate) const MAX_EXTRACTION_ROWS: usize = 5000;
+pub(crate) use aiwatchdogs_projects::reading::MAX_EXTRACTION_ROWS;
 pub(crate) const MAX_FORBIDDEN_TERM_SCAN_DEPTH: usize = 32;
 pub(crate) const MAX_SANITIZE_DEPTH: usize = 32;
 

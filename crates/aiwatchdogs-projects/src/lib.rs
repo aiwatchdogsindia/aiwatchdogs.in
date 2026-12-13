@@ -2,6 +2,7 @@
 //! catalog loading, and CrowdsourceCompute (`crowdsourcecompute/1.0`) export.
 
 pub mod catalog;
+pub mod reading;
 pub mod redos;
 pub mod schema;
 
@@ -390,6 +391,33 @@ mod tests {
             errs_b.iter().any(|e| e.contains("40-character commit SHA")),
             "{errs_b:?}"
         );
+    }
+
+    #[test]
+    fn reading_schema_checks_minimum_against_verifier_row_cap() {
+        let mut r1 = make_valid_project("read-schema", "R1", "active");
+        r1["tasks"][0]["payload"]["context"] = json!({"reading":{"extraction_schema":{
+            "document_type":"district_counts", "min_rows":reading::MAX_EXTRACTION_ROWS
+        }}});
+        let errors = validate_project(&r1, None);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut s1 = make_valid_project("discover-schema", "S1", "active");
+        s1["tasks"][0]["payload"]["context"] = json!({"discovery":{
+            "audit_question":"Which districts are in the published roster?",
+            "seed_urls":["https://www.indiabudget.gov.in/"]
+        }});
+        for value in [
+            json!(0),
+            json!(reading::MAX_EXTRACTION_ROWS + 1),
+            json!("1"),
+        ] {
+            for (manifest, key) in [(&mut r1, "reading"), (&mut s1, "discovery")] {
+                manifest["tasks"][0]["payload"]["context"][key]["extraction_schema"]["min_rows"] =
+                    value.clone();
+                let errors = validate_project(manifest, None);
+                assert!(errors.iter().any(|e| e.contains("min_rows")), "{errors:?}");
+            }
+        }
     }
 
     #[test]

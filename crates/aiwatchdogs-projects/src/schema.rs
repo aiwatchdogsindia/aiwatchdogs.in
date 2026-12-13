@@ -15,6 +15,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 use url::Url;
 
+use crate::reading::{resolved_fields, MAX_EXTRACTION_ROWS};
 use crate::redos::{is_unsafe_regex, MAX_PATTERN_LEN};
 
 pub const PROJECT_ID_PREFIX: &str = "project-";
@@ -1695,10 +1696,16 @@ fn validate_p1_context<'a>(
     }
 }
 
+fn valid_min_rows(v: &Value) -> bool {
+    v.as_u64()
+        .is_some_and(|n| (1..=MAX_EXTRACTION_ROWS as u64).contains(&n))
+}
+
 fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &mut Vec<String>) {
     let Some(reading) = ctx
         .and_then(|c| c.get("reading"))
-        .and_then(Value::as_object)
+        .filter(|v| v.is_object())
+        .map(resolved_fields)
     else {
         errors.push(format!(
             "{where_}.payload.context.reading is required for {READING_EXTRACTION_METHODOLOGY} tasks."
@@ -1822,9 +1829,9 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
         }
     }
     if let Some(mr) = reading.get("min_rows") {
-        if !mr.is_null() && !mr.as_i64().is_some_and(|v| v >= 1) {
+        if !mr.is_null() && !valid_min_rows(mr) {
             errors.push(format!(
-                "{where_}.payload.context.reading.min_rows must be a positive integer."
+                "{where_}.payload.context.reading.min_rows must be a positive integer up to {MAX_EXTRACTION_ROWS}."
             ));
         }
     }
@@ -2043,6 +2050,13 @@ fn validate_s1_context<'a>(
                         {
                             errors.push(format!(
                                 "{where_}.payload.context.discovery.extraction_schema.document_type must be <= 64 chars."
+                            ));
+                        }
+                    }
+                    if let Some(mr) = es_map.get("min_rows").filter(|v| !v.is_null()) {
+                        if !valid_min_rows(mr) {
+                            errors.push(format!(
+                                "{where_}.payload.context.discovery.extraction_schema.min_rows must be an integer between 1 and {MAX_EXTRACTION_ROWS}."
                             ));
                         }
                     }
