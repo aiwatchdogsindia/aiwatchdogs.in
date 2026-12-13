@@ -1790,7 +1790,7 @@ async fn vb_h10_cli_init_db_only_initializes_schema_and_exits_zero() {
 // ---------------------------------------------------------------------------
 // 9. VB2-AWD-C01, M10, M11: Cache TTL, CDN headers, /api/swarm/live 3-query split,
 //    /api/contributors OR-free window + last_check_at (>24h task beats older PV),
-//    and v3 visual_summary_version_stamp invalidation (planned/is_demo_sample/editorial)
+//    and visual_summary_version_stamp invalidation (planned/is_demo_sample/editorial)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1969,7 +1969,7 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
         "VB2-AWD-M10: load_handle_window_metrics must not shadow newer >24h task with older PV: {bob_prof}"
     );
 
-    // 4) VB2-AWD-M11: `visual_summary_version_stamp` v3 invalidation on `editorial_status` intra-group
+    // 4) VB2-AWD-M11: `visual_summary_version_stamp` invalidation on `editorial_status` intra-group
     // transition (`corrected` -> `retracted`), `is_demo_sample`, and `planned_tasks`.
     let (st_m1, _, m1) = get_json(&app, "/api/missions/c01-p1-mission").await;
     assert_eq!(st_m1, StatusCode::OK);
@@ -1999,7 +1999,7 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
     assert_eq!(
         m2["visual_summary"]["budget_audit"]["verified_count"],
         json!(0),
-        "VB2-AWD-M11 & H12: stamp v3 must invalidate summary_cache when editorial_status moves corrected->retracted: {}",
+        "VB2-AWD-M11 & H12: stamp must invalidate summary_cache when editorial_status moves corrected->retracted: {}",
         m2["visual_summary"]
     );
 
@@ -2039,10 +2039,35 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
     assert_eq!(
         m4["visual_summary"]["budget_audit"]["verified_count"],
         json!(0),
-        "VB2-AWD-M11 & H12: stamp v3 must invalidate on is_demo_sample toggle: {}",
+        "VB2-AWD-M11 & H12: stamp must invalidate on is_demo_sample toggle: {}",
         m4["visual_summary"]
     );
-    // Verify `summary_cache` actually stored a `v3:` stamp!
+    // A previous release could cache multiple findings per task. Only
+    // change the version prefix, leaving all invalidation inputs the same.
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        let changed = tx
+            .execute(
+                r#"UPDATE summary_cache
+               SET version_stamp = 'v3:' || substr(version_stamp, 4),
+                   payload_json = '{"budget_audit":{"verified_count":99}}'
+               WHERE cache_key = 'visual_summary:v1:m-c01'"#,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+        tx.commit().await.unwrap();
+    }
+    state
+        .read_cache
+        .invalidate("/api/missions/{slug}", "c01-p1-mission");
+    let (status, _, restored) = get_json(&app, "/api/missions/c01-p1-mission").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        restored["visual_summary"]["budget_audit"]["verified_count"],
+        json!(0)
+    );
     {
         let read = state.db.read().await;
         let row = read
@@ -2054,8 +2079,8 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
             .unwrap()
             .expect("summary_cache row");
         assert!(
-            row.get_str("version_stamp").starts_with("v3:"),
-            "VB2-AWD-M11: expected v3: stamp, got {}",
+            row.get_str("version_stamp").starts_with("v4:P1:"),
+            "VB2-AWD-M11: expected v4 P1 stamp, got {}",
             row.get_str("version_stamp")
         );
     }
