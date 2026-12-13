@@ -10112,6 +10112,43 @@ mod tests {
     }
 
     #[test]
+    fn peer_snapshot_reproduces_original_engine_hash_without_routing_fields() {
+        let audit = json!({
+            "jurisdiction":"Union of India",
+            "max_rows":125,
+            "retrieval_url":"https://www.indiabudget.gov.in/doc/eb/sbe87.pdf",
+            "context":{"pages":[2]}
+        });
+        let mut peer = json!({
+            "methodology_code":"M5", "review_type":"peer",
+            "context":audit["context"], "retrieval_url":audit["retrieval_url"],
+            "finding":{"jurisdiction":"OTHER","filter_buyer":"Other buyer"}
+        });
+        let hash = |payload: &Value| {
+            let ctx = build_task_context_for_methodology(
+                payload.as_object().unwrap(),
+                Some("M5"),
+                false,
+                None,
+                false,
+            );
+            get_engine_script_hash("M5", &ctx).unwrap()
+        };
+        let original = hash(&audit);
+        assert_ne!(hash(&peer), original);
+        peer["audit_context_fields"] = json!({
+            "jurisdiction":audit["jurisdiction"], "max_rows":audit["max_rows"],
+            "retrieval_url":audit["retrieval_url"]
+        });
+        assert_eq!(hash(&peer), original);
+        // Even a task with no optional top-level audit fields needs an empty
+        // snapshot to keep peer routing fields out of the fingerprint.
+        let bare = json!({"context":{"pages":[2]}});
+        peer["audit_context_fields"] = json!({});
+        assert_eq!(hash(&peer), hash(&bare));
+    }
+
+    #[test]
     fn ve01_ec10_and_cp11_task_context_matches_canonical_fingerprint_and_filters_foreign_blocks() {
         let mut payload = Map::new();
         payload.insert("methodology_code".into(), json!("M1"));

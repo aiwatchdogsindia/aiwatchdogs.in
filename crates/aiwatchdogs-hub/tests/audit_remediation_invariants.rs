@@ -141,6 +141,9 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
                 "expected_sha256": sha,
                 "official_publisher": "Ministry of Finance",
                 "source_landing_page": landing_url,
+                "jurisdiction": "Union of India",
+                "max_rows": 125,
+                "archive_url": "https://www.indiabudget.gov.in/archives/doc/eb/sbe87.pdf",
                 "context": {
                     "pages": [2]
                 }
@@ -388,6 +391,18 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
         assert_eq!(vc["task"]["payload"]["retrieval_url"], json!(pdf_url));
         assert_eq!(vc["task"]["payload"]["expected_sha256"], json!(sha));
         assert_eq!(vc["task"]["payload"]["context"]["pages"], json!([2]));
+        let peer = &vc["task"]["payload"];
+        assert_eq!(
+            peer["audit_context_fields"]["jurisdiction"],
+            json!("Union of India")
+        );
+        assert_eq!(peer["audit_context_fields"]["max_rows"], json!(125));
+        assert_eq!(peer["audit_context_fields"]["expected_sha256"], json!(sha));
+        assert_eq!(peer["methodology_code"], "M5");
+        assert!(peer["audit_context_fields"]
+            .get("methodology_code")
+            .is_none());
+        assert_eq!(peer["archive_url"], c1["task"]["payload"]["archive_url"]);
 
         let v_lease = vc["lease_id"].as_str().expect("v_lease");
 

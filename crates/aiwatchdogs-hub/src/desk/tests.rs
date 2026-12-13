@@ -14201,3 +14201,45 @@ async fn project_code_assignment_handles_manual_reservations_duplicate_feeds_and
     let codes = desk.assign_auto_project_codes(&[("test-auto".into(), json!({}))]);
     assert_eq!(codes["test-auto"], "P4294967296");
 }
+
+#[test]
+fn peer_reproduction_snapshot_is_scoped_and_stable_on_claim_replay() {
+    let mut slot = Map::new();
+    slot.insert("methodology_code".into(), json!("M1"));
+    copy_peer_reproduction_inputs(
+        &mut slot,
+        &json!({
+            "audit_context_fields": {"filter_buyer":"PWD", "max_rows":501, "use_cache":true},
+            "jurisdiction":"not part of this snapshot",
+            "fallback_urls":["https://example.org/archive.csv"],
+            "secondary_archive_url":"https://example.org/second.csv",
+            "secondary_sha256":TEST_SHA2,
+            "allow_local_files":true, "records":[1], "review_type":"adjudication"
+        }),
+    );
+    assert_eq!(
+        slot["audit_context_fields"],
+        json!({"filter_buyer":"PWD","max_rows":501})
+    );
+    assert_eq!(slot["methodology_code"], "M1");
+    assert_eq!(slot["fallback_urls"][0], "https://example.org/archive.csv");
+    assert_eq!(
+        slot["secondary_archive_url"],
+        "https://example.org/second.csv"
+    );
+    assert_eq!(slot["secondary_sha256"], TEST_SHA2);
+    for k in ["allow_local_files", "use_cache", "records", "review_type"] {
+        assert!(!slot.contains_key(k));
+    }
+    let saved = slot.clone();
+    copy_peer_reproduction_inputs(
+        &mut slot,
+        &json!({
+            "filter_buyer":"Other", "context":{"pages":[4]}, "source_url":"https://example.org/later"
+        }),
+    );
+    assert_eq!(slot, saved);
+    let mut empty = Map::new();
+    copy_peer_reproduction_inputs(&mut empty, &json!({}));
+    assert_eq!(empty["audit_context_fields"], json!({}));
+}

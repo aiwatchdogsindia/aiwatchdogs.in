@@ -600,7 +600,7 @@ impl DeskService {
             payload_map.insert("review_type".into(), json!(review_type));
             payload_map.insert("methodology_code".into(), json!(methodology_code));
             if let Some(pp) = parent_payload {
-                copy_parent_provenance_into_payload(&mut payload_map, pp);
+                copy_peer_reproduction_inputs(&mut payload_map, pp);
             }
             let payload = Value::Object(payload_map);
             tx.execute(

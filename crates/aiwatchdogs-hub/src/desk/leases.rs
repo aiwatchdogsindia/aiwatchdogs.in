@@ -3242,7 +3242,12 @@ impl DeskService {
         };
         if let Some(pobj) = payload.as_object_mut() {
             if let Some(pp) = parent_task_payload {
-                copy_parent_provenance_into_payload(pobj, pp);
+                if task_type == "peer_verify" {
+                    // Older and reconciled slots may predate snapshots.
+                    copy_peer_reproduction_inputs(pobj, pp);
+                } else {
+                    copy_parent_provenance_into_payload(pobj, pp);
+                }
             }
             if let Some(ref fdet) = finding_detail {
                 pobj.insert("finding".to_string(), fdet.clone());

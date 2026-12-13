@@ -464,6 +464,55 @@ pub(super) fn copy_parent_provenance_into_payload(
     }
 }
 
+/// A peer assignment has routing fields of its own. In particular its
+/// methodology_code may have been absent from the original payload. Capture
+/// exactly the fields the CLI promotes into its rule fingerprint, including
+/// an empty set, so neither routing nor finding fields can change that hash.
+pub(super) fn copy_peer_reproduction_inputs(target: &mut Map<String, Value>, parent: &Value) {
+    if target
+        .get("audit_context_fields")
+        .is_some_and(Value::is_object)
+    {
+        // Already captured when this slot was spawned. Never fill holes from
+        // a later version of the catalog on claim or replay.
+        return;
+    }
+    let Some(payload) = parent.as_object() else {
+        return;
+    };
+    copy_parent_provenance_into_payload(target, parent);
+    let inputs = payload
+        .get("audit_context_fields")
+        .and_then(Value::as_object)
+        .unwrap_or(payload);
+    let mut snapshot = Map::new();
+    for &key in aiwatchdogs_core::AUDIT_CONTEXT_FIELDS {
+        if let Some(value) = inputs.get(key) {
+            snapshot.insert(key.to_string(), value.clone());
+        }
+    }
+    target.insert("audit_context_fields".into(), Value::Object(snapshot));
+
+    // The loader reads these aliases and archive alternatives directly
+    // from the task, outside the promoted context.
+    for key in [
+        "source_url",
+        "url",
+        "path",
+        "artifact_sha256",
+        "secondary_dataset_url",
+        "secondary_sha256",
+        "archive_url",
+        "secondary_archive_url",
+        "fallback_urls",
+        "secondary_fallback_urls",
+    ] {
+        if let Some(value) = payload.get(key) {
+            target.entry(key).or_insert_with(|| value.clone());
+        }
+    }
+}
+
 pub(super) fn round2(v: f64) -> f64 {
     if v.is_finite() {
         (v * 100.0).round() / 100.0
