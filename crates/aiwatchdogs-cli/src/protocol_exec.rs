@@ -459,6 +459,159 @@ pub struct ProtocolExecArgs {
     pub allow_insecure_http: bool,
 }
 
+fn nonblank(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn consistent_id<'a>(
+    label: &str,
+    values: impl IntoIterator<Item = Option<&'a Value>>,
+    from_worker: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    let mut expected = from_worker.map(str::trim).filter(|s| !s.is_empty());
+    for value in values.into_iter().flatten().filter(|v| !v.is_null()) {
+        let id = value
+            .as_str()
+            .ok_or_else(|| format!("Invalid {label}"))?
+            .trim();
+        if id.is_empty() {
+            continue;
+        }
+        if expected.is_some_and(|previous| previous != id) {
+            return Err(format!("Conflicting {label} values in the assignment"));
+        }
+        expected = Some(id);
+    }
+    Ok(expected)
+}
+
+/// The worker writes a complete claim, while standalone validators can
+/// receive just the unit. Resolve the same assignment for both paths.
+pub fn protocol_task(envelope: &Value, worker_unit_id: Option<&str>) -> Result<Value, String> {
+    if !envelope.is_object()
+        || ["unit", "task", "lease"].iter().any(|k| {
+            envelope
+                .get(*k)
+                .is_some_and(|v| !v.is_null() && !v.is_object())
+        })
+    {
+        return Err("Expected a protocol unit or claim object".into());
+    }
+    let task = &envelope["task"];
+    let unit = if task.is_null() && envelope.get("unit").is_none() {
+        envelope
+    } else {
+        &envelope["unit"]
+    };
+    if task.is_null()
+        && ![
+            "id",
+            "kind",
+            "stage",
+            "program",
+            "payload",
+            "inputs",
+            "methodology_code",
+        ]
+        .iter()
+        .any(|k| unit.get(*k).is_some())
+    {
+        return Err("Missing protocol task or unit".into());
+    }
+
+    let id = consistent_id(
+        "unit ID",
+        [
+            task.get("id"),
+            unit.get("id"),
+            envelope.pointer("/lease/unit_id"),
+        ],
+        worker_unit_id,
+    )?;
+    let task_payload = &task["payload"];
+    let unit_payload = &unit["payload"];
+    if [task_payload, unit_payload]
+        .iter()
+        .any(|p| !p.is_null() && !p.is_object())
+    {
+        return Err("Invalid protocol task payload".into());
+    }
+    let explicit = [
+        task.get("methodology_code"),
+        task_payload.get("methodology_code"),
+        unit.get("methodology_code"),
+        unit_payload.get("methodology_code"),
+    ]
+    .into_iter()
+    .filter_map(nonblank);
+    // A protocol host may use arbitrary labels. Only use recognized
+    // program and stage codes to fill in missing methodology information.
+    let inferred = [unit.get("stage"), unit.get("program")]
+        .into_iter()
+        .filter_map(nonblank)
+        .filter(|code| {
+            matches!(
+                code.to_ascii_uppercase().as_str(),
+                "S1" | "R1" | "X1" | "W1"
+            ) || aiwatchdogs_engines::is_supported_methodology(code)
+        });
+    let mut codes = explicit.chain(inferred);
+    let method = codes.next().unwrap_or("");
+    if codes.any(|code| !method.eq_ignore_ascii_case(code)) {
+        return Err("Conflicting methodology codes in the assignment".into());
+    }
+    let kind = nonblank(unit.get("kind"))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let review = matches!(kind.as_str(), "verify" | "adjudicate");
+    let role = nonblank(task.get("task_type"))
+        .or_else(|| nonblank(unit_payload.get("task_type")))
+        .unwrap_or(if review {
+            "peer_verify"
+        } else {
+            "anomaly_scan"
+        });
+    if matches!(
+        kind.as_str(),
+        "verify" | "adjudicate" | "execute" | "extract" | "discover" | "scan"
+    ) && review != role.eq_ignore_ascii_case("peer_verify")
+    {
+        return Err("The unit kind disagrees with the assigned task role".into());
+    }
+    let mut resolved = if task.is_object() {
+        task.clone()
+    } else {
+        json!({})
+    };
+    resolved["id"] = json!(id.unwrap_or("unit"));
+    resolved["methodology_code"] = json!(method.to_ascii_uppercase());
+    resolved["task_type"] = json!(role.to_ascii_lowercase());
+    if resolved["payload"].as_object().is_none_or(Map::is_empty) {
+        resolved["payload"] = if unit_payload.is_object() {
+            unit_payload.clone()
+        } else {
+            json!({})
+        };
+    }
+    if resolved["target_finding_id"].is_null() {
+        resolved["target_finding_id"] = resolved["payload"]["target_finding_id"].clone();
+    }
+    let project = nonblank(task.get("mission_slug"))
+        .or_else(|| nonblank(unit.get("project_slug")))
+        .or_else(|| nonblank(unit.get("project")))
+        .unwrap_or("");
+    resolved["mission_slug"] = json!(project);
+    for key in ["title", "instructions", "inputs"] {
+        if resolved[key].is_null() && !unit[key].is_null() {
+            resolved[key] = unit[key].clone();
+        }
+    }
+    Ok(resolved)
+}
+
 /// Execute one CrowdsourceCompute protocol unit and write the verified outcome JSON atomically.
 pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, ProtocolExecError> {
     let raw_hub = args
@@ -478,100 +631,28 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     .map_err(|e| ProtocolExecError::Io(format!("Unit JSON reader task panicked: {e}")))?
     .map_err(ProtocolExecError::InvalidArgs)?;
 
-    let lease_obj = envelope
-        .get("lease")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let unit_obj = envelope
-        .get("unit")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    let task_obj: Map<String, Value> =
-        if let Some(t) = envelope.get("task").and_then(Value::as_object) {
-            t.clone()
-        } else {
-            let u_payload = unit_obj
-                .get("payload")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let unit_kind = unit_obj.get("kind").and_then(Value::as_str).unwrap_or("");
-            let task_type = u_payload
-                .get("task_type")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| {
-                    if matches!(unit_kind, "verify" | "adjudicate") {
-                        "peer_verify".to_string()
-                    } else {
-                        "anomaly_scan".to_string()
-                    }
-                });
-            let method = u_payload
-                .get("methodology_code")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    unit_obj
-                        .get("stage")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or("")
-                .to_string();
-            let id = unit_obj
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    lease_obj
-                        .get("unit_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or("unit")
-                .to_string();
-            let mut t = Map::new();
-            t.insert("id".to_string(), json!(id));
-            t.insert("task_type".to_string(), json!(task_type));
-            t.insert(
-                "mission_slug".to_string(),
-                unit_obj
-                    .get("project")
-                    .cloned()
-                    .unwrap_or_else(|| json!("")),
-            );
-            t.insert("methodology_code".to_string(), json!(method));
-            t.insert(
-                "title".to_string(),
-                unit_obj.get("title").cloned().unwrap_or_else(|| json!("")),
-            );
-            t.insert(
-                "instructions".to_string(),
-                unit_obj
-                    .get("instructions")
-                    .cloned()
-                    .unwrap_or_else(|| json!("")),
-            );
-            t.insert(
-                "target_finding_id".to_string(),
-                u_payload
-                    .get("target_finding_id")
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            );
-            t.insert("payload".to_string(), Value::Object(u_payload));
-            t
-        };
+    let envelope = Value::Object(envelope);
+    let task_obj = protocol_task(&envelope, std::env::var("CSC_UNIT_ID").ok().as_deref())
+        .map_err(ProtocolExecError::InvalidArgs)?;
+    let lease_id = consistent_id(
+        "lease ID",
+        [
+            envelope.pointer("/lease/lease_id"),
+            envelope.get("lease_id"),
+        ],
+        std::env::var("CSC_LEASE_ID").ok().as_deref(),
+    )
+    .map_err(ProtocolExecError::InvalidArgs)?
+    .unwrap_or("lse-exec")
+    .to_owned();
+    if task_obj["methodology_code"]
+        .as_str()
+        .is_none_or(str::is_empty)
+    {
+        return Err(ProtocolExecError::InvalidArgs(
+            "Assignment has no methodology code, stage or recognized program".to_string(),
+        ));
+    }
 
     let method_code = task_obj
         .get("methodology_code")
@@ -1216,23 +1297,9 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     )
     .map_err(|e| ProtocolExecError::Execution(e.to_string()))?;
 
-    let lease_id = lease_obj
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            std::env::var("CSC_LEASE_ID")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "lse-exec".to_string());
-
     let lease_envelope = json!({
         "lease_id": lease_id,
-        "task": Value::Object(task_obj),
+        "task": task_obj,
     });
 
     runner.execute_task(&lease_envelope).await;
@@ -1680,7 +1747,6 @@ mod tests {
                 ("CSC_HANDLE", Some("env-auditor")),
                 ("CSC_CODING_AGENT", Some("Claude Code")),
                 ("CSC_CODING_AGENT_MODEL", Some("claude-sonnet-4")),
-                ("CSC_LEASE_ID", Some("lse-from-env")),
             ]);
             rt.block_on(run_protocol_exec(ProtocolExecArgs {
                 unit_path: unit_r1,
@@ -1736,12 +1802,53 @@ TND-2025-006,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,202
         )
         .unwrap();
 
+        let original: Value = serde_json::from_slice(&fs::read(&unit_m1).unwrap()).unwrap();
+        let mut unit = original["unit"].clone();
+        unit["id"] = json!("u-43");
+        unit["stage"] = Value::Null;
+        unit["program"] = json!("M1");
+        let run = |input: &Value| {
+            let path = tmp.path().join("program-only.json");
+            let result = tmp.path().join("program-only-result.json");
+            fs::write(&path, input.to_string()).unwrap();
+            rt.block_on(run_protocol_exec(ProtocolExecArgs {
+                unit_path: path,
+                output_path: result,
+                inputs_dir: Some(inputs.clone()),
+                hub_url: Some("http://127.0.0.1:9".into()),
+                allow_insecure_http: true,
+            }))
+        };
+        for input in [
+            unit.clone(),
+            json!({"unit":unit,"lease":{"unit_id":"u-43"}}),
+        ] {
+            let result = run(&input).unwrap();
+            assert_eq!(result["outcome"], "result", "{result}");
+            assert_eq!(result["artifact"]["metrics"]["leads_found"], 1);
+        }
+        let mut staged = unit.clone();
+        staged["program"] = json!("R1");
+        assert_eq!(run(&staged).unwrap()["release_reason"], "ruleset_mismatch");
+        for bad in [
+            json!({"unit":unit,"lease":{"unit_id":"other"}}),
+            json!({"unit":unit,"task":{"id":"other","methodology_code":"M1"}}),
+            json!({"unit":unit,"task":{"id":"u-43","methodology_code":"R1"}}),
+            json!({"unit":unit,"task":{"id":"u-43","task_type":"peer_verify"}}),
+            json!({"unit":false}),
+            json!({"task":"oops"}),
+            json!({}),
+        ] {
+            assert!(
+                matches!(run(&bad), Err(ProtocolExecError::InvalidArgs(_))),
+                "{bad}"
+            );
+        }
         let res_m1 = {
             let _guard = crate::test_env::EnvGuard::set(&[
                 ("CSC_HANDLE", Some("env-auditor")),
                 ("CSC_CODING_AGENT", Some("Codex")),
                 ("CSC_CODING_AGENT_MODEL", Some("gpt-5")),
-                ("CSC_LEASE_ID", Some("lse-env-43")),
             ]);
             rt.block_on(run_protocol_exec(ProtocolExecArgs {
                 unit_path: unit_m1,

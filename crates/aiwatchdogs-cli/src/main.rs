@@ -36,8 +36,8 @@ use aiwatchdogs_cli::identity::{
     detect_github_handle_async, fallback_handle, sanitize_handle,
 };
 use aiwatchdogs_cli::protocol_exec::{
-    atomic_write_json_no_follow, read_bounded_json_object, run_protocol_exec, ProtocolExecArgs,
-    MAX_PROTOCOL_UNIT_BYTES,
+    atomic_write_json_no_follow, protocol_task, read_bounded_json_object, run_protocol_exec,
+    ProtocolExecArgs, MAX_PROTOCOL_UNIT_BYTES,
 };
 use aiwatchdogs_cli::providers::{
     is_paid_provider, try_resolve_provider_config, BudgetTracker, RULE_ENGINE_PROVIDER,
@@ -3092,10 +3092,11 @@ fn resolve_w1_expected_domains(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            unit.get("project_slug")
-                .and_then(Value::as_str)
+            ["project_slug", "mission_slug", "project"]
+                .iter()
+                .filter_map(|key| unit.get(*key).and_then(Value::as_str))
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .find(|s| !s.is_empty())
         })
         .unwrap_or("gov-pages");
     let safe_slug =
@@ -3216,11 +3217,11 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
     };
 
     let unit_val = match args.unit_path {
-        Some(ref up) => match read_bounded_json_value(up, MAX_PROTOCOL_UNIT_BYTES, "unit JSON") {
+        Some(ref up) => match read_bounded_json_value(up, MAX_PROTOCOL_UNIT_BYTES, "unit JSON")
+            .and_then(|v| protocol_task(&v, std::env::var("CSC_UNIT_ID").ok().as_deref()))
+        {
             Ok(v) => Some(v),
-            Err(e) => {
-                return emit_verifier_verdict("rejected", &format!("Invalid unit: {e}"), 1);
-            }
+            Err(e) => return emit_verifier_verdict("rejected", &format!("Invalid unit: {e}"), 1),
         },
         None => None,
     };
@@ -3287,18 +3288,16 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
             );
         }
     }
-    let eff_outcome = declared.or(artifact_outcome).unwrap_or_default();
-
+    // A single W1 row has its own observation outcome, such as
+    // "observed". That field does not declare the submission type.
+    let eff_outcome = declared
+        .or_else(|| artifact_outcome.filter(|s| matches!(s.as_str(), "observations" | "cleared")))
+        .unwrap_or_default();
     let method = unit_val
         .as_ref()
-        .and_then(|u| {
-            u.get("payload")
-                .and_then(|p| p.get("methodology_code"))
-                .or_else(|| u.get("program"))
-                .and_then(Value::as_str)
-        })
-        .map(|s| s.trim().to_ascii_uppercase())
-        .unwrap_or_default();
+        .and_then(|u| u.get("methodology_code"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
 
     let is_w1 = method == "W1"
         || eff_outcome == "observations"
