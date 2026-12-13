@@ -1,3 +1,4 @@
+import { countCurrentConfirms } from '../lib/findingReview';
 import {
   DEFAULT_IDLE_WINDOW_SECONDS,
   DEFAULT_LIVE_WINDOW_SECONDS,
@@ -297,6 +298,11 @@ function optNum(val: unknown): number | null {
     return Number.isFinite(n) ? n : null;
   }
   return null;
+}
+
+function reviewCount(value: unknown, minimum = 0): number | undefined {
+  const n = optNum(value);
+  return n !== null && Number.isSafeInteger(n) && n >= minimum ? n : undefined;
 }
 
 function optStr(val: unknown): string | null {
@@ -734,16 +740,20 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     return ct === 'correction' || ct === 'amendment' || es === 'corrected';
   });
   const repro = asRecord(raw.reproduction_summary);
-  const reproSummary =
-    repro.computational_confirm_count !== undefined || repro.editorial_review_count !== undefined
-      ? {
-          computational_confirm_count: Number(repro.computational_confirm_count ?? 0),
-          editorial_review_count: Number(repro.editorial_review_count ?? 0),
-          required_quorum: Number(repro.required_quorum ?? raw.required_quorum ?? 3),
-          quorum_stale:
-            repro.quorum_stale !== undefined ? Boolean(repro.quorum_stale) : undefined,
-        }
-      : null;
+  const confirmCount = reviewCount(repro.computational_confirm_count) ??
+    reviewCount(raw.confirm_count) ?? countCurrentConfirms(effectiveVerifications);
+  const required = reviewCount(repro.required_quorum, 1) ?? reviewCount(raw.required_quorum, 1) ?? 3;
+  const stale = raw.quorum_stale !== undefined || repro.quorum_stale !== undefined
+    ? Boolean(raw.quorum_stale || repro.quorum_stale)
+    : undefined;
+  const reproSummary = Object.keys(repro).length > 0
+    ? {
+        computational_confirm_count: confirmCount,
+        editorial_review_count: reviewCount(repro.editorial_review_count) ?? 0,
+        required_quorum: required,
+        quorum_stale: stale,
+      }
+    : null;
 
   return {
     id: (raw.id ?? '') as string | number,
@@ -820,12 +830,9 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
         : undefined,
     verifier_script_hash: String(raw.verifier_script_hash || trace.verifier_script_hash || trace.script_hash || ''),
     verification_score: Number(raw.verification_score ?? 0),
-    confirm_count: Number(
-      raw.confirm_count ??
-        effectiveVerifications.filter((v) => v.verdict === 'confirm' && !v.stale).length,
-    ),
-    required_quorum: Number(raw.required_quorum ?? 3),
-    quorum_stale: raw.quorum_stale !== undefined ? Boolean(raw.quorum_stale) : undefined,
+    confirm_count: confirmCount,
+    required_quorum: required,
+    quorum_stale: stale,
     upvotes: Number(raw.upvotes ?? 0),
     downvotes: Number(raw.downvotes ?? 0),
     vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),

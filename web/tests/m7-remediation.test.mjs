@@ -153,7 +153,15 @@ test('FP-3: FindingCard and FindingDrawer do not claim verified/quorum when corr
 
   const origGetFindingDetail = api.getFindingDetail;
   const origRecordView = api.recordFindingView;
-  api.getFindingDetail = async () => correctedFinding;
+  // A stale list count must not override the latest detail summary.
+  api.getFindingDetail = async () => ({
+    ...correctedFinding,
+    confirm_count: 3,
+    reproduction_summary: {
+      computational_confirm_count: 1, required_quorum: 3, editorial_review_count: 1,
+      quorum_stale: true,
+    },
+  });
   api.recordFindingView = async () => {};
 
   const mounted = await mountDom(() =>

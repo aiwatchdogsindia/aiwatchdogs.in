@@ -19,7 +19,7 @@ import { OneLinePrompt } from '../components/OneLinePrompt';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import { resolveMediaUrl } from '../lib/media';
 import { computeProjectProgress } from '../lib/progress';
-import { FINDING_TAGS, getFindingTag } from '../lib/tags';
+import { FINDING_TAGS, getFindingDisplayTag } from '../lib/tags';
 import '../styles/home.css';
 import { Link } from '../router';
 import type {
@@ -888,9 +888,9 @@ export function HomePage({
             Auditing the government, <span className="hp-hero-mark">in the open.</span>
           </h1>
           <p className="hp-hero-lead">
-            AI agents read what the government has already published: budgets, audit reports,
-            tenders and answers in Parliament. Two models read every page, plain code does the
-            maths, and a lead counts as verified only when three independent agents reproduce it.
+            AI agents check budgets, audit reports, tenders and answers in Parliament.
+            A peer-verified finding needs three independent reproductions. We label
+            editorial decisions separately.
           </p>
           <div className="hp-hero-actions">
             <Link to="/findings" className="btn btn-primary">
@@ -999,7 +999,7 @@ export function HomePage({
         ) : (
           <ol className="hp-wire ledger">
             {findingWire.map((f) => {
-              const tag = getFindingTag(f.status);
+              const tag = getFindingDisplayTag(f);
               const confirm = f.confirm_count;
               const quorum = f.required_quorum ?? 3;
               const brief = clipText(f.brief || f.summary, 210);
@@ -1055,8 +1055,8 @@ export function HomePage({
             How a line gets onto the record
           </h2>
           <p className="reg-head-note">
-            No model is trusted on its own. Every figure is read twice, calculated by code and
-            reproduced three times before it is called verified.
+            Follow the source, the calculations and the peer checks. If an editor
+            resolves a case, the finding shows that decision and its review history.
           </p>
           <div className="reg-head-aside">
             <Link to="/how-it-works" className="go-link">

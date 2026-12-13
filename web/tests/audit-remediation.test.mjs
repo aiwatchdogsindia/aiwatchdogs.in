@@ -396,7 +396,7 @@ test('M21 & M26: async race guards, pagination error preservation, calendar guar
   assert.match(drawerSrc, /activeFindingIdRef/);
   assert.match(drawerSrc, /mountedRef/);
   assert.match(drawerSrc, /copyTimerRef/);
-  assert.match(drawerSrc, /reproduction_summary\?\.computational_confirm_count/);
+  assert.match(drawerSrc, /findingReview\(finding\)/);
 
   const voteBtnSrc = readSrc('components/VoteButtons.tsx');
   assert.match(voteBtnSrc, /activeIdRef/);

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { FindingsCalendar, formatDay, isValidCalendarDate } from '../components/FindingsCalendar';
 import { VoteButtons } from '../components/VoteButtons';
-import { FINDING_FILTER_OPTIONS, getFindingTag } from '../lib/tags';
+import { FINDING_FILTER_OPTIONS, getFindingDisplayTag } from '../lib/tags';
 import { useRouter } from '../router';
 import type { FindingItem, MissionItem } from '../types';
 import {
@@ -202,7 +202,7 @@ function PulseItem({
   // Older API responses carry no headline or brief, so fall back to the stored text.
   const headline = finding.headline || clip(finding.title, 140);
   const brief = finding.brief || (withheld ? '' : clip(finding.summary, 220));
-  const status = getFindingTag(finding.status);
+  const status = getFindingDisplayTag(finding);
   const entity = withheld ? '' : shortEntity(finding.entity_name || '');
   const source = withheld ? undefined : safeExternalUrl(finding.source_url || '');
   const sourceIsOfficial = Boolean(

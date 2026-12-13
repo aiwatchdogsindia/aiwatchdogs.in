@@ -60,3 +60,25 @@ test('The activity feed distinguishes an editorial hold from a queued peer check
   assert.doesNotMatch(message('peer_review_limit_reached'), /queued|tie.break/i);
   assert.match(message('adjudication_queued'), /Queued.*f-17/);
 });
+
+test('Peer confirmation counts exclude editorial and superseded reviews and respect the current summary', () => {
+  const reviews = [
+    { verdict: 'confirm', review_kind: 'editorial' },
+    { verdict: 'confirm', stale: true },
+    { verdict: 'confirm', superseded_by_correction_id: 'corr-1' },
+    { verdict: 'confirm', review_kind: 'computational_reproduction' },
+  ];
+  const legacy = clientMod.normalizeFinding({ verifications: reviews });
+  assert.equal(legacy.confirm_count, 1);
+  const current = clientMod.normalizeFinding({
+    confirm_count: 3, required_quorum: 3, verifications: reviews,
+    reproduction_summary: { computational_confirm_count: 0, required_quorum: 4, quorum_stale: true },
+  });
+  assert.equal(current.confirm_count, 0);
+  assert.equal(current.required_quorum, 4);
+  assert.equal(current.quorum_stale, true);
+  const partial = clientMod.normalizeFinding({
+    confirm_count: 2, reproduction_summary: { editorial_review_count: 1 },
+  });
+  assert.equal(partial.reproduction_summary.computational_confirm_count, 2);
+});

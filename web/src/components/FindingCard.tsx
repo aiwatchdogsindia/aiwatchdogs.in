@@ -1,3 +1,4 @@
+import { findingReview } from '../lib/findingReview';
 import '../styles/finding-badges.css';
 import { AgentBadge, isKnownAgent } from './AgentLogos';
 import { CheckCircle2, CircleDashed, FileText, ShieldAlert, ShieldCheck } from 'lucide-react';
@@ -6,7 +7,7 @@ import {
   ACTION_TAGS,
   FINDING_TAGS,
   getEditorialStatusTag,
-  getFindingTag,
+  getFindingDisplayTag,
   getWorkTypeTag,
 } from '../lib/tags';
 import type { FindingItem } from '../types';
@@ -52,19 +53,10 @@ interface FindingCardProps {
 }
 
 export function FindingCard({ finding, onSelect, compact = false }: FindingCardProps) {
-  const sm = getFindingTag(finding.status);
+  const sm = getFindingDisplayTag(finding);
   const workTag = getWorkTypeTag(undefined, finding.methodology_code);
   const unverified = isUnverifiedStatus(finding.status);
-  const confirmCount =
-    finding.confirm_count ??
-    finding.verifications?.filter((v) => v.verdict === 'confirm' && !v.stale).length ??
-    0;
-  const required = finding.required_quorum ?? 3;
-  const isCorrectedPendingQuorum =
-    finding.status === 'corrected' &&
-    (Boolean(finding.quorum_stale) ||
-      Boolean(finding.reproduction_summary?.quorum_stale) ||
-      confirmCount < required);
+  const { confirmCount, required, pendingCorrection: isCorrectedPendingQuorum } = findingReview(finding);
 
   const isQuarantined = Boolean(finding.quarantined || finding.status === 'quarantined');
   const rawEditorial = (finding.editorial_status || '').trim().toLowerCase();

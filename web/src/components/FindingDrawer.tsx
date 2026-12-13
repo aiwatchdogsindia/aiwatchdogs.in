@@ -1,3 +1,4 @@
+import { findingReview } from '../lib/findingReview';
 import {
   AlertTriangle,
   Check,
@@ -21,7 +22,7 @@ import { AgentBadge, isKnownAgent, ProviderModelBadge } from './AgentLogos';
 import { VoteButtons } from './VoteButtons';
 import { api } from '../api/client';
 import { useDialogFocus } from '../hooks/useDialogFocus';
-import { getEditorialStatusTag, getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
+import { getEditorialStatusTag, getFindingDisplayTag, getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
 import { Link } from '../router';
 import type { Citation, FindingItem, RtiDraft, VerificationCheckState } from '../types';
 import {
@@ -448,26 +449,18 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     toast('Downloaded RTI draft (.txt)');
   };
 
-  const sm = finding ? getFindingTag(finding.status) : null;
+  const sm = finding ? getFindingDisplayTag(finding) : null;
   const workTag = finding ? getWorkTypeTag(undefined, finding.methodology_code) : null;
-  const confirmCount =
-    finding?.reproduction_summary?.computational_confirm_count ??
-    finding?.confirm_count ??
-    finding?.verifications?.filter((v) => v.verdict === 'confirm' && !v.stale).length ??
-    0;
+  const {
+    confirmCount,
+    required: requiredQuorum,
+    pendingCorrection: isCorrectedPendingQuorum,
+    stale: staleQuorum,
+  } = findingReview(finding);
   const editorialReviewCount =
     finding?.reproduction_summary?.editorial_review_count ??
     finding?.verifications?.filter((v) => formatReviewKindLabel(v.review_kind).isEditorial).length ??
     0;
-  const requiredQuorum =
-    finding?.reproduction_summary?.required_quorum ?? finding?.required_quorum ?? 3;
-  const isCorrectedPendingQuorum = Boolean(
-    finding &&
-      finding.status === 'corrected' &&
-      (Boolean(finding.quorum_stale) ||
-        Boolean(finding.reproduction_summary?.quorum_stale) ||
-        confirmCount < requiredQuorum),
-  );
   const methodMeta = finding ? METHODOLOGY_DESCRIPTIONS[finding.methodology_code] : null;
   const isQuarantined = Boolean(finding?.quarantined || finding?.status === 'quarantined');
   const hasEditorialNotice = Boolean(
@@ -2778,7 +2771,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             </span>
                           </span>
                         ) : (
-                          <span className={confirmCount >= requiredQuorum ? 'badge badge-verified' : 'badge badge-review'}>
+                          <span className={!staleQuorum && confirmCount >= requiredQuorum ? 'badge badge-verified' : 'badge badge-review'}>
                             <ShieldCheck size={12} />
                             <span>
                               Computational: {confirmCount}/{requiredQuorum}

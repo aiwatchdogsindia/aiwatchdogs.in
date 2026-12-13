@@ -1,3 +1,6 @@
+import type { FindingItem } from '../types';
+import { findingReview } from './findingReview';
+
 export type TagGroup = 'finding' | 'task' | 'action' | 'project';
 
 export type TagTone =
@@ -67,7 +70,21 @@ export const FINDING_TAGS = {
     'Verified',
     'verified',
     'finding',
-    'Three pairwise-independent agents (all four participants on distinct harnesses and models) reproduced the source and maths. Only this counts as a result.',
+    'Three pairwise-independent agents (all four participants on distinct harnesses and models) reproduced the source and maths.',
+  ),
+  editorial_verified: makeTag(
+    'editorially_verified',
+    'Verified by editor',
+    'review',
+    'finding',
+    'An editor approved this finding. The peer check count is shown separately.',
+  ),
+  recheck_pending: makeTag(
+    'recheck_pending',
+    'Recheck pending',
+    'review',
+    'finding',
+    'An earlier verification does not cover the latest figures. Fresh peer checks are pending.',
   ),
   in_review: makeTag(
     'in_review',
@@ -442,8 +459,9 @@ export function getFindingTag(status?: string | null): SiteTag {
   const s = (status || '').trim().toLowerCase();
   switch (s) {
     case 'verified':
-    case 'editorially_verified':
       return FINDING_TAGS.verified;
+    case 'editorially_verified':
+      return FINDING_TAGS.editorial_verified;
     case 'peer_review':
     case 'raw_lead':
     case 'unverified':
@@ -505,10 +523,21 @@ export function getEditorialStatusTag(editorialStatus?: string | null): SiteTag 
     case 'withheld':
       return FINDING_TAGS.withheld;
     case 'editorially_verified':
-      return FINDING_TAGS.verified;
+      return FINDING_TAGS.editorial_verified;
     default:
       return null;
   }
+}
+
+/** Resolve the primary badge using the current review and any editorial decision. */
+export function getFindingDisplayTag(finding: FindingItem): SiteTag {
+  const tag = getFindingTag(finding.status);
+  const editorial = getEditorialStatusTag(finding.editorial_status);
+  if (finding.quarantined || editorial === FINDING_TAGS.withheld) return FINDING_TAGS.withheld;
+  if (tag !== FINDING_TAGS.verified) return tag;
+  if (editorial && editorial !== FINDING_TAGS.corrected) return editorial;
+  const { stale, pendingCorrection } = findingReview(finding);
+  return stale || pendingCorrection ? FINDING_TAGS.recheck_pending : tag;
 }
 
 export function getTaskTag(status?: string | null, waiting?: boolean): SiteTag {
@@ -707,9 +736,11 @@ export const SITE_LEGEND_GROUPS: SiteLegendGroup[] = [
   {
     id: 'finding',
     title: 'Findings & checks',
-    subtitle: 'Only a solid green Verified tag counts as a confirmed result.',
+    subtitle: 'Peer verification, editorial decisions and pending checks have separate labels.',
     tags: [
       FINDING_TAGS.verified,
+      FINDING_TAGS.editorial_verified,
+      FINDING_TAGS.recheck_pending,
       FINDING_TAGS.in_review,
       FINDING_TAGS.needs_adjudication,
       FINDING_TAGS.cleared,
