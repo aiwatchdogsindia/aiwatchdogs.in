@@ -260,15 +260,6 @@ fn insert_thousands_commas(digits: &str) -> String {
     out
 }
 
-fn first_num_opt(rec: &Record, keys: &[&str]) -> Option<f64> {
-    for key in keys {
-        if let Some(v) = to_float_opt(rec.get(*key)) {
-            return Some(v);
-        }
-    }
-    None
-}
-
 // An explicit zero is a reported value. Missing markers may use an alias,
 // while malformed or contradictory figures cannot support a monetary signal.
 fn reported_amount(rec: &Record, keys: &[&str]) -> Result<Option<f64>, ()> {
@@ -708,7 +699,7 @@ fn is_electoral_bond_ledger(records: &[Record]) -> bool {
     records.iter().any(is_electoral_bond_record)
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct BondJoin {
     matched_csr_cin: Option<String>,
     csr_name: Option<String>,
@@ -814,6 +805,128 @@ fn bond_join(rec: &Record, purchaser: &str, source_cin: Option<&str>) -> Result<
     })
 }
 
+#[derive(PartialEq)]
+struct Purchase {
+    purchaser: String,
+    party: Option<String>,
+    amt: f64,
+    dt: Option<NaiveDate>,
+    encashment: Option<NaiveDate>,
+    bond_source_cin: Option<String>,
+    link: BondJoin,
+}
+
+impl Purchase {
+    fn parse(original: &Record, lookup: &CsrLookup) -> Option<Self> {
+        if !is_inr_or_empty_currency(original.get("currency")) {
+            return None;
+        }
+        let amt = reported_amount(original, &["amount", "Denominations"]).ok()??;
+        // A redeeming party cannot stand in for the purchaser.
+        let purchaser = registry_field(original, &["purchaser_name", "Name of the Purchaser"])?;
+        if normalize_company_name(&purchaser).0.is_empty() {
+            return None;
+        }
+        let ids = source_company_ids(original, &["bond_source_cin", "cin", "CIN"]);
+        if ids.len() > 1 {
+            return None;
+        }
+        let bond_source_cin = ids.into_iter().next();
+        let party = registry_field(
+            original,
+            &["political_party_name", "Name of the Political Party"],
+        )
+        .filter(|label| {
+            !matches!(
+                norm_ws_lower(label).as_str(),
+                "undisclosed / unmatched party" | "undisclosed" | "unmatched"
+            )
+        })
+        .map(|label| label.split_whitespace().collect::<Vec<_>>().join(" "));
+        let dt = parse_date(first_non_blank_value(
+            original,
+            &["date_of_purchase", "Date of Purchase"],
+        ));
+        let encashment = parse_date(first_non_blank_value(
+            original,
+            &["date_of_encashment", "Date of Encashment"],
+        ));
+        if dt.zip(encashment).is_some_and(|(start, end)| end < start) {
+            return None;
+        }
+        let mut enriched;
+        let row = if lookup.is_empty() {
+            original
+        } else {
+            enriched = original.clone();
+            lookup.enrich(&mut enriched);
+            &enriched
+        };
+        let link = bond_join(row, &purchaser, bond_source_cin.as_deref()).ok()?;
+        Some(Self {
+            purchaser,
+            party,
+            amt,
+            dt,
+            encashment,
+            bond_source_cin,
+            link,
+        })
+    }
+}
+
+fn bond_source_row(idx: usize, rec: &Record) -> i64 {
+    to_int_opt(rec.get("source_row_index"))
+        .filter(|&v| v > 0)
+        .unwrap_or((idx + 1) as i64)
+}
+
+// Compare numbered purchases before aggregation. A conflict invalidates the
+// entire number, even if an earlier copy looked usable in isolation.
+fn distinct_purchases(
+    rows: &[(usize, &Record)],
+    lookup: &CsrLookup,
+) -> (Vec<Option<Purchase>>, usize) {
+    let mut purchases = Vec::with_capacity(rows.len());
+    let mut numbers: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (position, &(_, row)) in rows.iter().enumerate() {
+        purchases.push(Purchase::parse(row, lookup));
+        // Encashment-only rows have no purchase to compare.
+        if registry_field(row, &["purchaser_name", "Name of the Purchaser"]).is_none() {
+            continue;
+        }
+        if let Some(number) = registry_field(row, &["bond_number", "Bond Number"]) {
+            let prefix = registry_field(row, &["prefix", "Prefix"]).unwrap_or_default();
+            numbers
+                .entry((prefix.to_uppercase(), number.to_uppercase()))
+                .or_default()
+                .push(position);
+        }
+    }
+    let mut duplicates = 0;
+    for positions in numbers.into_values().filter(|group| group.len() > 1) {
+        let first = positions[0];
+        if purchases[first].is_none() || positions.iter().any(|&i| purchases[i] != purchases[first])
+        {
+            for pos in positions {
+                purchases[pos] = None;
+            }
+        } else {
+            let keep = positions
+                .iter()
+                .copied()
+                .min_by_key(|&i| bond_source_row(rows[i].0, rows[i].1));
+            for pos in positions {
+                if Some(pos) != keep {
+                    purchases[pos] = None;
+                    duplicates += 1;
+                }
+            }
+        }
+    }
+    (purchases, duplicates)
+}
+
 fn run_electoral_bond_csr_disclosure(
     records: &[Record],
     ctx: &Context,
@@ -891,47 +1004,23 @@ fn run_electoral_bond_csr_disclosure(
         unevaluable_records += records.len();
     }
 
-    for &(idx, original) in &eb_rows {
-        let mut enriched;
-        let rec = if lookup.is_empty() {
-            original
-        } else {
-            enriched = original.clone();
-            lookup.enrich(&mut enriched);
-            &enriched
-        };
-        let amt_opt = first_num_opt(rec, &["amount", "Denominations"]);
-        let purchaser =
-            registry_field(rec, &["purchaser_name", "Name of the Purchaser"]).unwrap_or_default();
-        let party = registry_field(
-            rec,
-            &["political_party_name", "Name of the Political Party"],
-        )
-        .filter(|label| {
-            !matches!(
-                norm_ws_lower(label).as_str(),
-                "undisclosed / unmatched party" | "undisclosed" | "unmatched"
-            )
-        })
-        .map(|label| label.split_whitespace().collect::<Vec<_>>().join(" "));
-        // Never substitute the redeeming political party as the bond purchaser when
-        // purchaser_name is absent (e.g., encashment-only rows).
-        let (strict_k, _) = normalize_company_name(&purchaser);
-        if purchaser.is_empty() || strict_k.is_empty() {
-            unevaluable_records += 1;
-            continue;
-        }
-        let Some(amt) = amt_opt.filter(|&a| a >= 0.0) else {
-            unevaluable_records += 1;
+    let (purchases, deduplicated_count) = distinct_purchases(&eb_rows, &lookup);
+    unevaluable_records += purchases.iter().filter(|p| p.is_none()).count() - deduplicated_count;
+    for (&(idx, rec), purchase) in eb_rows.iter().zip(purchases) {
+        let Some(Purchase {
+            purchaser,
+            party,
+            amt,
+            dt,
+            bond_source_cin,
+            link,
+            ..
+        }) = purchase
+        else {
             continue;
         };
-        let ids = source_company_ids(rec, &["bond_source_cin", "cin", "CIN"]);
-        if ids.len() > 1 {
-            unevaluable_records += 1;
-            continue;
-        }
-        let bond_source_cin = ids.into_iter().next();
-        let Ok(BondJoin {
+        let strict_k = normalize_company_name(&purchaser).0;
+        let BondJoin {
             matched_csr_cin,
             csr_name,
             csr_total_inr,
@@ -943,11 +1032,7 @@ fn run_electoral_bond_csr_disclosure(
             candidate_cins,
             candidate_names,
             candidate_count,
-        }) = bond_join(rec, &purchaser, bond_source_cin.as_deref())
-        else {
-            unevaluable_records += 1;
-            continue;
-        };
+        } = link;
         let is_csr_linked = join_basis.is_some();
         if (total_audited + amt).is_finite() {
             total_audited += amt;
@@ -1060,8 +1145,7 @@ fn run_electoral_bond_csr_disclosure(
             }
         }
 
-        let r_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
-        let row_idx = if r_i > 0 { r_i } else { (idx + 1) as i64 };
+        let row_idx = bond_source_row(idx, rec);
         entry.bond_source_purchaser_names.insert(purchaser.clone());
         entry.join_candidate_cins.extend(candidate_cins);
         entry.join_candidate_names.extend(candidate_names);
@@ -1087,11 +1171,6 @@ fn run_electoral_bond_csr_disclosure(
             entry.unmatched_recipient_inr += amt;
         }
 
-        // Encashment can occur in a later financial year than the purchase.
-        let dt = parse_date(first_non_blank_value(
-            rec,
-            &["date_of_purchase", "Date of Purchase"],
-        ));
         if let Some(d) = dt {
             entry.dates.push(d);
         }
@@ -1514,7 +1593,7 @@ fn run_electoral_bond_csr_disclosure(
     };
     let total_entities = total_detected + cleared_entities;
     let summary_text = format!(
-        "M8 scanned {} electoral bond records across {total_entities} entities (INR {} Cr in disclosed_bond_value): {lead_note}, {cleared_records} cleared record(s), {unevaluable_records} unevaluable record(s).",
+        "M8 scanned {} electoral bond records across {total_entities} entities (INR {} Cr in disclosed_bond_value): {lead_note}, {deduplicated_count} duplicate purchase row(s), {cleared_records} cleared record(s), {unevaluable_records} unevaluable record(s).",
         eb_rows.len(),
         format_commas_2(total_audited / INR_CRORE)
     );
@@ -1522,6 +1601,7 @@ fn run_electoral_bond_csr_disclosure(
     let mut engine_meta = Map::new();
     engine_meta.insert("summary".into(), json!(summary_text));
     engine_meta.insert("unevaluable_count".into(), json!(unevaluable_records));
+    engine_meta.insert("deduplicated_count".into(), json!(deduplicated_count));
     engine_meta.insert("cleared_entities".into(), json!(cleared_entities));
     engine_meta.insert("distinct_entities".into(), json!(total_entities));
     engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
@@ -1940,6 +2020,64 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn numbered_bonds_count_once_and_hold_conflicting_purchases() {
+        let first = rec(
+            json!({"purchaser_name":"Alpha Ltd","political_party_name":"Party X","amount":300_000_000,
+            "prefix":"AC","bond_number":"12345","source_row_index":7,"date_of_purchase":"2024-03-31"}),
+        );
+        let mut repeat = first.clone();
+        repeat.insert("source_row_index".into(), json!(8));
+        let mut other = repeat.clone();
+        other.insert("prefix".into(), json!("BC"));
+        other.insert("source_row_index".into(), json!(9));
+        let mut rows = vec![first.clone(), repeat.clone(), other];
+        for _ in 0..2 {
+            let out = run_m8(&rows, &Context::new()).unwrap();
+            assert_eq!(out.leads.len(), 1);
+            assert_eq!(out.monetary_audited_inr, 600_000_000.0);
+            assert_eq!(out.leads[0].source_locator.as_deref(), Some("rows=7,9"));
+            assert_eq!(out.leads[0].anomaly_metrics["bond_count"], 2);
+            assert_eq!(out.engine_meta["deduplicated_count"], 1);
+            rows.reverse();
+        }
+        for change in [
+            json!({"amount":200_000_000}),
+            json!({"political_party_name":"Party Y"}),
+            json!({"purchaser_name":"Other"}),
+            json!({"date_of_purchase":"2024-04-01"}),
+        ] {
+            let mut conflicting = repeat.clone();
+            conflicting.extend(rec(change.clone()));
+            let out = run_m8(&[first.clone(), conflicting], &Context::new()).unwrap();
+            assert_eq!((out.leads.len(), out.unevaluable_count), (0, 2), "{change}");
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+        let out = run_m8(&[first, repeat], &Context::new()).unwrap();
+        assert_eq!((out.leads.len(), out.cleared_count), (0, 1));
+    }
+
+    #[test]
+    fn numbered_bonds_check_amounts_chronology_and_retain_unnumbered_purchases() {
+        let row = rec(
+            json!({"purchaser_name":"Alpha Ltd","amount":300_000_000,"date_of_purchase":"2023-04-12"}),
+        );
+        let out = run_m8(&[row.clone(), row.clone()], &Context::new()).unwrap();
+        assert_eq!(out.leads[0].anomaly_metrics["bond_count"], 2);
+        for change in [
+            json!({"currency":"USD"}),
+            json!({"Denominations":99}),
+            json!({"amount":"broken","Denominations":300_000_000}),
+            json!({"date_of_encashment":"2023-04-11"}),
+        ] {
+            let mut bad = row.clone();
+            bad.extend(rec(change.clone()));
+            let out = run_m8(&[bad], &Context::new()).unwrap();
+            assert_eq!((out.leads.len(), out.unevaluable_count), (0, 1), "{change}");
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
     }
 
     #[test]
