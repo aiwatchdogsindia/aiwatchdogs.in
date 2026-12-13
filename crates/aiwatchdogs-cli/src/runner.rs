@@ -2400,6 +2400,13 @@ pub struct HubResponse {
     pub body: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+enum LeaseAction<'a> {
+    Heartbeat,
+    Submit(&'a str),
+    Release,
+}
+
 impl HubResponse {
     pub fn json_value(&self) -> Result<Value, HubError> {
         if self.body.len() > MAX_HUB_RESPONSE_BYTES {
@@ -2407,6 +2414,52 @@ impl HubResponse {
         }
         serde_json::from_slice(&self.body)
             .map_err(|e| HubError::InvalidResponse(format!("JSON decode error: {e}")))
+    }
+
+    /// Validate the action before updating local recovery state. A 200
+    /// maintenance page or an async 202 is not confirmation. Older hubs
+    /// can omit the echoed ID or return an explicit 204 No Content.
+    fn lease_ack(&self, lease_id: &str, action: LeaseAction<'_>) -> Result<Value, HubError> {
+        let (name, fallback) = match action {
+            LeaseAction::Heartbeat => ("heartbeat", "ok"),
+            LeaseAction::Submit(_) => ("submission", "submitted"),
+            LeaseAction::Release => ("release", "released"),
+        };
+        if self.status == 204 {
+            return Ok(json!({"status":fallback, "lease_id":lease_id}));
+        }
+        let unconfirmed = || {
+            HubError::InvalidResponse(format!(
+                "Hub did not confirm {name} for lease {lease_id} (HTTP {})",
+                self.status
+            ))
+        };
+        if self.status != 200 {
+            return Err(unconfirmed());
+        }
+        let data = self.json_value().map_err(|_| unconfirmed())?;
+        if data.get("lease_id").is_some_and(|id| id != lease_id) {
+            return Err(unconfirmed());
+        }
+        let status = data.get("status").and_then(Value::as_str);
+        let confirmed = match action {
+            LeaseAction::Heartbeat => {
+                matches!(status, Some("active" | "ok"))
+                    && data
+                        .get("lease_expires_at")
+                        .is_none_or(|exp| !is_expired_iso(exp.as_str()))
+            }
+            LeaseAction::Submit(outcome) => {
+                matches!(status, Some("completed" | "submitted" | "accepted"))
+                    || (outcome == "cleared" && status == Some("cleared"))
+            }
+            LeaseAction::Release => matches!(status, Some("released" | "quarantined" | "retired")),
+        };
+        if confirmed {
+            Ok(data)
+        } else {
+            Err(unconfirmed())
+        }
     }
 
     pub fn text_lossy(&self) -> String {
@@ -4242,11 +4295,15 @@ impl AgentRunner {
             return Ok(true);
         }
         self.hub.ensure_success("/api/desk/beat", &resp)?;
-        // VB-M87: Stamp `last_heartbeat_at` strictly on HTTP 2xx success.
-        *self.last_heartbeat_at.lock() = Instant::now();
-        if let Some(exp) = Self::extract_lease_expires_at(&resp) {
-            self.note_lease_async(lease_id, Some(&exp)).await;
-        }
+        let Ok(data) = resp.lease_ack(lease_id, LeaseAction::Heartbeat) else {
+            // Keep trying transient failures without advancing the renewal clock.
+            self.emit(
+                "heartbeat_skipped",
+                &json!({"lease_id":lease_id, "reason":"Unconfirmed heartbeat"}),
+            );
+            return Ok(true);
+        };
+        self.record_heartbeat(lease_id, &data).await;
         self.emit(
             "heartbeat",
             &json!({
@@ -4333,16 +4390,10 @@ impl AgentRunner {
         self.hub
             .ensure_success("/api/desk/beat", &resp)
             .map_err(|e| e.to_string())?;
-        *self.last_heartbeat_at.lock() = Instant::now();
-        if let Some(exp) = Self::extract_lease_expires_at(&resp) {
-            self.note_lease_async(lease_id, Some(&exp)).await;
-        }
-        let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
-            json!({"status": "ok", "lease_id": lease_id})
-        } else {
-            resp.json_value()
-                .unwrap_or_else(|_| json!({"status": "ok", "lease_id": lease_id}))
-        };
+        let data = resp
+            .lease_ack(lease_id, LeaseAction::Heartbeat)
+            .map_err(|e| e.to_string())?;
+        self.record_heartbeat(lease_id, &data).await;
         Ok(data)
     }
 
@@ -4454,14 +4505,11 @@ impl AgentRunner {
         resp.json_value()
     }
 
-    fn extract_lease_expires_at(resp: &HubResponse) -> Option<String> {
-        resp.json_value().ok().and_then(|v| {
-            v.get("lease_expires_at")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        })
+    async fn record_heartbeat(&self, lease_id: &str, data: &Value) {
+        *self.last_heartbeat_at.lock() = Instant::now();
+        if let Some(exp) = data.get("lease_expires_at").and_then(Value::as_str) {
+            self.note_lease_async(lease_id, Some(exp.trim())).await;
+        }
     }
 
     /// Spawn a background Tokio lease keepalive task that stops immediately on `stop()`
@@ -4557,8 +4605,16 @@ impl AgentRunner {
                     )
                     .await;
 
-                match send_res {
-                    Ok(resp) if resp.status == 410 => {
+                let confirmation = send_res.and_then(|resp| {
+                    if resp.status == 410 {
+                        Ok(None)
+                    } else {
+                        resp.lease_ack(&lease_id_owned, LeaseAction::Heartbeat)
+                            .map(Some)
+                    }
+                });
+                match confirmation {
+                    Ok(None) => {
                         lease_lost.store(true, Ordering::SeqCst);
                         {
                             let mut active = active_lease_id.lock();
@@ -4585,15 +4641,16 @@ impl AgentRunner {
                         }
                         break;
                     }
-                    Ok(resp) if (200..300).contains(&resp.status) => {
-                        // VB-M87: Stamp `last_heartbeat_at` strictly on HTTP 2xx success.
+                    Ok(Some(data)) => {
                         *last_heartbeat_at.lock() = Instant::now();
                         consecutive_failures = 0;
                         wait_for = interval_secs;
                         // CL-07 + VB-M84: Never rewrite lease note files if keepalive stop was signaled,
                         // and offload disk writes to `spawn_blocking`.
                         if !*stop_rx.borrow() {
-                            if let Some(exp) = Self::extract_lease_expires_at(&resp) {
+                            if let Some(exp) = data.get("lease_expires_at").and_then(Value::as_str)
+                            {
+                                let exp = exp.trim().to_string();
                                 let leg = legacy_note_path.clone();
                                 let per = per_lease_note_path.clone();
                                 let ho = hub_origin.clone();
@@ -4614,7 +4671,7 @@ impl AgentRunner {
                         }
                     }
                     Err(HubError::Stopped) => break,
-                    Ok(_) | Err(_) => {
+                    Err(_) => {
                         // VB-M87: Do NOT reset `last_heartbeat_at` on transient errors; retry after
                         // a short 15s -> 30s backoff (clamped to `interval_secs` for short intervals).
                         consecutive_failures = consecutive_failures.saturating_add(1);
@@ -4730,25 +4787,12 @@ impl AgentRunner {
             self.record_unreleased(lease_id);
             return Err(e.to_string());
         }
-        // Only discard recovery state after a terminal reply. A proxy can
-        // serve an HTTP 200 maintenance page or a different JSON response.
-        let data = match resp.status {
-            204 => Some(json!({"status": "released"})),
-            200 => resp.json_value().ok().filter(|data| {
-                matches!(
-                    data.get("status").and_then(Value::as_str),
-                    Some("released" | "quarantined" | "retired")
-                ) && data.get("lease_id").is_none_or(|id| id == lease_id)
-            }),
-            _ => None,
-        };
-        let Some(data) = data else {
-            self.record_unreleased(lease_id);
-            return Err(format!(
-                "Hub did not confirm release of lease {lease_id} (HTTP {})",
-                resp.status
-            ));
-        };
+        let data = resp
+            .lease_ack(lease_id, LeaseAction::Release)
+            .map_err(|e| {
+                self.record_unreleased(lease_id);
+                e.to_string()
+            })?;
         self.clear_active_lease(Some(lease_id));
         self.clear_lease_note_async(Some(lease_id)).await;
         self.forget_unreleased(lease_id);
@@ -4935,11 +4979,8 @@ impl AgentRunner {
             )
             .await?;
         self.hub.ensure_success("/api/desk/submit", &resp)?;
-        let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
-            json!({"status": "submitted"})
-        } else {
-            resp.json_value()?
-        };
+        let data = resp.lease_ack(lease_id, LeaseAction::Submit(outcome))?;
+        self.forget_unreleased(lease_id);
         self.clear_active_lease(Some(lease_id));
         self.clear_lease_note_async(Some(lease_id)).await;
         self.emit(
@@ -8715,6 +8756,150 @@ mod tests {
             assert!(!runner.per_lease_note_path(id).unwrap().exists());
         }
         assert!(runner.release_on_interrupt("lse-valid").await);
+        server.abort();
+    }
+
+    async fn confirmation_runner(tmp: &Path) -> (AgentRunner, tokio::task::JoinHandle<()>) {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+        async fn reply(Json(body): Json<Value>) -> axum::response::Response {
+            let id = body["lease_id"].as_str().unwrap();
+            let submit = body.get("outcome").is_some();
+            let status = if submit { "completed" } else { "active" };
+            let data = match id {
+                "lse-empty" => return StatusCode::OK.into_response(),
+                "lse-204" => return StatusCode::NO_CONTENT.into_response(),
+                "lse-html" => {
+                    return axum::response::Html("<html>maintenance</html>").into_response()
+                }
+                "lse-pending" => {
+                    return (StatusCode::ACCEPTED, Json(json!({"status": status}))).into_response()
+                }
+                "lse-expired" => {
+                    json!({"status": "active", "lease_expires_at": "2001-01-01T00:00:00Z"})
+                }
+                "lse-invalid" => json!({"status": "active", "lease_expires_at": "later"}),
+                "lse-error" => json!({"status": "error"}),
+                "lse-null" => Value::Null,
+                "lse-legacy" => json!({"status": if submit { "accepted" } else { "ok" }}),
+                "lse-cleared" => json!({"status": "cleared"}),
+                _ => json!({
+                    "status": status,
+                    "lease_id": if id == "lse-wrong" { "lse-other" } else { id },
+                    "lease_expires_at": "2099-12-30T00:00:00Z"
+                }),
+            };
+            Json(data).into_response()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/api/desk/beat", post(reply))
+            .route("/api/desk/submit", post(reply));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut cfg = AgentConfig::new("confirm_test", format!("http://{addr}"));
+        cfg.api_token = "awd_test_confirmation".into();
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: true,
+                config_path: Some(tmp.join("profile.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (runner, server)
+    }
+
+    const UNCONFIRMED_LEASES: [&str; 8] = [
+        "lse-empty",
+        "lse-error",
+        "lse-null",
+        "lse-wrong",
+        "lse-pending",
+        "lse-html",
+        "lse-expired",
+        "lse-invalid",
+    ];
+
+    #[tokio::test]
+    async fn lease_confirmation_submit_keeps_unacknowledged_task() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (runner, server) = confirmation_runner(tmp.path()).await;
+        for id in UNCONFIRMED_LEASES.into_iter().chain([
+            "lse-current",
+            "lse-legacy",
+            "lse-cleared",
+            "lse-204",
+        ]) {
+            runner.set_active_lease(Some(id.to_string()));
+            runner.note_lease(id, Some("2099-01-01T00:00:00Z"));
+            let result = runner
+                .submit(
+                    id, "cleared", None, None, None, None, None, None, None, None, None, None,
+                )
+                .await;
+            let unconfirmed = UNCONFIRMED_LEASES.contains(&id);
+            assert_eq!(result.is_err(), unconfirmed, "{id}: {result:?}");
+            assert_eq!(
+                runner.per_lease_note_path(id).unwrap().exists(),
+                unconfirmed,
+                "{id}"
+            );
+            assert_eq!(
+                runner.get_active_lease().as_deref(),
+                unconfirmed.then_some(id)
+            );
+        }
+        assert!(runner
+            .submit(
+                "lse-cleared",
+                "verification",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .await
+            .is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lease_confirmation_heartbeat_preserves_previous_expiry_until_acknowledged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (runner, server) = confirmation_runner(tmp.path()).await;
+        for id in UNCONFIRMED_LEASES
+            .into_iter()
+            .chain(["lse-current", "lse-legacy", "lse-204"])
+        {
+            runner.note_lease(id, Some("2099-01-01T00:00:00Z"));
+            let path = runner.per_lease_note_path(id).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let last = *runner.last_heartbeat_at.lock();
+            let result = runner
+                .heartbeat_once_detailed(id, None, None, None, None)
+                .await;
+            let unconfirmed = UNCONFIRMED_LEASES.contains(&id);
+            assert_eq!(result.is_err(), unconfirmed, "{id}: {result:?}");
+            assert!(runner.heartbeat(id, None, None, None).await.unwrap());
+            if unconfirmed {
+                assert_eq!(last, *runner.last_heartbeat_at.lock());
+                assert_eq!(before, std::fs::read(&path).unwrap());
+            } else if id == "lse-current" {
+                assert!(std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("2099-12-30"));
+            }
+        }
         server.abort();
     }
 
