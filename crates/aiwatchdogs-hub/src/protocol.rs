@@ -145,6 +145,30 @@ fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u
     })
 }
 
+fn metric_placeholder(key: &str, value: &Value, depth: usize) -> Value {
+    if depth > aiwatchdogs_core::MAX_VALUE_PII_DEPTH {
+        return Value::Null;
+    }
+    match value {
+        Value::Number(_) => json!(0.0),
+        Value::Bool(_) => json!(false),
+        Value::String(_) => json!(format!("<{key}>")),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), metric_placeholder(k, v, depth + 1)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| metric_placeholder(key, v, depth + 1))
+                .collect(),
+        ),
+        Value::Null => Value::Null,
+    }
+}
+
 fn protocol_non_r1_submission_template(
     method_upper: &str,
     unit_kind: &str,
@@ -238,15 +262,7 @@ fn protocol_non_r1_submission_template(
                 .and_then(Value::as_object)
             {
                 for (k, v) in am {
-                    let placeholder = if v.is_number() {
-                        json!(0.0)
-                    } else if v.is_boolean() {
-                        json!(false)
-                    } else if v.is_string() {
-                        json!(format!("<{k}>"))
-                    } else {
-                        Value::Null
-                    };
+                    let placeholder = metric_placeholder(k, v, 1);
                     repro_metrics.insert(k.clone(), placeholder);
                 }
             }
@@ -4933,6 +4949,21 @@ mod tests {
             StatusCode::NOT_FOUND,
             "unknown ?project= on /v1/leaderboard must return 404 and not pollute ReadCache"
         );
+    }
+
+    #[test]
+    fn nested_metric_template_preserves_shape_without_copying_answers() {
+        let detail = json!({"anomaly_metrics":{"lots":[{"amount":80,"id":"A"},{"amount":20,"id":"B"}],"values":[0.2,0.8]}});
+        for kind in ["verify", "adjudicate"] {
+            let template =
+                protocol_non_r1_submission_template("M5", kind, &json!({}), Some(&detail)).unwrap();
+            let fields = &template["verification"]["reproduced_metrics"];
+            assert_eq!(
+                fields["lots"],
+                json!([{"amount":0.0,"id":"<id>"},{"amount":0.0,"id":"<id>"}])
+            );
+            assert_eq!(fields["values"], json!([0.0, 0.0]));
+        }
     }
 
     #[tokio::test]

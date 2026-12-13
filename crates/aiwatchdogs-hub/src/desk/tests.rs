@@ -14303,3 +14303,34 @@ fn metric_precision_rejects_malformed_legacy_grouping() {
     );
     assert!(check_reproduced_metrics_consistency(&finding, &json!({"spending_inr":"1,234,567"})).0);
 }
+
+#[test]
+fn nested_metric_rejects_conflicting_flat_and_structured_values() {
+    let finding = json!({"lots":[{"amount":80},{"amount":20}]});
+    let check = |review: Value| check_reproduced_metrics_consistency(&finding, &review).0;
+    assert!(!check(
+        json!({"lots[0].amount":80,"lots":[{"amount":20},{"amount":20}]})
+    ));
+    assert!(!check(
+        json!({"lots[0].amount":80,"anomaly_metrics":{"lots":[{"amount":20},{"amount":20}]}})
+    ));
+    assert!(!check(json!({"lots":false,
+        "anomaly_metrics":{"lots":[{"amount":80},{"amount":20}]}})));
+    assert!(!check(json!({"lots":[{"amount":79.3},{"amount":20}],
+        "lots[0].amount":80,
+        "anomaly_metrics":{"lots":[{"amount":80.7},{"amount":20}]}})));
+    assert!(check(json!({"lots[0].amount":80,"lots[1].amount":20})));
+    assert!(check(json!({"lots":[{"amount":80.2},{"amount":19.9}]})));
+}
+
+#[test]
+fn nested_metric_preserves_literal_names_and_structural_identity() {
+    let finding = json!({"lots[0].amount":2,"lots":[{"amount":80}], "FY.25":{"part[0]":3}});
+    assert!(check_reproduced_metrics_consistency(&finding, &finding).0);
+    let mut bad = finding.clone();
+    bad["lots"][0]["amount"] = json!(55);
+    assert!(!check_reproduced_metrics_consistency(&finding, &bad).0);
+    let with_dot = json!({"FY.25":{"part[0]":3}});
+    assert!(check_reproduced_metrics_consistency(&with_dot, &with_dot).0);
+    assert!(!check_reproduced_metrics_consistency(&with_dot, &json!({"FY":{"25":{"part":[3]}}})).0);
+}

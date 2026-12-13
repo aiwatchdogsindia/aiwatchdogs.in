@@ -31,6 +31,7 @@ use url::Url;
 
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
+use aiwatchdogs_core::metrics::metric_leaves;
 use aiwatchdogs_core::models::{AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS};
 use aiwatchdogs_core::numbers::within_tolerance;
 use aiwatchdogs_core::plain::render_plain_finding;
@@ -1942,6 +1943,49 @@ pub fn compare_complete_metric_set(
                     }
                 }
                 (None, None) => {}
+            }
+        }
+    }
+
+    // Nested values carry per-record figures. Matching a total alone does
+    // not reproduce the breakdown. Visit both sides to catch extra leaves
+    // as well as missing amounts and keep object keys distinct from indices.
+    for (source, target, from_submission) in
+        [(sub_m, cand_metrics, true), (cand_metrics, sub_m, false)]
+    {
+        let leaves = match metric_leaves(source) {
+            Ok(leaves) => leaves,
+            Err(reason) => {
+                type_or_null_mismatches.push(json!({"key":"anomaly_metrics","reason":reason}));
+                break;
+            }
+        };
+        for leaf in leaves.into_iter().filter(|v| v.is_nested()) {
+            let Some(number) = is_finite_number(Some(leaf.value)) else {
+                continue;
+            };
+            let Some(other) = leaf.lookup(target) else {
+                if from_submission {
+                    missing_in_reproduced.push(json!(leaf.label()));
+                } else {
+                    missing_in_submitted.push(json!(leaf.label()));
+                }
+                continue;
+            };
+            let Some(reproduced) = is_finite_number(Some(other)) else {
+                type_or_null_mismatches
+                    .push(json!({"key":leaf.label(),"reason":"expected numeric value"}));
+                continue;
+            };
+            // Compare each matched pair just once, in the submitted direction.
+            if from_submission {
+                if within_tolerance(number, reproduced, rel_tol) {
+                    matched_numeric_keys.push(json!(leaf.label()));
+                } else {
+                    diverged_numeric_keys.push(
+                        json!({"key":leaf.label(),"submitted":number,"reproduced":reproduced}),
+                    );
+                }
             }
         }
     }
@@ -8593,6 +8637,39 @@ mod tests {
         assert_eq!(ctx.get("max_leads"), Some(&json!(50)));
         assert_eq!(ctx.get("jurisdiction"), Some(&json!("Kerala")));
         assert_eq!(ctx.get("as_of_date"), Some(&json!("2026-11-28")));
+    }
+
+    #[test]
+    fn nested_metric_cli_checks_both_sides_and_preserves_array_positions() {
+        let lead = AuditLead {
+            monetary_exposure_inr: 100.0,
+            anomaly_metrics: json!({"total":100,"lots":[{"amount":80},{"amount":20}]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            ..AuditLead::default()
+        };
+        let compare = |lots: Value| {
+            let submitted = json!({
+                "monetary_exposure_inr":100.0, "anomaly_metrics":{"total":100,"lots":lots}
+            });
+            compare_complete_metric_set(submitted.as_object().unwrap(), &lead, MATH_TOLERANCE)
+        };
+        for bad in [
+            json!([{"amount":20},{"amount":80}]),
+            json!([{"amount":80}]),
+            json!([{"amount":80},{"amount":20,"extra":2}]),
+            json!([{"amount":80},{"amount":"20"}]),
+            json!({"0":{"amount":80},"1":{"amount":20}}),
+        ] {
+            assert_eq!(compare(bad.clone()).0, CHECK_FAIL, "{bad}");
+        }
+        let (state, details) = compare(json!([{"amount":80.1},{"amount":19.9}]));
+        assert_eq!(state, CHECK_PASS);
+        assert!(details["matched_numeric_keys"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("lots[1].amount")));
     }
 
     #[test]
