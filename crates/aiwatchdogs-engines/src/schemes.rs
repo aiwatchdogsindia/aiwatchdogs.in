@@ -1077,53 +1077,36 @@ fn eval_mplads(
 }
 
 fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
-    let mut used_lakh_unit = false;
-    let mut wm_overflow = false;
-    let mut wage_opt = to_float_opt(rec.get("wage_spend_inr"));
-    if wage_opt.is_none() {
-        if let Some(wl) = to_float_opt(rec.get("Wages(Rs. In Lakhs)")) {
-            let scaled = wl * INR_LAKH;
-            if scaled.is_finite() {
-                wage_opt = Some(scaled);
-                used_lakh_unit = true;
-            } else {
-                wm_overflow = true;
-            }
-        }
-    }
-
-    let mut material_opt = to_float_opt(rec.get("material_spend_inr"));
-    if material_opt.is_none() {
-        if let Some(ml) = to_float_opt(rec.get("Material and skilled Wages(Rs. In Lakhs)")) {
-            let scaled = ml * INR_LAKH;
-            if scaled.is_finite() {
-                material_opt = Some(scaled);
-                used_lakh_unit = true;
-            } else {
-                wm_overflow = true;
-            }
-        }
-    }
-
+    let wages = scheme_amount(rec, &["wage_spend_inr"], "Wages(Rs. In Lakhs)", INR_LAKH);
+    let materials = scheme_amount(
+        rec,
+        &["material_spend_inr"],
+        "Material and skilled Wages(Rs. In Lakhs)",
+        INR_LAKH,
+    );
+    let (wage_opt, wage_lakh) = wages.unwrap_or_default();
+    let (material_opt, material_lakh) = materials.unwrap_or_default();
+    let used_lakh_unit = wage_lakh || material_lakh;
     let total_exp_lakh_inr = to_float_opt(rec.get("Total Exp(Rs. in Lakhs.)"))
         .map(|v| v * INR_LAKH)
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0);
-    let sa_flagged_opt = to_float_opt(rec.get("social_audit_flagged_inr"));
-    let sa_recovered_opt = to_float_opt(rec.get("social_audit_recovered_inr"));
+    let flagged_input = nonnegative_input(rec, &["social_audit_flagged_inr"]);
+    let recovered_input = nonnegative_input(rec, &["social_audit_recovered_inr"]);
+    let sa_flagged_opt = flagged_input.unwrap_or_default();
+    let sa_recovered_opt = recovered_input.unwrap_or_default();
 
-    // Require BOTH inputs for each pair and reject negative/overflowing spends/amounts!
-    let wm_negative = wage_opt.is_some_and(|v| v < 0.0) || material_opt.is_some_and(|v| v < 0.0);
-    let wm_partial = wage_opt.is_some() != material_opt.is_some();
+    let ratio_supplied =
+        wages.is_err() || materials.is_err() || wage_opt.is_some() || material_opt.is_some();
+    let sa_supplied = flagged_input.is_err()
+        || recovered_input.is_err()
+        || sa_flagged_opt.is_some()
+        || sa_recovered_opt.is_some();
     let can_eval_ratio = matches!(
         (wage_opt, material_opt),
-        (Some(w), Some(m)) if !wm_negative && !wm_overflow && (w + m).is_finite() && (w + m) > 0.0
+        (Some(w), Some(m)) if (w + m).is_finite() && (w + m) > 0.0
     );
-
-    let sa_negative =
-        sa_flagged_opt.is_some_and(|v| v < 0.0) || sa_recovered_opt.is_some_and(|v| v < 0.0);
-    let sa_partial = sa_flagged_opt.is_some() != sa_recovered_opt.is_some();
-    let can_eval_sa = sa_flagged_opt.is_some() && sa_recovered_opt.is_some() && !sa_negative;
+    let can_eval_sa = matches!((sa_flagged_opt, sa_recovered_opt), (Some(f), Some(r)) if r <= f);
 
     let total_wm = if can_eval_ratio {
         wage_opt.unwrap_or(0.0) + material_opt.unwrap_or(0.0)
@@ -1196,11 +1179,8 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
 
     if triggers.is_empty() {
         let unevaluable = (!can_eval_ratio && !can_eval_sa)
-            || wm_partial
-            || wm_negative
-            || wm_overflow
-            || sa_partial
-            || sa_negative;
+            || (ratio_supplied && !can_eval_ratio)
+            || (sa_supplied && !can_eval_sa);
         return (None, audited, unevaluable);
     }
 
@@ -1301,21 +1281,24 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         ),
         _ => "R9.2 Social Audit recovery status unrecorded".to_string(),
     };
-    let excerpt_ratio = match (can_eval_ratio, material_share_pct, wage_opt, material_opt) {
-        (true, Some(mp), Some(w), Some(m)) => format!(
+    let mut evidence = Vec::new();
+    if let (true, Some(mp), Some(w), Some(m)) =
+        (has_ratio_breach, material_share_pct, wage_opt, material_opt)
+    {
+        evidence.push(format!(
             "material={mp:.1}% (wage INR {}, mat INR {})",
             format_commas_0(w),
             format_commas_0(m)
-        ),
-        _ => match (can_eval_sa, unrecovered, sa_flagged_opt) {
-            (true, Some(u), Some(f)) => format!(
-                "social_audit_unrecovered=INR {} of INR {}",
-                format_commas_0(u),
-                format_commas_0(f)
-            ),
-            _ => "MGNREGA indicators".to_string(),
-        },
-    };
+        ));
+    }
+    if let (true, Some(u), Some(f)) = (has_sa_breach, unrecovered, sa_flagged_opt) {
+        evidence.push(format!(
+            "social_audit_unrecovered=INR {} of INR {}",
+            format_commas_0(u),
+            format_commas_0(f)
+        ));
+    }
+    let excerpt = evidence.join(", ");
 
     let mut metrics = Map::new();
     metrics.insert("scheme".into(), json!("MGNREGA"));
@@ -1456,7 +1439,7 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         ),
         citations: vec![Citation {
             source_url: safe_citation_url(rec.get("source_url"), "https://nrega.nic.in"),
-            excerpt: Some(format!("MGNREGA {entity}: {excerpt_ratio}")),
+            excerpt: Some(format!("MGNREGA {entity}: {excerpt}")),
             extra: cit_extra,
             ..Default::default()
         }],
@@ -1840,6 +1823,60 @@ mod tests {
             (1, 1, 0)
         );
         assert_eq!(out.monetary_audited_inr, 1_500_000.0);
+    }
+
+    #[test]
+    fn mgnrega_rejects_inconsistent_units_and_unmatched_recoveries() {
+        for fields in [
+            json!({"wage_spend_inr":500_000,"Wages(Rs. In Lakhs)":50,"material_spend_inr":500_000}),
+            json!({"social_audit_flagged_inr":200_000,"social_audit_recovered_inr":300_000}),
+            json!({"social_audit_flagged_inr":"invalid","social_audit_recovered_inr":"invalid",
+                "wage_spend_inr":600_000,"material_spend_inr":400_000}),
+            json!({"wage_spend_inr":1e308,"material_spend_inr":1e308,
+                "social_audit_flagged_inr":200_000,"social_audit_recovered_inr":200_000}),
+        ] {
+            let out = run_m7(&[rec(fields.clone())], &Context::new()).unwrap();
+            assert_eq!(
+                (out.leads.len(), out.cleared_count, out.unevaluable_count),
+                (0, 0, 1),
+                "{fields}"
+            );
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+        let out = run_m7(
+            &[rec(
+                json!({"scheme":"MGNREGA","wage_spend_inr":500_000,"Wages(Rs. In Lakhs)":5,
+            "Material and skilled Wages(Rs. In Lakhs)":5,"social_audit_flagged_inr":3_000_000,
+            "social_audit_recovered_inr":4_000_000}),
+            )],
+            &Context::new(),
+        )
+        .unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.monetary_audited_inr, 1_000_000.0);
+        assert!(out.leads[0].anomaly_metrics["social_audit_unrecovered_inr"].is_null());
+    }
+
+    #[test]
+    fn mgnrega_citation_covers_each_triggering_check() {
+        for (material, pending) in [(400_000, 100_000), (600_000, 100_000), (600_000, 50_000)] {
+            let row = rec(
+                json!({"scheme":"MGNREGA","wage_spend_inr":1_000_000-material,"material_spend_inr":material,
+                "social_audit_flagged_inr":200_000,"social_audit_recovered_inr":200_000-pending}),
+            );
+            let out = run_m7(&[row], &Context::new()).unwrap();
+            let excerpt = out.leads[0].citations[0].excerpt.as_deref().unwrap();
+            assert_eq!(
+                excerpt.contains("social_audit_unrecovered=INR 100,000 of INR 200,000"),
+                pending >= 100_000,
+                "{excerpt}"
+            );
+            assert_eq!(
+                excerpt.contains("material="),
+                material > 400_000,
+                "{excerpt}"
+            );
+        }
     }
 
     #[test]
