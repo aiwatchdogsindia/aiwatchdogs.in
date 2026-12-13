@@ -4010,6 +4010,12 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     cmd_read_claim_with_cancel(args, spawn_signal_cancel()).await
 }
 
+fn is_peer_review(task: &Value) -> bool {
+    task.get("task_type")
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.trim().eq_ignore_ascii_case("peer_verify"))
+}
+
 async fn cmd_read_claim_with_cancel(
     args: ReadClaimArgs,
     cancel_rx: watch::Receiver<bool>,
@@ -4036,6 +4042,9 @@ async fn cmd_read_claim_with_cancel(
     );
     cfg.coding_agent = eff_ca;
     cfg.coding_agent_model = eff_cm;
+    // This one-shot command only emits primary reading bundles. A peer review
+    // can use the same methodology but requires a verification submission.
+    cfg.mode = "investigate".to_string();
 
     let eff_instance_id = resolve_instance_id_with_sticky_warning(
         "read-claim",
@@ -4130,6 +4139,20 @@ async fn cmd_read_claim_with_cancel(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+
+    if is_peer_review(&task) {
+        release_claimed_lease_and_disconnect(
+            &runner,
+            &lease_id,
+            "released",
+            Some("read-claim requires a primary R1 task"),
+        )
+        .await;
+        eprintln!(
+            "ERROR: Hub returned a peer review to read-claim. Use swarm-claim to review findings."
+        );
+        return ExitCode::from(1);
+    }
 
     let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) else {
         let released = release_claimed_lease_and_disconnect(
@@ -5188,7 +5211,8 @@ async fn cmd_swarm_claim_with_cancel(
         let mut skip_err: Option<(String, String, bool)> = None;
         let mut cancelled_post_claim = false;
 
-        if method == "R1" {
+        let peer_review = is_peer_review(&task);
+        if method == "R1" && !peer_review {
             if let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) {
                 let expected_sha = extract_expected_sha256(&payload, None);
                 let expected_sec_sha = extract_expected_secondary_sha256(&payload, None);
@@ -5410,7 +5434,7 @@ async fn cmd_swarm_claim_with_cancel(
         }
 
         // D-20: Unwrap verified_readings and finding_detail from lease / task.payload, and fetch
-        // full finding detail from Hub if an X1 peer_verify lease lacks enriched detail.
+        // full finding detail from Hub if a peer_verify lease lacks enriched detail.
         let verified_readings: Vec<Value> = lease
             .get("verified_readings")
             .or_else(|| payload.get("verified_readings"))
@@ -5418,28 +5442,22 @@ async fn cmd_swarm_claim_with_cancel(
             .cloned()
             .unwrap_or_default();
 
-        let task_type_low = task
-            .get("task_type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
         let mut finding_detail: Option<Value> = lease
             .get("finding_detail")
             .filter(|v| v.is_object())
             .cloned()
             .or_else(|| payload.get("finding").filter(|v| v.is_object()).cloned());
 
-        // VB-M88: Never emit a broken X1 peer_verify bundle with `finding_detail: null` or
+        // VB-M88: Never emit a broken peer_verify bundle with `finding_detail: null` or
         // waste contributor tokens on a missing/closed/quarantined finding or Hub fetch error.
-        let mut x1_skip_err: Option<(String, String, bool)> = None;
-        if method == "X1" && task_type_low == "peer_verify" {
+        let mut peer_skip_err: Option<(String, String, bool)> = None;
+        if peer_review {
             if let Some(closed_reason) = finding_detail
                 .as_ref()
                 .and_then(Value::as_object)
                 .and_then(finding_closed_for_peer_verify)
             {
-                x1_skip_err = Some((
+                peer_skip_err = Some((
                     "released".to_string(),
                     format!(
                         "Target finding is already {closed_reason}; skipping peer verification."
@@ -5468,7 +5486,7 @@ async fn cmd_swarm_claim_with_cancel(
                                 if let Some(closed_reason) =
                                     finding_closed_for_peer_verify(&fetched)
                                 {
-                                    x1_skip_err = Some((
+                                    peer_skip_err = Some((
                                         "released".to_string(),
                                         format!(
                                             "Target finding {fid} is already {closed_reason}; skipping peer verification."
@@ -5480,7 +5498,7 @@ async fn cmd_swarm_claim_with_cancel(
                                 }
                             }
                             Some(Ok(None)) => {
-                                x1_skip_err = Some((
+                                peer_skip_err = Some((
                                     "released".to_string(),
                                     format!(
                                         "Target finding {fid} is missing or closed on Hub; skipping peer verification."
@@ -5500,7 +5518,7 @@ async fn cmd_swarm_claim_with_cancel(
                                     AgentRunner::release_reason_for_task_error(
                                         &TaskExecError::Hub(err),
                                     );
-                                x1_skip_err = Some((
+                                peer_skip_err = Some((
                                     reason.to_string(),
                                     format!("Failed fetching target finding {fid}: {safe_note}"),
                                     is_auth_err,
@@ -5508,9 +5526,9 @@ async fn cmd_swarm_claim_with_cancel(
                             }
                         }
                     } else if finding_detail.is_none() {
-                        x1_skip_err = Some((
+                        peer_skip_err = Some((
                             "execution_error".to_string(),
-                            "X1 peer_verify task missing target_finding_id and finding payload."
+                            "peer_verify task missing target_finding_id and finding payload."
                                 .to_string(),
                             false,
                         ));
@@ -5528,7 +5546,7 @@ async fn cmd_swarm_claim_with_cancel(
             };
         }
 
-        if let Some((reason, note, is_local_error)) = x1_skip_err {
+        if let Some((reason, note, is_local_error)) = peer_skip_err {
             cleanup_rendered_pngs(&rendered_pngs);
             let released = runner
                 .release(&lease_id, &reason, Some(&note), None, 1, 1)
@@ -5536,7 +5554,7 @@ async fn cmd_swarm_claim_with_cancel(
                 .is_some();
             if !released {
                 eprintln!(
-                    "ERROR: Failed releasing lease {lease_id} after X1 peer_verify error ({reason}: {note}); disconnecting with release_leases=true and stopping."
+                    "ERROR: Failed releasing lease {lease_id} after peer_verify error ({reason}: {note}); disconnecting with release_leases=true and stopping."
                 );
                 break ClaimLoopExit::Disconnect {
                     code: ExitCode::from(1),
@@ -5544,7 +5562,7 @@ async fn cmd_swarm_claim_with_cancel(
                 };
             }
             if is_local_error || args.task_id.is_some() {
-                eprintln!("ERROR: X1 peer_verify task '{raw_task_id}' aborted ({reason}): {note}");
+                eprintln!("ERROR: peer_verify task '{raw_task_id}' aborted ({reason}): {note}");
                 break ClaimLoopExit::Disconnect {
                     code: ExitCode::from(1),
                     release_leases: false,

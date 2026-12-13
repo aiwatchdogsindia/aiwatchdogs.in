@@ -2297,9 +2297,18 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
             )
             .route(
                 "/api/desk/next",
-                post(|State(s): State<StateData>| async move {
+                post(|State(s): State<StateData>, axum::Json(body):axum::Json<Value>| async move {
                     let mode = s.mode.lock().expect("m").clone();
                     let base = s.base_url.lock().expect("m").clone();
+                    if mode == "peer" || (mode == "read_only" && body["mode"] != "investigate") {
+                        return axum::Json(json!({
+                            "lease_id":"lse-r1-peer",
+                            "task":{"id":"tsk-r1-peer","task_type":"peer_verify","methodology_code":"R1",
+                              "target_finding_id":"f-r1","payload":{"finding_id":"f-r1"}},
+                            "finding_detail":{"id":"f-r1","title":"District roster discrepancy",
+                                "status":"peer_review","verifications":[],"anomaly_metrics":{"count":5}}
+                        })).into_response();
+                    }
                     if mode == "ai_waiting" {
                         let mut hdrs = HeaderMap::new();
                         hdrs.insert("x-aiw-open-ai-tasks", "3".parse().unwrap());
@@ -2482,37 +2491,30 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
 
     // F091: swarm-claim forwards context.reading target_pages=[2]/table_pages=[2] so page 1 is excluded!
     let swarm_bundle = tmp.path().join("swarm_r1.json");
-    let sc_out = {
+    let claim = |command: &'static str, bundle: PathBuf| {
         let hu = hub1_url.clone();
         let h_dir = fake_home.clone();
         let x_dir = fake_xdg.clone();
-        let sb = swarm_bundle.clone();
         tokio::task::spawn_blocking(move || {
-            Command::new(cli_bin())
-                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+            let mut cmd = Command::new(cli_bin());
+            cmd.env_remove("AIWATCHDOGS_CONFIG_PATH")
                 .env_remove("AIWATCHDOGS_API_TOKEN")
                 .env("HOME", &h_dir)
                 .env("XDG_CONFIG_HOME", &x_dir)
+                .args([command, "--hub", &hu, "--handle", "multi-user", "--out"])
+                .arg(bundle)
                 .args([
-                    "swarm-claim",
-                    "--hub",
-                    &hu,
-                    "--handle",
-                    "multi-user",
-                    "--stage",
-                    "R1",
-                    "--out",
-                    sb.to_str().expect("sb"),
                     "--allow-private-urls",
                     "--allow-insecure-source-http",
                     "--allow-insecure-http",
-                ])
-                .output()
-                .expect("swarm-claim")
+                ]);
+            if command == "swarm-claim" {
+                cmd.args(["--stage", "R1", "--max-skip-retries", "1"]);
+            }
+            cmd.output().expect("claim")
         })
-        .await
-        .expect("blocking")
     };
+    let sc_out = claim("swarm-claim", swarm_bundle.clone()).await.unwrap();
     assert!(
         sc_out.status.success(),
         "F091 swarm-claim failed:\n{}",
@@ -2527,6 +2529,32 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
         .cloned()
         .collect();
     assert_eq!(page_keys, vec!["2".to_string()]);
+
+    *st1.mode.lock().unwrap() = "peer".into();
+    let peer_path = tmp.path().join("r1_peer.json");
+    let review = claim("swarm-claim", peer_path.clone()).await.unwrap();
+    assert!(
+        review.status.success(),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    let peer: Value = serde_json::from_slice(&fs::read(peer_path).unwrap()).unwrap();
+    assert_eq!(peer["finding_to_verify"]["id"], "f-r1");
+    assert_eq!(peer["submission_template"]["outcome"], "verification");
+    assert!(peer.get("page_texts").is_none());
+
+    // A dedicated read command only accepts primary reading assignments.
+    *st1.mode.lock().unwrap() = "read_only".into();
+    let read_path = tmp.path().join("r1_read.json");
+    let read = claim("read-claim", read_path.clone()).await.unwrap();
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let primary: Value = serde_json::from_slice(&fs::read(read_path).unwrap()).unwrap();
+    assert_eq!(primary["task_id"], "tsk-r1-pages");
+    *st1.mode.lock().unwrap() = "swarm_r1".into();
 
     // F030: swarm-submit infers flat finding WITHOUT outcome/finding wrapper and refuses unknown JSON!
     let flat_finding_file = tmp.path().join("flat_finding.json");
