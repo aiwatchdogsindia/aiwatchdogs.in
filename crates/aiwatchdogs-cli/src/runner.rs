@@ -4730,11 +4730,24 @@ impl AgentRunner {
             self.record_unreleased(lease_id);
             return Err(e.to_string());
         }
-        let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
-            json!({"status": "released"})
-        } else {
-            resp.json_value()
-                .unwrap_or_else(|_| json!({"status": "released"}))
+        // Only discard recovery state after a terminal reply. A proxy can
+        // serve an HTTP 200 maintenance page or a different JSON response.
+        let data = match resp.status {
+            204 => Some(json!({"status": "released"})),
+            200 => resp.json_value().ok().filter(|data| {
+                matches!(
+                    data.get("status").and_then(Value::as_str),
+                    Some("released" | "quarantined" | "retired")
+                ) && data.get("lease_id").is_none_or(|id| id == lease_id)
+            }),
+            _ => None,
+        };
+        let Some(data) = data else {
+            self.record_unreleased(lease_id);
+            return Err(format!(
+                "Hub did not confirm release of lease {lease_id} (HTTP {})",
+                resp.status
+            ));
         };
         self.clear_active_lease(Some(lease_id));
         self.clear_lease_note_async(Some(lease_id)).await;
@@ -4751,7 +4764,8 @@ impl AgentRunner {
     }
 
     /// Best-effort fast release on SIGINT/SIGTERM with bounded timeout.
-    pub async fn release_on_interrupt(&self, lease_id: &str) {
+    /// Returns true if the Hub confirmed the lease ended or was already gone.
+    pub async fn release_on_interrupt(&self, lease_id: &str) -> bool {
         let safe_req_timeout = if self.request_timeout.is_finite() {
             self.request_timeout.clamp(1.0, 300.0)
         } else {
@@ -4769,10 +4783,10 @@ impl AgentRunner {
                 0,
             )
             .await;
-        if released.is_none() {
-            self.record_unreleased(lease_id);
-        }
+        // Stop local work even if the Hub could not be reached. release_detailed
+        // retains the recovery note and tracks all unconfirmed releases.
         self.clear_active_lease(Some(lease_id));
+        released.is_some()
     }
 
     fn engine_usage(&self) -> Option<Value> {
@@ -8605,6 +8619,104 @@ fn count_forbidden_terms_in_value(val: &Value, depth: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn release_confirmation_requires_a_matching_terminal_result() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Router};
+        use tokio::net::TcpListener;
+        let app = Router::new().route(
+            "/api/desk/release",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                let id = body["lease_id"].as_str().unwrap();
+                if body["reason"] == "retry" {
+                    return axum::Json(json!({"status":"released","lease_id":id})).into_response();
+                }
+                match id {
+                    "lse-html" => {
+                        axum::response::Html("<html>Temporary maintenance</html>").into_response()
+                    }
+                    "lse-empty" => StatusCode::OK.into_response(),
+                    "lse-queued" => (
+                        StatusCode::ACCEPTED,
+                        axum::Json(json!({"status":"released"})),
+                    )
+                        .into_response(),
+                    "lse-wrong" => {
+                        axum::Json(json!({"status":"released","lease_id":"other"})).into_response()
+                    }
+                    "lse-error" => axum::Json(json!({"status":"error"})).into_response(),
+                    "lse-204" => StatusCode::NO_CONTENT.into_response(),
+                    "lse-gone" => StatusCode::GONE.into_response(),
+                    "lse-retired" => axum::Json(json!({"status":"retired"})).into_response(),
+                    "lse-quarantined" => {
+                        axum::Json(json!({"status":"quarantined"})).into_response()
+                    }
+                    _ => axum::Json(json!({"status":"released"})).into_response(),
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = AgentConfig::new("lease_check", format!("http://{addr}"));
+        cfg.api_token = "awd_test_release".into();
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: true,
+                config_path: Some(tmp.path().join("profile.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for id in [
+            "lse-html",
+            "lse-empty",
+            "lse-wrong",
+            "lse-error",
+            "lse-queued",
+        ] {
+            runner.note_lease(id, Some("2099-01-01T00:00:00Z"));
+            let path = runner.per_lease_note_path(id).unwrap();
+            assert!(path.exists());
+            let result = runner
+                .release_detailed(id, "interrupted", None, None, 0, 0)
+                .await;
+            assert!(result.is_err(), "{id} accepted as {result:?}");
+            assert!(!runner.release_on_interrupt(id).await);
+            assert_eq!(runner.unreleased_snapshot(), vec![id]);
+            assert!(
+                path.exists(),
+                "failed release erased recovery note for {id}"
+            );
+            runner
+                .release_detailed(id, "retry", None, None, 0, 0)
+                .await
+                .unwrap();
+            assert!(runner.unreleased_snapshot().is_empty());
+            assert!(!path.exists());
+        }
+        for id in [
+            "lse-valid",
+            "lse-204",
+            "lse-retired",
+            "lse-quarantined",
+            "lse-gone",
+        ] {
+            runner.note_lease(id, Some("2099-01-01T00:00:00Z"));
+            assert!(runner
+                .release(id, "interrupted", None, None, 0, 0)
+                .await
+                .is_some());
+            assert!(!runner.per_lease_note_path(id).unwrap().exists());
+        }
+        assert!(runner.release_on_interrupt("lse-valid").await);
+        server.abort();
+    }
 
     #[test]
     fn build_task_context_strips_forbidden_keys_and_clamps_limits() {

@@ -998,7 +998,7 @@ fn print_run_summary(summary: &RunSummary) {
     }
     if !summary.unreleased_leases.is_empty() {
         eprintln!(
-            "WARNING: Unreleased lease(s) still held on Hub: {}",
+            "WARNING: Release unconfirmed for lease(s) on Hub: {}",
             summary.unreleased_leases.join(", ")
         );
     }
@@ -3954,9 +3954,12 @@ async fn release_claimed_lease_and_disconnect(
     released
 }
 
-async fn abort_claimed_lease_on_interrupt(runner: &AgentRunner, lease_id: &str) {
-    runner.release_on_interrupt(lease_id).await;
-    runner.disconnect_best_effort(true).await;
+async fn release_interrupted_claim(runner: &AgentRunner, lease_id: &str, context: &str) {
+    if runner.release_on_interrupt(lease_id).await {
+        eprintln!("{context}. Lease {lease_id} is no longer active.");
+    } else {
+        eprintln!("{context}. Release of lease {lease_id} is unconfirmed. Requesting cleanup on disconnect.");
+    }
 }
 
 fn select_pages_to_render_scans_with_mode(
@@ -4145,8 +4148,8 @@ async fn cmd_read_claim_with_cancel(
         .unwrap_or("")
         .to_string();
     if *cancel_rx.borrow() {
-        abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
-        eprintln!("[read-claim] interrupted after claim; released lease {lease_id}.");
+        release_interrupted_claim(&runner, &lease_id, "[read-claim] interrupted after claim").await;
+        runner.disconnect_best_effort(true).await;
         return ExitCode::from(130);
     }
 
@@ -4191,8 +4194,13 @@ async fn cmd_read_claim_with_cancel(
     )
     .await
     else {
-        abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
-        eprintln!("[read-claim] interrupted while loading R1 document; released lease {lease_id}.");
+        release_interrupted_claim(
+            &runner,
+            &lease_id,
+            "[read-claim] interrupted while loading R1 document",
+        )
+        .await;
+        runner.disconnect_best_effort(true).await;
         return ExitCode::from(130);
     };
     let dataset = match dataset_res {
@@ -4253,8 +4261,13 @@ async fn cmd_read_claim_with_cancel(
         )
         .await
         else {
-            abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
-            eprintln!("[read-claim] interrupted during scan fetch; released lease {lease_id}.");
+            release_interrupted_claim(
+                &runner,
+                &lease_id,
+                "[read-claim] interrupted during scan fetch",
+            )
+            .await;
+            runner.disconnect_best_effort(true).await;
             return ExitCode::from(130);
         };
         let pdf_bytes = match pdf_res {
@@ -4310,10 +4323,13 @@ async fn cmd_read_claim_with_cancel(
             )
             .await
             else {
-                abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
-                eprintln!(
-                    "[read-claim] interrupted during scan render; released lease {lease_id}."
-                );
+                release_interrupted_claim(
+                    &runner,
+                    &lease_id,
+                    "[read-claim] interrupted during scan render",
+                )
+                .await;
+                runner.disconnect_best_effort(true).await;
                 return ExitCode::from(130);
             };
             match render_res {
@@ -4349,8 +4365,13 @@ async fn cmd_read_claim_with_cancel(
 
     if *cancel_rx.borrow() {
         cleanup_rendered_pngs(&rendered_pngs);
-        abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
-        eprintln!("[read-claim] interrupted before writing bundle; released lease {lease_id}.");
+        release_interrupted_claim(
+            &runner,
+            &lease_id,
+            "[read-claim] interrupted before writing bundle",
+        )
+        .await;
+        runner.disconnect_best_effort(true).await;
         return ExitCode::from(130);
     }
 
@@ -4387,8 +4408,8 @@ async fn cmd_read_claim_with_cancel(
     if *cancel_rx.borrow() {
         let _ = fs::remove_file(&written_path);
         cleanup_rendered_pngs(&rendered_pngs);
-        abort_claimed_lease_on_interrupt(&runner, &lease_id).await;
-        eprintln!("[read-claim] interrupted; removed bundle and released lease {lease_id}.");
+        release_interrupted_claim(&runner, &lease_id, "[read-claim] interrupted").await;
+        runner.disconnect_best_effort(true).await;
         return ExitCode::from(130);
     }
 
@@ -5129,8 +5150,8 @@ async fn cmd_swarm_claim_with_cancel(
             .unwrap_or("")
             .to_string();
         if *cancel_rx.borrow() {
-            runner.release_on_interrupt(&lease_id).await;
-            eprintln!("[swarm-claim] interrupted after claim; released lease {lease_id}.");
+            release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted after claim")
+                .await;
             break ClaimLoopExit::Disconnect {
                 code: ExitCode::from(130),
                 release_leases: true,
@@ -5319,8 +5340,7 @@ async fn cmd_swarm_claim_with_cancel(
 
         if cancelled_post_claim || *cancel_rx.borrow() {
             cleanup_rendered_pngs(&rendered_pngs);
-            runner.release_on_interrupt(&lease_id).await;
-            eprintln!("[swarm-claim] interrupted; released lease {lease_id}.");
+            release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted").await;
             break ClaimLoopExit::Disconnect {
                 code: ExitCode::from(130),
                 release_leases: true,
@@ -5503,8 +5523,7 @@ async fn cmd_swarm_claim_with_cancel(
 
         if cancelled_post_claim || *cancel_rx.borrow() {
             cleanup_rendered_pngs(&rendered_pngs);
-            runner.release_on_interrupt(&lease_id).await;
-            eprintln!("[swarm-claim] interrupted; released lease {lease_id}.");
+            release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted").await;
             break ClaimLoopExit::Disconnect {
                 code: ExitCode::from(130),
                 release_leases: true,
@@ -5613,8 +5632,7 @@ async fn cmd_swarm_claim_with_cancel(
         if *cancel_rx.borrow() {
             let _ = fs::remove_file(&written_path);
             cleanup_rendered_pngs(&rendered_pngs);
-            runner.release_on_interrupt(&lease_id).await;
-            eprintln!("[swarm-claim] interrupted; removed bundle and released lease {lease_id}.");
+            release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted").await;
             break ClaimLoopExit::Disconnect {
                 code: ExitCode::from(130),
                 release_leases: true,
