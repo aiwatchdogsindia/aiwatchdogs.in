@@ -432,9 +432,11 @@ impl BidderRef {
 
 #[derive(Default)]
 struct BidderEvidence {
-    comparable: bool,
-    shared_dins: Vec<String>,
-    shared_addrs: Vec<String>,
+    ambiguous_names: BTreeSet<String>,
+    comparable_dins: bool,
+    comparable_addrs: bool,
+    shared_dins: BTreeSet<String>,
+    shared_addrs: BTreeSet<String>,
 }
 
 fn find_bidder_overlaps(competing_bidders: &[BidderRef]) -> BidderEvidence {
@@ -486,7 +488,13 @@ fn find_bidder_overlaps(competing_bidders: &[BidderRef]) -> BidderEvidence {
     }
 
     BidderEvidence {
-        comparable: with_directors.len() >= 2 || with_addresses.len() >= 2,
+        ambiguous_names: cins_by_name
+            .into_iter()
+            .filter(|(_, cin)| cin.is_none())
+            .map(|(name, _)| name.to_string())
+            .collect(),
+        comparable_dins: with_directors.len() >= 2,
+        comparable_addrs: with_addresses.len() >= 2,
         shared_dins: din_to_vendors
             .into_iter()
             .filter(|(_, vs)| vs.len() >= 2)
@@ -498,6 +506,175 @@ fn find_bidder_overlaps(competing_bidders: &[BidderRef]) -> BidderEvidence {
             .map(|(a, _)| a.to_owned())
             .collect(),
     }
+}
+
+impl BidderEvidence {
+    fn comparable(&self) -> bool {
+        self.comparable_dins || self.comparable_addrs
+    }
+
+    fn overlap(&self) -> bool {
+        !self.shared_dins.is_empty() || !self.shared_addrs.is_empty()
+    }
+
+    fn includes(&self, bidder: &BidderRef) -> bool {
+        bidder.dins.iter().any(|din| self.shared_dins.contains(din))
+            || bidder
+                .address
+                .as_ref()
+                .is_some_and(|addr| self.shared_addrs.contains(addr))
+    }
+}
+
+fn tender_groups(records: &[Record], eligible: impl Iterator<Item = usize>) -> Vec<Vec<usize>> {
+    let mut isolated = Vec::new();
+    let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+    for idx in eligible {
+        if let Some(id) = registry_field(&records[idx], &["tender_id"]) {
+            by_id.entry(id).or_default().push(idx);
+        } else {
+            // Display fallbacks such as PROX-1 must never participate in joins.
+            isolated.push(vec![idx]);
+        }
+    }
+    let mut groups: Vec<_> = by_id.into_values().collect();
+    // A flat export may print metadata only on the first bidder. Keep these
+    // rows together unless the group contains conflicting source values.
+    for keys in [
+        &["buyer_name", "entity_name", "department"][..],
+        &["jurisdiction"],
+        &["fiscal_year"],
+    ] {
+        let mut next = Vec::new();
+        for indices in groups {
+            let mut values: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut missing = Vec::new();
+            for &idx in &indices {
+                if let Some(value) = registry_field(&records[idx], keys) {
+                    values.entry(norm_ws_lower(&value)).or_default().push(idx);
+                } else {
+                    missing.push(idx);
+                }
+            }
+            if values.len() < 2 {
+                next.push(indices);
+            } else {
+                next.extend(values.into_values());
+                isolated.extend(missing.into_iter().map(|idx| vec![idx]));
+            }
+        }
+        groups = next;
+    }
+    groups.extend(isolated);
+    groups
+}
+
+#[derive(Default)]
+enum BidderCheck {
+    #[default]
+    Unavailable,
+    Clear,
+    Deduplicated,
+    Report(BidderEvidence),
+}
+
+fn compare_overlap_rows(a: &Record, b: &Record) -> std::cmp::Ordering {
+    let amount = |rec: &Record| first_num(rec, &["award_value_inr", "value_inr"], 0.0).max(0.0);
+    let vendor = |rec: &Record| {
+        first_nonempty_str(rec, &["vendor_name", "supplier_name"], "").to_lowercase()
+    };
+    let cin = |rec: &Record| norm_str(rec.get("cin"), "").to_uppercase();
+    amount(b)
+        .total_cmp(&amount(a))
+        .then_with(|| vendor(a).cmp(&vendor(b)))
+        .then_with(|| cin(a).cmp(&cin(b)))
+        .then_with(|| {
+            safe_int(a.get("source_row_index"), i64::MAX)
+                .cmp(&safe_int(b.get("source_row_index"), i64::MAX))
+        })
+        .then_with(|| {
+            serde_json::to_string(a)
+                .ok()
+                .cmp(&serde_json::to_string(b).ok())
+        })
+}
+
+fn bidder_checks(records: &[Record], eligible: impl Iterator<Item = usize>) -> Vec<BidderCheck> {
+    let mut checks: Vec<_> = std::iter::repeat_with(BidderCheck::default)
+        .take(records.len())
+        .collect();
+    for indices in tender_groups(records, eligible) {
+        let mut flat = Vec::new();
+        let mut flat_indices = Vec::new();
+        for &idx in &indices {
+            let rec = &records[idx];
+            if let Some(Value::Array(entries)) = rec
+                .get("competing_bidders")
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                let bidders: Vec<_> = entries
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .filter_map(|obj| {
+                        BidderRef::parse(obj, &["vendor_name", "supplier_name", "name"])
+                    })
+                    .collect();
+                let evidence = find_bidder_overlaps(&bidders);
+                if evidence.overlap() {
+                    checks[idx] = BidderCheck::Report(evidence);
+                } else if evidence.comparable() {
+                    checks[idx] = BidderCheck::Clear;
+                }
+            } else if let Some(bidder) = BidderRef::parse(rec, &["vendor_name", "supplier_name"]) {
+                flat.push(bidder);
+                flat_indices.push(idx);
+            }
+        }
+
+        // One comparison for all flat rows in a tender. Only participants in
+        // a match can supply its amount and citation.
+        if flat.len() >= 2 {
+            let evidence = find_bidder_overlaps(&flat);
+            let mut winner: Option<usize> = None;
+            for (bidder, idx) in flat.iter().zip(flat_indices) {
+                if bidder.cin.is_none()
+                    && bidder
+                        .name
+                        .as_ref()
+                        .is_some_and(|n| evidence.ambiguous_names.contains(n))
+                {
+                    continue;
+                }
+                if evidence.includes(bidder) {
+                    checks[idx] = BidderCheck::Deduplicated;
+                    if winner.is_none_or(|prev| {
+                        compare_overlap_rows(&records[idx], &records[prev]).is_lt()
+                    }) {
+                        winner = Some(idx);
+                    }
+                } else if (evidence.comparable_dins && !bidder.dins.is_empty())
+                    || (evidence.comparable_addrs && bidder.address.is_some())
+                {
+                    checks[idx] = BidderCheck::Clear;
+                }
+            }
+            if let Some(idx) = winner {
+                checks[idx] = BidderCheck::Report(evidence);
+            }
+        }
+        // A tender can also appear in multiple self-contained bid lists.
+        let winner = indices
+            .iter()
+            .copied()
+            .filter(|&idx| matches!(checks[idx], BidderCheck::Report(_)))
+            .min_by(|&a, &b| compare_overlap_rows(&records[a], &records[b]));
+        for idx in indices {
+            if Some(idx) != winner && matches!(checks[idx], BidderCheck::Report(_)) {
+                checks[idx] = BidderCheck::Deduplicated;
+            }
+        }
+    }
+    checks
 }
 
 #[derive(Clone)]
@@ -1477,78 +1654,13 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut incompatible_date_count: usize = 0;
     let mut total_audited = 0.0_f64;
 
-    let mut row_cancelled: Vec<bool> = Vec::with_capacity(records.len());
-    let mut row_non_inr: Vec<bool> = Vec::with_capacity(records.len());
-    let mut tender_bidders: HashMap<String, Vec<BidderRef>> = HashMap::new();
-    for rec in records {
-        let is_cancelled = record_is_cancelled_award(rec);
-        let is_non_inr = record_is_non_inr(rec);
-        row_cancelled.push(is_cancelled);
-        row_non_inr.push(is_non_inr);
-        if is_cancelled || is_non_inr {
-            continue;
-        }
-        if let (Some(tid), Some(bidder)) = (
-            registry_field(rec, &["tender_id"]),
-            BidderRef::parse(rec, &["vendor_name", "supplier_name"]),
-        ) {
-            tender_bidders.entry(tid).or_default().push(bidder);
-        }
-    }
-
-    // Pre-compute overlaps & deterministic order-independent canonical winner per tender_id
-    let mut row_overlaps: Vec<(Vec<String>, Vec<String>)> = Vec::with_capacity(records.len());
-    let mut row_has_bidder_data: Vec<bool> = Vec::with_capacity(records.len());
-    type RankKey = (f64, String, String, String);
-    let mut canonical_overlap_winner: HashMap<String, (RankKey, usize)> = HashMap::new();
-
-    for (idx, rec) in records.iter().enumerate() {
-        if row_cancelled[idx] || row_non_inr[idx] {
-            row_has_bidder_data.push(false);
-            row_overlaps.push((Vec::new(), Vec::new()));
-            continue;
-        }
-        let fallback_tid = format!("PROX-{}", idx + 1);
-        let tid = norm_str(rec.get("tender_id"), &fallback_tid);
-        let evidence = if let Some(Value::Array(arr)) = rec.get("competing_bidders") {
-            let bidders: Vec<_> = arr
-                .iter()
-                .filter_map(Value::as_object)
-                .filter_map(|obj| BidderRef::parse(obj, &["vendor_name", "supplier_name", "name"]))
-                .collect();
-            find_bidder_overlaps(&bidders)
-        } else if let Some(tb) = tender_bidders.get(&tid) {
-            find_bidder_overlaps(tb)
-        } else {
-            BidderEvidence::default()
-        };
-        row_has_bidder_data.push(evidence.comparable);
-        let has_overlap = !evidence.shared_dins.is_empty() || !evidence.shared_addrs.is_empty();
-        row_overlaps.push((evidence.shared_dins, evidence.shared_addrs));
-
-        if has_overlap {
-            let raw_aw = first_num(rec, &["award_value_inr", "value_inr"], 0.0).max(0.0);
-            let v_key =
-                first_nonempty_str(rec, &["vendor_name", "supplier_name"], "").to_lowercase();
-            let c_key = norm_str(rec.get("cin"), "").to_uppercase();
-            let b_key = first_nonempty_str(rec, &["buyer_name", "entity_name", "department"], "")
-                .to_lowercase();
-            let rank_key: RankKey = (-raw_aw, v_key, c_key, b_key);
-            let replace = match canonical_overlap_winner.get(&tid) {
-                None => true,
-                Some((prev, _)) => rank_key
-                    .0
-                    .total_cmp(&prev.0)
-                    .then_with(|| rank_key.1.cmp(&prev.1))
-                    .then_with(|| rank_key.2.cmp(&prev.2))
-                    .then_with(|| rank_key.3.cmp(&prev.3))
-                    .is_lt(),
-            };
-            if replace {
-                canonical_overlap_winner.insert(tid, (rank_key, idx));
-            }
-        }
-    }
+    let row_cancelled: Vec<_> = records.iter().map(record_is_cancelled_award).collect();
+    let row_non_inr: Vec<_> = records.iter().map(record_is_non_inr).collect();
+    let bidder_checks = bidder_checks(
+        records,
+        (0..records.len()).filter(|&idx| !row_cancelled[idx] && !row_non_inr[idx]),
+    );
+    let empty_evidence = BidderEvidence::default();
 
     for (idx, rec) in records.iter().enumerate() {
         if row_cancelled[idx] {
@@ -1598,12 +1710,13 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .is_some_and(|age| age >= 0 && age < new_entity_days_cutoff)
             && award_val_valid.is_some_and(|v| v >= major_contract_inr);
 
-        let (ref shared_dins, ref shared_addrs) = row_overlaps[idx];
-        let has_row_overlap = !shared_dins.is_empty() || !shared_addrs.is_empty();
-        let overlap_flag = has_row_overlap
-            && canonical_overlap_winner
-                .get(&tender_id)
-                .is_some_and(|&(_, winner_idx)| winner_idx == idx);
+        let evidence = match &bidder_checks[idx] {
+            BidderCheck::Report(evidence) => evidence,
+            _ => &empty_evidence,
+        };
+        let shared_dins = &evidence.shared_dins;
+        let shared_addrs = &evidence.shared_addrs;
+        let overlap_flag = evidence.overlap();
 
         let electoral_inr = first_num(
             rec,
@@ -1627,11 +1740,11 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let has_any_evaluable_signal = (company_age_days.is_some()
             && !date_chronology_incompatible
             && award_val_valid.is_some())
-            || row_has_bidder_data[idx]
+            || matches!(bidder_checks[idx], BidderCheck::Clear)
             || (electoral_inr > 0.0 && days_gap.is_some() && award_val_valid.is_some());
 
         if !(new_entity_flag || overlap_flag || disclosure_proximity_flag) {
-            if has_row_overlap {
+            if matches!(bidder_checks[idx], BidderCheck::Deduplicated) {
                 // Losing co-colliding bidder row on a flagged tender: deduplicated, not cleared.
             } else if date_chronology_incompatible
                 || gap_invalid
@@ -1840,6 +1953,64 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn tender_scope_separates_repeat_ids_by_buyer_year_and_jurisdiction() {
+        for key in ["buyer_name", "jurisdiction", "fiscal_year"] {
+            let mut a = rec(
+                json!({"tender_id":"R1","vendor_name":"Vendor A","director_dins":"10101010","award_value_inr":500}),
+            );
+            let mut b = rec(
+                json!({"tender_id":"R1","vendor_name":"Vendor B","director_dins":"10101010","award_value_inr":600}),
+            );
+            a.insert(key.into(), json!("First"));
+            b.insert(key.into(), json!("Second"));
+            let out = run_m8(&[a.clone(), b.clone()], &Context::new()).unwrap();
+            assert_eq!((out.leads.len(), out.unevaluable_count), (0, 2), "{key}");
+            let mut c = a.clone();
+            c.insert("vendor_name".into(), json!("Other A"));
+            let mut d = b.clone();
+            d.insert("vendor_name".into(), json!("Other B"));
+            let missing = rec(
+                json!({"tender_id":"R1","vendor_name":"Unassigned","director_dins":"10101010","award_value_inr":1000}),
+            );
+            let out = run_m8(&[a, b, c, d, missing], &Context::new()).unwrap();
+            assert_eq!(out.leads.len(), 2, "{key}");
+            assert_eq!(out.unevaluable_count, 1);
+            assert!(out.leads.iter().all(|l| l.monetary_exposure_inr < 1000.0));
+        }
+    }
+
+    #[test]
+    fn tender_scope_keeps_shared_directors_on_the_participating_bids() {
+        let mut rows = vec![
+            rec(
+                json!({"tender_id":"PROX-1","vendor_name":"Alpha","director_dins":"10101010","award_value_inr":500}),
+            ),
+            rec(
+                json!({"tender_id":"PROX-1","vendor_name":"Beta","director_dins":"10101010","award_value_inr":600}),
+            ),
+            rec(
+                json!({"tender_id":"PROX-1","vendor_name":"Other","director_dins":"20202020","award_value_inr":900}),
+            ),
+            rec(json!({"tender_id":"PROX-1","vendor_name":"No data","award_value_inr":800})),
+            rec(
+                json!({"tender_id":"PROX-1","vendor_name":"Only address","registered_address":"Delhi","award_value_inr":700}),
+            ),
+        ];
+        rows.insert(
+            0,
+            rec(json!({"vendor_name":"Missing ID","award_value_inr":1000})),
+        );
+        for _ in 0..2 {
+            let out = run_m8(&rows, &Context::new()).unwrap();
+            assert_eq!(out.leads.len(), 1);
+            assert_eq!(out.leads[0].anomaly_metrics["vendor_name"], "Beta");
+            assert_eq!(out.leads[0].monetary_exposure_inr, 600.0);
+            assert_eq!((out.cleared_count, out.unevaluable_count), (1, 3));
+            rows.reverse();
+        }
     }
 
     #[test]
