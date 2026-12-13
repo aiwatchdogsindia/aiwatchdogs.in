@@ -127,15 +127,6 @@ fn title_case(s: &str) -> String {
         .join(" ")
 }
 
-fn first_num_opt(rec: &Record, keys: &[&str]) -> Option<f64> {
-    for key in keys {
-        if let Some(v) = to_float_opt(rec.get(*key)) {
-            return Some(v);
-        }
-    }
-    None
-}
-
 fn safe_int(val: Option<&Value>, default: i64) -> i64 {
     to_int_opt(val).unwrap_or(default)
 }
@@ -287,75 +278,108 @@ fn row_num_for(rec: &Record, idx: usize) -> i64 {
     }
 }
 
-fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
-    let mut used_ommas_crore = false;
-    let sanctioned_opt =
-        if let Some(v) = first_num_opt(rec, &["sanctioned_cost_inr", "sanctioned_inr"]) {
-            Some(v)
-        } else if let Some(cr) = to_float_opt(rec.get("COST_OF_WORKS_SANCTIONED")) {
-            let scaled = cr * INR_CRORE;
-            if scaled.is_finite() {
-                used_ommas_crore = true;
-                Some(scaled)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-    let sanctioned_cost = sanctioned_opt.unwrap_or(0.0);
+// Absent fields can use the documented fallback. Invalid fields cannot.
+fn nonnegative_input(rec: &Record, keys: &[&str]) -> Result<Option<f64>, ()> {
+    first_non_blank_value(rec, keys)
+        .map(|value| to_float_opt(Some(value)).filter(|v| *v >= 0.0).ok_or(()))
+        .transpose()
+}
 
-    let expenditure_opt = if let Some(v) = first_num_opt(rec, &["expenditure_inr", "released_inr"])
-    {
-        Some(v)
-    } else if let Some(cr) = to_float_opt(rec.get("EXPENDITURE_OCCURED")) {
-        let scaled = cr * INR_CRORE;
-        if scaled.is_finite() {
-            used_ommas_crore = true;
-            Some(scaled)
-        } else {
-            None
-        }
-    } else {
-        None
+// Keep a published share when it is the only evidence. With both amounts,
+// use their ratio, allowing display rounding only on the same side of the rule.
+fn progress_share(
+    reported: Option<f64>,
+    part: Option<f64>,
+    total: Option<f64>,
+    threshold: f64,
+) -> Option<f64> {
+    if total == Some(0.0) {
+        return None;
+    }
+    let Some((part, total)) = part.zip(total) else {
+        return reported;
     };
+    let pct = (part / total) * 100.0;
+    if !pct.is_finite() {
+        return None;
+    }
+    if let Some(value) = reported {
+        let agrees = (0..=8).any(|dp| (round_dp(pct, dp) - value).abs() < 1e-9)
+            || (value - pct).abs() < 1e-9;
+        if !agrees || (value + 1e-9 >= threshold) != (pct + 1e-9 >= threshold) {
+            return None;
+        }
+    }
+    Some(pct)
+}
+
+// A portal export can include the same amount in rupees and in a scaled
+// column. Check agreement to the paisa before selecting a representation.
+fn scheme_amount(
+    rec: &Record,
+    rupee_keys: &[&str],
+    scaled_key: &str,
+    unit: f64,
+) -> Result<(Option<f64>, bool), ()> {
+    let rupees = nonnegative_input(rec, rupee_keys)?;
+    let scaled = nonnegative_input(rec, &[scaled_key])?.map(|v| v * unit);
+    if scaled.is_some_and(|v| !v.is_finite())
+        || rupees
+            .zip(scaled)
+            .is_some_and(|(a, b)| round_dp(a, 2) != round_dp(b, 2))
+    {
+        return Err(());
+    }
+    Ok((rupees.or(scaled), rupees.is_none() && scaled.is_some()))
+}
+
+fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
+    let sanction = scheme_amount(
+        rec,
+        &["sanctioned_cost_inr", "sanctioned_inr"],
+        "COST_OF_WORKS_SANCTIONED",
+        INR_CRORE,
+    );
+    let spending = scheme_amount(
+        rec,
+        &["expenditure_inr", "released_inr"],
+        "EXPENDITURE_OCCURED",
+        INR_CRORE,
+    );
+    let (sanctioned_opt, sanction_crore) = sanction.unwrap_or_default();
+    let (expenditure_opt, spending_crore) = spending.unwrap_or_default();
+    let used_ommas_crore = sanction_crore || spending_crore;
+    let sanctioned_cost = sanctioned_opt.unwrap_or(0.0);
     let expenditure = expenditure_opt.unwrap_or(0.0);
 
     let dpr_cost = to_float_opt(rec.get("dpr_cost_inr")).filter(|v| *v > 0.0);
     let awarded_cost = to_float_opt(rec.get("awarded_cost_inr")).filter(|v| *v > 0.0);
 
-    let sanctioned_km = first_num_opt(rec, &["sanctioned_km", "LENGTH_OF_ROAD_WORK_SANCTIONED"]);
-    let completed_km = first_num_opt(rec, &["completed_km", "LENGTH_OF_ROAD_WORK_COMPLETED"]);
+    let length = nonnegative_input(rec, &["sanctioned_km", "LENGTH_OF_ROAD_WORK_SANCTIONED"]);
+    let done = nonnegative_input(rec, &["completed_km", "LENGTH_OF_ROAD_WORK_COMPLETED"]);
+    let sanctioned_km = length.unwrap_or_default();
+    let completed_km = done.unwrap_or_default();
     let delay_months = to_float_opt(rec.get("delay_months")).filter(|v| *v >= 0.0);
     let quality = to_bool_opt(rec.get("dlp_quality_unsatisfactory"));
     let dlp_unsat = quality == Some(true);
 
-    let explicit_fin_pct = to_float_opt(rec.get("financial_progress_pct"));
-    let fin_pct: Option<f64> = if let Some(ef) = explicit_fin_pct {
-        (ef >= 0.0).then_some(ef)
-    } else if let (Some(sanc), Some(exp)) = (sanctioned_opt, expenditure_opt) {
-        if sanc > 0.0 && exp >= 0.0 {
-            let pct = (exp / sanc) * 100.0;
-            pct.is_finite().then_some(pct)
-        } else {
-            None
+    let fin_pct = match (
+        sanction,
+        spending,
+        nonnegative_input(rec, &["financial_progress_pct"]),
+    ) {
+        (Ok(_), Ok(_), Ok(reported)) => {
+            progress_share(reported, expenditure_opt, sanctioned_opt, 90.0)
         }
-    } else {
-        None
+        _ => None,
     };
-
-    let explicit_phys_pct = to_float_opt(rec.get("physical_progress_pct"));
-    let phys_pct: Option<f64> = if let Some(ep) = explicit_phys_pct {
-        (ep >= 0.0).then_some(ep)
-    } else if let (Some(skm), Some(ckm)) = (sanctioned_km, completed_km) {
-        if skm > 0.0 && ckm >= 0.0 {
-            let pct = (ckm / skm) * 100.0;
-            pct.is_finite().then_some(pct)
-        } else {
-            None
-        }
-    } else {
-        None
+    let phys_pct = match (
+        length,
+        done,
+        nonnegative_input(rec, &["physical_progress_pct"]),
+    ) {
+        (Ok(_), Ok(_), Ok(reported)) => progress_share(reported, completed_km, sanctioned_km, 70.0),
+        _ => None,
     };
 
     let physical_progress_observed = phys_pct.is_some();
@@ -490,6 +514,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
             format!("{pp:.1}% physical road length completed ({ckm:.2} km of {skm:.2} km)")
         }
         (Some(pp), _, _) => format!("{pp:.1}% physical progress reported"),
+        (None, Some(_), Some(_)) => "physical progress figures cannot be reconciled".to_string(),
         _ => "physical completion unrecorded in source row".to_string(),
     };
     let fin_clause = match (fin_pct, expenditure_opt, sanctioned_opt) {
@@ -509,7 +534,8 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         (Some(fp), None, None) => format!(
             "{fp:.1}% financial progress reported (cumulative expenditure and sanctioned cost unrecorded)"
         ),
-        (None, Some(exp), _) => format!(
+        (None, Some(_), Some(_)) => "financial progress figures cannot be reconciled".to_string(),
+        (None, Some(exp), None) => format!(
             "cumulative expenditure INR {} (sanctioned cost unrecorded)",
             format_commas_0(exp)
         ),
@@ -671,41 +697,6 @@ fn elapsed_calendar_months(start: NaiveDate, end: NaiveDate) -> Option<f64> {
     }
     let next = start.checked_add_months(Months::new(whole + 1))?;
     Some(f64::from(whole) + (end - anchor).num_days() as f64 / (next - anchor).num_days() as f64)
-}
-
-// Absent fields can use the documented fallback. Invalid fields cannot.
-fn nonnegative_input(rec: &Record, keys: &[&str]) -> Result<Option<f64>, ()> {
-    first_non_blank_value(rec, keys)
-        .map(|value| to_float_opt(Some(value)).filter(|v| *v >= 0.0).ok_or(()))
-        .transpose()
-}
-
-// Keep a published share when it is the only evidence. With both amounts,
-// use their ratio, allowing display rounding only on the same side of the rule.
-fn progress_share(
-    reported: Option<f64>,
-    part: Option<f64>,
-    total: Option<f64>,
-    threshold: f64,
-) -> Option<f64> {
-    if total == Some(0.0) {
-        return None;
-    }
-    let Some((part, total)) = part.zip(total) else {
-        return reported;
-    };
-    let pct = (part / total) * 100.0;
-    if !pct.is_finite() {
-        return None;
-    }
-    if let Some(value) = reported {
-        let agrees = (0..=8).any(|dp| (round_dp(pct, dp) - value).abs() < 1e-9)
-            || (value - pct).abs() < 1e-9;
-        if !agrees || (value + 1e-9 >= threshold) != (pct + 1e-9 >= threshold) {
-            return None;
-        }
-    }
-    Some(pct)
 }
 
 fn eval_mplads(
@@ -1709,6 +1700,49 @@ mod tests {
                 expected == "recommended_date"
             );
         }
+    }
+
+    #[test]
+    fn pmgsy_reconciles_reported_progress_with_amounts_and_lengths() {
+        let run = |fields: Value| {
+            let mut row = rec(json!({"scheme":"PMGSY","sanctioned_cost_inr":10_000_000,
+                "expenditure_inr":9_400_000,"financial_progress_pct":94,
+                "sanctioned_km":50,"completed_km":25,"physical_progress_pct":50}));
+            row.extend(rec(fields));
+            run_m7(&[row], &Context::new()).unwrap()
+        };
+        for bad in [
+            json!({"financial_progress_pct":40}),
+            json!({"completed_km":49}),
+            json!({"financial_progress_pct":90,"expenditure_inr":8_999_999}),
+            json!({"physical_progress_pct":70,"completed_km":34.99}),
+            json!({"sanctioned_km":0}),
+            json!({"completed_km":-2}),
+            json!({"financial_progress_pct":"pending"}),
+            json!({"COST_OF_WORKS_SANCTIONED":100}),
+            json!({"EXPENDITURE_OCCURED":1e305}),
+        ] {
+            let out = run(bad.clone());
+            assert_eq!(
+                (out.leads.len(), out.cleared_count, out.unevaluable_count),
+                (0, 0, 1),
+                "{bad}"
+            );
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+
+        let ok = run(
+            json!({"COST_OF_WORKS_SANCTIONED":1,"EXPENDITURE_OCCURED":0.94,"completed_km":25.2}),
+        );
+        assert_eq!(ok.leads.len(), 1);
+        assert_eq!(ok.leads[0].anomaly_metrics["physical_progress_pct"], 50.4);
+
+        let independent =
+            run(json!({"physical_progress_pct":10,"dlp_quality_unsatisfactory":true}));
+        let lead = &independent.leads[0];
+        assert!(lead.title.contains("DLP Quality"));
+        assert!(lead.anomaly_metrics["physical_progress_pct"].is_null());
+        assert_eq!(lead.monetary_exposure_inr, 2_350_000.0);
     }
 
     #[test]
