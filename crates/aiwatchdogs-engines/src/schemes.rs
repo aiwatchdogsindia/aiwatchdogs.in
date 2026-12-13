@@ -726,7 +726,8 @@ fn eval_mplads(
         status_norm.as_str(),
         "unsanctioned" | "rejected" | "cancelled" | "canceled"
     ) {
-        return (None, audited, false);
+        // A rejected or cancelled proposal contributes no eligible outlay.
+        return (None, 0.0, false);
     }
 
     let is_completed_status = matches!(status_norm.as_str(), "completed" | "complete" | "finished");
@@ -1098,18 +1099,16 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     } else {
         0.0
     };
-    let wm_sum_nonneg = wage_opt.unwrap_or(0.0).max(0.0) + material_opt.unwrap_or(0.0).max(0.0);
-    let audited = clamp_nonneg_finite(
-        total_wm
-            .max(total_exp_lakh_inr.max(0.0))
-            .max(sa_flagged_opt.filter(|&v| v > 0.0).unwrap_or(0.0))
-            .max(if wm_sum_nonneg.is_finite() {
-                wm_sum_nonneg
-            } else {
-                0.0
-            })
-            .max(0.0),
-    );
+    // A social-audit signal can survive an incomplete wage/material pair and
+    // vice versa. Only use the outlay supporting an evaluable check. When both
+    // are present, keep one coverage amount for the record.
+    let expenditure = if can_eval_ratio {
+        total_wm.max(total_exp_lakh_inr)
+    } else {
+        0.0
+    };
+    let flagged = sa_flagged_opt.filter(|_| can_eval_sa).unwrap_or(0.0);
+    let audited = expenditure.max(flagged);
 
     let material_share_pct: Option<f64> = if can_eval_ratio {
         material_opt
@@ -1463,22 +1462,18 @@ pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "PMGSY" => eval_pmgsy(idx, rec),
             "MPLADS" => eval_mplads(idx, rec, as_of_override),
             "MGNREGA" => eval_mgnrega(idx, rec),
-            _ => (
-                None,
-                clamp_nonneg_finite(
-                    first_num(rec, &["sanctioned_inr", "expenditure_inr"], 0.0).max(0.0),
-                ),
-                true,
-            ),
+            _ => (None, 0.0, true),
         };
+        if unevaluable {
+            unevaluable_count += 1;
+            continue;
+        }
         let clean_audited = clamp_nonneg_finite(audited);
         if (total_audited + clean_audited).is_finite() {
             total_audited += clean_audited;
         }
         if let Some(l) = lead {
             leads.push(l);
-        } else if unevaluable {
-            unevaluable_count += 1;
         } else {
             cleared_count += 1;
         }
@@ -1543,6 +1538,53 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn coverage_counts_only_evaluated_scheme_outlays() {
+        let rows = [
+            rec(json!({"scheme":"OTHER", "expenditure_inr":81_000_000})),
+            rec(
+                json!({"scheme":"PMGSY", "sanctioned_cost_inr":60_000_000, "expenditure_inr":55_000_000}),
+            ),
+            rec(json!({"scheme":"MPLADS", "work_status":"ongoing", "sanctioned_inr":50_000_000})),
+            rec(json!({"scheme":"MGNREGA", "wage_spend_inr":40_000_000})),
+            rec(
+                json!({"scheme":"MPLADS", "work_status":"unsanctioned", "sanctioned_inr":30_000_000}),
+            ),
+            rec(
+                json!({"scheme":"PMGSY", "sanctioned_cost_inr":2_000_000, "expenditure_inr":1_200_000, "physical_progress_pct":75}),
+            ),
+            rec(
+                json!({"scheme":"MGNREGA", "wage_spend_inr":450_000, "material_spend_inr":550_000}),
+            ),
+        ];
+        let out = run_m7(&rows, &Context::new()).unwrap();
+        assert_eq!(
+            (out.leads.len(), out.cleared_count, out.unevaluable_count),
+            (1, 2, 4)
+        );
+        assert_eq!(out.monetary_audited_inr, 3_000_000.0);
+    }
+
+    #[test]
+    fn coverage_does_not_borrow_partial_totals_from_a_different_mgnrega_check() {
+        let rows = [
+            rec(
+                json!({"scheme":"MGNREGA","social_audit_flagged_inr":500_000,"social_audit_recovered_inr":40_000,
+                "wage_spend_inr":30_000_000,"Total Exp(Rs. in Lakhs.)":500}),
+            ),
+            rec(
+                json!({"scheme":"MGNREGA","wage_spend_inr":400_000,"material_spend_inr":600_000,
+                "social_audit_flagged_inr":20_000_000}),
+            ),
+        ];
+        let out = run_m7(&rows, &Context::from_iter([("max_leads".into(), json!(1))])).unwrap();
+        assert_eq!(
+            (out.leads.len(), out.omitted_leads, out.unevaluable_count),
+            (1, 1, 0)
+        );
+        assert_eq!(out.monetary_audited_inr, 1_500_000.0);
     }
 
     #[test]
