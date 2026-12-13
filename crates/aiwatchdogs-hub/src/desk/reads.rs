@@ -17,6 +17,18 @@ pub(super) const PROJECT_RESULT_SQL: &str = "\
     AND NOT EXISTS (SELECT 1 FROM tasks tq WHERE tq.id = f.task_id \
         AND tq.status IN ('retired', 'quarantined'))";
 
+// A task reports one indivisible scan amount. Withhold it while any
+// component is on editorial hold, withdrawn, or identified as a sample.
+// TASK_NOT_QUARANTINED_SQL and HIDDEN_RELEASE_TASK_SQL apply alongside this.
+// Keep legacy completed tasks without a linked finding eligible.
+const VISIBLE_COVERAGE_SQL: &str = "\
+    t.status = 'completed' AND t.task_type != 'peer_verify' AND t.monetary_audited_inr > 0 \
+    AND t.id NOT IN (SELECT fc.task_id FROM findings fc WHERE fc.task_id IS NOT NULL AND (\
+        COALESCE(fc.is_demo_sample, 0) != 0 \
+        OR fc.status IN ('retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'editorial_review') \
+        OR fc.editorial_status IN ('retracted', 'under_review')\
+    ))";
+
 const FINDING_LIST_ENRICH_SQL: &str = "\
     EXISTS(SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = f.id AND COALESCE(pv.stale, 0) = 1) AS has_stale_pv, \
     EXISTS(SELECT 1 FROM rti_drafts rd WHERE rd.finding_id = f.id AND rd.status NOT IN ('quarantined', 'editorial_hold')) AS has_rti_draft, \
@@ -3000,7 +3012,7 @@ impl DeskService {
             pv_open,
             DEFAULT_REQUIRED_QUORUM,
         );
-        let audited_inr = r.get_f64("monetary_audited_inr").max(0.0);
+        let audited_inr = r.get_f64("visible_audited_inr").max(0.0);
         let raw_sources = loads_json(r.get_opt_str("project_sources_json").as_deref(), json!([]));
         let norm_sources = Self::normalize_project_sources(&raw_sources, &pillar, &authority);
         let cleared_findings_count = r.get_i64("visible_cleared_findings");
@@ -3086,6 +3098,7 @@ impl DeskService {
              ), \
              t_agg AS ( \
                 SELECT t.mission_id, \
+                       COALESCE(SUM(CASE WHEN {VISIBLE_COVERAGE_SQL} THEN t.monetary_audited_inr ELSE 0.0 END), 0.0) AS visible_audited_inr, \
                        COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' AND t.status = 'queued' THEN 1 ELSE 0 END), 0) AS queued_tasks, \
                        COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' AND t.status = 'claimed' THEN 1 ELSE 0 END), 0) AS claimed_tasks, \
                        COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' AND t.status = 'completed' THEN 1 ELSE 0 END), 0) AS done_tasks, \
@@ -3112,6 +3125,7 @@ impl DeskService {
                 GROUP BY f.mission_id \
              ) \
              SELECT m.*, \
+                    COALESCE(ta.visible_audited_inr, 0.0) AS visible_audited_inr, \
                     COALESCE(ta.queued_tasks, 0) AS queued_tasks, \
                     COALESCE(ta.claimed_tasks, 0) AS claimed_tasks, \
                     COALESCE(ta.done_tasks, 0) AS done_tasks, \
@@ -4175,7 +4189,7 @@ impl DeskService {
              SUM(t.monetary_audited_inr) AS sum_inr \
              FROM tasks t \
              JOIN missions m ON m.id = t.mission_id \
-             WHERE t.status = 'completed' AND t.task_type != 'peer_verify' AND t.monetary_audited_inr > 0 \
+             WHERE {VISIBLE_COVERAGE_SQL} \
                AND m.status != 'archived' \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
              GROUP BY COALESCE(NULLIF(TRIM(t.financial_quantity_type), ''), 'budget_and_treasury_expenditure'), \

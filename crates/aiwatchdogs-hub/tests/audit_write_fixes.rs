@@ -6407,7 +6407,7 @@ async fn mission_totals_recount_visible_records_on_partial_editorial_hold() {
             .unwrap();
         desk.submit_task(
             &json!({"lease_id":claim["lease_id"],"outcome":"cleared",
-            "metrics":{"records_scanned":n,"cleared_count":n}}),
+            "metrics":{"records_scanned":n,"cleared_count":n,"monetary_audited_inr":n*10_000_000}}),
             Some(&token),
             None,
         )
@@ -6428,7 +6428,12 @@ async fn mission_totals_recount_visible_records_on_partial_editorial_hold() {
             .get_mission_detail("joint", Some(1), 0, Some(1), 0)
             .await
             .unwrap();
+        assert_eq!(
+            desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+            f64::from(total)
+        );
         for summary in [&list["missions"][0], &detail] {
+            assert_eq!(summary["monetary_audited_inr_cr"], f64::from(total));
             assert_eq!(summary["cleared_count"], total);
             assert_eq!(summary["cleared_tasks_count"], tasks);
             assert_eq!(summary["cleared_findings_count"], tasks);
@@ -6554,4 +6559,55 @@ async fn audited_amount_excludes_demo_clearances_with_conflicting_flags() {
         desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
         0.0
     );
+}
+
+#[tokio::test]
+async fn visible_coverage_uses_only_publishable_scans_after_editorial_changes() {
+    let tmp = TempDir::new().unwrap();
+    let desk = cleared_project(&tmp).await;
+    // Simulate an older, already credited clearance, then update its visibility
+    // without catalog refreshes. Both summary APIs must react immediately.
+    for (status, demo, amount) in [
+        ("none", 0_i64, 5.0),
+        ("quarantined", 0, 0.0),
+        ("under_review", 0, 0.0),
+        ("retracted", 0, 0.0),
+        ("none", 1, 0.0),
+        ("none", 0, 5.0),
+    ] {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE missions SET monetary_audited_inr=50000000 WHERE slug='dual-doc'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE tasks SET monetary_audited_inr=50000000 WHERE id='prj-dual'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE findings SET editorial_status=?, is_demo_sample=? WHERE task_id='prj-dual'",
+            &[DbValue::from(status), DbValue::Int(demo)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let mission = desk
+            .get_mission_detail("dual-doc", None, 0, None, 0)
+            .await
+            .unwrap();
+        let head = desk.get_head().await.unwrap();
+        assert_eq!(
+            mission["monetary_audited_inr_cr"], amount,
+            "mission {status} / {demo}"
+        );
+        assert_eq!(
+            head["stats"]["scan_workload_inr_cr"], amount,
+            "global {status} / {demo}"
+        );
+        assert_eq!(head["stats"]["unique_coverage_withheld"], amount == 0.0);
+    }
 }
