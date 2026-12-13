@@ -833,10 +833,9 @@ pub fn flatten_ocds_release(
         bid_window_days = to_int_opt(period.get("durationInDays")).filter(|&d| d >= 0);
     }
 
-    let mut bid_count = to_int_opt(tender.get("numberOfTenderers")).filter(|&n| n >= 0);
-    if (bid_count.is_none() || bid_count == Some(0)) && !bids_details.is_empty() {
-        bid_count = Some(bids_details.len() as i64);
-    }
+    let declared_count = to_int_opt(tender.get("numberOfTenderers")).filter(|&n| n >= 0);
+    let details = BidDetailCounts::inspect(bids_details, declared_count);
+    let bid_count = declared_count.or(details.received);
 
     let tender_val_obj = unwrap_dict(tender.get("value")).unwrap_or(&empty_map);
     let tender_amount_opt = to_float_opt_strict(tender_val_obj.get("amount"));
@@ -957,46 +956,9 @@ pub fn flatten_ocds_release(
                 .get("qualifiedTenderers")
                 .filter(|v| !is_empty_value(Some(v)))
         });
-    let mut qualified_bid_count = to_int_opt(raw_explicit_qual).filter(|&n| n >= 0);
-
-    if qualified_bid_count.is_none() && !bids_details.is_empty() {
-        let accounts_for_all = match bid_count {
-            None => true,
-            Some(bc) => (bids_details.len() as i64) >= bc,
-        };
-        if accounts_for_all {
-            let mut all_have_known_status = true;
-            let mut tech_passed: i64 = 0;
-            for b in bids_details {
-                let Some(bmap) = b.as_object() else {
-                    all_have_known_status = false;
-                    break;
-                };
-                let bstatus = first_non_empty([
-                    val_to_str(bmap.get("status")).as_str(),
-                    val_to_str(bmap.get("bidStatus")).as_str(),
-                    val_to_str(bmap.get("tendererStatus")).as_str(),
-                ])
-                .to_ascii_lowercase();
-                if bstatus.is_empty() {
-                    all_have_known_status = false;
-                    break;
-                }
-                if is_disqualified_bid_status(&bstatus) {
-                    continue;
-                }
-                if is_qualified_bid_status(&bstatus) {
-                    tech_passed += 1;
-                    continue;
-                }
-                all_have_known_status = false;
-                break;
-            }
-            if all_have_known_status {
-                qualified_bid_count = Some(tech_passed);
-            }
-        }
-    }
+    let qualified_bid_count = to_int_opt(raw_explicit_qual)
+        .filter(|&n| n >= 0)
+        .or(details.qualified);
 
     let procurement_method_details = val_to_str(tender.get("procurementMethodDetails"));
     let exemption_reason = first_non_empty([
@@ -1128,44 +1090,123 @@ pub fn flatten_ocds_release(
     out
 }
 
-fn is_disqualified_bid_status(bstatus: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "rejected-technical",
-        "rejected_technical",
-        "not admitted",
-        "not-admitted",
-        "not_admitted",
-        "rejected-prequal",
-        "rejected-eligib",
-    ];
-    if PREFIXES.iter().any(|p| bstatus.starts_with(p)) {
-        return true;
-    }
-    matches!(
-        bstatus,
-        "disqualified"
-            | "invalid"
-            | "withdrawn"
-            | "rejected"
-            | "unqualified"
-            | "non-responsive"
-            | "non_responsive"
-    )
+/// Counts inferred from bid details. A declared count is authoritative, including zero.
+#[derive(Default)]
+pub struct BidDetailCounts {
+    pub received: Option<i64>,
+    pub qualified: Option<i64>,
 }
 
-fn is_qualified_bid_status(bstatus: &str) -> bool {
-    const PREFIXES: &[&str] = &[
+impl BidDetailCounts {
+    pub fn inspect(items: &[Value], declared: Option<i64>) -> Self {
+        if items.is_empty() {
+            return Self::default();
+        }
+        let mut seen = HashSet::new();
+        let mut qualified = Some(0_i64);
+        for item in items {
+            let Some(bid) = item.as_object() else {
+                return Self::default();
+            };
+            let id = val_to_str(bid.get("id"));
+            let has_id = !id.is_empty();
+            if has_id && !seen.insert(id) {
+                // A repeat may be an update or belong to a different lot.
+                return Self::default();
+            }
+            let status = [
+                "status",
+                "bidStatus",
+                "tendererStatus",
+                "qualification_status",
+                "evaluation_status",
+            ]
+            .into_iter()
+            .map(|key| val_to_str(bid.get(key)))
+            .find(|v| !v.is_empty())
+            .unwrap_or_default();
+            if !has_id
+                && status.is_empty()
+                && bid
+                    .get("tenderers")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            {
+                return Self::default();
+            }
+            match bid_qualified(&status) {
+                Some(true) => qualified = qualified.map(|count| count + 1),
+                Some(false) => (),
+                None => qualified = None,
+            }
+        }
+        let received = i64::try_from(items.len()).ok();
+        if declared.is_some() && declared != received {
+            return Self::default();
+        }
+        Self {
+            received,
+            qualified,
+        }
+    }
+}
+
+fn bid_qualified(raw: &str) -> Option<bool> {
+    let status = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    // A financial-stage rejection has already passed technical evaluation.
+    // Match complete stage names so an unfamiliar status stays unknown.
+    let stage = |name: &str| {
+        status == name
+            || status
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('-'))
+    };
+    if [
         "accepted",
         "rejected-aoc",
-        "rejected_aoc",
         "rejected-finance",
-        "rejected_finance",
         "rejected-financial",
-    ];
-    if PREFIXES.iter().any(|p| bstatus.starts_with(p)) {
-        return true;
+    ]
+    .into_iter()
+    .any(stage)
+        || matches!(
+            status.as_str(),
+            "valid"
+                | "qualified"
+                | "responsive"
+                | "awarded"
+                | "shortlisted"
+                | "technically-qualified"
+                | "eligible"
+        )
+    {
+        return Some(true);
     }
-    matches!(bstatus, "valid" | "qualified" | "responsive")
+    if [
+        "rejected-technical",
+        "not-admitted",
+        "rejected-prequal",
+        "rejected-prequalification",
+        "rejected-eligibility",
+        "rejected-eligib",
+    ]
+    .into_iter()
+    .any(stage)
+        || matches!(
+            status.as_str(),
+            "disqualified"
+                | "invalid"
+                | "withdrawn"
+                | "rejected"
+                | "unqualified"
+                | "non-responsive"
+                | "ineligible"
+                | "not-qualified"
+        )
+    {
+        return Some(false);
+    }
+    None
 }
 
 fn extract_bid_opening_date_from_row(row: &Map<String, Value>) -> String {
@@ -1695,6 +1736,51 @@ mod tests {
         assert_eq!(flat["bid_count"], 2);
         assert_eq!(flat["qualified_bid_count"], 0);
         assert_eq!(flat["bid_window_days"], Value::Null);
+    }
+
+    #[test]
+    fn bidder_evidence_preserves_zero_and_does_not_count_placeholders() {
+        let release = |count: Value, details: Value| {
+            flatten_ocds_release(
+                &as_map(json!({
+                    "tender":{"id":"T1","numberOfTenderers":count},"bids":{"details":details}
+                })),
+                &Map::new(),
+                1,
+            )
+        };
+        let zero = release(json!(0), json!([{"id":"B1","status":"valid"}]));
+        assert_eq!(zero["bid_count"], 0);
+        assert_eq!(zero["qualified_bid_count"], Value::Null);
+        for details in [json!([null]), json!([{}]), json!([{"id":"B1"},{"id":"B1"}])] {
+            let row = release(Value::Null, details);
+            assert_eq!(row["bid_count"], Value::Null);
+            assert_eq!(row["qualified_bid_count"], Value::Null);
+        }
+        let good = release(
+            Value::Null,
+            json!([{"id":"B1","bidStatus":"valid"},{"id":"B2","status":"rejected"}]),
+        );
+        assert_eq!(good["bid_count"], 2);
+        assert_eq!(good["qualified_bid_count"], 1);
+    }
+
+    #[test]
+    fn bidder_evidence_needs_complete_distinct_details() {
+        for details in [
+            json!([{"id":"B1","status":"valid"},{"id":"B1","status":"invalid"}]),
+            json!([{"id":"B1","status":"valid"},{"id":"B2","status":"invalid"},{"id":"B3","status":"invalid"}]),
+            json!([{"id":"B1","status":"acceptedness"},{"id":"B2","status":"invalid"}]),
+        ] {
+            let row = flatten_ocds_release(
+                &as_map(json!({"tender":{"id":"T1","numberOfTenderers":2},
+                "bids":{"details":details}})),
+                &Map::new(),
+                1,
+            );
+            assert_eq!(row["bid_count"], 2);
+            assert_eq!(row["qualified_bid_count"], Value::Null);
+        }
     }
 
     #[test]

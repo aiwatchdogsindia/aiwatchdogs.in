@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use aiwatchdogs_connectors::ocds::SupplierAllocation;
+use aiwatchdogs_connectors::ocds::{is_inactive_award_status, BidDetailCounts, SupplierAllocation};
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
 use aiwatchdogs_core::numbers::{to_float_opt_strict, to_int_opt};
 use aiwatchdogs_core::safety::{
@@ -123,28 +123,6 @@ const INR_CURRENCY_ALIASES: &[&str] = &[
     "INDIAN RUPEES",
 ];
 
-const QUALIFIED_BID_STATUSES: &[&str] = &[
-    "valid",
-    "qualified",
-    "responsive",
-    "accepted",
-    "awarded",
-    "shortlisted",
-    "technically_qualified",
-    "eligible",
-];
-
-const DISQUALIFIED_BID_STATUSES: &[&str] = &[
-    "disqualified",
-    "invalid",
-    "rejected",
-    "withdrawn",
-    "non_responsive",
-    "non-responsive",
-    "ineligible",
-    "not_qualified",
-];
-
 const BENIGN_EXPLANATIONS: &[&str] = &[
     "A valid Proprietary Article Certificate (PAC), Original Equipment Manufacturer (OEM) compatibility requirement, or patented spares/sole-authorized-dealer exemption under GFR 2017 Rule 166 or equivalent State procurement rules may exist on the physical procurement file even when omitted from tabular feeds.",
     "Specialized technical niches, remote or difficult geographical locations, or high-capital equipment markets can lawfully attract only one responsive bidder after full open advertisement.",
@@ -223,6 +201,7 @@ fn default_field_fallbacks(logical_key: &str) -> &'static [&'static str] {
             "qualified_bidders",
             "number_of_qualified_tenderers",
             "tender/numberOfQualifiedTenderers",
+            "tender/qualifiedTenderers",
             "valid_bids",
             "responsive_bids",
         ],
@@ -759,74 +738,20 @@ fn inspect_raw_bids_qualification(rec: &Record, bids_received: Option<i64>) -> (
     if items.is_empty() {
         return (None, false);
     }
-    if bids_received.is_some_and(|br| br > 0 && (items.len() as i64) < br) {
-        return (None, true);
-    }
-
-    let mut qualified = 0_i64;
-    let mut seen_any = false;
-    for entry in items {
-        let Some(obj) = entry.as_object() else {
-            return (None, true);
-        };
-        seen_any = true;
-        let status_raw = first_non_blank_key(
-            obj,
-            &["status", "qualification_status", "evaluation_status"],
-        );
-        let status = clean_text(status_raw, 40).to_lowercase().replace(' ', "_");
-        if QUALIFIED_BID_STATUSES.contains(&status.as_str()) {
-            qualified += 1;
-        } else if DISQUALIFIED_BID_STATUSES.contains(&status.as_str()) {
-            continue;
-        } else {
-            return (None, true);
-        }
-    }
-    (if seen_any { Some(qualified) } else { None }, false)
+    let observed = BidDetailCounts::inspect(items, bids_received);
+    (observed.qualified, observed.qualified.is_none())
 }
 
-fn is_inactive_award_status(status: &str) -> bool {
-    let low = status.trim().to_ascii_lowercase();
-    if low.is_empty() {
-        return false;
+fn inconsistent_bid_counts(received: Option<i64>, qualified: Option<i64>) -> bool {
+    matches!((received,qualified),(Some(r),Some(q)) if q>r)
+}
+
+fn effective_bid_count(received: Option<i64>, qualified: Option<i64>) -> Option<i64> {
+    if inconsistent_bid_counts(received, qualified) {
+        None
+    } else {
+        qualified.or(received)
     }
-    const PREFIXES: &[&str] = &[
-        "cancel",
-        "unsuccessful",
-        "rejected-aoc",
-        "rejected_aoc",
-        "rejected-",
-        "rejected_",
-        "annul",
-        "revok",
-        "void",
-        "withdraw",
-        "retender",
-        "re-tender",
-    ];
-    if PREFIXES.iter().any(|p| low.starts_with(p)) {
-        return true;
-    }
-    matches!(
-        low.as_str(),
-        "cancelled"
-            | "canceled"
-            | "unsuccessful"
-            | "rejected"
-            | "revoked"
-            | "void"
-            | "voided"
-            | "annulled"
-            | "withdrawn"
-            | "failed"
-            | "aborted"
-            | "dropped"
-            | "retendered"
-            | "re-tendered"
-            | "superseded"
-            | "terminated"
-    )
 }
 
 struct ExtractedAwards {
@@ -1269,18 +1194,20 @@ fn extract_row(
     } else {
         let br = parse_int_strict(get_field(rec, "bid_count", field_map));
         let mut qb = parse_int_strict(get_field(rec, "qualified_bid_count", field_map));
-        let (derived_q, has_unjudged_bidder) = inspect_raw_bids_qualification(rec, br);
-        if has_unjudged_bidder {
-            qb = None;
-        } else if qb.is_none() && derived_q.is_some() {
-            qb = derived_q;
+        // A disabled or explicitly mapped column must never fall through to
+        // status inference. A recorded zero remains meaningful even on partial lists.
+        if qb != Some(0) && !inconsistent_bid_counts(br, qb) {
+            let (derived_q, has_unjudged_bidder) = inspect_raw_bids_qualification(rec, br);
+            if has_unjudged_bidder
+                || rec.get("qualified_bid_count_unknown") == Some(&Value::Bool(true))
+                || rec.get("bidder_status_incomplete") == Some(&Value::Bool(true))
+            {
+                qb = None;
+            } else if qb.is_none() && !field_map.contains_key("qualified_bid_count") {
+                qb = derived_q;
+            }
         }
-        if rec.get("qualified_bid_count_unknown") == Some(&Value::Bool(true))
-            || rec.get("bidder_status_incomplete") == Some(&Value::Bool(true))
-        {
-            qb = None;
-        }
-        let eff = qb.or(br);
+        let eff = effective_bid_count(br, qb);
         (br, qb, eff)
     };
 
@@ -1669,7 +1596,7 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
 
     let bids_received = primary.bids_received.or(secondary.bids_received);
     let qualified_bids = primary.qualified_bids.or(secondary.qualified_bids);
-    let effective_bids = qualified_bids.or(bids_received);
+    let effective_bids = effective_bid_count(bids_received, qualified_bids);
 
     let mut merged_suppliers = primary.all_suppliers.clone();
     let mut seen_norm: HashSet<String> = merged_suppliers
@@ -2504,9 +2431,11 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
-    if target.effective_bids.is_none_or(|b| b == 0)
-        && target_winner_key.is_empty()
-        && target.normalized_suppliers.is_empty()
+    let inconsistent = inconsistent_bid_counts(target.bids_received, target.qualified_bids);
+    if inconsistent
+        || (target.effective_bids.is_none_or(|b| b == 0)
+            && target_winner_key.is_empty()
+            && target.normalized_suppliers.is_empty())
     {
         let aud = clamp_nonneg_finite(round_dp(target.value_inr.unwrap_or(0.0), 2));
         let mut meta = Map::new();
@@ -2515,12 +2444,18 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         meta.insert("amount_type".into(), json!(target.amount_type));
         meta.insert("case_key".into(), json!(safe_case_key_early));
         meta.insert("tender_id".into(), json!(safe_target_tender_id));
-        meta.insert(
-            "summary".into(),
-            json!(format!(
-                "P7 unevaluable ({safe_case_key_early}): bidder count and winner name are both blank/zero in verified record."
-            )),
-        );
+        let summary = if inconsistent {
+            meta.insert("reason".into(), json!("inconsistent_bid_counts"));
+            meta.insert("bid_count".into(), json!(target.bids_received));
+            meta.insert(
+                "technically_qualified_bids".into(),
+                json!(target.qualified_bids),
+            );
+            format!("P7 unevaluable ({safe_case_key_early}). The recorded qualified count exceeds the number of bids received.")
+        } else {
+            format!("P7 unevaluable ({safe_case_key_early}). The verified record lacks both a positive bidder count and a winner name.")
+        };
+        meta.insert("summary".into(), json!(summary));
         return Ok(EngineOutput {
             leads: Vec::new(),
             cleared_count: 0,
@@ -4714,6 +4649,92 @@ mod tests {
             Some(&json!(50.0)),
             "1 active SB / 2 active evaluable = 50% (has_award=false excluded)"
         );
+    }
+
+    fn bidder_fixture() -> (Record, Context) {
+        let row = rec(
+            json!({"tender_id":"T1","buyer_name":"Metro Rail","vendor_name":"Acme",
+            "award_value_inr":1_000_000.0,"bid_count":2}),
+        );
+        let ctx = base_ctx(json!({"case_key":"evidence","audit_mode":"single_bidder",
+            "record_selector":{"match_field":"tender_id","match_value":"T1"}}));
+        (row, ctx)
+    }
+
+    #[test]
+    fn bidder_evidence_ignores_gepnic_envelopes_and_raw_bid_statuses() {
+        let (mut row, mut ctx) = bidder_fixture();
+        row.insert("Status".into(), json!("Accepted-AOC"));
+        row.insert("No of Bids Received".into(), json!(1));
+        row.insert(
+            "bids".into(),
+            json!({"details":[{"status":"valid"},{"status":"invalid"}]}),
+        );
+        let spec = ctx.get_mut("only_one_bid").unwrap();
+        spec["source_format"] = json!("gepnic_aoc_csv");
+        spec["field_map"] = json!({"bid_count":null});
+        let out = run_p7(&[row], &ctx).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn bidder_evidence_cannot_exceed_the_received_count_even_across_shards() {
+        for (received, qualified) in [(0, 1), (1, 2), (2, 3)] {
+            let (mut row, ctx) = bidder_fixture();
+            row.insert("bid_count".into(), json!(received));
+            let secondary = rec(
+                json!({"document":"secondary","tender_id":"T1","qualified_bid_count":qualified}),
+            );
+            let mut direct = row.clone();
+            direct.insert("qualified_bid_count".into(), json!(qualified));
+            for rows in [vec![direct], vec![row, secondary]] {
+                let out = run_p7(&rows, &ctx).unwrap();
+                assert!(out.leads.is_empty());
+                assert_eq!(out.cleared_count, 0);
+                assert_eq!(out.unevaluable_count, 1);
+                assert_eq!(out.engine_meta["reason"], "inconsistent_bid_counts");
+            }
+        }
+    }
+
+    #[test]
+    fn bidder_evidence_duplicates_or_extra_details_cannot_imply_one_qualified_bidder() {
+        for details in [
+            json!([{"id":"B1","status":"valid"},{"id":"B1","status":"invalid"}]),
+            json!([{"status":"valid"},{"status":"invalid"},{"status":"invalid"}]),
+        ] {
+            let (mut row, ctx) = bidder_fixture();
+            row.insert("bids".into(), json!({"details":details}));
+            let out = run_p7(&[row], &ctx).unwrap();
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 1);
+        }
+    }
+
+    #[test]
+    fn bidder_evidence_honors_disabled_mapping_and_explicit_zero() {
+        let (mut row, mut ctx) = bidder_fixture();
+        row.insert(
+            "bids".into(),
+            json!({"details":[{"status":"valid"},{"status":"invalid"}]}),
+        );
+        let expected = run_p7(&[row.clone()], &ctx).unwrap();
+        assert_eq!(expected.leads.len(), 1);
+        for mapping in [json!(null), json!(""), json!("unused_column")] {
+            ctx.get_mut("only_one_bid").unwrap()["field_map"] =
+                json!({"qualified_bid_count":mapping});
+            let out = run_p7(&[row.clone()], &ctx).unwrap();
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 1);
+        }
+        ctx.get_mut("only_one_bid").unwrap()["field_map"] = json!({});
+        row.insert("bids".into(), json!({"details":[{"status":"pending"}]}));
+        row.insert("qualified_bid_count".into(), json!(0));
+        let out = run_p7(&[row], &ctx).unwrap();
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(out.engine_meta["reason"], "zero_qualified_bids");
     }
 
     #[test]
