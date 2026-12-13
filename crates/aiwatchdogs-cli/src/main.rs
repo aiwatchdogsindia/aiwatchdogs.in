@@ -58,7 +58,9 @@ use aiwatchdogs_cli::runner::{
 };
 use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
 
-use aiwatchdogs_connectors::formats::{extract_pdf_pages_with_fallback, parse_pdf_bytes};
+use aiwatchdogs_connectors::formats::{
+    extract_pdf_pages_with_fallback, PdfPage, DEFAULT_MAX_PDF_PAGES,
+};
 use aiwatchdogs_connectors::http::{fetch_url, fetch_url_with_validator, FetchOptions};
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
@@ -4512,6 +4514,12 @@ async fn cmd_read_submit(args: ReadSubmitArgs) -> ExitCode {
     }
 }
 
+/// Match the task loader's page limit, while retaining the CLI text budget
+/// for quote verification and discovery previews.
+fn read_cli_pdf(bytes: &[u8], source: &str) -> Result<Vec<PdfPage>, ConnectorError> {
+    extract_pdf_pages_with_fallback(bytes, source, DEFAULT_MAX_PDF_PAGES, 2_000_000, Some(true))
+}
+
 fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
     let submission_map = match read_bounded_json_object(
         &args.submission_file,
@@ -4672,7 +4680,7 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         }
 
         let pdf_label = pdf_path.to_string_lossy();
-        match extract_pdf_pages_with_fallback(&raw_bytes, &pdf_label, 250, 2_000_000, Some(true)) {
+        match read_cli_pdf(&raw_bytes, &pdf_label) {
             Ok(pages) => {
                 if pages.is_empty() {
                     eprintln!(
@@ -4829,13 +4837,12 @@ fn fetched_source_summary(bytes: &[u8], final_url: &str, content_type: &str) -> 
     let mut sample_quote = None;
     if ctype == "application/pdf" || looks_like_pdf_bytes(bytes) {
         ctype = "application/pdf".to_string();
-        if let Ok((records, _, _)) = parse_pdf_bytes(bytes, final_url, 250, 2_000_000, Some(true)) {
-            page_count = (!records.is_empty()).then_some(records.len());
-            sample_quote = records
+        if let Ok(pages) = read_cli_pdf(bytes, final_url) {
+            page_count = (!pages.is_empty()).then_some(pages.len());
+            sample_quote = pages
                 .iter()
                 .take(3)
-                .filter_map(|rec| rec.get("raw_text").and_then(Value::as_str))
-                .find_map(discovery_excerpt);
+                .find_map(|page| discovery_excerpt(&page.raw_text));
         }
     } else {
         let prefix = &bytes[..bytes.len().min(32_768)];
