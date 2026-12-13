@@ -441,6 +441,62 @@ impl RunSummary {
     }
 }
 
+/// The current hub returns IDs. Older versions may just return a count,
+/// a list of created objects, or an acknowledgement without a count.
+fn confirmed_finding_count(result: &Value) -> usize {
+    let response = &result["response"];
+    if let Some(ids) = response.get("finding_ids").and_then(Value::as_array) {
+        return ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect::<BTreeSet<_>>()
+            .len();
+    }
+    if let (Some(count), false) = parse_nonneg_int_strict(response.get("findings_created")) {
+        return usize::try_from(count).unwrap_or(usize::MAX);
+    }
+    response
+        .get("findings")
+        .and_then(Value::as_array)
+        .or_else(|| result.get("findings").and_then(Value::as_array))
+        .map_or(1, Vec::len)
+}
+
+#[derive(Default)]
+struct FailureStreaks {
+    source: usize,
+    gone: usize,
+    unsupported: usize,
+    failed: usize,
+}
+
+impl FailureStreaks {
+    fn record(&mut self, status: &str, reason: &str) {
+        fn count(previous: usize, matches: bool) -> usize {
+            if matches {
+                previous.saturating_add(1)
+            } else {
+                0
+            }
+        }
+        let unsupported = status == "released" && reason == "unsupported_task_type";
+        self.source = count(
+            self.source,
+            status == "error" && SOURCE_FAILURE_REASONS.contains(&reason),
+        );
+        self.gone = count(self.gone, status == "aborted_410");
+        self.unsupported = count(self.unsupported, unsupported);
+        // Mixed failures must still hit the general retry limit, even when
+        // every consecutive run of a specific failure is short.
+        self.failed = count(
+            self.failed,
+            matches!(status, "error" | "aborted_410") || unsupported,
+        );
+    }
+}
+
 /// Return the sorted list of methodology codes this CLI build can execute.
 pub fn supported_methodology_codes(
     include_website: bool,
@@ -7695,12 +7751,9 @@ impl AgentRunner {
             return Ok(summary);
         }
 
-        let mut source_failures: usize = 0;
-        let mut consecutive_task_errors: usize = 0;
+        let mut streaks = FailureStreaks::default();
         let mut consecutive_claim_429: usize = 0;
         let mut consecutive_empty: usize = 0;
-        let mut consecutive_unsupported_skips: usize = 0;
-        let mut consecutive_aborted_410: usize = 0;
 
         self.emit(
             "run_started",
@@ -7962,13 +8015,10 @@ impl AgentRunner {
             let status = result.get("status").and_then(Value::as_str).unwrap_or("");
             let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
 
+            streaks.record(status, reason);
             match status {
                 "completed" => {
                     *summary.roles.entry(role.clone()).or_insert(0) += 1;
-                    source_failures = 0;
-                    consecutive_task_errors = 0;
-                    consecutive_unsupported_skips = 0;
-                    consecutive_aborted_410 = 0;
                     summary.tasks_completed += 1;
 
                     let tid = result
@@ -7986,21 +8036,9 @@ impl AgentRunner {
 
                     match outcome {
                         "finding" => {
-                            let created = result
-                                .get("response")
-                                .and_then(|r| r.get("findings_created"))
-                                .and_then(|v| parse_nonneg_int_strict(Some(v)).0)
-                                .filter(|&n| n > 0)
-                                .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-                            if let Some(c) = created {
-                                summary.findings_submitted += c;
-                            } else if let Some(fs) =
-                                result.get("findings").and_then(Value::as_array)
-                            {
-                                summary.findings_submitted += fs.len().max(1);
-                            } else {
-                                summary.findings_submitted += 1;
-                            }
+                            summary.findings_submitted = summary
+                                .findings_submitted
+                                .saturating_add(confirmed_finding_count(&result));
                         }
                         "cleared" => summary.cleared_submitted += 1,
                         "verification" => summary.verifications_submitted += 1,
@@ -8021,25 +8059,9 @@ impl AgentRunner {
                         }),
                     );
                 }
-                "error" => {
-                    summary.errors += 1;
-                    consecutive_task_errors += 1;
-                    consecutive_unsupported_skips = 0;
-                    if SOURCE_FAILURE_REASONS.contains(&reason) {
-                        source_failures += 1;
-                    }
-                }
-                "released" if reason == "unsupported_task_type" => {
-                    consecutive_unsupported_skips += 1;
-                }
-                "aborted_410" => {
-                    summary.aborted_410 += 1;
-                    consecutive_aborted_410 = consecutive_aborted_410.saturating_add(1);
-                    consecutive_unsupported_skips = 0;
-                }
-                _ => {
-                    consecutive_unsupported_skips = 0;
-                }
+                "error" => summary.errors += 1,
+                "aborted_410" => summary.aborted_410 += 1,
+                _ => {}
             }
 
             let unrel_after = self.unreleased_snapshot();
@@ -8059,7 +8081,7 @@ impl AgentRunner {
                         "daily_budget_cap_waiting",
                         &json!({"task_id": result.get("task_id").cloned().unwrap_or(Value::Null)}),
                     );
-                    consecutive_task_errors = 0;
+                    streaks = FailureStreaks::default();
                     consecutive_empty = consecutive_empty.saturating_add(1);
                     let delay = self.empty_queue_delay(consecutive_empty);
                     if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
@@ -8094,26 +8116,23 @@ impl AgentRunner {
                 );
                 break;
             }
-            if consecutive_aborted_410 >= MAX_CONSECUTIVE_ABORTED_410 {
+            if streaks.gone >= MAX_CONSECUTIVE_ABORTED_410 {
                 summary.stopped_reason = "repeated_lease_gone".to_string();
-                self.emit(
-                    "repeated_lease_gone",
-                    &json!({"aborted_410": consecutive_aborted_410}),
-                );
+                self.emit("repeated_lease_gone", &json!({"aborted_410": streaks.gone}));
                 break;
             }
-            if consecutive_unsupported_skips >= MAX_CONSECUTIVE_UNSUPPORTED_SKIPS {
+            if streaks.unsupported >= MAX_CONSECUTIVE_UNSUPPORTED_SKIPS {
                 if continuous && target_task_id.is_none() {
                     let delay = 60.0;
                     self.emit(
                         "backoff_cooldown",
                         &json!({
                             "reason": "unsupported_task_type_loop",
-                            "count": consecutive_unsupported_skips,
+                            "count": streaks.unsupported,
                             "delay": delay,
                         }),
                     );
-                    consecutive_unsupported_skips = 0;
+                    streaks = FailureStreaks::default();
                     if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
                         .await
                         .is_err()
@@ -8126,22 +8145,22 @@ impl AgentRunner {
                 summary.stopped_reason = "unsupported_task_type_loop".to_string();
                 self.emit(
                     "unsupported_task_type_loop",
-                    &json!({"skips": consecutive_unsupported_skips}),
+                    &json!({"skips": streaks.unsupported}),
                 );
                 break;
             }
-            if source_failures >= MAX_CONSECUTIVE_SOURCE_FAILURES {
+            if streaks.source >= MAX_CONSECUTIVE_SOURCE_FAILURES {
                 if continuous && target_task_id.is_none() {
                     let delay = 45.0;
                     self.emit(
                         "backoff_cooldown",
                         &json!({
                             "reason": "sources_unreachable",
-                            "count": source_failures,
+                            "count": streaks.source,
                             "delay": delay,
                         }),
                     );
-                    source_failures = 0;
+                    streaks = FailureStreaks::default();
                     if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
                         .await
                         .is_err()
@@ -8152,21 +8171,21 @@ impl AgentRunner {
                     continue;
                 }
                 summary.stopped_reason = "sources_unreachable".to_string();
-                self.emit("sources_unreachable", &json!({"failures": source_failures}));
+                self.emit("sources_unreachable", &json!({"failures": streaks.source}));
                 break;
             }
-            if consecutive_task_errors >= MAX_CONSECUTIVE_TASK_ERRORS {
+            if streaks.failed >= MAX_CONSECUTIVE_TASK_ERRORS {
                 if continuous && target_task_id.is_none() {
                     let delay = 60.0;
                     self.emit(
                         "backoff_cooldown",
                         &json!({
                             "reason": "consecutive_errors",
-                            "count": consecutive_task_errors,
+                            "count": streaks.failed,
                             "delay": delay,
                         }),
                     );
-                    consecutive_task_errors = 0;
+                    streaks = FailureStreaks::default();
                     if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
                         .await
                         .is_err()
@@ -8177,10 +8196,7 @@ impl AgentRunner {
                     continue;
                 }
                 summary.stopped_reason = "consecutive_errors".to_string();
-                self.emit(
-                    "consecutive_errors",
-                    &json!({"errors": consecutive_task_errors}),
-                );
+                self.emit("consecutive_errors", &json!({"errors": streaks.failed}));
                 break;
             }
 
@@ -8188,21 +8204,18 @@ impl AgentRunner {
             if has_more_room {
                 let backoff = if status == "released" && reason == "unsupported_task_type" {
                     Some(
-                        (1.0 * 2.0_f64
-                            .powi(consecutive_unsupported_skips.saturating_sub(1).min(4) as i32))
-                        .min(10.0),
+                        (1.0 * 2.0_f64.powi(streaks.unsupported.saturating_sub(1).min(4) as i32))
+                            .min(10.0),
                     )
                 } else if status == "error" && SOURCE_FAILURE_REASONS.contains(&reason) {
-                    Some((SOURCE_FAILURE_BACKOFF_SECONDS * source_failures as f64).min(8.0))
+                    Some((SOURCE_FAILURE_BACKOFF_SECONDS * streaks.source as f64).min(8.0))
                 } else if status == "error" {
-                    Some((0.5 * consecutive_task_errors as f64).min(5.0))
+                    Some((0.5 * streaks.failed as f64).min(5.0))
                 } else if status == "aborted_410" {
                     let base = self.poll_interval.clamp(0.05, 1.0);
                     Some(
-                        (base
-                            * 2.0_f64
-                                .powi(consecutive_aborted_410.saturating_sub(1).min(4) as i32))
-                        .min(16.0),
+                        (base * 2.0_f64.powi(streaks.gone.saturating_sub(1).min(4) as i32))
+                            .min(16.0),
                     )
                 } else {
                     None
@@ -8223,7 +8236,7 @@ impl AgentRunner {
             && effective_max > 0
             && summary.tasks_claimed >= effective_max
         {
-            if summary.tasks_completed == 0 && summary.aborted_410 > 0 {
+            if summary.aborted_410 == summary.tasks_claimed {
                 summary.stopped_reason = "repeated_lease_gone".to_string();
             } else {
                 summary.stopped_reason = "max_tasks_reached".to_string();
@@ -11620,6 +11633,49 @@ mod tests {
         assert_eq!(rels[0]["reason"], "execution_error");
     }
 
+    #[test]
+    fn worker_streaks_count_only_adjacent_matching_results() {
+        let mut streaks = FailureStreaks::default();
+        for _ in 0..4 {
+            streaks.record("error", "network_error");
+        }
+        assert_eq!(streaks.source, 4);
+        streaks.record("error", "digest_mismatch");
+        assert_eq!(streaks.source, 0);
+        streaks.record("error", "policy_blocked");
+        assert_eq!(streaks.source, 1);
+        streaks.record("aborted_410", "");
+        assert_eq!(streaks.source, 0);
+        streaks.record("released", "unsupported_task_type");
+        assert_eq!(streaks.gone, 0);
+        assert_eq!(streaks.unsupported, 1);
+        assert_eq!(streaks.failed, 8);
+        streaks.record("released", "finding_closed");
+        assert_eq!(streaks.failed, 0);
+        streaks.record("error", "network_error");
+        streaks.record("completed", "");
+        assert_eq!(streaks.failed, 0);
+        assert_eq!(streaks.source, 0);
+    }
+
+    #[test]
+    fn worker_finding_totals_prefer_confirmed_ids_and_keep_explicit_zero() {
+        for (response, expected) in [
+            (
+                json!({"finding_ids":["f1","f1","f2"], "findings_created":3}),
+                2,
+            ),
+            (json!({"finding_ids":[]}), 0),
+            (json!({"findings_created":0}), 0),
+            (json!({"findings_created":"2"}), 2),
+            (json!({"findings":[{}]}), 1),
+            (json!({"status":"completed"}), 3),
+        ] {
+            let result = json!({"findings":[{},{},{}],"response":response});
+            assert_eq!(confirmed_finding_count(&result), expected, "{result}");
+        }
+    }
+
     #[tokio::test]
     async fn audit_30_repeated_aborted_410_backoff_and_fatal_stopped_reason() {
         use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
@@ -11632,11 +11688,20 @@ mod tests {
                 "/api/desk/next",
                 post(|State(c): State<Arc<AtomicUsize>>| async move {
                     let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    // After the all-gone scenarios, interleave a released
+                    // unsupported task between two groups of dead leases.
+                    let kind = if n == MAX_CONSECUTIVE_ABORTED_410 + 2
+                        || n == 2 * MAX_CONSECUTIVE_ABORTED_410 + 2
+                    {
+                        "unsupported"
+                    } else {
+                        "anomaly_scan"
+                    };
                     Json(json!({
                         "lease_id": format!("lse-410-{n}"),
                         "task": {
                             "id": format!("tsk-410-{n}"),
-                            "task_type": "anomaly_scan",
+                            "task_type": kind,
                             "methodology_code": "M1",
                             "payload": {}
                         }
@@ -11646,6 +11711,10 @@ mod tests {
             .route(
                 "/api/desk/beat",
                 post(|| async { (StatusCode::GONE, Json(json!({"detail": "lease expired"}))) }),
+            )
+            .route(
+                "/api/desk/release",
+                post(|| async { Json(json!({"status":"released"})) }),
             )
             .route(
                 "/api/agents/disconnect",
@@ -11699,10 +11768,27 @@ mod tests {
             .run_loop(Some(10), false, None, None, false, false, None)
             .await
             .expect("s2");
-        srv.abort();
+
         assert_eq!(s2.stopped_reason, "repeated_lease_gone");
         assert_eq!(s2.tasks_claimed, MAX_CONSECUTIVE_ABORTED_410);
         assert_eq!(s2.aborted_410, MAX_CONSECUTIVE_ABORTED_410);
+
+        let mixed = r2
+            .run_loop(
+                Some((MAX_CONSECUTIVE_ABORTED_410 + 2) as u64),
+                false,
+                None,
+                None,
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        srv.abort();
+        assert_eq!(mixed.aborted_410, MAX_CONSECUTIVE_ABORTED_410);
+        assert_eq!(mixed.tasks_claimed, MAX_CONSECUTIVE_ABORTED_410 + 2);
+        assert_eq!(mixed.stopped_reason, "max_tasks_reached");
     }
 
     #[tokio::test]

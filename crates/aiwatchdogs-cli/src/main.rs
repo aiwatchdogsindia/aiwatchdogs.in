@@ -1035,7 +1035,7 @@ fn run_summary_exit_code(summary: &RunSummary, targeted_task_id: Option<&str>) -
             | "provider_config_error"
     );
     let zero_completed_with_errors = summary.tasks_completed == 0
-        && summary.errors > 0
+        && (summary.errors > 0 || summary.aborted_410 > 0)
         && summary.stopped_reason != "budget_exhausted";
     if is_fatal_stop || zero_completed_with_errors {
         eprintln!(
@@ -6366,6 +6366,23 @@ mod tests {
         };
         assert!(flag_hub.read_only);
         assert!(Cli::try_parse_from(["aiwatchdogs", "hub", "--read-only=maybe"]).is_err());
+    }
+
+    #[test]
+    fn empty_queue_after_a_lost_lease_is_not_a_clean_empty_run() {
+        let mut summary = RunSummary::new(
+            "alice",
+            "https://aiwatchdogs.in",
+            "https://aiwatchdogs.in/u/alice",
+        );
+        summary.stopped_reason = "queue_empty".to_owned();
+        assert_eq!(run_summary_exit_code(&summary, None), ExitCode::SUCCESS);
+        summary.tasks_claimed = 1;
+        summary.aborted_410 = 1;
+        assert_eq!(run_summary_exit_code(&summary, None), ExitCode::FAILURE);
+        summary.tasks_claimed += 1;
+        summary.tasks_completed = 1;
+        assert_eq!(run_summary_exit_code(&summary, None), ExitCode::SUCCESS);
     }
 
     #[test]
