@@ -3483,6 +3483,18 @@ fn validate_p9_context<'a>(
                             "{prefix}.delay_days must be null or 0 when disruption_type is 'flawless_conduct'."
                         ));
                     }
+                    // Mirror the unconditional pre-document check in run_p9.
+                    // Smaller differences may be explained by an explicit duration.
+                    if d > 0 && matches!(dtype, Some("delayed" | "postponed" | "rescheduled")) {
+                        if let Some((start, end)) = sdt.zip(edt).filter(|(s, e)| e >= s) {
+                            let span = (end - start).num_days();
+                            if (d - span).abs() > 30 {
+                                errors.push(format!(
+                                    "{prefix}.delay_days ({d}) differs from the scheduled-to-event interval ({span} days) by more than 30 days. Check the date pair or leave the delay null if unmeasured."
+                                ));
+                            }
+                        }
+                    }
                 }
                 _ => errors.push(format!(
                     "{prefix}.delay_days must be null or an integer from 0 to {MAX_DELAY_DAYS}."

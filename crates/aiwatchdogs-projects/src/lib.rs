@@ -914,6 +914,44 @@ mod tests {
     }
 
     #[test]
+    fn exam_delay_does_not_measure_an_unrelated_compliance_or_review_period() {
+        let pdir = repo_projects_dir();
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("auditing-government-exams.json")).unwrap(),
+        )
+        .unwrap();
+        let coverage: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("auditing-government-exams/coverage.json")).unwrap(),
+        )
+        .unwrap();
+        let tasks = manifest["tasks"].as_array().unwrap();
+        for id in [
+            "p9-state-west-bengal-wb-tet-inservice-2026-0270",
+            "p9-union-ncte-tet-inservice-2026-0771",
+            "p9-union-cbse-class-12-2026-0418",
+        ] {
+            let t = tasks.iter().find(|t| t["id"] == id).unwrap();
+            let spec = &t["payload"]["context"]["auditing_government_exams"];
+            assert_eq!(spec.get("delay_days"), Some(&Value::Null), "{id}");
+        }
+        for row in coverage["sample_leads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(coverage["anchor_cases"].as_array().unwrap())
+        {
+            let task = tasks.iter().find(|t| t["id"] == row["task_id"]).unwrap();
+            let spec = &task["payload"]["context"]["auditing_government_exams"];
+            assert_eq!(
+                row.get("delay_days"),
+                spec.get("delay_days"),
+                "{}",
+                row["task_id"]
+            );
+        }
+    }
+
+    #[test]
     fn f043_p9_rejects_notice_date_disagreeing_with_outcome_document_ref() {
         let mut p9 = make_valid_project("p9-notice-check", "P9", "active");
         p9["tasks"][0]["id"] = json!("p9-union-cuet-pg-0001");
@@ -966,6 +1004,18 @@ mod tests {
             validate_project(&p9, Some("p9-notice-check")),
             Vec::<String>::new()
         );
+
+        // Match the engine's preliminary check, before documentary evidence is loaded.
+        for (days, expected_error) in [(json!(82), false), (json!(83), true), (Value::Null, false)]
+        {
+            p9["tasks"][0]["payload"]["context"]["auditing_government_exams"]["delay_days"] = days;
+            let errors = validate_project(&p9, Some("p9-notice-check"));
+            assert_eq!(
+                errors.iter().any(|e| e.contains("delay_days")),
+                expected_error,
+                "{errors:?}"
+            );
+        }
     }
 
     #[test]

@@ -6510,7 +6510,7 @@
       "exam_category": "teaching_and_faculty",
       "scheduled_date": "2025-09-01",
       "actual_or_event_date": "2026-05-29",
-      "delay_days": 366,
+      "delay_days": null,
       "disruption_type": "postponed",
       "disruption_reason_category": "judicial_or_policy_review",
       "signal_category": "postponed",
@@ -6527,7 +6527,7 @@
       "secondary_url": null,
       "portal_url": "https://sansad.in/ls/questions/questions-and-answers",
       "is_anchor_case": false,
-      "severity": "high",
+      "severity": "medium",
       "status": "corpus_queued"
     },
     {
@@ -6548,7 +6548,7 @@
       "exam_category": "teaching_and_faculty",
       "scheduled_date": "2025-09-01",
       "actual_or_event_date": "2026-05-29",
-      "delay_days": 366,
+      "delay_days": null,
       "disruption_type": "postponed",
       "disruption_reason_category": "judicial_or_policy_review",
       "signal_category": "postponed",
@@ -6565,7 +6565,7 @@
       "secondary_url": null,
       "portal_url": "https://sansad.in/ls/questions/questions-and-answers",
       "is_anchor_case": false,
-      "severity": "high",
+      "severity": "medium",
       "status": "corpus_queued"
     },
     {
