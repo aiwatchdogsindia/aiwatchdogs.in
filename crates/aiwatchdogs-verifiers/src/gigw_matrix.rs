@@ -351,6 +351,17 @@ static MATRIX_CACHE: RwLock<Option<Arc<Value>>> = RwLock::new(None);
 static NON_UNION_HOSTS: LazyLock<HashSet<String>> =
     LazyLock::new(|| directory_for_candidates(&candidate_gov_info_dirs()));
 
+/// Fingerprint the exact directory snapshot used by `is_non_union_domain`.
+/// The same exclusions can come from local batches or the standalone bundle.
+pub fn non_union_hosts_sha256() -> &'static str {
+    static DIGEST: LazyLock<String> = LazyLock::new(|| {
+        let mut hosts: Vec<_> = NON_UNION_HOSTS.iter().map(String::as_str).collect();
+        hosts.sort_unstable();
+        aiwatchdogs_core::compute_sha256(hosts.join("\n").as_bytes())
+    });
+    DIGEST.as_str()
+}
+
 fn candidate_gov_info_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     dirs.push(aiwatchdogs_projects::default_projects_dir().join("gov-in-public-information"));

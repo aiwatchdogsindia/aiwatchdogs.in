@@ -44,3 +44,66 @@ fn shared_project_rules_are_part_of_the_recorded_script_hash() {
         );
     }
 }
+
+#[test]
+fn website_fingerprint_tracks_the_active_exclusions_independently_of_order() {
+    // The verifier intentionally snapshots its scope once per worker. Give
+    // each fixture its own process without changing the parent environment.
+    const PROBE: &str = "AWD_TEST_W1_SCOPE_HASH";
+    if let Some(path) = std::env::var_os(PROBE) {
+        let fp = get_engine_fingerprint("W1", &Context::new(), None).unwrap();
+        std::fs::write(path, fp["combined_hash"].as_str().unwrap()).unwrap();
+        return;
+    }
+
+    let run = |batch: &str, union: &str| {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("gov-in-public-information");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("batch-0001.csv"), batch).unwrap();
+        std::fs::write(
+            dir.join("host-scopes.json"),
+            serde_json::json!({
+                "total_web_hosts": 3, "union_hosts":[union]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let path = root.path().join("result");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "website_fingerprint_tracks_the_active_exclusions_independently_of_order",
+            ])
+            .env(PROBE, &path)
+            .env("AIWATCHDOGS_PROJECTS_DIR", root.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        std::fs::read_to_string(&path).unwrap()
+    };
+    let batch = "domain\na.gov.in\nb.gov.in\nc.gov.in\n";
+    let base = run(batch, "a.gov.in");
+    assert_eq!(
+        base,
+        run("domain\nC.gov.in\na.gov.in\nb.gov.in\n", "a.gov.in")
+    );
+    assert_ne!(base, run(batch, "b.gov.in"));
+}
+
+#[test]
+fn verifier_digest_includes_the_directory_loader_and_build_snapshot_rules() {
+    let sources = source_digest(
+        "aiwatchdogs-verifiers",
+        &[
+            "lib.rs",
+            "gigw_matrix.rs",
+            "reading_verifier.rs",
+            "swarm_verifier.rs",
+            "website_directory.rs",
+            "../build.rs",
+        ],
+    );
+    let manifest = get_engine_fingerprint("W1", &Context::new(), None).unwrap();
+    assert_eq!(manifest["verifiers_sha256"], sources);
+}

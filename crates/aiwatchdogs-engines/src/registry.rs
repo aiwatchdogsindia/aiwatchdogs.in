@@ -257,20 +257,17 @@ fn engine_module_sha256(code: &str) -> Option<&'static str> {
             Some(
                 W1_HASH
                     .get_or_init(|| {
-                        let mut hasher = Sha256::new();
-                        for (path, src) in [
+                        source_digest(&[
                             ("gov_pages.rs", include_str!("gov_pages.rs")),
                             (
                                 "aiwatchdogs-verifiers/gigw_matrix.rs",
                                 include_str!("../../aiwatchdogs-verifiers/src/gigw_matrix.rs"),
                             ),
-                        ] {
-                            hasher.update(path.as_bytes());
-                            hasher.update(b"\0");
-                            hasher.update(src.as_bytes());
-                            hasher.update(b"\0");
-                        }
-                        hex::encode(hasher.finalize())
+                            (
+                                "w1-non-union.sha256",
+                                aiwatchdogs_verifiers::gigw_matrix::non_union_hosts_sha256(),
+                            ),
+                        ])
                     })
                     .as_str(),
             )
@@ -343,6 +340,14 @@ fn verifiers_source_sha256() -> &'static str {
             (
                 "swarm_verifier.rs",
                 include_str!("../../aiwatchdogs-verifiers/src/swarm_verifier.rs"),
+            ),
+            (
+                "website_directory.rs",
+                include_str!("../../aiwatchdogs-verifiers/src/website_directory.rs"),
+            ),
+            (
+                "../build.rs",
+                include_str!("../../aiwatchdogs-verifiers/build.rs"),
             ),
         ])
     })
