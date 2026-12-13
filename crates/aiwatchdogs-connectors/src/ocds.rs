@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
+use aiwatchdogs_core::numbers::parse_decimal;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
@@ -345,7 +346,7 @@ pub fn normalize_currency(raw: Option<&Value>) -> String {
     }
     if matches!(
         text.as_str(),
-        "RS" | "RS." | "RUPEES" | "INDIAN RUPEES" | "₹"
+        "RS" | "RS." | "RUPEE" | "RUPEES" | "INDIAN RUPEE" | "INDIAN RUPEES" | "₹"
     ) {
         return "INR".to_string();
     }
@@ -524,6 +525,108 @@ pub fn is_ocds_flat_row(headers: &HashSet<String>) -> bool {
         >= 2
 }
 
+/// A supplier's allocation belongs to one award. An unmarked share may be a
+/// fraction or a percentage, resolved only after seeing the whole consortium.
+#[derive(Default, Clone, Copy)]
+pub struct SupplierAllocation {
+    pub amount_inr: Option<f64>,
+    pub share: Option<f64>,
+    pub percentage: bool,
+}
+
+impl SupplierAllocation {
+    /// Read either a nested supplier object or a flat supplier from an award.
+    pub fn from_supplier(supplier: &Map<String, Value>, award_currency: &str) -> Self {
+        Self::read(
+            |key| {
+                supplier.get(key).or_else(|| {
+                    let (outer, inner) = key.split_once('/')?;
+                    supplier.get(outer)?.get(inner)
+                })
+            },
+            award_currency,
+        )
+    }
+
+    fn read<'a>(field: impl Fn(&str) -> Option<&'a Value>, award_currency: &str) -> Self {
+        let mut amount_inr = [
+            "award_amount_inr",
+            "amount_inr",
+            "value_inr",
+            "share_inr",
+            "share_amount_inr",
+            "supplier_value_inr",
+        ]
+        .into_iter()
+        .find_map(|key| to_float_opt_strict(field(key)).filter(|&v| v >= 0.0));
+        if amount_inr.is_none() {
+            let currency = normalize_currency(
+                field("value/currency")
+                    .filter(|v| !is_empty_value(Some(v)))
+                    .or_else(|| field("currency")),
+            );
+            let currency = if currency.is_empty() {
+                award_currency
+            } else {
+                &currency
+            };
+            if currency.is_empty() || currency == "INR" {
+                amount_inr = to_float_opt_strict(field("value/amount")).filter(|&v| v >= 0.0);
+            }
+        }
+        let share = ["share_pct", "share_percent", "percentage", "share"]
+            .into_iter()
+            .find_map(|key| {
+                let raw = field(key)?;
+                let (v, percent) = if let Some(s) = raw.as_str() {
+                    let text = s.trim();
+                    (
+                        parse_decimal(text.strip_suffix('%').unwrap_or(text))?,
+                        text.ends_with('%'),
+                    )
+                } else {
+                    (raw.as_f64()?, false)
+                };
+                (0.0..=100.0)
+                    .contains(&v)
+                    .then_some((v, percent || key != "share"))
+            });
+        Self {
+            amount_inr,
+            share: share.map(|(v, _)| v),
+            percentage: share.is_some_and(|(_, pct)| pct),
+        }
+    }
+
+    fn into_supplier(self, id: &str, name: &str) -> Value {
+        // Whitelist the numerical evidence. Never copy arbitrary supplier metadata.
+        let mut obj = Map::new();
+        obj.insert("id".into(), Value::String(id.into()));
+        obj.insert("name".into(), Value::String(name.into()));
+        if self.amount_inr.is_some() {
+            obj.insert("value_inr".into(), opt_f64_to_value(self.amount_inr));
+        }
+        if self.share.is_some() {
+            let key = if self.percentage {
+                "share_pct"
+            } else {
+                "share"
+            };
+            obj.insert(key.into(), opt_f64_to_value(self.share));
+        }
+        Value::Object(obj)
+    }
+}
+
+fn first_currency<'a>(fields: impl IntoIterator<Item = Option<&'a Value>>) -> String {
+    normalize_currency(
+        fields
+            .into_iter()
+            .flatten()
+            .find(|v| !is_empty_value(Some(v))),
+    )
+}
+
 struct ParsedAward {
     id: String,
     status: String,
@@ -532,7 +635,7 @@ struct ParsedAward {
     value: Option<f64>,
     currency: String,
     value_inr: Option<f64>,
-    suppliers: Vec<(String, String)>, // (id, name)
+    suppliers: Vec<Value>,
 }
 
 impl ParsedAward {
@@ -546,17 +649,7 @@ impl ParsedAward {
         obj.insert("value".into(), opt_f64_to_value(self.value));
         obj.insert("currency".into(), Value::String(self.currency.clone()));
         obj.insert("value_inr".into(), opt_f64_to_value(self.value_inr));
-        let sups: Vec<Value> = self
-            .suppliers
-            .iter()
-            .map(|(sid, sname)| {
-                let mut m = Map::new();
-                m.insert("id".into(), Value::String(sid.clone()));
-                m.insert("name".into(), Value::String(sname.clone()));
-                Value::Object(m)
-            })
-            .collect();
-        obj.insert("suppliers".into(), Value::Array(sups));
+        obj.insert("suppliers".into(), Value::Array(self.suppliers.clone()));
         Value::Object(obj)
     }
 }
@@ -627,7 +720,12 @@ pub fn flatten_ocds_release(
         }
         let aw_id = val_to_str(aw.get("id"));
         let aw_val_obj = unwrap_dict(aw.get("value")).unwrap_or(&empty_map);
-        let aw_cur_raw = normalize_currency(aw_val_obj.get("currency"));
+        let aw_cur_raw = first_currency([
+            aw_val_obj.get("currency"),
+            aw.get("currency"),
+            release.get("award_currency"),
+            release.get("currency"),
+        ]);
         let aw_amt_opt = to_float_opt_strict(aw_val_obj.get("amount"));
         let aw_assumed_inr = aw_cur_raw.is_empty() && aw_amt_opt.is_some() && assume_inr;
         if aw_assumed_inr {
@@ -654,14 +752,15 @@ pub fn flatten_ocds_release(
             val_to_str(aw_cp.get("startDate")).as_str(),
         ]);
 
-        let mut aw_suppliers: Vec<(String, String)> = Vec::new();
+        let mut aw_suppliers = Vec::new();
         for sup in unwrap_list_of_dicts(aw.get("suppliers")) {
             let sname = val_to_str(sup.get("name"));
             let sid = val_to_str(sup.get("id"));
             if sname.is_empty() && sid.is_empty() {
                 continue;
             }
-            aw_suppliers.push((sid.clone(), sname.clone()));
+            let allocation = SupplierAllocation::from_supplier(sup, &aw_effective_cur);
+            aw_suppliers.push(allocation.into_supplier(&sid, &sname));
             let skey = (sid.to_ascii_lowercase(), sname.to_ascii_lowercase());
             if seen_supplier_keys.insert(skey) {
                 all_supplier_dicts.push((sid.clone(), sname.clone()));
@@ -685,9 +784,7 @@ pub fn flatten_ocds_release(
     }
 
     let first_award_parsed = parsed_awards.first();
-    let first_supplier: Option<&(String, String)> = first_award_parsed
-        .and_then(|a| a.suppliers.first())
-        .or_else(|| all_supplier_dicts.first());
+    let first_supplier: Option<&(String, String)> = all_supplier_dicts.first();
     let total_award_value_inr: Option<f64> = if inr_award_values.is_empty() {
         None
     } else {
@@ -743,7 +840,12 @@ pub fn flatten_ocds_release(
 
     let tender_val_obj = unwrap_dict(tender.get("value")).unwrap_or(&empty_map);
     let tender_amount_opt = to_float_opt_strict(tender_val_obj.get("amount"));
-    let est_cur_raw = normalize_currency(tender_val_obj.get("currency"));
+    let est_cur_raw = first_currency([
+        tender_val_obj.get("currency"),
+        tender.get("currency"),
+        release.get("estimate_currency"),
+        release.get("currency"),
+    ]);
     let est_assumed_inr = est_cur_raw.is_empty() && tender_amount_opt.is_some() && assume_inr;
     if est_assumed_inr {
         currency_assumed_inr = true;
@@ -1136,15 +1238,12 @@ pub fn normalize_ocds_flat_row(
     let mut currency_assumed_inr = false;
 
     let tender_val_opt = to_float_opt_strict(row.get("tender/value/amount"));
-    let est_cur_raw = normalize_currency(
-        row.get("tender/value/currency")
-            .filter(|v| !is_empty_value(Some(v)))
-            .or_else(|| {
-                row.get("estimate_currency")
-                    .filter(|v| !is_empty_value(Some(v)))
-            })
-            .or_else(|| row.get("currency").filter(|v| !is_empty_value(Some(v)))),
-    );
+    let est_cur_raw = first_currency([
+        row.get("tender/value/currency"),
+        row.get("tender/currency"),
+        row.get("estimate_currency"),
+        row.get("currency"),
+    ]);
     let est_assumed_inr = est_cur_raw.is_empty() && tender_val_opt.is_some() && assume_inr;
     if est_assumed_inr {
         currency_assumed_inr = true;
@@ -1214,15 +1313,12 @@ pub fn normalize_ocds_flat_row(
         }
         let aw_id = val_to_str(row.get(&format!("{prefix}/id")));
         let aw_amt_opt = to_float_opt_strict(row.get(&format!("{prefix}/value/amount")));
-        let aw_cur_raw = normalize_currency(
-            row.get(&format!("{prefix}/value/currency"))
-                .filter(|v| !is_empty_value(Some(v)))
-                .or_else(|| {
-                    row.get("award_currency")
-                        .filter(|v| !is_empty_value(Some(v)))
-                })
-                .or_else(|| row.get("currency").filter(|v| !is_empty_value(Some(v)))),
-        );
+        let aw_cur_raw = first_currency([
+            row.get(&format!("{prefix}/value/currency")),
+            row.get(&format!("{prefix}/currency")),
+            row.get("award_currency"),
+            row.get("currency"),
+        ]);
         let aw_assumed_inr = aw_cur_raw.is_empty() && aw_amt_opt.is_some() && assume_inr;
         if aw_assumed_inr {
             currency_assumed_inr = true;
@@ -1253,7 +1349,7 @@ pub fn normalize_ocds_flat_row(
             .as_str(),
         ]);
 
-        let mut aw_suppliers: Vec<(String, String)> = Vec::new();
+        let mut aw_suppliers = Vec::new();
         if let Some(sindices) = suppliers_by_award.get(&aidx) {
             for &sidx in sindices {
                 let sname = val_to_str(row.get(&format!("{prefix}/suppliers/{sidx}/name")));
@@ -1261,7 +1357,11 @@ pub fn normalize_ocds_flat_row(
                 if sname.is_empty() && sid.is_empty() {
                     continue;
                 }
-                aw_suppliers.push((sid.clone(), sname.clone()));
+                let allocation = SupplierAllocation::read(
+                    |key| row.get(&format!("{prefix}/suppliers/{sidx}/{key}")),
+                    &aw_effective_cur,
+                );
+                aw_suppliers.push(allocation.into_supplier(&sid, &sname));
                 let skey = (sid.to_ascii_lowercase(), sname.to_ascii_lowercase());
                 if seen_supplier_keys.insert(skey) {
                     all_supplier_dicts.push((sid.clone(), sname.clone()));
@@ -1361,9 +1461,7 @@ pub fn normalize_ocds_flat_row(
         cls_desc
     };
 
-    let first_sup = first_award_parsed
-        .and_then(|a| a.suppliers.first())
-        .or_else(|| all_supplier_dicts.first());
+    let first_sup = all_supplier_dicts.first();
     let vendor_name = if award0_inactive {
         first_sup.map(|(_, n)| n.clone()).unwrap_or_default()
     } else {
