@@ -882,6 +882,12 @@ where
         .unwrap_or(1)
         .max(1);
     verify_ctx.insert("min_rows".into(), json!(min_rows));
+    if let Some(require_text) = reading_ctx
+        .get("require_text_verification")
+        .and_then(Value::as_bool)
+    {
+        verify_ctx.insert("require_text_verification".into(), json!(require_text));
+    }
     let mut max_page = reading_ctx
         .get("page_count")
         .and_then(Value::as_u64)
@@ -1898,6 +1904,7 @@ pub fn build_coding_agent_reading_bundle_with_meta(
         "expected_grand_total",
         "required_fields",
         "numeric_fields",
+        "require_text_verification",
         "page_count",
         "min_rows",
         "periods",
@@ -2674,7 +2681,7 @@ mod tests {
             "payload": {
                 "hub_spawned": true,
                 "discovered_by_task_id": "s1-1",
-                "context": {"reading": {"extraction_schema": {
+                "context": {"reading": {"require_text_verification": true, "extraction_schema": {
                     "document_type": "district_roster",
                     "required_fields": ["district"],
                     "numeric_fields": ["count"],
@@ -2693,6 +2700,7 @@ mod tests {
         assert!(prompt.contains("Document type: district_roster"));
         assert!(prompt.contains("Minimum rows expected: 2"));
         let bundle = bundle_for(&task);
+        assert_eq!(bundle["reading_context"]["require_text_verification"], true);
         assert_eq!(
             bundle["reading_context"]["document_type"],
             "district_roster"

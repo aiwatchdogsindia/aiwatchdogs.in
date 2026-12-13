@@ -2331,6 +2331,37 @@ fn build_outcome(
     }
 }
 
+fn check_document_digest(
+    submission: &Map<String, Value>,
+    expected: Option<&str>,
+    checks: &mut Map<String, Value>,
+    errors: &mut Vec<String>,
+) {
+    let digest = submission
+        .get("document_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let valid = if !SHA256_RE.is_match(&digest) {
+        errors.push("document_sha256 must be a valid 64-character hex SHA-256.".into());
+        false
+    } else if let Some(pin) = expected.filter(|&pin| pin != digest) {
+        errors.push(format!(
+            "document_sha256 mismatch (expected {}, got {}).",
+            pin.chars().take(12).collect::<String>(),
+            &digest[..12]
+        ));
+        false
+    } else {
+        true
+    };
+    checks.insert(
+        "document_digest".into(),
+        json!(if valid { "pass" } else { "fail" }),
+    );
+}
+
 fn parse_pos_page(val: Option<&Value>) -> Option<usize> {
     match val {
         Some(Value::Number(n)) => n
@@ -2689,11 +2720,6 @@ fn verify_budget_extraction_sanitized(
     }
 
     // 3. Document digest + page bounds
-    let sub_sha = sub_obj
-        .get("document_sha256")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
     match page_no {
         None => errors.push("'page' must be a positive integer (>= 1).".into()),
         Some(p) => {
@@ -2705,27 +2731,12 @@ fn verify_budget_extraction_sanitized(
         }
     }
 
-    if let Some(exp_sha) = &opts.expected_sha256 {
-        if sub_sha == *exp_sha {
-            checks.insert("document_digest".into(), Value::String("pass".into()));
-        } else {
-            checks.insert("document_digest".into(), Value::String("fail".into()));
-            let exp_pre: String = exp_sha.chars().take(12).collect();
-            let got_pre: String = if sub_sha.is_empty() {
-                "missing".to_string()
-            } else {
-                sub_sha.chars().take(12).collect()
-            };
-            errors.push(format!(
-                "document_sha256 mismatch (expected {exp_pre}, got {got_pre})."
-            ));
-        }
-    } else if SHA256_RE.is_match(&sub_sha) {
-        checks.insert("document_digest".into(), Value::String("pass".into()));
-    } else {
-        checks.insert("document_digest".into(), Value::String("fail".into()));
-        errors.push("Missing valid 64-char hex 'document_sha256'.".into());
-    }
+    check_document_digest(
+        sub_obj,
+        opts.expected_sha256.as_deref(),
+        &mut checks,
+        &mut errors,
+    );
 
     let Some(rows) = sub_obj
         .get("rows")
@@ -3942,31 +3953,12 @@ pub fn verify_document_extraction(
         }
     }
 
-    let sub_sha = sub_obj
-        .get("document_sha256")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if let Some(exp) = &opts.expected_sha256 {
-        if sub_sha != *exp {
-            checks.insert("document_digest".into(), Value::String("fail".into()));
-            let got = if sub_sha.is_empty() {
-                "<missing>"
-            } else {
-                &sub_sha
-            };
-            errors.push(format!(
-                "document_sha256 mismatch: expected {exp}, got {got}."
-            ));
-        } else {
-            checks.insert("document_digest".into(), Value::String("pass".into()));
-        }
-    } else if SHA256_RE.is_match(&sub_sha) {
-        checks.insert("document_digest".into(), Value::String("pass".into()));
-    } else {
-        checks.insert("document_digest".into(), Value::String("fail".into()));
-        errors.push("document_sha256 must be a valid 64-character lowercase hex SHA-256.".into());
-    }
+    check_document_digest(
+        sub_obj,
+        opts.expected_sha256.as_deref(),
+        &mut checks,
+        &mut errors,
+    );
 
     if opts.require_text_verification && !has_text_layer {
         errors.push("No extractable text layer available to verify verbatim quotes.".into());
@@ -5431,6 +5423,28 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains("missing required field 'scheme_code'")));
+    }
+
+    #[test]
+    fn reading_digest_rejects_matching_malformed_pins() {
+        let pages = BTreeMap::from([(
+            1,
+            "Budget 2024-25 Total\n1. Road Works 100.00\nGrand Total 100.00\n".to_owned(),
+        )]);
+        for kind in ["union_budget_sbe", "public_record"] {
+            for pin in ["short".to_string(), "z".repeat(64)] {
+                let report = json!({
+                    "document_sha256":pin, "page":1,
+                    "column_headers":["Budget 2024-25"],"printed_grand_total":{"be":100.0},
+                    "rows":[{"page":1,"label":"Road Works","be":100.0,
+                        "verbatim_quote":"1. Road Works 100.00"}]
+                });
+                let ctx = json!({"document_type":kind,"expected_sha256":pin});
+                let result = verify_document_extraction(&report, &pages, &ctx);
+                assert_eq!(result.checks["document_digest"], "fail", "{kind}");
+                assert!(!result.accepted);
+            }
+        }
     }
 
     #[test]

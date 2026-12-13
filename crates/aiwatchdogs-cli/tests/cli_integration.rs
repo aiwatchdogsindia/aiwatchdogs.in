@@ -596,6 +596,52 @@ fn verify_reading_enforces_pdf_sha256_and_parses_pdf_strictly() {
     );
     let parsed: Value = serde_json::from_str(&ok_out).expect("json");
     assert_eq!(parsed["accepted"], true);
+
+    // A matching CLI flag and PDF cannot override a different bundled source.
+    let mut bundle: Value = serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
+    bundle["document_sha256"] = json!(wrong_sha);
+    fs::write(&bundle_path, bundle.to_string()).unwrap();
+    let conflict = Command::new(cli_bin())
+        .arg("verify-reading")
+        .arg(&sub_path)
+        .arg("--bundle")
+        .arg(&bundle_path)
+        .arg("--pdf")
+        .arg(&pdf_path)
+        .args(["--sha256", &good_sha])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("SHA-256 mismatch"));
+
+    bundle["document_sha256"] = json!(good_sha.to_ascii_uppercase());
+    let verify = |data: &Value| {
+        fs::write(&bundle_path, data.to_string()).unwrap();
+        Command::new(cli_bin())
+            .arg("verify-reading")
+            .arg(&sub_path)
+            .arg("--bundle")
+            .arg(&bundle_path)
+            .args(["--sha256", &good_sha])
+            .output()
+            .unwrap()
+    };
+    assert!(verify(&bundle).status.success());
+    for invalid in [
+        json!([]),
+        json!({"0":"zero"}),
+        json!({"1":false}),
+        json!({"1":"text","01":"other"}),
+    ] {
+        bundle["page_texts"] = invalid;
+        assert!(!verify(&bundle).status.success(), "{bundle}");
+    }
+    bundle["page_texts"] = json!({});
+    bundle["reading_context"]["require_text_verification"] = json!(true);
+    assert!(!verify(&bundle).status.success());
+    bundle["page_texts"] =
+        json!({"1":"Demand 10 Health Scheme Revenue 100.00 Capital 50.00 Total 150.00"});
+    assert!(verify(&bundle).status.success());
 }
 
 #[test]

@@ -4531,11 +4531,18 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         .unwrap_or_else(|| Value::Object(submission_map));
 
     let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
-    let mut exp_sha: Option<String> = args
+    let mut exp_sha = args
         .expected_sha256
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+        .map(|s| s.trim().to_ascii_lowercase());
+    if exp_sha
+        .as_ref()
+        .is_some_and(|pin| !aiwatchdogs_projects::SHA256_RE.is_match(pin))
+    {
+        eprintln!("ERROR: --sha256 must contain 64 hexadecimal characters.");
+        return ExitCode::from(2);
+    }
+    let mut require_text = false;
     let mut doc_type = "union_budget_sbe".to_string();
     let mut exp_gt: Option<Value> = None;
     let mut req_fields: Option<Value> = None;
@@ -4555,22 +4562,53 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        if exp_sha.is_none() {
-            if let Some(s) = bdata.get("document_sha256").and_then(Value::as_str) {
-                let norm = s.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    exp_sha = Some(norm);
+        if let Some(raw) = bdata.get("document_sha256").filter(|v| !v.is_null()) {
+            let pin = raw.as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            if !aiwatchdogs_projects::SHA256_RE.is_match(&pin) {
+                eprintln!("ERROR: Invalid document_sha256 in reading bundle.");
+                return ExitCode::from(2);
+            }
+            if exp_sha.as_ref().is_some_and(|sha| sha != &pin) {
+                eprintln!("ERROR: SHA-256 mismatch between --sha256 and the reading bundle.");
+                return ExitCode::from(1);
+            }
+            exp_sha = Some(pin);
+        }
+        // A supplied PDF replaces the text layer after its digest is checked.
+        if args.pdf.is_none() {
+            if let Some(raw_pages) = bdata.get("page_texts") {
+                let Some(pages) = raw_pages.as_object() else {
+                    eprintln!("ERROR: Reading bundle page_texts must be an object.");
+                    return ExitCode::from(2);
+                };
+                for (key, value) in pages {
+                    let (Some(pno), Some(text)) =
+                        (key.parse::<usize>().ok().filter(|&n| n > 0), value.as_str())
+                    else {
+                        eprintln!(
+                            "ERROR: Expected a positive page number and string in page_texts."
+                        );
+                        return ExitCode::from(2);
+                    };
+                    if page_texts.insert(pno, text.to_string()).is_some() {
+                        eprintln!("ERROR: Duplicate page number {pno} in reading bundle.");
+                        return ExitCode::from(2);
+                    }
                 }
             }
         }
-        if let Some(raw_pages) = bdata.get("page_texts").and_then(Value::as_object) {
-            for (k, v) in raw_pages {
-                if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
-                    page_texts.insert(pno, txt.to_string());
-                }
+        if let Some(raw_ctx) = bdata.get("reading_context") {
+            let Some(rctx) = raw_ctx.as_object() else {
+                eprintln!("ERROR: Reading bundle reading_context must be an object.");
+                return ExitCode::from(2);
+            };
+            if let Some(value) = rctx.get("require_text_verification") {
+                let Some(flag) = value.as_bool() else {
+                    eprintln!("ERROR: require_text_verification must be a boolean.");
+                    return ExitCode::from(2);
+                };
+                require_text = flag;
             }
-        }
-        if let Some(rctx) = bdata.get("reading_context").and_then(Value::as_object) {
             if let Some(dt) = rctx.get("document_type").and_then(Value::as_str) {
                 if !dt.trim().is_empty() {
                     doc_type = dt.trim().to_string();
@@ -4687,6 +4725,7 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         ctx.insert("numeric_fields".to_string(), nf);
     }
     ctx.insert("min_rows".to_string(), json!(min_rows));
+    ctx.insert("require_text_verification".to_string(), json!(require_text));
     if let Some(mp) = max_page {
         ctx.insert("max_page".to_string(), json!(mp));
     }
