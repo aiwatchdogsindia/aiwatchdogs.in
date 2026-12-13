@@ -87,9 +87,9 @@ static LEGITIMATE_COFUNDING_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static STRONG_DUPLICATE_BILLING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:double\s+payments?|duplicate\s+payments?|paid\s+twice|billed\s+twice|(?:paid|billed|reimbursed|claimed|drawn)\s+(?:[^\n.;,]{1,45}\s+)?twice|double\s+billing|duplicate\s+billing|duplicate\s+bills?|double\s+bills?|double\s+booking|booked\s+twice|twice\s+for\s+the\s+same|two\s+bills|two\s+vouchers|two\s+receipts|duplicate\s+vouchers?|double\s+vouchers?|duplicate\s+invoices?|same\s+invoice|same\s+bill|same\s+voucher|reimbursed\s+twice|claimed\s+twice|drawn\s+twice|double\s+drawal|duplicate\s+claims?|double\s+claims?|double\s+reimbursement|double\s+disbursement|paid\s+again|re[\s-]?billed|already\s+paid\b[^\n.]{0,60}\bagain)\b",
-    )
+    Regex::new(&format!(
+        r"(?i)\b(?:double\s+payments?|duplicate\s+payments?|paid\s+twice|billed\s+twice|(?:paid|billed|reimbursed|claimed|drawn)\s+(?:[^\n.;,]{{1,45}}\s+)?(?:{RUPEE_AMOUNT}\s+)?twice|double\s+billing|duplicate\s+billing|duplicate\s+bills?|double\s+bills?|double\s+booking|booked\s+twice|twice\s+for\s+the\s+same|two\s+bills|two\s+vouchers|two\s+receipts|duplicate\s+vouchers?|double\s+vouchers?|duplicate\s+invoices?|same\s+invoice|same\s+bill|same\s+voucher|reimbursed\s+twice|claimed\s+twice|drawn\s+twice|double\s+drawal|duplicate\s+claims?|double\s+claims?|double\s+reimbursement|double\s+disbursement|paid\s+again|re[\s-]?billed|already\s+paid\b[^\n.]{{0,60}}\bagain)\b",
+    ))
     .expect("valid")
 });
 
@@ -235,8 +235,34 @@ static UNRECOVERED_RECOVERY_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid")
 });
 static MIXED_EXPOSURE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:premature payments?|without (?:ensuring )?(?:the )?completion of work|(?:before|prior to) (?:the )?completion of work)\b")
-        .expect("valid")
+    Regex::new(
+        r"(?ix)\b(?:
+        premature\s+payments?|without\s+(?:ensuring\s+)?(?:the\s+)?completion\s+of\s+work|
+        (?:before|prior\s+to)\s+(?:the\s+)?completion\s+of\s+work|
+        (?:and|plus|along\s+with)\s+(?:irregular|inadmissible|unadjusted|excess)\s+advances?
+    )\b",
+    )
+    .expect("valid")
+});
+// A contract value describes the scope of a review, even when a duplicate
+// payment is reported in the same clause.
+static PROJECT_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?ix)(?:
+        \b(?:project|scheme|contract|road|bridge|works?|tender)\s+
+            (?:cost(?:ing)?|worth|value|budget|outlay|estimated\s+(?:at|to\s+cost))\b|
+        \b(?:cost|value|budget|outlay)\s+of\s+(?:the\s+)?(?:project|contract|scheme|road|works?)\b|
+        {RUPEE_AMOUNT}\s+(?:(?:road|bridge|construction|highway|railway)\s+){{0,3}}(?:project|contract|scheme)\b
+    )")).expect("valid")
+});
+static FOLLOWUP_EXPOSURE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?ix)\b(?:
+        (?:amounted\s+to|accounted\s+for)|
+        (?:loss|overpayment|excess\s+payment|extra\s+expenditure|undue\s+benefit)
+            \s+(?:of|was|amounted\s+to)
+    )\s+{RUPEE_AMOUNT}"
+    ))
+    .expect("valid")
 });
 static CLAUSE_SKIP_AFTER_COMMA_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:resulting in|leading to|causing|thereby|amounting|which resulted in)\b")
@@ -679,6 +705,9 @@ fn exposure_amount(sentence: &str, kind: SignalKind) -> Option<f64> {
     for (_, clause) in payment_clauses(sentence) {
         let has_sig = !affirmative_signal_matches_in_clause(clause, kind).is_empty();
         if has_sig || (preceding_signal && OVERPAYMENT_AMOUNT_RE.is_match(clause.trim())) {
+            if PROJECT_VALUE_RE.is_match(clause) {
+                return None;
+            }
             for amt in extract_amounts_inr(clause)? {
                 if !unique_amounts.iter().any(|&x| (x - amt).abs() < 1e-6) {
                     unique_amounts.push(amt);
@@ -696,6 +725,10 @@ fn followup_exposure_amount(sentence: &str, kind: SignalKind) -> Option<f64> {
     }
     if has_affirmative_signal(sentence, kind) {
         return exposure_amount(sentence, kind);
+    }
+    // A connective like "thus" is not by itself an attribution of money.
+    if !FOLLOWUP_EXPOSURE_RE.is_match(sentence) || PROJECT_VALUE_RE.is_match(sentence) {
+        return None;
     }
     let mut unique_amounts: Vec<f64> = Vec::new();
     for (_, clause) in payment_clauses(sentence) {
@@ -1723,6 +1756,7 @@ fn evaluate_window(
     let mut followup_sentence: Option<&PageSentence> = None;
     let mut amount = exposure_amount(&observation.text, signal_kind);
     if amount.is_none()
+        && !RUPEE_AMOUNT_RE.is_match(&observation.text)
         && !has_actual_recovery(&observation.text)
         && !MIXED_EXPOSURE_RE.is_match(&observation.text)
     {
@@ -2662,6 +2696,43 @@ mod tests {
             out.leads[0].citations[0].extra.get("source_landing_page"),
             Some(&json!("https://cag.gov.in/en/audit-report/details/777777"))
         );
+    }
+
+    #[test]
+    fn a_contract_value_or_other_budget_is_not_the_duplicate_amount() {
+        for text in [
+            "Audit observed double payment on a road project costing Rs. 80 crore.",
+            "Audit observed duplicate billing on a contract worth Rs. 50 crore.",
+            "Audit observed duplicate payment in the Rs. 40 crore road project.",
+            "Audit noted double billing of road works. This resulted in a revised allocation of Rs. 15 crore.",
+            "Audit noted double billing on the road. Thus the sanctioned project cost was Rs. 80 crore.",
+            "Audit noticed double payment for road works. Consequently the department spent Rs. 6 lakh on a separate review.",
+            "Audit noted duplicate payment and irregular advances totalling Rs. 9 crore.",
+            "Audit noted duplicate payment of Rs. 5 lakh and Rs. 9 lakh. This amounted to Rs. 14 lakh.",
+        ] {
+            let leads = road_leads(text);
+            assert_eq!(leads.len(), 1, "{text}");
+            assert_eq!(leads[0].monetary_exposure_inr, 0.0, "{text}");
+            assert_eq!(leads[0].anomaly_metrics["amount_disclosed"], false, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_linked_duplicate_amount_can_be_distinguished_from_other_sentences() {
+        for text in [
+            "The road cost Rs. 50 crore. Audit found double payment of Rs. 4 lakh.",
+            "Audit noted duplicate payment for road works. This amounted to Rs. 4 lakh.",
+            "Audit noted duplicate payment for road works. Thus the excess payment was Rs. 4 lakh.",
+            "Audit found a bill for Rs. 4 lakh was paid twice for the road works.",
+            "Audit found that the department paid the contractor Rs. 4 lakh twice for the same work.",
+            "The contractor was paid Rs. 4 lakh twice.",
+            "The contractor billed ₹ 4 lakh twice.",
+        ] {
+            let leads = road_leads(text);
+            assert_eq!(leads.len(), 1, "{text}");
+            assert_eq!(leads[0].monetary_exposure_inr,400_000.0,"{text}");
+            assert!(leads[0].citations[0].excerpt.as_deref().unwrap().contains("4 lakh"));
+        }
     }
 
     #[test]
