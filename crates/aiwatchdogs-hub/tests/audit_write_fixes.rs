@@ -5998,3 +5998,217 @@ async fn completed_assignment_accepts_nested_exam_dashboard_corrections() {
         task["payload"]
     );
 }
+
+async fn claim_dual_document_task(tmp: &TempDir) -> (DeskService, String, Value) {
+    let (desk, pdir) = make_desk(tmp).await;
+    let task = sample_task(
+        "dual",
+        "Compare two statements",
+        "M5",
+        json!({
+            "secondary_url":"https://www.indiabudget.gov.in/doc/eb/sbe2.pdf",
+            "context":{"secondary_expected_sha256":"b".repeat(64)}
+        }),
+    );
+    write_manifest(&pdir, "dual-doc", "M5", vec![task]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let (_, author) = register_agent(
+        &desk,
+        "dual_author",
+        "Claude Code",
+        "claude-opus-4-6",
+        "203.0.113.51",
+        Some("dual-author"),
+    )
+    .await;
+    let lease = desk
+        .claim_next_task(ClaimParams {
+            token: Some(author.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    (desk, author, lease["lease_id"].clone())
+}
+
+#[tokio::test]
+async fn evidence_digest_nested_secondary_pin_blocks_wrong_finding() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut finding = valid_finding_obj();
+    finding["secondary_sha256"] = json!("c".repeat(64));
+    let err = desk
+        .submit_task(
+            &json!({"lease_id":lease,"outcome":"finding","finding":finding}),
+            Some(&author),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.message.contains("secondary"));
+}
+
+#[tokio::test]
+async fn evidence_digest_rejects_contradictory_provenance() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut finding = valid_finding_obj();
+    finding["secondary_sha256"] = json!("b".repeat(64));
+    finding["provenance"] = json!({"secondary_sha256":"c".repeat(64)});
+    let err = desk
+        .submit_task(
+            &json!({"lease_id":lease,"outcome":"finding","finding":finding}),
+            Some(&author),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.message.contains("secondary"));
+}
+
+async fn claim_dual_document_review(tmp: &TempDir) -> (DeskService, String, Value, Value) {
+    let (desk, author, lease) = claim_dual_document_task(tmp).await;
+    let created = desk
+        .submit_task(
+            &json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj()}),
+            Some(&author),
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, reviewer) = register_agent(
+        &desk,
+        "dual_peer",
+        "Codex",
+        "gpt-5.2",
+        "203.0.113.52",
+        Some("dual-peer"),
+    )
+    .await;
+    let peer = desk
+        .claim_next_task(ClaimParams {
+            token: Some(reviewer.clone()),
+            mode: Some("verify".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let confirm = json!({"lease_id":peer["lease_id"],"outcome":"verification","verification":{
+        "verdict":"confirm","confidence":0.95,
+        "artifact_sha256": TEST_SHA, "secondary_sha256":"b".repeat(64),
+        "checks":{"bytes_digest":true,"deterministic_reproduction":true,"metric_tolerance":true,"neutrality_privacy":true},
+        "reproduced_metrics":valid_finding_obj()["anomaly_metrics"],
+        "notes":"Checked the figures in both statements."
+    }});
+    (desk, reviewer, created["finding_id"].clone(), confirm)
+}
+
+#[tokio::test]
+async fn evidence_digest_defaults_and_enforces_context_pin_during_review() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, reviewer, id, mut submit) = claim_dual_document_review(&tmp).await;
+    let detail = desk.get_finding_detail(id.as_str().unwrap()).await.unwrap();
+    assert_eq!(detail["secondary_sha256"], "b".repeat(64));
+    for missing_or_wrong in [Value::Null, json!("c".repeat(64))] {
+        submit["verification"]["secondary_sha256"] = missing_or_wrong;
+        let err = desk
+            .submit_task(&submit, Some(&reviewer), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.message.contains("secondary"));
+    }
+}
+
+#[tokio::test]
+async fn evidence_digest_checks_every_peer_alias_and_keeps_observation() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, reviewer, id, mut submit) = claim_dual_document_review(&tmp).await;
+    for key in [
+        "artifact_sha256",
+        "observed_artifact_sha256",
+        "secondary_sha256",
+        "observed_secondary_artifact_sha256",
+    ] {
+        let mut bad = submit.clone();
+        bad["verification"]["reproduced_metrics"][key] = json!("c".repeat(64));
+        let err = desk
+            .submit_task(&bad, Some(&reviewer), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.message.contains("sha256"), "{err:?}");
+    }
+    submit["verification"]["observed_artifact_sha256"] = Value::Null;
+    submit["verification"]["observed_secondary_artifact_sha256"] = json!("B".repeat(64));
+    desk.submit_task(&submit, Some(&reviewer), None)
+        .await
+        .unwrap();
+    let row = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT reproduced_metrics_json FROM peer_verifications WHERE finding_id = ?",
+            &[DbValue::from(id.as_str().unwrap())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let metrics: Value = serde_json::from_str(&row.get_str("reproduced_metrics_json")).unwrap();
+    assert_eq!(metrics["artifact_sha256"], TEST_SHA);
+    assert_eq!(metrics["secondary_sha256"], "b".repeat(64));
+}
+
+#[tokio::test]
+async fn evidence_digest_clearance_checks_and_persists_both_sources() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut clear = json!({"lease_id":lease,"outcome":"cleared",
+        "summary":"Two statements match within the specified range.",
+        "metrics":{"records_scanned":10,"artifact_sha256":TEST_SHA,"secondary_sha256":"c".repeat(64)}
+    });
+    let err = desk
+        .submit_task(&clear, Some(&author), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.message.contains("secondary"));
+    clear["metrics"]["secondary_sha256"] = Value::Null;
+    desk.submit_task(&clear, Some(&author), None).await.unwrap();
+    let row = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT artifact_sha256,secondary_sha256 FROM findings WHERE task_id = 'prj-dual'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("artifact_sha256"), TEST_SHA);
+    assert_eq!(row.get_str("secondary_sha256"), "b".repeat(64));
+}
+
+#[tokio::test]
+async fn evidence_digest_changed_document_can_be_disputed() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, reviewer, _, mut submit) = claim_dual_document_review(&tmp).await;
+    let ver = &mut submit["verification"];
+    ver["secondary_sha256"] = json!("c".repeat(64));
+    ver["verdict"] = json!("dispute");
+    ver["checks"]["bytes_digest"] = json!("fail");
+    ver["notes"] = json!("The second statement has changed since it was catalogued.");
+    ver["reproduced_metrics"] = json!({"expected_secondary_sha256":"b".repeat(64)});
+    let res = desk
+        .submit_task(&submit, Some(&reviewer), None)
+        .await
+        .unwrap();
+    assert_eq!(res["source_changed"], true);
+    assert_eq!(res["confirm_count"], 0);
+}

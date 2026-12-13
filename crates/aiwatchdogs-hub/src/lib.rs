@@ -12,6 +12,7 @@ pub mod agent_access;
 pub mod cache;
 pub mod db;
 pub mod desk;
+mod evidence;
 pub mod feed;
 pub mod protocol;
 pub mod quorum;

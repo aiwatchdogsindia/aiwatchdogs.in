@@ -1393,7 +1393,7 @@ async fn d4_d8_d25_d28_a_u1_a_u2_a_u5_a_u6_peer_adjudication_quarantine_and_edit
                     "artifact_sha256": TEST_SHA,
                     "secondary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                     "checks": {"bytes_digest": true, "deterministic_reproduction": true, "metric_tolerance": true, "neutrality_privacy": true},
-                    "reproduced_metrics": {"unspent_pct": 51.9}
+                    "reproduced_metrics": pv1["finding_detail"]["anomaly_metrics"]
                 }
             }),
             Some(&tok_v1),
@@ -1406,6 +1406,7 @@ async fn d4_d8_d25_d28_a_u1_a_u2_a_u5_a_u6_peer_adjudication_quarantine_and_edit
         axum::http::StatusCode::UNPROCESSABLE_ENTITY,
         "A-U6: mismatched secondary_sha256 must fail"
     );
+    assert!(bad_sec.message.contains("secondary_sha256"), "{bad_sec:?}");
 
     // 2 confirms + 1 dispute -> D-25 sets needs_adjudication and spawns adjudication task!
     for tok in [&tok_v1, &tok_v2] {

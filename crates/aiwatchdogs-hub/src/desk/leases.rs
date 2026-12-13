@@ -5264,11 +5264,8 @@ impl DeskService {
                     parent_payload
                         .as_ref()
                         .and_then(|p| {
-                            p.get("secondary_expected_sha256")
-                                .or_else(|| p.get("secondary_sha256"))
+                            crate::evidence::task_field(p, crate::evidence::SECONDARY_PINS)
                         })
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
                         .map(ToString::to_string)
                 });
             if let Some(ss) = sec_sha {

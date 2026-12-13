@@ -15,6 +15,7 @@ use crate::desk::{
     effective_max_concurrent_leases, is_timestamp_expired, task_difficulty, ClaimFilterOptions,
     ClaimParams, DeskService, HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL,
 };
+use crate::evidence::{task_field, PRIMARY_PINS, SECONDARY_PINS};
 use crate::router::OptPeerAddr;
 use crate::templates::{normalize_base_url, TRUST_ANCHOR_REPO_URL};
 use crate::{HubError, HubState};
@@ -269,15 +270,14 @@ fn protocol_non_r1_submission_template(
             if repro_metrics.is_empty() {
                 repro_metrics.insert("metric_name".into(), json!(0.0));
             }
-            let has_secondary_sha = payload
-                .get("secondary_expected_sha256")
-                .or_else(|| payload.get("secondary_sha256"))
-                .or_else(|| f_obj.and_then(|f| f.get("secondary_sha256")))
-                .or_else(|| f_obj.and_then(|f| f.pointer("/provenance/secondary_sha256")))
-                .or_else(|| f_obj.and_then(|f| f.pointer("/provenance/secondary_expected_sha256")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
+            let has_secondary_sha = task_field(payload, SECONDARY_PINS)
+                .or_else(|| f_obj.and_then(|f| task_field(f, SECONDARY_PINS)))
+                .or_else(|| {
+                    f_obj
+                        .and_then(|f| f.get("provenance"))
+                        .and_then(|p| task_field(p, SECONDARY_PINS))
+                })
+                .is_some();
 
             let mut ver = Map::new();
             ver.insert(
@@ -598,25 +598,13 @@ fn extract_unit_inputs(task_payload: &Value, base_url: &str) -> Vec<Value> {
     };
     add(
         "primary-source",
-        task_payload
-            .get("retrieval_url")
-            .or_else(|| task_payload.get("dataset_url"))
-            .and_then(Value::as_str),
-        task_payload
-            .get("expected_sha256")
-            .or_else(|| task_payload.get("artifact_sha256"))
-            .and_then(Value::as_str),
+        task_field(task_payload, &["retrieval_url", "dataset_url"]),
+        task_field(task_payload, PRIMARY_PINS),
     );
     add(
         "secondary-source",
-        task_payload
-            .get("secondary_dataset_url")
-            .or_else(|| task_payload.get("secondary_url"))
-            .and_then(Value::as_str),
-        task_payload
-            .get("secondary_expected_sha256")
-            .or_else(|| task_payload.get("secondary_sha256"))
-            .and_then(Value::as_str),
+        task_field(task_payload, &["secondary_url", "secondary_dataset_url"]),
+        task_field(task_payload, SECONDARY_PINS),
     );
     inputs
 }
@@ -4949,6 +4937,19 @@ mod tests {
             StatusCode::NOT_FOUND,
             "unknown ?project= on /v1/leaderboard must return 404 and not pollute ReadCache"
         );
+    }
+
+    #[test]
+    fn evidence_digest_unit_inputs_and_templates_use_context_pins() {
+        let sha = "b".repeat(64);
+        let payload = json!({
+            "secondary_url":"https://www.indiabudget.gov.in/doc/b.pdf",
+            "secondary_expected_sha256":null, "context":{"secondary_expected_sha256":sha}
+        });
+        let inputs = extract_unit_inputs(&payload, "https://aiwatchdogs.in");
+        assert_eq!(inputs[0]["sha256"], sha);
+        let template = protocol_non_r1_submission_template("M5", "verify", &payload, None).unwrap();
+        assert!(template["verification"]["secondary_sha256"].is_string());
     }
 
     #[test]

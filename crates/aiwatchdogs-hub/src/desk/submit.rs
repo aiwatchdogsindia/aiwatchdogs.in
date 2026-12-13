@@ -1,4 +1,5 @@
 use super::*;
+use crate::evidence::Digests;
 
 #[derive(Default)]
 pub(super) struct ReadingPipelineAdvance {
@@ -1585,18 +1586,7 @@ impl DeskService {
                     raw_findings = sanitized_arr;
                 }
 
-                let parent_expected_sha = parent_task_payload
-                    .get("expected_sha256")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-                let parent_secondary_expected = parent_task_payload
-                    .get("secondary_expected_sha256")
-                    .or_else(|| parent_task_payload.get("secondary_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-
+                let task_pins = Digests::task(&parent_task_payload)?;
                 let mut created_ids = Vec::new();
                 let mut created_objs = Vec::new();
                 for (idx, rf) in raw_findings.iter().enumerate() {
@@ -1729,51 +1719,10 @@ impl DeskService {
                         )?
                     };
                     let source_url = source_url_owned.as_str();
-                    let submitted_artifact_sha = rf
-                        .get("artifact_sha256")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty());
-                    if let Some(ref got) = submitted_artifact_sha {
-                        if got.len() != 64 || !got.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err(HubError::unprocessable(
-                                "finding.artifact_sha256 must be a 64-character hexadecimal SHA-256 digest.",
-                            ));
-                        }
-                        if let Some(ref exp) = parent_expected_sha {
-                            if got != exp {
-                                return Err(HubError::unprocessable(format!(
-                                    "finding.artifact_sha256 ('{got}') does not match task's pinned expected_sha256 ('{exp}')."
-                                )));
-                            }
-                        }
-                    }
-                    // DOCD-NEW-N3 + DOCD-NEW-N6: Default from task expected_sha256 when omitted.
-                    let artifact_sha =
-                        submitted_artifact_sha.or_else(|| parent_expected_sha.clone());
-
-                    let submitted_secondary_sha = rf
-                        .get("secondary_sha256")
-                        .or_else(|| rf.pointer("/provenance/secondary_sha256"))
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty());
-                    if let Some(ref got_sec) = submitted_secondary_sha {
-                        if got_sec.len() != 64 || !got_sec.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err(HubError::unprocessable(
-                                "finding.secondary_sha256 must be a 64-character hexadecimal SHA-256 digest.",
-                            ));
-                        }
-                        if let Some(ref exp_sec) = parent_secondary_expected {
-                            if got_sec != exp_sec {
-                                return Err(HubError::unprocessable(format!(
-                                    "finding.secondary_sha256 ('{got_sec}') does not match task's pinned secondary_expected_sha256 ('{exp_sec}')."
-                                )));
-                            }
-                        }
-                    }
-                    let secondary_sha =
-                        submitted_secondary_sha.or_else(|| parent_secondary_expected.clone());
+                    let Digests {
+                        primary: artifact_sha,
+                        secondary: secondary_sha,
+                    } = task_pins.bind_result(&[rf, &rf["provenance"]])?;
                     let is_demo = rf
                         .get("is_demo_sample")
                         .and_then(Value::as_bool)
@@ -2216,32 +2165,14 @@ impl DeskService {
                 validate_submission_neutrality_and_pii(&cleared_guard_doc, "cleared")?;
                 let cleared_summary = scrub_pii(&raw_cleared_summary);
 
-                let parent_expected_sha = parent_task_payload
-                    .get("expected_sha256")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-                let submitted_cleared_sha = payload
-                    .get("artifact_sha256")
-                    .or_else(|| metrics.get("artifact_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-                if let Some(ref got) = submitted_cleared_sha {
-                    if got.len() != 64 || !got.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(HubError::unprocessable(
-                            "cleared artifact_sha256 must be a 64-character hexadecimal SHA-256 digest.",
-                        ));
-                    }
-                    if let Some(ref exp) = parent_expected_sha {
-                        if got != exp {
-                            return Err(HubError::unprocessable(format!(
-                                "cleared artifact_sha256 ('{got}') does not match task's pinned expected_sha256 ('{exp}')."
-                            )));
-                        }
-                    }
-                }
-                let cleared_sha = submitted_cleared_sha.or(parent_expected_sha);
+                let Digests {
+                    primary: cleared_sha,
+                    secondary: cleared_secondary_sha,
+                } = Digests::task(&parent_task_payload)?.bind_result(&[
+                    payload,
+                    &metrics,
+                    &cleared_prov_val,
+                ])?;
                 let cleared_is_demo = payload
                     .get("is_demo_sample")
                     .or_else(|| metrics.get("is_demo_sample"))
@@ -2254,12 +2185,12 @@ impl DeskService {
                         methodology_code, entity_name, jurisdiction, fiscal_year, \
                         monetary_exposure_inr, severity, anomaly_metrics_json, rule_triggered, \
                         engine_version, ruleset_version, source_locator_json, provenance_json, \
-                        source_url, artifact_sha256, is_demo_sample, citations_json, \
+                        source_url, artifact_sha256, secondary_sha256, is_demo_sample, citations_json, \
                         benign_explanations_json, suggested_authority, submitted_by, \
                         submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, \
                         status, ever_published, created_at, verified_at\
                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'low', ?, 'cleared_within_threshold', \
-                               '', '', '{}', ?, ?, ?, ?, '[]', '[]', '', ?, ?, ?, ?, 'cleared', 1, ?, ?)",
+                               '', '', '{}', ?, ?, ?, ?, ?, '[]', '[]', '', ?, ?, ?, ?, 'cleared', 1, ?, ?)",
                     &[
                         DbValue::from(cleared_fid.as_str()),
                         DbValue::from(mid.as_str()),
@@ -2276,6 +2207,7 @@ impl DeskService {
                         DbValue::from(dumps_json(&Value::Object(cleared_prov))),
                         DbValue::from(cleared_source_url),
                         DbValue::from(cleared_sha.as_deref()),
+                        DbValue::from(cleared_secondary_sha.as_deref()),
                         DbValue::Int(i64::from(cleared_is_demo)),
                         DbValue::from(handle.as_str()),
                         DbValue::from(aid.as_str()),
@@ -2346,6 +2278,7 @@ impl DeskService {
                     "fiscal_year": cleared_fy,
                     "source_url": cleared_source_url,
                     "artifact_sha256": cleared_sha,
+                    "secondary_sha256": cleared_secondary_sha,
                     "metrics": metrics,
                     "provenance": cleared_prov_val,
                 });
@@ -2722,7 +2655,7 @@ impl DeskService {
                 let checks_map =
                     normalize_checks(ver.get("checks"), true).map_err(HubError::unprocessable)?;
                 let checks_val = checks_map_to_json(&checks_map);
-                let repro_metrics = ver
+                let mut repro_metrics = ver
                     .get("reproduced_metrics")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
@@ -2782,30 +2715,47 @@ impl DeskService {
                     }
                 }
 
-                // DOCD-NEW-N6: Always prefer the task's pinned expected_sha256 FIRST over
-                // finding_row.artifact_sha256 so an author's divergent digest cannot override source bytes.
+                // Claims hydrate legacy peer slots from the parent. Repeat
+                // the same fill here so validation and replacements use the
+                // same pins and execution context as the claimed assignment.
+                let mut parent_task_payload = parent_task_payload;
+                if parent_task_payload
+                    .get("audit_context_fields")
+                    .and_then(Value::as_object)
+                    .is_none()
+                {
+                    if let Some(parent_tid) = finding_row
+                        .get_opt_str("task_id")
+                        .filter(|id| !id.is_empty())
+                    {
+                        let parent = tx
+                            .query_opt(
+                                "SELECT payload_json FROM tasks WHERE id = ?",
+                                &[DbValue::from(parent_tid.as_str())],
+                            )
+                            .await?;
+                        if let (Some(obj), Some(raw)) = (
+                            parent_task_payload.as_object_mut(),
+                            parent.and_then(|row| row.get_opt_str("payload_json")),
+                        ) {
+                            copy_peer_reproduction_inputs(obj, &loads_json(Some(&raw), json!({})));
+                        }
+                    }
+                }
+                let pins = Digests::task(&parent_task_payload)?;
                 let mut source_changed = false;
                 let finding_prov = loads_json(
                     finding_row.get_opt_str("provenance_json").as_deref(),
                     json!({}),
                 );
-                let finding_sha = parent_task_payload
-                    .get("expected_sha256")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        finding_row
-                            .get_opt_str("artifact_sha256")
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                    });
-                let finding_secondary_sha = parent_task_payload
-                    .get("secondary_expected_sha256")
-                    .or_else(|| parent_task_payload.get("secondary_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
+                let finding_sha = pins.primary.or_else(|| {
+                    finding_row
+                        .get_opt_str("artifact_sha256")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                });
+                let finding_secondary_sha = pins
+                    .secondary
                     .or_else(|| {
                         finding_row
                             .get_opt_str("secondary_sha256")
@@ -2813,30 +2763,13 @@ impl DeskService {
                             .filter(|s| !s.is_empty())
                     })
                     .or_else(|| {
-                        finding_prov
-                            .get("secondary_sha256")
-                            .or_else(|| finding_prov.get("secondary_expected_sha256"))
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
+                        crate::evidence::task_field(&finding_prov, crate::evidence::SECONDARY_PINS)
+                            .map(str::to_ascii_lowercase)
                     });
-                let ver_sha = ver
-                    .get("observed_artifact_sha256")
-                    .or_else(|| ver.get("artifact_sha256"))
-                    .or_else(|| repro_metrics.get("observed_artifact_sha256"))
-                    .or_else(|| repro_metrics.get("artifact_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-                let ver_secondary_sha = ver
-                    .get("observed_secondary_artifact_sha256")
-                    .or_else(|| ver.get("secondary_sha256"))
-                    .or_else(|| ver.get("secondary_artifact_sha256"))
-                    .or_else(|| repro_metrics.get("observed_secondary_artifact_sha256"))
-                    .or_else(|| repro_metrics.get("secondary_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
+                let Digests {
+                    primary: ver_sha,
+                    secondary: ver_secondary_sha,
+                } = Digests::observed(&[&payload["verification"], &repro_metrics])?;
 
                 if verdict == "confirm" {
                     if !all_checks_passed(&checks_map) {
@@ -2907,6 +2840,19 @@ impl DeskService {
                     }
                 }
 
+                // Persist actual observations even when supplied only as
+                // verification fields. Do this after the independent metrics
+                // check so an observed digest cannot stand in for metrics.
+                if let Some(metrics) = repro_metrics.as_object_mut() {
+                    for (key, digest) in [
+                        ("artifact_sha256", &ver_sha),
+                        ("secondary_sha256", &ver_secondary_sha),
+                    ] {
+                        if let Some(sha) = digest {
+                            metrics.insert(key.to_owned(), json!(sha));
+                        }
+                    }
+                }
                 let pv_id = format!("pv-{}", rand_hex(6));
                 let task_payload =
                     loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
