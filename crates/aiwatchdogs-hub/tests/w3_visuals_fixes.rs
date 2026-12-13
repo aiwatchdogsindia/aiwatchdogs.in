@@ -736,6 +736,149 @@ async fn exam_previews_must_still_correspond_to_a_visible_disruption() {
     assert_eq!(held["leads"], json!([]));
 }
 
+async fn scheme_reports(reports: &[(&str, &str, i64, Value)]) -> (Value, Vec<Value>) {
+    let tmp = TempDir::new().unwrap();
+    let (app, state) = make_hub(&tmp, None).await;
+    let now = "2026-12-08T00:00:00Z";
+    let mut tx = state.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('mis-p8', 'sovereign-lies', 'Scheme', 'd', 'welfare', 'P8', 'Union of India', 'MoF', 'active', ?)",
+        &[DbValue::from(now)],
+    )
+    .await
+    .unwrap();
+    let task = json!({"retrieval_url":"https://rbi.org.in/notice.pdf","expected_sha256":"e".repeat(64),
+        "context":{"sovereign_lies":{"scheme_name":"Bond scheme","is_sgb_anchor":true,
+            "jurisdiction":"Union of India","jurisdiction_level":"union","promise_summary":"Public circular",
+            "walkback_mechanism":"midstream_benefit_cut"}}});
+    tx.execute(
+        "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
+         VALUES ('t1', 'mis-p8', 'sovereign-lies', 'P8', 'audit', 'Task', 'inst', 'completed', ?, ?, ?)",
+        &[DbValue::from(task.to_string()), DbValue::from(now), DbValue::from(now)],
+    )
+    .await
+    .unwrap();
+    for (id, status, exposure, metrics) in reports {
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+             VALUES (?, 'mis-p8', 'sovereign-lies', 't1', 'P8', 'welfare', 'Union of India', '2024', 'high', 'P8', 'https://rbi.org.in/other.pdf', 'Lead', 's', 'HC', ?, 0, ?, ?, 'bot1', ?)",
+            &[DbValue::from(*id), DbValue::from(*status), DbValue::from(metrics.to_string()), DbValue::from(*exposure), DbValue::from(now)],
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (st, body) = get_json(&app, "/api/projects/sovereign-lies/summary").await;
+    assert_eq!(st, StatusCode::OK);
+    let mut details = Vec::new();
+    for (id, ..) in reports {
+        let (status, detail) = get_json(&app, &format!("/api/findings/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        details.push(detail);
+    }
+    (body["sovereign_lies"].clone(), details)
+}
+
+#[tokio::test]
+async fn p8_failed_exposure_checks_are_excluded_from_every_public_total() {
+    let (p8, details) = scheme_reports(&[
+        (
+            "rejected",
+            "peer_review",
+            90_000_000,
+            json!({"estimated_exposure_inr_verified":false,"estimated_exposure_inr":90_000_000}),
+        ),
+        (
+            "withdrawn",
+            "verified",
+            80_000_000,
+            json!({"estimated_exposure_inr":null}),
+        ),
+        (
+            "claimed",
+            "verified",
+            70_000_000,
+            json!({"unverified_estimated_exposure_claimed":70_000_000}),
+        ),
+        (
+            "malformed",
+            "verified",
+            60_000_000,
+            json!({"estimated_exposure_inr_verified":"true"}),
+        ),
+        (
+            "zero",
+            "verified",
+            50_000_000,
+            json!({"estimated_exposure_inr":0}),
+        ),
+        ("legacy", "verified", 10_000_000, json!({})),
+        (
+            "valid",
+            "verified",
+            20_000_000,
+            json!({"estimated_exposure_inr_verified":true,"estimated_exposure_inr":20_000_000}),
+        ),
+    ])
+    .await;
+    assert_eq!(p8["leads"], 7);
+    assert_eq!(p8["flagged_total_inr_cr"], 3.0);
+    assert_eq!(p8["by_jurisdiction_level"]["union"]["flagged_inr_cr"], 3.0);
+    assert_eq!(
+        p8["by_mechanism"]["midstream_benefit_cut"]["flagged_inr_cr"],
+        3.0
+    );
+    assert_eq!(p8["by_category"][0]["flagged_inr_cr"], 3.0);
+    assert_eq!(p8["jurisdictions"][0]["flagged_inr_cr"], 3.0);
+    let leads = p8["top_leads"].as_array().unwrap();
+    assert_eq!(leads[0]["finding_id"], "valid");
+    assert_eq!(leads[1]["finding_id"], "legacy");
+    assert!(leads
+        .iter()
+        .skip(2)
+        .all(|x| x["monetary_exposure_inr"] == 0.0));
+    for detail in &details[..5] {
+        assert_eq!(detail["monetary_exposure_inr"], 0.0);
+        assert_eq!(detail["monetary_exposure_inr_cr"], 0.0);
+    }
+    assert_eq!(details[5]["monetary_exposure_inr"], 10_000_000.0);
+    assert_eq!(details[6]["monetary_exposure_inr"], 20_000_000.0);
+}
+
+#[tokio::test]
+async fn p8_pending_report_cannot_rewrite_a_curated_bond_case() {
+    let pending = (
+        "pending",
+        "peer_review",
+        50_000_000,
+        json!({"scheme_name":"Pending case","days_from_promise_to_walkback":50,"promise_summary":"Unconfirmed"}),
+    );
+    let (p8, _) = scheme_reports(std::slice::from_ref(&pending)).await;
+    let anchor = &p8["sgb_anchor_case"];
+    assert_eq!(anchor["scheme_name"], "Bond scheme");
+    assert_eq!(anchor["promise_summary"], "Public circular");
+    assert!(anchor["finding_id"].is_null());
+    assert!(anchor["days_from_promise_to_walkback"].is_null());
+    assert_eq!(p8["top_leads"][0]["finding_id"], "pending");
+    let (mixed, _) = scheme_reports(&[
+        (
+            "reviewed",
+            "verified",
+            80_000_000,
+            json!({"scheme_name":"Checked scheme","days_from_promise_to_walkback":27}),
+        ),
+        pending,
+    ])
+    .await;
+    let anchor = &mixed["sgb_anchor_case"];
+    assert_eq!(anchor["finding_id"], "reviewed");
+    assert_eq!(anchor["scheme_name"], "Checked scheme");
+    assert_eq!(anchor["days_from_promise_to_walkback"], 27);
+    assert_eq!(anchor["source_url"], "https://rbi.org.in/notice.pdf");
+    assert_eq!(anchor["source_sha256"], "e".repeat(64));
+}
+
 async fn custody_summary(metrics: Value, status: &str) -> Value {
     custody_reports(&[("f1", status, 500000, metrics)]).await
 }

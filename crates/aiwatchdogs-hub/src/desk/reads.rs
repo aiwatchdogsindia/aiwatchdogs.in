@@ -269,8 +269,6 @@ impl DeskService {
                 "vote_score": row.get_i64("vote_score"),
             });
         }
-        let exp_inr = row.get_f64("monetary_exposure_inr").max(0.0);
-        let exp_cr = round2(exp_inr / 10_000_000.0);
         let row_corr_count = row.get_i64("corr_count").max(0) as usize;
         let (corr_vec, corr_count) = match corrections {
             Some(v) => {
@@ -289,6 +287,12 @@ impl DeskService {
             row.get_opt_str("anomaly_metrics_json").as_deref(),
             json!({}),
         );
+        let exp_inr = public_exposure_inr(
+            &row.get_str("methodology_code"),
+            row.get_f64("monetary_exposure_inr"),
+            &anomaly_metrics_val,
+        );
+        let exp_cr = round2(exp_inr / 10_000_000.0);
         let fy_start = row
             .get_opt_str("fiscal_year_start")
             .map(|s| s.trim().to_string())

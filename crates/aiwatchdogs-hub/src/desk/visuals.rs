@@ -831,6 +831,7 @@ fn clean_p10_prison_name(raw: &str) -> Option<String> {
 
 async fn load_visual_corpus(
     read: &crate::db::DbRead<'_>,
+    method: &str,
     mid: &str,
     canon_slug: &str,
     mission: &Value,
@@ -912,7 +913,7 @@ async fn load_visual_corpus(
             fiscal_year: r.get_str("fiscal_year"),
             rule_triggered: r.get_str("rule_triggered"),
             source_url: r.get_str("source_url"),
-            exposure_inr: r.get_f64("monetary_exposure_inr").max(0.0),
+            exposure_inr: public_exposure_inr(method, r.get_f64("monetary_exposure_inr"), &metrics),
             metrics,
         };
         if is_cleared_finding_status(&status) {
@@ -934,11 +935,16 @@ async fn load_visual_corpus(
         if !sig.is_empty() {
             *by_signal.entry(sig).or_insert(0) += 1;
         }
-        let idx = active_findings.len();
-        if !tid.is_empty() {
-            by_task_id.entry(tid).or_insert(idx);
-        }
         active_findings.push(rec);
+    }
+    // Ranking uses the same exposure that is shown in the response.
+    if method == "P8" {
+        active_findings.sort_by(|a, b| b.exposure_inr.total_cmp(&a.exposure_inr));
+    }
+    for (idx, f) in active_findings.iter().enumerate() {
+        if !f.task_id.is_empty() {
+            by_task_id.entry(f.task_id.clone()).or_insert(idx);
+        }
     }
 
     let cleared_tasks = cleared_by_task_id.len() as i64 + unlinked_clearances;
@@ -987,7 +993,7 @@ pub(super) async fn build_extended_visual_summary(
         "P10" => "innocent_but_locked_up",
         _ => return Ok(None),
     };
-    let corpus = load_visual_corpus(read, mid, canon_slug, mission, projects_dir).await?;
+    let corpus = load_visual_corpus(read, method, mid, canon_slug, mission, projects_dir).await?;
     let val = match method {
         "OR1" => build_or1_visual(&corpus),
         "P5" => build_p5_visual(&corpus),
@@ -2302,6 +2308,7 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
     let mut by_cat: BTreeMap<String, Bucket> = BTreeMap::new();
     let mut by_jur: BTreeMap<String, JurAgg> = BTreeMap::new();
     let mut by_scheme: BTreeMap<String, SchemeAgg> = BTreeMap::new();
+    let reviewed = reviewed_findings_by_task(c);
     let mut sgb_anchor_case: Option<Value> = None;
 
     for t in &c.tasks {
@@ -2408,10 +2415,10 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         }
 
         if sgb_anchor_case.is_none() && is_sgb {
-            let f_opt = c
-                .by_task_id
-                .get(&t.id)
-                .and_then(|&idx| c.active_findings.get(idx));
+            let f_opt = reviewed
+                .get(t.id.as_str())
+                .copied()
+                .filter(|_| !is_cleared_task);
             sgb_anchor_case = Some(json!({
                 "task_id": t.id,
                 "finding_id": f_opt.map(|f| f.id.as_str()),
@@ -2522,11 +2529,17 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         if let Some(sc) = by_scheme.get_mut(&sslug) {
             sc.leads += 1;
         }
-        if is_trusted_anchor_case(t_spec, f, "is_sgb_anchor") {
+        if is_trusted_anchor_case(t_spec, f, "is_sgb_anchor")
+            && is_verified_finding_status(&f.status)
+            && !c.cleared_by_task_id.contains_key(&f.task_id)
+            && reviewed
+                .get(f.task_id.as_str())
+                .is_none_or(|r| r.id == f.id)
+        {
             merge_anchor_case(
                 &mut sgb_anchor_case,
                 t_opt,
-                is_verified_finding_status(&f.status),
+                true,
                 json!({
                     "task_id": f.task_id,
                     "finding_id": f.id,

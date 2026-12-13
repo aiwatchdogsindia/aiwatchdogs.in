@@ -2,6 +2,27 @@ use super::*;
 use aiwatchdogs_core::metrics::metric_leaves;
 use aiwatchdogs_core::numbers::{parse_decimal, within_tolerance, METRIC_TOLERANCE};
 
+/// Preserve a legacy stored exposure when the engine did not send any
+/// verification fields. Explicit rejections or withdrawals take precedence
+/// over stale amounts on public P8 cards and dashboards.
+pub(super) fn public_exposure_inr(method: &str, stored: f64, metrics: &Value) -> f64 {
+    if method == "P8" {
+        let failed = metrics
+            .get("estimated_exposure_inr_verified")
+            .is_some_and(|flag| flag.as_bool() != Some(true));
+        let withdrawn = metrics
+            .get("estimated_exposure_inr")
+            .is_some_and(|amount| amount.as_f64().is_none_or(|v| !v.is_finite() || v <= 0.0));
+        let claim_only = metrics
+            .get("unverified_estimated_exposure_claimed")
+            .is_some_and(|v| !v.is_null());
+        if failed || withdrawn || claim_only {
+            return 0.0;
+        }
+    }
+    stored.max(0.0)
+}
+
 /// Compare the original assignment with a deferred catalog revision. Engines,
 /// loaders and reading agents consume different (and evolving) payload fields.
 /// Only known display metadata may change under a completed computation.
