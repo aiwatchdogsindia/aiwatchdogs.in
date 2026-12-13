@@ -606,6 +606,22 @@ class MigrateNeonToSqliteTests(unittest.TestCase):
             "pg://neon",
         )
 
+    def test_rejects_non_positive_cli_batch_size(self) -> None:
+        for bad in ("0", "-5"):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as ctx:
+                migrate_mod.main(
+                    ["--sqlite-out", self.sq_path, "--batch-size", bad],
+                    env={"DATABASE_URL_UNPOOLED": "postgresql://user:pw@host/db"},
+                )
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--batch-size", err_buf.getvalue())
+
+        with self.assertRaises(ValueError):
+            migrate_mod.migrate(None, self.sq_path, batch_size=0, pg_conn=self.pg_conn)
+        with self.assertRaises(ValueError):
+            migrate_mod.migrate(None, self.sq_path, batch_size=-5, pg_conn=self.pg_conn)
+
     def test_identifier_quoting_escapes_quotes_and_rejects_nul(self) -> None:
         self.assertEqual(migrate_mod.quote_sqlite_ident('weird"tbl'), '"weird""tbl"')
         self.assertEqual(migrate_mod.quote_pg_ident('weird"col'), '"weird""col"')
@@ -613,6 +629,49 @@ class MigrateNeonToSqliteTests(unittest.TestCase):
             migrate_mod.quote_sqlite_ident("bad\x00name")
         with self.assertRaises(ValueError):
             migrate_mod.quote_pg_ident("")
+
+    def test_failure_rolls_back_deletes_imported_rows_and_legacy_index_drop(self) -> None:
+        self.pg_sq.execute("DROP INDEX uq_agents_lower_handle")
+        self.pg_sq.execute(
+            "INSERT INTO agents VALUES ('ag-legacy', 'Alice', 'legacy', 'active', NULL, NULL, NULL, 25)"
+        )
+        self.pg_sq.commit()
+        with contextlib.closing(sqlite3.connect(self.sq_path)) as target:
+            target.execute("INSERT INTO seed_state VALUES ('previous', 1, 'old')")
+            target.execute(
+                "CREATE TRIGGER fail_late BEFORE INSERT ON treasury_ledger BEGIN "
+                "SELECT RAISE(ABORT, 'late failure'); END"
+            )
+            target.commit()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "late failure"):
+            migrate_mod.migrate(None, self.sq_path, batch_size=1, pg_conn=self.pg_conn)
+        with contextlib.closing(sqlite3.connect(self.sq_path)) as target:
+            self.assertEqual(target.execute("SELECT key FROM seed_state").fetchall(), [("previous",)])
+            self.assertEqual(target.execute("SELECT count(*) FROM agents").fetchone(), (0,))
+            self.assertIsNotNone(target.execute(
+                "SELECT name FROM sqlite_master WHERE name='uq_agents_lower_handle'"
+            ).fetchone())
+        self.assertEqual(stat.S_IMODE(os.stat(self.sq_path).st_mode), 0o600)
+
+    def test_late_trigger_cannot_corrupt_already_copied_table(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.sq_path)) as target:
+            target.execute(
+                "CREATE TRIGGER drift AFTER INSERT ON treasury_ledger BEGIN "
+                "UPDATE agents SET compute_score=0; END"
+            )
+            target.commit()
+        with self.assertRaisesRegex(SystemExit, "parity failures.*agents"):
+            migrate_mod.migrate(None, self.sq_path, pg_conn=self.pg_conn)
+        with contextlib.closing(sqlite3.connect(self.sq_path)) as target:
+            self.assertEqual(target.execute("SELECT count(*) FROM agents").fetchone(), (0,))
+
+    def test_digests_preserve_float_precision_and_cell_boundaries(self) -> None:
+        a, b = 1.0, 1.0000000000000002
+        self.assertNotEqual(migrate_mod._encode_cell_for_hash(a), migrate_mod._encode_cell_for_hash(b))
+        self.assertNotEqual(rollback_mod.row_digest([a]), rollback_mod.row_digest([b]))
+        self.assertNotEqual(
+            rollback_mod.row_digest(["a\x1fs:b", "c"]), rollback_mod.row_digest(["a", "b\x1fs:c"])
+        )
 
     def test_full_column_sha256_parity_catches_silent_corruption_on_non_core_table(self) -> None:
         # Install a trigger on target SQLite `treasury_ledger` (previously unchecked!) that subtly
@@ -725,8 +784,8 @@ class RollbackSqliteToNeonTests(unittest.TestCase):
         self.vps_sq.execute(
             "INSERT INTO events (id, event_type, payload_json, created_at) VALUES (25, 'rollback_test', '{}', '2026-12-07T02:10:00Z')"
         )
-        # Verify append-only rows in PG absent from SQLite are NOT deleted
-        self.pg_sq.execute("INSERT INTO whispers VALUES ('wh-pg-only', 'legacy', 'kept')")
+        # Only the event stream is append-only. A frozen Neon-only event survives reconciliation.
+        self.pg_sq.execute("INSERT INTO events VALUES (12, 'legacy', '{}', '2026-12-07T01:30:00Z')")
         self.pg_sq.commit()
         self.vps_sq.commit()
 
@@ -762,7 +821,58 @@ class RollbackSqliteToNeonTests(unittest.TestCase):
             self.assertEqual(self.pg_sq.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0], 0, tbl)
             self.assertEqual(stats[tbl]["deletes"], 1, tbl)
         self.assertEqual(self.pg_sq.execute("SELECT COUNT(*) FROM research_batches").fetchone()[0], 5)
-        self.assertEqual(self.pg_sq.execute("SELECT COUNT(*) FROM whispers").fetchone()[0], 2)
+        self.assertEqual(self.pg_sq.execute("SELECT COUNT(*) FROM events").fetchone()[0], 3)
+
+    def test_deleted_whispers_and_score_reversals_stay_deleted(self) -> None:
+        self.vps_sq.execute("DELETE FROM whispers")
+        self.vps_sq.execute("DELETE FROM score_events")
+        self.vps_sq.commit()
+        preview = rollback_mod.reconcile(self.sq_path, None, False, pg_conn=self.pg_conn)
+        self.assertEqual(preview["whispers"]["deletes"], 1)
+        self.assertEqual(preview["score_events"]["deletes"], 1)
+        self.pg_conn.read_only = False
+        stats = rollback_mod.reconcile(self.sq_path, None, True, pg_conn=self.pg_conn)
+        self.assertEqual(preview, stats)
+        for name in ("whispers", "score_events"):
+            self.assertEqual(self.pg_sq.execute(f"SELECT count(*) FROM {name}").fetchone(), (0,))
+
+    def test_reject_inconsistent_snapshot_before_applying_deletes(self) -> None:
+        self.vps_sq.execute("PRAGMA foreign_keys = OFF")
+        self.vps_sq.execute("DELETE FROM agents")
+        self.vps_sq.commit()
+        with self.assertRaisesRegex(SystemExit, "foreign_key_check"):
+            rollback_mod.reconcile(self.sq_path, None, True, pg_conn=self.pg_conn)
+        self.assertEqual(self.pg_conn.committed, 0)
+        self.assertEqual(self.pg_sq.execute("SELECT count(*) FROM agents").fetchone(), (2,))
+
+    def test_dropped_update_cannot_pass_key_only_verification(self) -> None:
+        self.vps_sq.execute("UPDATE sponsors SET amount_inr=123.25")
+        self.vps_sq.execute("UPDATE agents SET compute_score=12")
+        self.vps_sq.commit()
+        self.pg_conn.drop_writes_for_table = "sponsors"
+        with self.assertRaisesRegex(SystemExit, "verification failed.*sponsors"):
+            rollback_mod.reconcile(self.sq_path, None, True, pg_conn=self.pg_conn)
+        self.assertEqual(self.pg_conn.committed, 0)
+        self.assertEqual(self.pg_conn.setval_calls, [])
+        self.assertEqual(self.pg_sq.execute("SELECT compute_score FROM agents WHERE id='ag-1'").fetchone(), (100,))
+
+    def test_conflicting_append_only_rows_abort_preview_and_apply(self) -> None:
+        self.vps_sq.execute("UPDATE events SET event_type='different'")
+        self.vps_sq.commit()
+        for apply in (False, True):
+            self.pg_conn.read_only = False
+            with self.assertRaisesRegex(SystemExit, "append-only.*events"):
+                rollback_mod.reconcile(self.sq_path, None, apply, pg_conn=self.pg_conn)
+            self.assertEqual(self.pg_conn.committed, 0)
+            self.assertEqual(self.pg_conn.setval_calls, [])
+
+    def test_sqlite_snapshot_path_with_uri_delimiters(self) -> None:
+        unusual = Path(self.tmpdir.name) / "snapshot?#1.db"
+        with contextlib.closing(sqlite3.connect(unusual)) as backup:
+            self.vps_sq.backup(backup)
+        stats = rollback_mod.reconcile(str(unusual), None, False, pg_conn=self.pg_conn)
+        self.assertEqual(stats["agents"]["inserts"], 0)
+        self.assertFalse((unusual.parent / "snapshot").exists())
 
     def test_empty_events_table_uses_setval_is_called_false(self) -> None:
         self.pg_sq.execute("DELETE FROM events")
@@ -834,6 +944,26 @@ class RollbackSqliteToNeonTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         rc_missing = rollback_mod.main(["--sqlite-in", self.sq_path], env={})
         self.assertEqual(rc_missing, 2)
+
+    def test_rejects_non_positive_cli_batch_size(self) -> None:
+        for bad in ("0", "-5"):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as ctx:
+                rollback_mod.main(
+                    ["--sqlite-in", self.sq_path, "--batch-size", bad],
+                    env={"DATABASE_URL_UNPOOLED": "postgresql://user:pw@host/db"},
+                )
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--batch-size", err_buf.getvalue())
+
+        with self.assertRaises(ValueError):
+            rollback_mod.reconcile(
+                self.sq_path, None, apply_changes=False, batch_size=0, pg_conn=self.pg_conn
+            )
+        with self.assertRaises(ValueError):
+            rollback_mod.reconcile(
+                self.sq_path, None, apply_changes=False, batch_size=-5, pg_conn=self.pg_conn
+            )
 
 
 class VerifyRestoreScriptTests(unittest.TestCase):
@@ -964,6 +1094,16 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         alerts = [line for line in self.alert_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(alerts), 1, f"expected exactly 1 alert, got {alerts}")
         self.assertIn("backup freshness check failed", alerts[0])
+
+    def test_future_activity_does_not_mask_a_stale_backup(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.fixture_db)) as conn:
+            conn.execute("UPDATE events SET created_at='2999-01-01T00:00:00Z'")
+            conn.execute("UPDATE tasks SET updated_at='2020-01-01T00:00:00Z'")
+            conn.execute("UPDATE findings SET created_at='2020-01-01T00:00:00Z'")
+            conn.commit()
+        res = self._run_verify()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("backup freshness check failed", self.alert_log.read_text(encoding="utf-8"))
 
     def test_verify_restore_fails_and_alerts_on_old_schema_version(self) -> None:
         conn = sqlite3.connect(self.fixture_db)

@@ -68,6 +68,9 @@ RUN mkdir -p \
 # invalidate the Hub Rust build cache.
 COPY crates/aiwatchdogs-core/src/ ./crates/aiwatchdogs-core/src/
 COPY crates/aiwatchdogs-projects/src/ ./crates/aiwatchdogs-projects/src/
+# Embed W1 scope membership for workers without a runtime project directory.
+COPY projects/gov-in-public-information/host-scopes.json projects/gov-in-public-information/batch-*.csv ./projects/gov-in-public-information/
+COPY crates/aiwatchdogs-verifiers/build.rs ./crates/aiwatchdogs-verifiers/build.rs
 COPY crates/aiwatchdogs-verifiers/src/ ./crates/aiwatchdogs-verifiers/src/
 COPY crates/aiwatchdogs-hub/src/ ./crates/aiwatchdogs-hub/src/
 RUN find crates -name '*.rs' -exec touch {} + \

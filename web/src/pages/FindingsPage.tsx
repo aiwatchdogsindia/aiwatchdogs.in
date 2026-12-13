@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { FindingsCalendar, formatDay, isValidCalendarDate } from '../components/FindingsCalendar';
 import { VoteButtons } from '../components/VoteButtons';
-import { FINDING_FILTER_OPTIONS, getFindingTag } from '../lib/tags';
+import { FINDING_FILTER_OPTIONS, getFindingDisplayTag } from '../lib/tags';
 import { useRouter } from '../router';
 import type { FindingItem, MissionItem } from '../types';
 import {
@@ -61,6 +61,10 @@ const TOPIC_LABELS: Record<string, string> = {
   'one-teacher-five-grades': 'One Teacher, Five Grades',
   'parliaments-to-do-list': "Parliament's To-Do List",
   'only-one-bid': 'Only One Bid',
+  'only-one-bid-round-2': 'Only One Bid, Round 2',
+  'only-one-bid-round-3': 'Only One Bid, Round 3',
+  'greater-hyderabad-municipal-ulb-coverage': 'Greater Hyderabad Municipal Coverage',
+  'constituency-size-before-delimitation': 'Constituency Size Before Delimitation',
   'sovereign-lies': 'Sovereign Lies',
   'auditing-government-exams': 'Auditing Government Exams',
   'innocent-but-locked-up': 'Innocent But Locked Up',
@@ -138,7 +142,7 @@ function projectTrends(missions: MissionItem[]): ProjectTrend[] {
   for (const m of missions) {
     const slug = (m.slug || '').trim();
     if (!slug || m.status === 'archived' || isProposalMission(m)) continue;
-    const name = TOPIC_LABELS[slug] || (m.title || slug).split(':')[0].trim();
+    const name = Object.hasOwn(TOPIC_LABELS, slug) ? TOPIC_LABELS[slug] : (m.title || slug).split(':')[0].trim();
     const code = projectCodeFor(m);
     out.push({ slug, code, label: code ? `${code} · ${name}` : name, count: Number(m.verified_findings_count || 0) });
   }
@@ -198,7 +202,7 @@ function PulseItem({
   // Older API responses carry no headline or brief, so fall back to the stored text.
   const headline = finding.headline || clip(finding.title, 140);
   const brief = finding.brief || (withheld ? '' : clip(finding.summary, 220));
-  const status = getFindingTag(finding.status);
+  const status = getFindingDisplayTag(finding);
   const entity = withheld ? '' : shortEntity(finding.entity_name || '');
   const source = withheld ? undefined : safeExternalUrl(finding.source_url || '');
   const sourceIsOfficial = Boolean(
@@ -210,7 +214,8 @@ function PulseItem({
       ? `Mirror (${finding.provenance.mirror_name})`
       : 'Source mirror';
   const showQuorum =
-    ACTIVE_REVIEW_STATUSES.has((finding.status || '').toLowerCase()) &&
+    (ACTIVE_REVIEW_STATUSES.has((finding.status || '').toLowerCase()) ||
+      status.id === 'editorially_verified') &&
     Boolean(finding.required_quorum);
   const checks = showQuorum ? ` ${finding.confirm_count ?? 0}/${finding.required_quorum}` : '';
 

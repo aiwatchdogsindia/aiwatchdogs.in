@@ -4761,6 +4761,448 @@ async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_part
 // 13. Wave 3 — W3-AWD-H05: submit_task Honors Deferred pending_sync_json
 // =========================================================================
 
+async fn claim_before_catalog_update(
+    dir: &TempDir,
+    updated: Value,
+    move_project: bool,
+) -> (DeskService, String, Value) {
+    let (desk, pdir) = make_desk(dir).await;
+    let task = sample_task("leased", "Original", "M5", json!({}));
+    write_manifest(&pdir, "initial", "M5", vec![task]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let (_, token) = register_agent(
+        &desk,
+        "lease_worker",
+        "Claude Code",
+        "claude-opus-4-6",
+        "203.0.113.26",
+        Some("gh-lease-worker"),
+    )
+    .await;
+    let claim = desk
+        .claim_next_task(ClaimParams {
+            token: Some(token.clone()),
+            task_id: Some(aiwatchdogs_projects::project_task_id("leased")),
+            request_id: Some("lease-input-replay".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    if move_project {
+        write_manifest(
+            &pdir,
+            "initial",
+            "M5",
+            vec![sample_task("other", "Other", "M5", json!({}))],
+        );
+        write_manifest(&pdir, "replacement", "M5", vec![updated]);
+    } else {
+        write_manifest(&pdir, "initial", "M5", vec![updated]);
+    }
+    desk.sync_projects_from_dir(&pdir)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{e:?} {:?}",
+                aiwatchdogs_projects::try_load_projects(&pdir)
+                    .unwrap()
+                    .invalid
+            )
+        });
+    (desk, token, claim)
+}
+
+#[tokio::test]
+async fn lease_input_claim_replay_keeps_original_instructions_and_estimate() {
+    let dir = TempDir::new().unwrap();
+    let mut task = sample_task("leased", "Replacement", "M5", json!({"cohort":"A"}));
+    task["instructions"] = json!("Review page four only.");
+    task["estimated_tokens"] = json!(20000);
+    let (desk, token, original) = claim_before_catalog_update(&dir, task, false).await;
+    let replay = desk
+        .claim_next_task(ClaimParams {
+            token: Some(token),
+            request_id: Some("lease-input-replay".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original["lease_id"], replay["lease_id"]);
+    assert_eq!(original["task"], replay["task"]);
+}
+
+async fn expect_revised_task_to_requeue(task: Value, moved: bool) {
+    let dir = TempDir::new().unwrap();
+    let (desk, token, original) = claim_before_catalog_update(&dir, task.clone(), moved).await;
+    let lease = original["lease_id"].as_str().unwrap();
+    let result = desk.submit_task(&json!({
+        "lease_id": lease,
+        "outcome": "cleared",
+        "entity_name": "Ministry of Finance",
+        "summary": "Cleared using the original instructions.",
+        "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf",
+        "metrics": {"records_scanned": 5, "cleared_count": 5, "monetary_audited_inr": 1000.0}
+    }), Some(&token), None).await;
+    assert_eq!(
+        result
+            .expect_err("superseded work cannot settle the new definition")
+            .status,
+        StatusCode::CONFLICT
+    );
+
+    let read = desk.db.read().await;
+    let row = read.query_opt(
+        "SELECT status, mission_slug, instructions, payload_json, pending_sync_json, lease_id, claim_request_id FROM tasks WHERE id = ?",
+        &[DbValue::from(original["task"]["id"].as_str().unwrap())],
+    ).await.unwrap().unwrap();
+    assert_eq!(row.get_str("status"), "queued");
+    assert_eq!(
+        row.get_str("mission_slug"),
+        if moved { "replacement" } else { "initial" }
+    );
+    assert_eq!(row.get_str("instructions"), task["instructions"]);
+    let actual: Value = serde_json::from_str(&row.get_str("payload_json")).unwrap();
+    assert_eq!(actual, task["payload"]);
+    for key in ["pending_sync_json", "lease_id", "claim_request_id"] {
+        assert!(row.get_opt_str(key).is_none(), "{key}");
+    }
+    let remaining = read
+        .query_opt(
+            "SELECT COUNT(*) AS n FROM lease_attributions WHERE lease_id = ?",
+            &[DbValue::from(lease)],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining.get_i64("n"), 0);
+    if moved {
+        for slug in ["initial", "replacement"] {
+            let mission = read
+                .query_opt(
+                    "SELECT total_tasks FROM missions WHERE slug = ?",
+                    &[DbValue::from(slug)],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(mission.get_i64("total_tasks"), 1, "{slug}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn lease_input_deferred_retirement_updates_counts_across_lease_endings() {
+    for path in ["release", "expiry", "disconnect", "revoke"] {
+        let dir = TempDir::new().unwrap();
+        let (desk, token, original) = claim_before_catalog_update(
+            &dir,
+            sample_task("other", "Other", "M5", json!({})),
+            false,
+        )
+        .await;
+        match path {
+            "release" => {
+                desk.release_task(
+                    original["lease_id"].as_str().unwrap(),
+                    "interrupted",
+                    None,
+                    Some(&token),
+                )
+                .await
+                .unwrap();
+            }
+            "expiry" => {
+                let mut tx = desk.db.tx().await.unwrap();
+                tx.execute("UPDATE tasks SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE status = 'claimed'", &[]).await.unwrap();
+                tx.commit().await.unwrap();
+                assert_eq!(desk.reclaim_expired_leases().await.unwrap(), 1);
+            }
+            "disconnect" => {
+                desk.disconnect_agent_instance(Some(&token), None, None, None, true)
+                    .await
+                    .unwrap();
+            }
+            "revoke" => {
+                desk.revoke_agent_token(Some(&token)).await.unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let read = desk.db.read().await;
+        let mission = read
+            .query_opt(
+                "SELECT total_tasks FROM missions WHERE slug = 'initial'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mission.get_i64("total_tasks"), 1, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn lease_input_simultaneous_transfers_refresh_the_same_two_totals() {
+    let dir = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&dir).await;
+    let manifest = |slug, ids: &[&str]| {
+        write_manifest(
+            &pdir,
+            slug,
+            "M5",
+            ids.iter()
+                .map(|id| sample_task(id, id, "M5", json!({})))
+                .collect(),
+        );
+    };
+    manifest("initial", &["stay", "moving-one", "moving-two"]);
+    manifest("replacement", &["target"]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let mut claims = Vec::new();
+    for (id, handle, ip) in [
+        ("moving-one", "transfer_one", "203.0.113.11"),
+        ("moving-two", "transfer_two", "203.0.113.12"),
+    ] {
+        let (_, token) = register_agent(&desk, handle, "Codex", "gpt-5.4", ip, Some(handle)).await;
+        let claim = desk
+            .claim_next_task(ClaimParams {
+                token: Some(token.clone()),
+                task_id: Some(aiwatchdogs_projects::project_task_id(id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        claims.push((claim["lease_id"].as_str().unwrap().to_owned(), token));
+    }
+    manifest("initial", &["stay"]);
+    manifest("replacement", &["target", "moving-one", "moving-two"]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let release =
+        |i: usize| desk.release_task(&claims[i].0, "interrupted", None, Some(&claims[i].1));
+    let (first, second) = tokio::join!(release(0), release(1));
+    first.unwrap();
+    second.unwrap();
+    let read = desk.db.read().await;
+    for (slug, count) in [("initial", 1), ("replacement", 3)] {
+        let mission = read
+            .query_opt(
+                "SELECT total_tasks FROM missions WHERE slug = ?",
+                &[DbValue::from(slug)],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mission.get_i64("total_tasks"), count, "{slug}");
+    }
+}
+
+#[tokio::test]
+async fn lease_input_changes_in_context_and_source_selection_requeue() {
+    for extra in [
+        json!({"context": {"field_mapping": {"price": "amount_inr"}}}),
+        json!({"context": {"as_of_date": "2026-10-31"}}),
+        json!({"archive_member": "district-02.csv"}),
+        json!({"fallback_urls": ["https://www.indiabudget.gov.in/doc/eb/sbe2.pdf"]}),
+        json!({"records": [{"amount": 45}]}),
+    ] {
+        expect_revised_task_to_requeue(sample_task("leased", "Original", "M5", extra), false).await;
+    }
+}
+
+#[tokio::test]
+async fn lease_input_changed_instructions_requeue_even_if_url_is_identical() {
+    let mut task = sample_task("leased", "Original", "M5", json!({}));
+    task["instructions"] = json!("Review the second table only.");
+    expect_revised_task_to_requeue(task, false).await;
+}
+
+#[tokio::test]
+async fn lease_input_moving_a_task_does_not_credit_the_new_mission() {
+    expect_revised_task_to_requeue(sample_task("leased", "Original", "M5", json!({})), true).await;
+}
+
+#[tokio::test]
+async fn retry_history_repaired_source_is_eligible_without_releasing_quarantine() {
+    let dir = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&dir).await;
+    let build = |fixed: bool| {
+        ["broken", "metadata", "held"]
+            .into_iter()
+            .map(|id| {
+                let mut task = sample_task(id, "Catalog task", "M5", json!({}));
+                if fixed {
+                    task["title"] = json!("Edited task");
+                    if id != "metadata" {
+                        task["payload"]["expected_sha256"] = json!("b".repeat(64));
+                    }
+                }
+                task
+            })
+            .collect()
+    };
+    write_manifest(&pdir, "retry-history", "M5", build(false));
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE tasks SET attempt_count = 8, retry_count = 2, progress_pct = 80,
+        handle_cooldowns_json = '{\"prior\":\"2099-01-01T00:00:00Z\"}',
+        permanent_fail_handles_json = '[{\"handle\":\"prior\"}]',
+        available_at = '2099-01-01T00:00:00Z', last_release_note = 'failure for original bytes'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "UPDATE tasks SET status = 'quarantined' WHERE id = 'prj-held'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    write_manifest(&pdir, "retry-history", "M5", build(true));
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    {
+        let read = desk.db.read().await;
+        let repaired = read
+            .query_opt("SELECT * FROM tasks WHERE id = 'prj-broken'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.get_str("status"), "queued");
+        for field in ["attempt_count", "retry_count", "progress_pct"] {
+            assert_eq!(repaired.get_i64(field), 0, "{field}");
+        }
+        assert!(repaired.get_opt_str("available_at").is_none());
+        assert_eq!(repaired.get_str("handle_cooldowns_json"), "{}");
+        assert_eq!(repaired.get_str("permanent_fail_handles_json"), "[]");
+        assert!(repaired.get_str("last_release_note").is_empty());
+        let edited = read
+            .query_opt("SELECT * FROM tasks WHERE id = 'prj-metadata'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.get_i64("attempt_count"), 8);
+        assert!(edited.get_opt_str("available_at").is_some());
+        let held = read
+            .query_opt("SELECT * FROM tasks WHERE id = 'prj-held'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.get_str("status"), "quarantined");
+        assert_eq!(
+            held.get_str("last_release_note"),
+            "failure for original bytes"
+        );
+    }
+    let (_, token) = register_agent(
+        &desk,
+        "prior",
+        "Codex",
+        "gpt-5.4",
+        "203.0.113.21",
+        Some("gh-prior"),
+    )
+    .await;
+    assert!(desk
+        .claim_next_task(ClaimParams {
+            token: Some(token),
+            task_id: Some("prj-broken".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn retry_history_title_update_keeps_failure_reports_and_cooldown() {
+    let dir = TempDir::new().unwrap();
+    let (desk, token, claim) = claim_before_catalog_update(
+        &dir,
+        sample_task("leased", "Title edit", "M5", json!({"cohort":"new"})),
+        false,
+    )
+    .await;
+    desk.release_task(
+        claim["lease_id"].as_str().unwrap(),
+        "digest_mismatch",
+        None,
+        Some(&token),
+    )
+    .await
+    .unwrap();
+    let read = desk.db.read().await;
+    let row = read
+        .query_opt("SELECT * FROM tasks WHERE id = 'prj-leased'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("title"), "Title edit");
+    assert_eq!(row.get_i64("attempt_count"), 1);
+    assert!(row.get_opt_str("available_at").is_some());
+    assert!(row
+        .get_str("handle_cooldowns_json")
+        .contains("lease_worker"));
+    assert!(row
+        .get_str("permanent_fail_handles_json")
+        .contains("lease_worker"));
+}
+
+#[tokio::test]
+async fn retry_history_title_edit_does_not_prevent_source_review() {
+    let dir = TempDir::new().unwrap();
+    let (desk, token, claim) = claim_before_catalog_update(
+        &dir,
+        sample_task("leased", "Title edit", "M5", json!({})),
+        false,
+    )
+    .await;
+    let mut tx = desk.db.tx().await.unwrap();
+    let prior = json!([
+        {"handle":"first","github_verified":true,"github_user_id":"gh-first","ip_hash":"h1","reason":"digest_mismatch"},
+        {"handle":"second","github_verified":true,"github_user_id":"gh-second","ip_hash":"h2","reason":"digest_mismatch"},
+    ]);
+    tx.execute(
+        "UPDATE tasks SET permanent_fail_handles_json = ? WHERE id = 'prj-leased'",
+        &[DbValue::from(prior.to_string())],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let result = desk
+        .release_task(
+            claim["lease_id"].as_str().unwrap(),
+            "digest_mismatch",
+            None,
+            Some(&token),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["independent_fail_reporters"], 3);
+    assert_eq!(result["auto_quarantined"], true);
+    let read = desk.db.read().await;
+    let row = read
+        .query_opt("SELECT * FROM tasks WHERE id = 'prj-leased'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("title"), "Title edit");
+    assert_eq!(row.get_str("status"), "quarantined");
+    assert!(row.get_opt_str("pending_sync_json").is_none());
+    let mission = read
+        .query_opt(
+            "SELECT total_tasks FROM missions WHERE slug = 'initial'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mission.get_i64("total_tasks"), 0);
+}
+
 #[tokio::test]
 async fn w3_awd_h05_submit_honors_pending_sync_retire_and_update() {
     let tmp = TempDir::new().expect("tempdir");
@@ -5427,4 +5869,984 @@ async fn w3_awd_m01_public_coding_agent_model_and_new_handle_guardrails() {
         .expect("clean coding_agent & coding_agent_model must succeed")
         .expect("clean claim must return a leased task");
     assert!(ok_claim["lease_id"].as_str().is_some());
+}
+
+async fn revise_completed_assignment(changes: Value, transfer: bool) {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&tmp).await;
+    let task = sample_task("pinned", "Original", "M5", json!({"context":{"pages":[1]}}));
+    write_manifest(&pdir, "original", "M5", vec![task.clone()]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'completed', output_json = '{\"outcome\":\"cleared\"}', \
+             completed_at = '2026-12-01T12:00:00Z' WHERE id = 'prj-pinned'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut new_task = task.clone();
+    new_task["title"] = json!("Different work");
+    new_task["payload"]
+        .as_object_mut()
+        .unwrap()
+        .extend(changes.as_object().unwrap().clone());
+    if transfer {
+        write_manifest(
+            &pdir,
+            "original",
+            "M5",
+            vec![sample_task("other", "Other", "M5", json!({}))],
+        );
+        write_manifest(&pdir, "new-project", "M5", vec![new_task]);
+    } else {
+        write_manifest(&pdir, "original", "M5", vec![new_task]);
+    }
+    let sync = desk.sync_projects_from_dir(&pdir).await.unwrap();
+    assert_eq!(sync["invalid"], 0);
+    let read = desk.db.read().await;
+    let saved=read.query_opt(
+        "SELECT mission_slug, payload_json, output_json, title, status, completed_at FROM tasks WHERE id = 'prj-pinned'",
+        &[]
+    ).await.unwrap().unwrap();
+    let stored_payload: Value = serde_json::from_str(&saved.get_str("payload_json")).unwrap();
+    assert_eq!(saved.get_str("mission_slug"), "original");
+    assert_eq!(stored_payload, task["payload"]);
+    assert_eq!(saved.get_str("title"), "Original");
+    assert_eq!(saved.get_str("status"), "completed");
+    assert_eq!(saved.get_str("completed_at"), "2026-12-01T12:00:00Z");
+    assert_eq!(saved.get_str("output_json"), r#"{"outcome":"cleared"}"#);
+    assert_eq!(sync["completed_revisions_skipped"], 1);
+}
+
+#[tokio::test]
+async fn completed_assignment_keeps_pinned_document() {
+    revise_completed_assignment(
+        json!({
+            "retrieval_url":"https://www.indiabudget.gov.in/doc/eb/sbe2.pdf",
+            "expected_sha256":"b".repeat(64)
+        }),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn completed_assignment_keeps_source_selection_on_same_document() {
+    revise_completed_assignment(json!({"context":{"pages":[2]}}), false).await;
+}
+
+#[tokio::test]
+async fn completed_assignment_stays_with_original_project_on_id_reuse() {
+    revise_completed_assignment(json!({}), true).await;
+}
+
+#[tokio::test]
+async fn completed_assignment_accepts_nested_exam_dashboard_corrections() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&tmp).await;
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/auditing-government-exams.json");
+    let mut project: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut task = project["tasks"][0].take();
+    let task_id = aiwatchdogs_projects::project_task_id(task["id"].as_str().unwrap());
+    let save = |project: &mut Value, task: &Value| {
+        project["tasks"] = json!([task]);
+        std::fs::write(
+            pdir.join("auditing-government-exams.json"),
+            serde_json::to_vec(project).unwrap(),
+        )
+        .unwrap();
+    };
+    save(&mut project, &task);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'completed' WHERE id = ?",
+            &[DbValue::from(task_id.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let spec = &mut task["payload"]["context"]["auditing_government_exams"];
+    spec["delay_days"] = Value::Null;
+    spec["affected_candidates_count"] = Value::Null;
+    spec["cohort_dedup_key"] = json!("same-cycle");
+    task["title"] = json!("Corrected");
+    save(&mut project, &task);
+    let sync = desk.sync_projects_from_dir(&pdir).await.unwrap();
+    assert_eq!(sync["completed_revisions_skipped"], 0);
+    let row = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT status, payload_json, title FROM tasks WHERE id = ?",
+            &[DbValue::from(task_id.as_str())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("status"), "completed");
+    assert_eq!(row.get_str("title"), "Corrected");
+    assert_eq!(
+        serde_json::from_str::<Value>(&row.get_str("payload_json")).unwrap(),
+        task["payload"]
+    );
+
+    task["payload"]["context"]["auditing_government_exams"]["delay_days"] = json!(65);
+    save(&mut project, &task);
+    let sync = desk.sync_projects_from_dir(&pdir).await.unwrap();
+    assert_eq!(sync["completed_revisions_skipped"], 1);
+}
+
+async fn claim_dual_document_task(tmp: &TempDir) -> (DeskService, String, Value) {
+    let (desk, pdir) = make_desk(tmp).await;
+    let task = sample_task(
+        "dual",
+        "Compare two statements",
+        "M5",
+        json!({
+            "secondary_url":"https://www.indiabudget.gov.in/doc/eb/sbe2.pdf",
+            "context":{"secondary_expected_sha256":"b".repeat(64)}
+        }),
+    );
+    write_manifest(&pdir, "dual-doc", "M5", vec![task]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let (_, author) = register_agent(
+        &desk,
+        "dual_author",
+        "Claude Code",
+        "claude-opus-4-6",
+        "203.0.113.51",
+        Some("dual-author"),
+    )
+    .await;
+    let lease = desk
+        .claim_next_task(ClaimParams {
+            token: Some(author.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    (desk, author, lease["lease_id"].clone())
+}
+
+#[tokio::test]
+async fn evidence_digest_nested_secondary_pin_blocks_wrong_finding() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut finding = valid_finding_obj();
+    finding["secondary_sha256"] = json!("c".repeat(64));
+    let err = desk
+        .submit_task(
+            &json!({"lease_id":lease,"outcome":"finding","finding":finding}),
+            Some(&author),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.message.contains("secondary"));
+}
+
+#[tokio::test]
+async fn evidence_digest_rejects_contradictory_provenance() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut finding = valid_finding_obj();
+    finding["secondary_sha256"] = json!("b".repeat(64));
+    finding["provenance"] = json!({"secondary_sha256":"c".repeat(64)});
+    let err = desk
+        .submit_task(
+            &json!({"lease_id":lease,"outcome":"finding","finding":finding}),
+            Some(&author),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.message.contains("secondary"));
+}
+
+async fn claim_dual_document_review(tmp: &TempDir) -> (DeskService, String, Value, Value) {
+    let (desk, author, lease) = claim_dual_document_task(tmp).await;
+    let created = desk
+        .submit_task(
+            &json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj()}),
+            Some(&author),
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, reviewer) = register_agent(
+        &desk,
+        "dual_peer",
+        "Codex",
+        "gpt-5.2",
+        "203.0.113.52",
+        Some("dual-peer"),
+    )
+    .await;
+    let peer = desk
+        .claim_next_task(ClaimParams {
+            token: Some(reviewer.clone()),
+            mode: Some("verify".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let confirm = json!({"lease_id":peer["lease_id"],"outcome":"verification","verification":{
+        "verdict":"confirm","confidence":0.95,
+        "artifact_sha256": TEST_SHA, "secondary_sha256":"b".repeat(64),
+        "checks":{"bytes_digest":true,"deterministic_reproduction":true,"metric_tolerance":true,"neutrality_privacy":true},
+        "reproduced_metrics":valid_finding_obj()["anomaly_metrics"],
+        "notes":"Checked the figures in both statements."
+    }});
+    (desk, reviewer, created["finding_id"].clone(), confirm)
+}
+
+#[tokio::test]
+async fn evidence_digest_defaults_and_enforces_context_pin_during_review() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, reviewer, id, mut submit) = claim_dual_document_review(&tmp).await;
+    let detail = desk.get_finding_detail(id.as_str().unwrap()).await.unwrap();
+    assert_eq!(detail["secondary_sha256"], "b".repeat(64));
+    for missing_or_wrong in [Value::Null, json!("c".repeat(64))] {
+        submit["verification"]["secondary_sha256"] = missing_or_wrong;
+        let err = desk
+            .submit_task(&submit, Some(&reviewer), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.message.contains("secondary"));
+    }
+}
+
+#[tokio::test]
+async fn evidence_digest_checks_every_peer_alias_and_keeps_observation() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, reviewer, id, mut submit) = claim_dual_document_review(&tmp).await;
+    for key in [
+        "artifact_sha256",
+        "observed_artifact_sha256",
+        "secondary_sha256",
+        "observed_secondary_artifact_sha256",
+    ] {
+        let mut bad = submit.clone();
+        bad["verification"]["reproduced_metrics"][key] = json!("c".repeat(64));
+        let err = desk
+            .submit_task(&bad, Some(&reviewer), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.message.contains("sha256"), "{err:?}");
+    }
+    submit["verification"]["observed_artifact_sha256"] = Value::Null;
+    submit["verification"]["observed_secondary_artifact_sha256"] = json!("B".repeat(64));
+    desk.submit_task(&submit, Some(&reviewer), None)
+        .await
+        .unwrap();
+    let row = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT reproduced_metrics_json FROM peer_verifications WHERE finding_id = ?",
+            &[DbValue::from(id.as_str().unwrap())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let metrics: Value = serde_json::from_str(&row.get_str("reproduced_metrics_json")).unwrap();
+    assert_eq!(metrics["artifact_sha256"], TEST_SHA);
+    assert_eq!(metrics["secondary_sha256"], "b".repeat(64));
+}
+
+#[tokio::test]
+async fn evidence_digest_clearance_checks_and_persists_both_sources() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut clear = json!({"lease_id":lease,"outcome":"cleared",
+        "summary":"Two statements match within the specified range.",
+        "metrics":{"records_scanned":10,"artifact_sha256":TEST_SHA,"secondary_sha256":"c".repeat(64)}
+    });
+    let err = desk
+        .submit_task(&clear, Some(&author), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.message.contains("secondary"));
+    clear["metrics"]["secondary_sha256"] = Value::Null;
+    desk.submit_task(&clear, Some(&author), None).await.unwrap();
+    let row = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT artifact_sha256,secondary_sha256 FROM findings WHERE task_id = 'prj-dual'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("artifact_sha256"), TEST_SHA);
+    assert_eq!(row.get_str("secondary_sha256"), "b".repeat(64));
+}
+
+#[tokio::test]
+async fn evidence_digest_changed_document_can_be_disputed() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, reviewer, _, mut submit) = claim_dual_document_review(&tmp).await;
+    let ver = &mut submit["verification"];
+    ver["secondary_sha256"] = json!("c".repeat(64));
+    ver["verdict"] = json!("dispute");
+    ver["checks"]["bytes_digest"] = json!("fail");
+    ver["notes"] = json!("The second statement has changed since it was catalogued.");
+    ver["reproduced_metrics"] = json!({"expected_secondary_sha256":"b".repeat(64)});
+    let res = desk
+        .submit_task(&submit, Some(&reviewer), None)
+        .await
+        .unwrap();
+    assert_eq!(res["source_changed"], true);
+    assert_eq!(res["confirm_count"], 0);
+}
+
+async fn expect_invalid_clearance(mut body: Value) {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    body["lease_id"] = lease;
+    body["outcome"] = json!("cleared");
+    let err = desk
+        .submit_task(&body, Some(&author), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let db = desk.db.read().await;
+    let row = db
+        .query_opt("SELECT status FROM tasks WHERE id = 'prj-dual'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("status"), "claimed");
+}
+
+#[tokio::test]
+async fn clearance_stats_reject_fractional_or_out_of_range_record_counts() {
+    for metrics in [
+        json!({"records_scanned":0.25}),
+        json!({"records_checked":"1.0000000000000001"}),
+        json!({"records_scanned":"9223372036854775808"}),
+        json!(["5"]),
+    ] {
+        expect_invalid_clearance(json!({"metrics":metrics})).await;
+    }
+}
+
+#[tokio::test]
+async fn clearance_stats_reject_conflicting_top_level_duplicates() {
+    for data in [
+        json!({"metrics":{"unevaluable_count":0},"unevaluable_count":1}),
+        json!({"metrics":{"records_scanned":"5"},"records_scanned":0}),
+        json!({"metrics":{"cleared_count":5},"cleared_count":8}),
+        json!({"metrics":{"monetary_audited_inr":500},"monetary_audited_inr":5000}),
+    ] {
+        expect_invalid_clearance(data).await;
+    }
+}
+
+#[tokio::test]
+async fn clearance_stats_survive_catalog_refresh_after_null_metrics() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    desk.submit_task(
+        &json!({
+            "lease_id":lease,"outcome":"cleared","summary":"All seven records matched.",
+            "metrics":{"cleared_count":null,"records_scanned":"7","unevaluable_count":"0"},
+            "records_scanned":7,"cleared_count":7,"unevaluable_count":0,"monetary_audited_inr":125.5
+        }),
+        Some(&author),
+        None,
+    )
+    .await
+    .unwrap();
+    let pdir = tmp.path().join("projects");
+    let path = pdir.join("dual-doc.json");
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    data["title"] = json!("Revised title");
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let db = desk.db.read().await;
+    let row=db.query_opt("SELECT cleared_count, cleared_findings_count, monetary_audited_inr FROM missions WHERE slug = 'dual-doc'",&[]).await.unwrap().unwrap();
+    assert_eq!(row.get_i64("cleared_count"), 7);
+    assert_eq!(row.get_i64("cleared_findings_count"), 1);
+    assert_eq!(row.get_f64("monetary_audited_inr"), 125.5);
+    let record=db.query_opt("SELECT f.anomaly_metrics_json,t.output_json FROM findings f JOIN tasks t ON t.id = f.task_id WHERE t.id = 'prj-dual'",&[]).await.unwrap().unwrap();
+    let metrics: Value = serde_json::from_str(&record.get_str("anomaly_metrics_json")).unwrap();
+    let output: Value = serde_json::from_str(&record.get_str("output_json")).unwrap();
+    assert_eq!(metrics, output["metrics"]);
+    assert_eq!(metrics["cleared_count"], 7);
+    assert_eq!(metrics["records_scanned"], 7);
+    assert_eq!(metrics["unevaluable_count"], 0);
+    assert_eq!(metrics["monetary_audited_inr"], 125.5);
+}
+
+async fn cleared_project(tmp: &TempDir) -> DeskService {
+    let (desk, author, lease) = claim_dual_document_task(tmp).await;
+    desk.submit_task(
+        &json!({"lease_id":lease,"outcome":"cleared",
+            "metrics":{"records_scanned":7,"cleared_count":7}
+        }),
+        Some(&author),
+        None,
+    )
+    .await
+    .unwrap();
+    desk
+}
+
+#[tokio::test]
+async fn mission_totals_distinguish_tasks_findings_and_records() {
+    let tmp = TempDir::new().unwrap();
+    let desk = cleared_project(&tmp).await;
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(detail["cleared_count"], 7);
+    assert_eq!(detail["cleared_findings_count"], 1);
+    assert_eq!(detail["cleared_tasks_count"], 1);
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO findings (id, mission_id, mission_slug, task_id, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, created_at)
+         SELECT 'explained',mission_id,mission_slug,task_id,pillar,methodology_code,title,summary,entity_name,jurisdiction,fiscal_year,monetary_exposure_inr,severity,rule_triggered,source_url,submitted_by,'resolved_explained',created_at
+         FROM findings WHERE task_id='prj-dual'",&[]
+    ).await.unwrap();
+    tx.commit().await.unwrap();
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(detail["cleared_findings_count"], 2);
+    assert_eq!(detail["cleared_tasks_count"], 1);
+}
+
+#[tokio::test]
+async fn mission_totals_visuals_do_not_count_records_as_tasks_or_restore_held_results() {
+    let tmp = TempDir::new().unwrap();
+    let desk = cleared_project(&tmp).await;
+    for (method, key, field) in [
+        ("P7", "only_one_bid", "cleared_tasks"),
+        ("UB1", "union_budget", "cleared_tasks"),
+        ("P1", "budget_audit", "cleared_count"),
+    ] {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE missions SET methodology_code = ? WHERE slug = 'dual-doc'",
+            &[DbValue::from(method)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        for (editorial, count) in [("none", 1), ("under_review", 0)] {
+            let mut tx = desk.db.tx().await.unwrap();
+            tx.execute(
+                "UPDATE findings SET editorial_status = ? WHERE task_id = 'prj-dual'",
+                &[DbValue::from(editorial)],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let detail = desk
+                .get_mission_detail("dual-doc", None, 0, None, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                detail["visual_summary"][key][field], count,
+                "{method} {editorial}"
+            );
+            assert_eq!(detail["cleared_tasks_count"], count);
+            assert_eq!(detail["cleared_findings_count"], count);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mission_totals_recount_visible_records_on_partial_editorial_hold() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "joint",
+        "M5",
+        vec![
+            sample_task("first-scan", "First", "M5", json!({})),
+            sample_task("second-scan", "Second", "M5", json!({})),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let (_, token) = register_agent(
+        &desk,
+        "totals_author",
+        "Claude Code",
+        "claude-opus-4-6",
+        "203.0.113.53",
+        Some("totals-author"),
+    )
+    .await;
+    for (id, n) in [("first-scan", 7), ("second-scan", 13)] {
+        let claim = desk
+            .claim_next_task(ClaimParams {
+                token: Some(token.clone()),
+                task_id: Some(aiwatchdogs_projects::project_task_id(id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        desk.submit_task(
+            &json!({"lease_id":claim["lease_id"],"outcome":"cleared",
+            "metrics":{"records_scanned":n,"cleared_count":n,"monetary_audited_inr":n*10_000_000}}),
+            Some(&token),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    for (status, total, tasks) in [("none", 20, 2), ("under_review", 7, 1), ("none", 20, 2)] {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE findings SET editorial_status = ? WHERE task_id = 'prj-second-scan'",
+            &[DbValue::from(status)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let list = desk.list_missions().await.unwrap();
+        let detail = desk
+            .get_mission_detail("joint", Some(1), 0, Some(1), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+            f64::from(total)
+        );
+        for summary in [&list["missions"][0], &detail] {
+            assert_eq!(summary["monetary_audited_inr_cr"], f64::from(total));
+            assert_eq!(summary["cleared_count"], total);
+            assert_eq!(summary["cleared_tasks_count"], tasks);
+            assert_eq!(summary["cleared_findings_count"], tasks);
+        }
+        assert_eq!(
+            detail["visual_summary"]["budget_audit"]["cleared_count"],
+            tasks
+        );
+    }
+}
+
+#[tokio::test]
+async fn audited_amount_counts_a_scan_once_across_multiple_leads() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut second = valid_finding_obj();
+    second["title"] = json!("Second budget variance");
+    let submit = json!({"lease_id":lease,"outcome":"finding",
+        "findings":[valid_finding_obj(),second],"idempotency_key":"audit-retry",
+        "metrics":{"monetary_audited_inr":125_000_000, "irrelevant":"extra"}});
+    let result = desk
+        .submit_task(&submit, Some(&author), None)
+        .await
+        .unwrap();
+    assert_eq!(result["finding_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        desk.submit_task(&submit, Some(&author), None)
+            .await
+            .unwrap(),
+        result
+    );
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(detail["monetary_audited_inr_cr"], 12.5);
+    assert_eq!(
+        desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+        12.5
+    );
+    let db = desk.db.read().await;
+    let row=db.query_opt("SELECT t.output_json, t.monetary_audited_inr, m.monetary_audited_inr AS total FROM tasks t JOIN missions m ON m.id = t.mission_id WHERE t.id = 'prj-dual'",&[]).await.unwrap().unwrap();
+    assert_eq!(row.get_f64("monetary_audited_inr"), 125_000_000.0);
+    assert_eq!(row.get_f64("total"), 125_000_000.0);
+    let output: Value = serde_json::from_str(&row.get_str("output_json")).unwrap();
+    assert_eq!(
+        output["metrics"],
+        json!({"monetary_audited_inr":125_000_000.0})
+    );
+}
+
+#[tokio::test]
+async fn audited_amount_rejects_invalid_or_conflicting_finding_coverage() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    for value in [
+        json!(-0.1),
+        json!(2e14),
+        json!("200"),
+        json!(true),
+        json!(101),
+    ] {
+        let mut report = json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj(),
+            "metrics":{"monetary_audited_inr":value}});
+        if value == json!(101) {
+            report["monetary_audited_inr"] = json!(102);
+        }
+        let err = desk
+            .submit_task(&report, Some(&author), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.message.contains("monetary_audited_inr"));
+    }
+    desk.submit_task(
+        &json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj(),
+            "metrics":{"monetary_audited_inr":null},"monetary_audited_inr":30_000_000}),
+        Some(&author),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+        3.0
+    );
+}
+
+#[tokio::test]
+async fn audited_amount_does_not_turn_exposure_or_samples_into_coverage() {
+    for demo in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+        let mut report =
+            json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj()});
+        if demo {
+            report["metrics"] = json!({"monetary_audited_inr":125_000_000,"is_demo_sample":true});
+        }
+        desk.submit_task(&report, Some(&author), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+            0.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn audited_amount_excludes_demo_clearances_with_conflicting_flags() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let result=desk.submit_task(&json!({"lease_id":lease,"outcome":"cleared","is_demo_sample":false,
+        "metrics":{"is_demo_sample":true,"records_scanned":7,"cleared_count":7,"monetary_audited_inr":50_000_000}}),Some(&author),None).await.unwrap();
+    assert_eq!(result["status"], "cleared");
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(detail["monetary_audited_inr"], 0.0);
+    assert_eq!(detail["cleared_count"], 0);
+    assert_eq!(
+        desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+        0.0
+    );
+}
+
+#[tokio::test]
+async fn visible_coverage_uses_only_publishable_scans_after_editorial_changes() {
+    let tmp = TempDir::new().unwrap();
+    let desk = cleared_project(&tmp).await;
+    // Simulate an older, already credited clearance, then update its visibility
+    // without catalog refreshes. Both summary APIs must react immediately.
+    for (status, demo, amount) in [
+        ("none", 0_i64, 5.0),
+        ("quarantined", 0, 0.0),
+        ("under_review", 0, 0.0),
+        ("retracted", 0, 0.0),
+        ("none", 1, 0.0),
+        ("none", 0, 5.0),
+    ] {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE missions SET monetary_audited_inr=50000000 WHERE slug='dual-doc'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE tasks SET monetary_audited_inr=50000000 WHERE id='prj-dual'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE findings SET editorial_status=?, is_demo_sample=? WHERE task_id='prj-dual'",
+            &[DbValue::from(status), DbValue::Int(demo)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let mission = desk
+            .get_mission_detail("dual-doc", None, 0, None, 0)
+            .await
+            .unwrap();
+        let head = desk.get_head().await.unwrap();
+        assert_eq!(
+            mission["monetary_audited_inr_cr"], amount,
+            "mission {status} / {demo}"
+        );
+        assert_eq!(
+            head["stats"]["scan_workload_inr_cr"], amount,
+            "global {status} / {demo}"
+        );
+        assert_eq!(head["stats"]["unique_coverage_withheld"], amount == 0.0);
+    }
+}
+
+#[tokio::test]
+async fn dataset_coverage_distinguishes_native_script_and_missing_keys() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&tmp).await;
+    let names = [
+        ("one", "वित्त २०२४"),
+        ("two", "वित्त २०२५"),
+        ("three", "वित्त-२०२५"),
+        ("four", ""),
+        ("five", "prj-four"),
+        ("six", ""),
+    ];
+    write_manifest(
+        &pdir,
+        "coverage",
+        "M5",
+        names
+            .iter()
+            .map(|(id, _)| sample_task(id, id, "M5", json!({})))
+            .collect(),
+    );
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let mut tx = desk.db.tx().await.unwrap();
+    for (id, key) in names {
+        let tid = aiwatchdogs_projects::project_task_id(id);
+        tx.execute("UPDATE tasks SET dataset_key=?, status='completed', monetary_audited_inr=10000000 WHERE id=?",
+                &[DbValue::from(key),DbValue::from(tid)]).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let stats = desk.get_head().await.unwrap()["stats"].clone();
+    assert_eq!(stats["scan_workload_inr_cr"], 6.0);
+    assert_eq!(stats["coverage_by_quantity_type"][0]["unique_datasets"], 5);
+    assert_eq!(stats["unique_coverage_inr_cr"], 5.0);
+}
+
+#[tokio::test]
+async fn settlement_replay_matches_evidence_and_returns_only_original_result() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let key = "read-retry";
+    let payload = json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj()});
+    let settled = desk
+        .submit_task(&payload, Some(&author), Some(key))
+        .await
+        .unwrap();
+    let mut retry = payload.clone();
+    retry["idempotency_key"] = json!(key);
+    retry["usage"] = json!({"source":"engine","input_tokens":222});
+    // Request transport and fresh timing/usage estimates must not change the evidence.
+    assert_eq!(
+        desk.submit_task(&retry, Some(&author), None).await.unwrap(),
+        settled
+    );
+    for (key_path, new_value) in [
+        ("/outcome", json!("cleared")),
+        ("/finding/title", json!("A revised finding")),
+    ] {
+        let mut different = retry.clone();
+        *different.pointer_mut(key_path).unwrap() = new_value;
+        let err = desk
+            .submit_task(&different, Some(&author), None)
+            .await
+            .expect_err("changed evidence needs a conflict");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.error_code.as_deref(), Some("idempotency_conflict"));
+    }
+    assert_eq!(
+        desk.submit_task(&payload, Some(&author), Some(key))
+            .await
+            .unwrap(),
+        settled
+    );
+}
+
+#[tokio::test]
+async fn settlement_replay_conflicting_concurrent_requests_only_acknowledge_one() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let key = Some("competing-clearances");
+    let a = json!({"lease_id":lease,"outcome":"cleared","summary":"Both statements matched.","metrics":{"cleared_count":2}});
+    let mut b = a.clone();
+    b["metrics"]["cleared_count"] = json!(7);
+    let (first, second) = tokio::join!(
+        desk.submit_task(&a, Some(&author), key),
+        desk.submit_task(&b, Some(&author), key)
+    );
+    let (winner, other, amount) = match (first, second) {
+        (Ok(v), Err(e)) => (v, e, 2),
+        (Err(e), Ok(v)) => (v, e, 7),
+        other => panic!("expected one settlement and one conflict, got {other:?}"),
+    };
+    assert_eq!(other.status, StatusCode::CONFLICT);
+    assert_eq!(winner["status"], "cleared");
+    let row=desk.db.read().await.query_opt(
+        "SELECT output_json, (SELECT COUNT(*) FROM findings WHERE task_id = 'prj-dual') AS n FROM tasks WHERE id = 'prj-dual'",&[]
+    ).await.unwrap().unwrap();
+    assert_eq!(row.get_i64("n"), 1);
+    let output: Value = serde_json::from_str(&row.get_str("output_json")).unwrap();
+    assert_eq!(output["metrics"]["cleared_count"], amount);
+}
+
+#[tokio::test]
+async fn settlement_replay_rejects_ambiguous_keys_before_writing() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut body = json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj()});
+    assert_eq!(
+        desk.submit_task(&body, Some(&author), Some(&"x".repeat(129)))
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    body["idempotency_key"] = json!("body-key");
+    assert_eq!(
+        desk.submit_task(&body, Some(&author), Some("header-key"))
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    body["idempotency_key"] = json!("x".repeat(128));
+    desk.submit_task(&body, Some(&author), None).await.unwrap();
+}
+
+async fn fill_review_history(desk: &DeskService, id: &Value, total: usize, retire_queued: bool) {
+    let mut tx = desk.db.tx().await.unwrap();
+    let fid = id.as_str().unwrap();
+    let current=tx.query_opt("SELECT COUNT(*) AS n FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'",&[DbValue::from(fid)]).await.unwrap().unwrap().get_i64("n");
+    assert_eq!(current, 3);
+    if retire_queued {
+        tx.execute(
+            "UPDATE tasks SET status = 'retired' WHERE target_finding_id = ? AND status = 'queued'",
+            &[DbValue::from(fid)],
+        )
+        .await
+        .unwrap();
+    }
+    for i in current as usize..total {
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, created_at, updated_at) \
+             SELECT ?, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, 'retired', created_at, updated_at \
+             FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' LIMIT 1",
+            &[DbValue::from(format!("prior-review-{i}")),DbValue::from(fid)]
+        ).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn review_limit_holds_only_exhausted_unresolved_findings() {
+    for (total, retire, remaining, expected) in [
+        (15, true, 0, "needs_adjudication"),
+        (15, false, 2, "peer_review"),
+        (14, true, 1, "peer_review"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (desk, reviewer, id, submit) = claim_dual_document_review(&tmp).await;
+        fill_review_history(&desk, &id, total, retire).await;
+        let response = desk
+            .submit_task(&submit, Some(&reviewer), None)
+            .await
+            .unwrap();
+        assert_eq!(response["finding_status"], expected, "{response}");
+        assert_eq!(response["requires_editorial_resolution"], remaining == 0);
+        assert_eq!(response["review_limit_reached"], remaining == 0);
+        let held = desk.db.read().await.query_opt(
+            "SELECT COUNT(*) AS n FROM events WHERE finding_id = ? AND event_type = 'peer_review_limit_reached'",
+            &[DbValue::from(id.as_str().unwrap())],
+        ).await.unwrap().unwrap();
+        assert_eq!(held.get_i64("n"), i64::from(remaining == 0));
+        let row = desk.db.read().await.query_opt(
+            "SELECT COUNT(*) AS total, SUM(CASE WHEN status IN ('queued','claimed') THEN 1 ELSE 0 END) AS active \
+             FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'",
+            &[DbValue::from(id.as_str().unwrap())]).await.unwrap().unwrap();
+        assert_eq!(row.get_i64("active"), remaining);
+        assert_eq!(row.get_i64("total"), 15);
+        let detail = desk.get_finding_detail(id.as_str().unwrap()).await.unwrap();
+        assert_eq!(detail["status"], expected);
+    }
+}
+
+#[tokio::test]
+async fn review_limit_quorum_audit_does_not_reopen_into_an_empty_queue() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _, id, _) = claim_dual_document_review(&tmp).await;
+    fill_review_history(&desk, &id, 15, true).await;
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let fid = id.as_str().unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'retired' WHERE target_finding_id = ?",
+            &[DbValue::from(fid)],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE findings SET status = 'verified', verified_at = created_at WHERE id = ?",
+            &[DbValue::from(fid)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    for apply in [false, true] {
+        let report = desk.audit_verified_findings_quorum(apply).await.unwrap();
+        assert_eq!(
+            report["noncompliant"][0]["requires_editorial_resolution"], true,
+            "{report}"
+        );
+        assert_eq!(report["noncompliant"][0]["review_limit_reached"], true);
+        let row = desk
+            .db
+            .read()
+            .await
+            .query_opt(
+                "SELECT status FROM findings WHERE id = ?",
+                &[DbValue::from(id.as_str().unwrap())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.get_str("status"),
+            if apply {
+                "needs_adjudication"
+            } else {
+                "verified"
+            }
+        );
+    }
 }

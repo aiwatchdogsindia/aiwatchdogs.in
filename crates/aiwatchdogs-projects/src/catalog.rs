@@ -379,6 +379,8 @@ pub struct CatalogIndex {
     pub fingerprint_hex: String,
     pub files: Vec<CatalogIndexFileMeta>,
     pub headers: Vec<ProjectHeader>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived_slugs: Vec<String>,
 }
 
 /// Lightweight project header extracted without loading full task payloads into memory.
@@ -420,13 +422,22 @@ pub fn try_project_paths(projects_dir: &Path) -> Result<Vec<PathBuf>, String> {
             )
         })?;
         let p = entry.path();
-        if is_regular_non_symlink_file(&p)
-            && p.extension().is_some_and(|ext| ext == "json")
+        if p.extension().is_some_and(|ext| ext == "json")
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|name| !name.starts_with('_'))
         {
-            paths.push(p);
+            // A stat failure is not a deletion. Never silently archive a project
+            // because its directory entry could not be classified.
+            let kind = entry.file_type().map_err(|e| {
+                format!(
+                    "Failed reading file type for project '{}': {e}",
+                    p.display()
+                )
+            })?;
+            if kind.is_file() {
+                paths.push(p);
+            }
         }
     }
     paths.sort();
@@ -920,6 +931,11 @@ fn is_valid_project_code_for_slug(code: &str, slug: &str) -> bool {
         return false;
     }
     let trimmed = code.trim();
+    if trimmed[1..].parse::<u32>().is_err()
+        || canonical_project_code(slug).is_some_and(|assigned| assigned != trimmed)
+    {
+        return false;
+    }
     if let Some(&(owner_slug, _)) = CANONICAL_PROJECT_CODES
         .iter()
         .find(|&&(_, c)| c.eq_ignore_ascii_case(trimmed))
@@ -1202,7 +1218,7 @@ fn collect_manifest_file_meta(paths: &[PathBuf]) -> Vec<CatalogIndexFileMeta> {
         .collect()
 }
 
-fn try_load_fresh_catalog_index(
+pub(crate) fn try_load_fresh_catalog_index(
     projects_dir: &Path,
     paths: &[PathBuf],
 ) -> Option<(String, Vec<ProjectHeader>)> {
@@ -1233,7 +1249,26 @@ fn try_load_fresh_catalog_index(
             _ => return None,
         }
     }
-    if !idx.headers.iter().all(is_valid_project_header) {
+    // A valid header in isolation does not prove it belongs to this catalog.
+    // Every manifest file on disk must be accounted for once as either a non-archived
+    // header or an explicitly indexed archived slug.
+    let mut expected: HashSet<_> = paths
+        .iter()
+        .filter_map(|p| p.file_stem()?.to_str())
+        .collect();
+    if expected.len() != paths.len()
+        || idx.headers.len().checked_add(idx.archived_slugs.len()) != Some(expected.len())
+        || !idx.headers.iter().all(|h| {
+            is_valid_project_header(h) && h.status != "archived" && expected.remove(h.slug.as_str())
+        })
+        || !idx.archived_slugs.iter().all(|slug| {
+            (3..=64).contains(&slug.chars().count())
+                && SLUG_RE.is_match(slug)
+                && !RESERVED_MISSION_SLUGS.contains(&slug.as_str())
+                && expected.remove(slug.as_str())
+        })
+        || !expected.is_empty()
+    {
         return None;
     }
     Some((idx.fingerprint_hex, finalize_project_headers(idx.headers)))
@@ -1259,11 +1294,19 @@ pub fn try_fingerprint_and_headers(
 pub fn write_catalog_index(projects_dir: &Path) -> Result<CatalogIndex, String> {
     let paths = try_project_paths(projects_dir)?;
     let (fingerprint_hex, files, headers) = fingerprint_manifest_paths(&paths, true);
+    let mut archived_slugs: Vec<String> = headers
+        .iter()
+        .filter(|h| h.status == "archived")
+        .map(|h| h.slug.clone())
+        .collect();
+    archived_slugs.sort();
+    archived_slugs.dedup();
     let index = CatalogIndex {
         version: 1,
         fingerprint_hex,
         files,
         headers: finalize_project_headers(headers),
+        archived_slugs,
     };
     let serialized = serde_json::to_vec_pretty(&index)
         .map_err(|e| format!("Failed to serialize catalog index: {e}"))?;

@@ -700,6 +700,17 @@ test('OnlyOneBidVisualiser renders without runtime errors for both full and empt
   );
   assert.ok(fullHtml.length > 200);
   assertRenderedA11y(fullHtml, 'OnlyOneBidVisualiser full');
+  for (const [round, projectCode] of [[2, 'P30'], [3, 'P31']]) {
+    const slug = `only-one-bid-round-${round}`;
+    assert.equal(utilsMod.projectCodeFor({ slug, methodology_code: 'P7' }), projectCode);
+    const html = renderHtml(React.createElement(visualsMod.OnlyOneBidVisualiser, {
+      mission: { ...baseMission, slug, project_code: projectCode },
+      visualSummary: fullSummary,
+    }));
+    assert.ok(html.includes(`Only One Bid, Round ${round}`));
+    assert.ok(html.includes(`/projects/${slug}/METHODOLOGY.md`));
+  }
+  assert.equal(utilsMod.projectCodeFor({ slug: 'constructor', methodology_code: 'S1' }), 'S1');
 
   const routedHtml = renderHtml(
     React.createElement(visualsMod.ProjectResultsVisualizer, {

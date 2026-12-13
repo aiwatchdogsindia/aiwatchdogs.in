@@ -926,7 +926,7 @@
               "parts": [
                 {
                   "page": 6,
-                  "pattern": "^2055\\s+\\d",
+                  "pattern": "^2055 Police [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+$",
                   "values": {
                     "actual": 1,
                     "be": 2,
@@ -1007,7 +1007,7 @@
               "parts": [
                 {
                   "page": 4,
-                  "pattern": "^4055\\s+\\d",
+                  "pattern": "^4055 Capital Outlay on Police [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+$",
                   "values": {
                     "actual": 1,
                     "be": 2,
@@ -1090,11 +1090,17 @@
                   "page": 2,
                   "pattern": "^2055 Police\\s+\\d",
                   "values": {
-                    "be_next": 1,
-                    "re": 2,
-                    "be": 3,
-                    "actual": 4
-                  }
+                    "actual": 1,
+                    "be": 2,
+                    "re": 3,
+                    "be_next": 4
+                  },
+                  "year_header": [
+                    "2024 - 2025",
+                    "2025 - 2026",
+                    "2025 - 2026",
+                    "2026 - 2027"
+                  ]
                 }
               ],
               "years": {
@@ -1130,7 +1136,7 @@
           ]
         },
         "known_caveats": [
-          "pypdf returns this table's columns in reverse order (BE 2026-27 first, Actuals 2024-25 last) while the page prints Actuals, BE, RE, BE left to right; the head code (2055 / 4055) is itself the first numeric token on the line."
+          "Read the printed columns from left to right as Actuals, Budget Estimate, Revised Estimate and next-year Budget Estimate. The first number in the row is the head code. Some PDF readers reverse the order, so require the printed year header above the row."
         ]
       }
     },
@@ -1166,11 +1172,17 @@
                   "page": 12,
                   "pattern": "^4055 Capital Outlay on Police\\s+\\d",
                   "values": {
-                    "be_next": 1,
-                    "re": 2,
-                    "be": 3,
-                    "actual": 4
-                  }
+                    "actual": 1,
+                    "be": 2,
+                    "re": 3,
+                    "be_next": 4
+                  },
+                  "year_header": [
+                    "2024 - 2025",
+                    "2025 - 2026",
+                    "2025 - 2026",
+                    "2026 - 2027"
+                  ]
                 }
               ],
               "years": {
@@ -1206,7 +1218,7 @@
           ]
         },
         "known_caveats": [
-          "pypdf returns this table's columns in reverse order (BE 2026-27 first, Actuals 2024-25 last) while the page prints Actuals, BE, RE, BE left to right; the head code (2055 / 4055) is itself the first numeric token on the line."
+          "Read the printed columns from left to right as Actuals, Budget Estimate, Revised Estimate and next-year Budget Estimate. The first number in the row is the head code. Some PDF readers reverse the order, so require the printed year header above the row."
         ]
       }
     },
@@ -1565,7 +1577,7 @@
                 },
                 {
                   "page": 29,
-                  "pattern": "^\\d+ \\d+ \\d+ \\d+ \\d+ \\d+ XII$",
+                  "pattern": "^[0-9]+ 1659 [0-9]+ [0-9]+ 1734 [0-9]+ XII$",
                   "values": {
                     "re": 2,
                     "be_next": 5
@@ -1599,7 +1611,7 @@
         "known_caveats": [
           "Kerala presented a Revised Budget for 2026-27 in June 2026 (after the original budget of January 2026). This uses the Revised Annual Financial Statement, so 'BE 2026-27' is the Revised Budget Estimate 2026-27. The revised budget cut 2055 Police non-plan by Rs 721,70,54 thousand (Revised Demand for Grants Abstract, Demand XII: original 65795290, revised 58578236 thousand, gross).",
           "The URL is the Finance Department's file-download endpoint (fileViewer.jsp); it returns the PDF itself (Content-Type application/pdf, Content-Disposition attachment 'Revised-Annual-Financial-Statement12.pdf'), not an HTML viewer.",
-          "Each head spans two facing pages: Accounts 2024-25 and BE 2025-26 on the left page (with the head code and name), RE 2025-26 and Revised BE 2026-27 on the right page, whose rows carry only a Demand Number. On page 29 the first row (Demand XII) is 2055 Police; on page 43 the first row (Demand XII) is 4055. The patterns match the first six-figure (page 29) / four-figure (page 43) row ending in XII; the next XII row on page 29 is 2062 Vigilance, which comes later.",
+          "Read BE on the left page and the revised estimate and next budget on the facing page. Two rows on page 29 have Demand XII. The printed charged columns of 1,659 and 1,734 thousand identify Police (2055) and distinguish it from Vigilance (2062). Read the separate total columns for the comparison. Page 43 has one four-figure Demand XII row for the capital head (4055).",
           "Accounts 2024-25 are printed in rupees while the estimates are in Rs thousand, so Actuals are omitted (three figures per head). For reference the printed Accounts 2024-25 totals are 2055: Rs 45097484486 and 4055: Rs 378206415.",
           "Figures are voted plus charged totals and are net of recoveries; they match the Detailed Budget Estimates Volume I (Demand XII) 'Total_ Net' rows (Plan + Non-plan) to the thousand, e.g. 4055 RE 2025-26 1022608 + 2499 = 1025107 and BE 2026-27 546000 + 0 (gross 548500 less 2500 deduct recoveries)."
         ]
@@ -1635,11 +1647,11 @@
               "parts": [
                 {
                   "page": 42,
-                  "pattern": "^4055\\s*$",
+                  "pattern": "^4055 [ഀ-ൿ ]+ [0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9]+$",
                   "values": {
                     "be": 5
                   },
-                  "lines_after": 2
+                  "lines_after": 1
                 },
                 {
                   "page": 43,
@@ -1677,7 +1689,7 @@
         "known_caveats": [
           "Kerala presented a Revised Budget for 2026-27 in June 2026 (after the original budget of January 2026). This uses the Revised Annual Financial Statement, so 'BE 2026-27' is the Revised Budget Estimate 2026-27. The revised budget cut 2055 Police non-plan by Rs 721,70,54 thousand (Revised Demand for Grants Abstract, Demand XII: original 65795290, revised 58578236 thousand, gross).",
           "The URL is the Finance Department's file-download endpoint (fileViewer.jsp); it returns the PDF itself (Content-Type application/pdf, Content-Disposition attachment 'Revised-Annual-Financial-Statement12.pdf'), not an HTML viewer.",
-          "Each head spans two facing pages: Accounts 2024-25 and BE 2025-26 on the left page (with the head code and name), RE 2025-26 and Revised BE 2026-27 on the right page, whose rows carry only a Demand Number. On page 29 the first row (Demand XII) is 2055 Police; on page 43 the first row (Demand XII) is 4055. The patterns match the first six-figure (page 29) / four-figure (page 43) row ending in XII; the next XII row on page 29 is 2062 Vigilance, which comes later.",
+          "Read BE on the left page and the revised estimate and next budget on the facing page. Two rows on page 29 have Demand XII. The printed charged columns of 1,659 and 1,734 thousand identify Police (2055) and distinguish it from Vigilance (2062). Read the separate total columns for the comparison. Page 43 has one four-figure Demand XII row for the capital head (4055).",
           "Accounts 2024-25 are printed in rupees while the estimates are in Rs thousand, so Actuals are omitted (three figures per head). For reference the printed Accounts 2024-25 totals are 2055: Rs 45097484486 and 4055: Rs 378206415.",
           "Figures are voted plus charged totals and are net of recoveries; they match the Detailed Budget Estimates Volume I (Demand XII) 'Total_ Net' rows (Plan + Non-plan) to the thousand, e.g. 4055 RE 2025-26 1022608 + 2499 = 1025107 and BE 2026-27 546000 + 0 (gross 548500 less 2500 deduct recoveries)."
         ]
@@ -2333,15 +2345,14 @@
               "parts": [
                 {
                   "page": 14,
-                  "pattern": "^Total - Major Head$",
+                  "pattern": "^[0-9,]+ [0-9,]+ [0-9,]+ [ஂ-௺ ]+ - Total - Major Head [0-9,]+$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 5
                   },
-                  "lines_before": 2,
-                  "lines_after": 2
+                  "lines_after": 1
                 }
               ],
               "years": {
@@ -2378,7 +2389,7 @@
         },
         "known_caveats": [
           "Police heads sit in Demand No. 17 Home, which also carries 2056 Jails, 2070 and 4070; only the 'Total - Major Head' rows for 2055 and 4055 are read.",
-          "Each total row is split over several extracted lines (figures and Tamil label, the quoted head code, then 'Total - Major Head' and the BE 2026-27 figure); the part joins neighbouring lines. Quoted codes like '2055' are not counted as numbers; the two lone '-' in the labels are tokens 3 and 4.",
+          "The four amounts share one printed total row. The two standalone dashes in its bilingual label occupy token positions 3 and 4. The quoted 2055 code follows on the next line and the quoted 4055 code sits inside its label.",
           "The 2055 total used is the combined Charged + Voted row (Charged is 10 / 5,00 / 17,03 / 5,00 thousand); separate Charged and Voted rows follow it.",
           "The URL contains a literal '&' in the path segment 'iii&iv'; the 2026-27 full budget was presented on 24 August 2026 after a Vote on Account."
         ]
@@ -2414,14 +2425,13 @@
               "parts": [
                 {
                   "page": 29,
-                  "pattern": "^Total - Major Head '4055'\\s+\\d",
+                  "pattern": "^[0-9,]+ [0-9,]+ [0-9,]+ [ஂ-௺ ]+ - [ஂ-௺ ]+ Total - Major Head '4055' [0-9,]+$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 5
-                  },
-                  "lines_before": 2
+                  }
                 }
               ],
               "years": {
@@ -2458,7 +2468,7 @@
         },
         "known_caveats": [
           "Police heads sit in Demand No. 17 Home, which also carries 2056 Jails, 2070 and 4070; only the 'Total - Major Head' rows for 2055 and 4055 are read.",
-          "Each total row is split over several extracted lines (figures and Tamil label, the quoted head code, then 'Total - Major Head' and the BE 2026-27 figure); the part joins neighbouring lines. Quoted codes like '2055' are not counted as numbers; the two lone '-' in the labels are tokens 3 and 4.",
+          "The four amounts share one printed total row. The two standalone dashes in its bilingual label occupy token positions 3 and 4. The quoted 2055 code follows on the next line and the quoted 4055 code sits inside its label.",
           "The 2055 total used is the combined Charged + Voted row (Charged is 10 / 5,00 / 17,03 / 5,00 thousand); separate Charged and Voted rows follow it.",
           "The URL contains a literal '&' in the path segment 'iii&iv'; the 2026-27 full budget was presented on 24 August 2026 after a Vote on Account."
         ]
@@ -2467,7 +2477,7 @@
     {
       "id": "police-tamil-nadu-2055-2026-27",
       "title": "Tamil Nadu Police: revenue spending, Major Head 2055 (Tamil Nadu Budget 2026-27)",
-      "instructions": "Fetch the official Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police, verify the SHA-256, and run P1 on Major Head 2055 'Police' for Tamil Nadu (page 2). Compare BE 2026-27 with RE 2025-26. Flag the head if RE repeats BE exactly. Figures are Rs thousand. Cite page and printed line for every figure.",
+      "instructions": "Fetch the official Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police, verify the SHA-256, and run P1 on Major Head 2055 'Police' for Tamil Nadu (page 2). Compare the revised budget for 2026-27 with RE 2025-26. The 2025-26 budget estimate is absent, so omit the same-year equality check. Figures are Rs thousand. Cite page and printed line for every figure.",
       "dataset_key": "tamil-nadu-police-revenue-fy2026-27",
       "type": "run_check",
       "estimated_tokens": 300000,
@@ -2481,10 +2491,10 @@
         "artifact_title": "Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police (Home, Prohibition and Excise Department) (176 pages, Rs thousand)",
         "jurisdiction": "State:Tamil Nadu",
         "fiscal_year": "FY2024-27",
-        "description": "Tamil Nadu Police, Major Head 2055 'Police': Accounts 2024-25, RE 2025-26, BE 2026-27.",
+        "description": "Tamil Nadu Police, Major Head 2055 'Police': Accounts 2024-25, RE 2025-26, Revised Budget Estimate 2026-27.",
         "context": {
           "suggested_authority": "Home Department, Government of Tamil Nadu",
-          "flag_re_equals_be": true,
+          "flag_re_equals_be": false,
           "budget_lines": [
             {
               "key": "tamil-nadu-police-2055",
@@ -2525,14 +2535,14 @@
           "The Budget Estimate 2025-26 for this head (12,305,50,74 thousand) is printed only in the Interim Budget edition of the same demand, https://financedept.tn.gov.in/en/my-documents/2020/07/DemandBook_22-2.pdf (sha256 148cc6784134cbc1c49de9bcaffa5310acbf8538fdba9848ab2d47cf7d7d877e), page 2, whose columns are Accounts 2024-25, BE 2025-26, RE 2025-26, BE 2026-27 (interim).",
           "Figures are net expenditure in Rs thousand with Tamil Nadu digit grouping (10,763,07,20 = 1,07,63,07,20 thousand = Rs 10,763.07 crore). The head code 2055 is itself the first numeric token on the line.",
           "The row is the Demand No. 22 abstract by major head. The State-wide Annual Financial Statement (Revised Budget, Publication No. 61) prints the same RE 2025-26, Interim BE and Revised BE for Major Head 2055, and Accounts 2024-25 of 10,763,06,98 thousand against 10,763,07,20 in this demand book (22 thousand lower).",
-          "For Major Head 4055 the Tamil label wraps, so the head code sits two extracted lines above the figures; the row is read as the 'CAPITAL OUTLAY ON POLICE' line together with the two lines before it."
+          "The printed 4055 row contains the head code, Tamil and English labels and all four figures. Read the final column for the revised budget."
         ]
       }
     },
     {
       "id": "police-tamil-nadu-4055-2026-27",
       "title": "Tamil Nadu Police: capital outlay, Major Head 4055 (Tamil Nadu Budget 2026-27)",
-      "instructions": "Fetch the official Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police, verify the SHA-256, and run P1 on Major Head 4055 'Capital Outlay on Police' for Tamil Nadu (page 2). Compare BE 2026-27 with RE 2025-26. Flag the head if RE repeats BE exactly. Figures are Rs thousand. Cite page and printed line for every figure.",
+      "instructions": "Fetch the official Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police, verify the SHA-256, and run P1 on Major Head 4055 'Capital Outlay on Police' for Tamil Nadu (page 2). Compare the revised budget for 2026-27 with RE 2025-26. The 2025-26 budget estimate is absent, so omit the same-year equality check. Figures are Rs thousand. Cite page and printed line for every figure.",
       "dataset_key": "tamil-nadu-police-capital-fy2026-27",
       "type": "run_check",
       "estimated_tokens": 300000,
@@ -2546,10 +2556,10 @@
         "artifact_title": "Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police (Home, Prohibition and Excise Department) (176 pages, Rs thousand)",
         "jurisdiction": "State:Tamil Nadu",
         "fiscal_year": "FY2024-27",
-        "description": "Tamil Nadu Police, Major Head 4055 'Capital Outlay on Police': Accounts 2024-25, RE 2025-26, BE 2026-27.",
+        "description": "Tamil Nadu Police, Major Head 4055 'Capital Outlay on Police': Accounts 2024-25, RE 2025-26, Revised Budget Estimate 2026-27.",
         "context": {
           "suggested_authority": "Home Department, Government of Tamil Nadu",
-          "flag_re_equals_be": true,
+          "flag_re_equals_be": false,
           "budget_lines": [
             {
               "key": "tamil-nadu-police-4055",
@@ -2559,13 +2569,12 @@
               "parts": [
                 {
                   "page": 2,
-                  "pattern": "^CAPITAL OUTLAY ON POLICE\\s+\\d",
+                  "pattern": "^4055 [ஂ-௺ ]+ CAPITAL OUTLAY ON POLICE [0-9,]+ [0-9,]+ [0-9,]+ [0-9,]+$",
                   "values": {
                     "actual": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 2
+                  }
                 }
               ],
               "years": {
@@ -2591,7 +2600,7 @@
           "The Budget Estimate 2025-26 for this head (12,305,50,74 thousand) is printed only in the Interim Budget edition of the same demand, https://financedept.tn.gov.in/en/my-documents/2020/07/DemandBook_22-2.pdf (sha256 148cc6784134cbc1c49de9bcaffa5310acbf8538fdba9848ab2d47cf7d7d877e), page 2, whose columns are Accounts 2024-25, BE 2025-26, RE 2025-26, BE 2026-27 (interim).",
           "Figures are net expenditure in Rs thousand with Tamil Nadu digit grouping (10,763,07,20 = 1,07,63,07,20 thousand = Rs 10,763.07 crore). The head code 2055 is itself the first numeric token on the line.",
           "The row is the Demand No. 22 abstract by major head. The State-wide Annual Financial Statement (Revised Budget, Publication No. 61) prints the same RE 2025-26, Interim BE and Revised BE for Major Head 2055, and Accounts 2024-25 of 10,763,06,98 thousand against 10,763,07,20 in this demand book (22 thousand lower).",
-          "For Major Head 4055 the Tamil label wraps, so the head code sits two extracted lines above the figures; the row is read as the 'CAPITAL OUTLAY ON POLICE' line together with the two lines before it."
+          "The printed 4055 row contains the head code, Tamil and English labels and all four figures. Read the final column for the revised budget."
         ]
       }
     },
@@ -2703,7 +2712,7 @@
               "parts": [
                 {
                   "page": 21,
-                  "pattern": "^\\s*4055\\s+Capital Outlay on Police\\s+\\d",
+                  "pattern": "^[^0-9-]*4055 Capital Outlay on Police [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+$",
                   "values": {
                     "actual": 1,
                     "be": 2,
@@ -2747,7 +2756,7 @@
         "known_caveats": [
           "Source is the Annual Financial Statement volume (major-head summary, one State-wide row per major head), not Volume III-3 (Law and Home Departments), which prints a separate 'Total 2055' per head of department.",
           "The head code (2055 / 4055) is numeric token 0; the four figures are tokens 1-4 in printed order (Accounts 2024-25, BE 2025-26, RE 2025-26, BE 2026-27). Figures are Rs lakh with Indian grouping (10900,00.32 = Rs 10,90,000.32 lakh). The Telugu label text extracts poorly but the English label and figures are clean.",
-          "The 2055 line begins with an invisible non-ASCII character left over from the Telugu label, so its pattern is word-boundary anchored (\\b2055) rather than line-start anchored; only one line on page 16 matches."
+          "The Telugu label can leave extra glyphs before the head code. The four numeric columns follow the English label."
         ]
       }
     },
@@ -3095,11 +3104,17 @@
                   "page": 67,
                   "pattern": "^\\S+ 2055\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s*$",
                   "values": {
-                    "be_next": 1,
-                    "re": 2,
-                    "be": 3,
-                    "actual": 4
-                  }
+                    "actual": 1,
+                    "be": 2,
+                    "re": 3,
+                    "be_next": 4
+                  },
+                  "year_header": [
+                    "2023-24",
+                    "2024-25",
+                    "2024-25",
+                    "2025-26"
+                  ]
                 }
               ],
               "years": {
@@ -3136,7 +3151,7 @@
         },
         "known_caveats": [
           "This is the 2025-26 book, not 2026-27. The 2026-27 Annual Financial Statement is online (budget.uk.gov.in/budget-2026-27/, Volume 2 Part 1, PDF pages 65 and 86) and prints the same rows, but in its extracted text the four figures of each row run together as one token with no spaces (for example '2055 30921777279287122781488224448825'), so the engine cannot separate them; the 2026-27 Volume 5 Part 1 (Grant No. 10) splits each row over several lines in both the extracted text and the visual layout.",
-          "pypdf returns this table's columns in reverse order (BE 2025-26 first, Actuals 2023-24 last) while the page prints Actuals 2023-24, BE 2024-25, RE 2024-25, BE 2025-26 left to right; the head code (2055 / 4055) is itself the first numeric token on the line.",
+          "Read the printed columns from left to right as Actuals, Budget Estimate, Revised Estimate and next-year Budget Estimate. The first number in the row is the head code. Some PDF readers reverse the order, so require the printed year header above the row.",
           "The Hindi label of the total row ('Yog', total) comes out as substitute glyphs in the extracted text, so the pattern matches any single leading word followed by the head code and four whole numbers; exactly one line on each page matches.",
           "Figures are in Rs thousand. In this statement Major Head 2055 and 4055 appear only under Grant No. 10 'Police and Jail', so the grant row and the 'Yog' (total) row carry the same figures.",
           "BE 2025-26 here (2055: 27814882; 4055: 750001) equals the BE 2025-26 column printed in the 2026-27 Annual Financial Statement."
@@ -3175,11 +3190,17 @@
                   "page": 89,
                   "pattern": "^\\S+ 4055\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s*$",
                   "values": {
-                    "be_next": 1,
-                    "re": 2,
-                    "be": 3,
-                    "actual": 4
-                  }
+                    "actual": 1,
+                    "be": 2,
+                    "re": 3,
+                    "be_next": 4
+                  },
+                  "year_header": [
+                    "2023-24",
+                    "2024-25",
+                    "2024-25",
+                    "2025-26"
+                  ]
                 }
               ],
               "years": {
@@ -3216,7 +3237,7 @@
         },
         "known_caveats": [
           "This is the 2025-26 book, not 2026-27. The 2026-27 Annual Financial Statement is online (budget.uk.gov.in/budget-2026-27/, Volume 2 Part 1, PDF pages 65 and 86) and prints the same rows, but in its extracted text the four figures of each row run together as one token with no spaces (for example '2055 30921777279287122781488224448825'), so the engine cannot separate them; the 2026-27 Volume 5 Part 1 (Grant No. 10) splits each row over several lines in both the extracted text and the visual layout.",
-          "pypdf returns this table's columns in reverse order (BE 2025-26 first, Actuals 2023-24 last) while the page prints Actuals 2023-24, BE 2024-25, RE 2024-25, BE 2025-26 left to right; the head code (2055 / 4055) is itself the first numeric token on the line.",
+          "Read the printed columns from left to right as Actuals, Budget Estimate, Revised Estimate and next-year Budget Estimate. The first number in the row is the head code. Some PDF readers reverse the order, so require the printed year header above the row.",
           "The Hindi label of the total row ('Yog', total) comes out as substitute glyphs in the extracted text, so the pattern matches any single leading word followed by the head code and four whole numbers; exactly one line on each page matches.",
           "Figures are in Rs thousand. In this statement Major Head 2055 and 4055 appear only under Grant No. 10 'Police and Jail', so the grant row and the 'Yog' (total) row carry the same figures.",
           "BE 2025-26 here (2055: 27814882; 4055: 750001) equals the BE 2025-26 column printed in the 2026-27 Annual Financial Statement."
@@ -3253,15 +3274,13 @@
               "parts": [
                 {
                   "page": 30,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3297,7 +3316,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3331,15 +3350,13 @@
               "parts": [
                 {
                   "page": 200,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -3375,7 +3392,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3409,15 +3426,13 @@
               "parts": [
                 {
                   "page": 314,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3453,7 +3468,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3487,15 +3502,13 @@
               "parts": [
                 {
                   "page": 425,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -3531,7 +3544,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3565,15 +3578,13 @@
               "parts": [
                 {
                   "page": 21,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3609,7 +3620,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3643,15 +3654,13 @@
               "parts": [
                 {
                   "page": 97,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -3687,7 +3696,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3721,15 +3730,13 @@
               "parts": [
                 {
                   "page": 168,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3765,7 +3772,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3799,15 +3806,13 @@
               "parts": [
                 {
                   "page": 278,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -3843,7 +3848,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3877,15 +3882,13 @@
               "parts": [
                 {
                   "page": 339,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3921,7 +3924,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3955,15 +3958,13 @@
               "parts": [
                 {
                   "page": 405,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -3999,7 +4000,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },

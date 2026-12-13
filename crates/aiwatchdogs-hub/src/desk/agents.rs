@@ -1303,9 +1303,10 @@ impl DeskService {
             &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
         )
         .await?;
+        let mut totals = leases::MissionTaskTotals::default();
         for r in claimed_rows {
             let tid = r.get_str("id");
-            Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
+            Self::apply_pending_sync_on_tx(&mut tx, &tid, &now, &mut totals).await?;
         }
         tx.execute(
             "UPDATE agent_instances SET status = 'revoked', current_task_id = NULL, current_lease_id = NULL \
@@ -1313,6 +1314,7 @@ impl DeskService {
             &[DbValue::from(aid.as_str())],
         )
         .await?;
+        totals.refresh(&mut tx).await?;
         tx.commit().await?;
         Ok(json!({
             "agent_id": aid,
@@ -1479,6 +1481,7 @@ impl DeskService {
             Vec::new()
         };
 
+        let mut totals = leases::MissionTaskTotals::default();
         let mut released_lease_ids: Vec<String> = Vec::new();
         let mut busy_iids: HashSet<String> = HashSet::new();
         let mut busy_lids: HashSet<String> = HashSet::new();
@@ -1538,7 +1541,7 @@ impl DeskService {
                         .await?;
                         released_lease_ids.push(l.clone());
                     }
-                    Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
+                    Self::apply_pending_sync_on_tx(&mut tx, &tid, &now, &mut totals).await?;
                     Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;
                 }
             }
@@ -1587,6 +1590,7 @@ impl DeskService {
         if !disconnected_ids.is_empty() || !released_lease_ids.is_empty() {
             tx.mark_mutated();
         }
+        totals.refresh(&mut tx).await?;
         tx.commit().await?;
 
         Ok(json!({

@@ -20,6 +20,7 @@ import {
   formatRetroactiveImpact,
   formatSchemeCategory,
   formatWalkbackMechanism,
+  isVerifiedStatus,
   safeExternalUrl,
   safeInternalPath,
 } from '../../utils';
@@ -29,6 +30,7 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  formatIndexDateNote,
   resolveMissionDataUrl,
 } from './shared';
 import {
@@ -906,12 +908,14 @@ export function SovereignLiesVisualiser({
               Method <ExternalLink size={11} aria-hidden="true" className="pv-ub-ext" />
             </a>
           </div>
-          {p8?.generated_on ? (
-            <p className="pv-chart-note">
-              Sovereign Lies index built {p8.generated_on}
-              {p8.as_of_date && p8.as_of_date !== p8.generated_on ? ` · as of ${p8.as_of_date}` : ''}.
-            </p>
-          ) : null}
+          {(() => {
+            const note = formatIndexDateNote(
+              'Sovereign Lies index built',
+              p8?.generated_on,
+              p8?.as_of_date,
+            );
+            return note ? <p className="pv-chart-note">{note}</p> : null;
+          })()}
         </div>
       </div>
 
@@ -1147,7 +1151,7 @@ export function SovereignLiesVisualiser({
                           </span>
                         )}
                         <span className="pv-ub-sub">
-                          {lead.is_sgb_anchor ? (
+                          {lead.is_sgb_anchor && isVerifiedStatus(lead.status) ? (
                             <>
                               <span className="p8-sgb-chip" style={{ fontSize: 10.5, padding: '0 6px' }}>
                                 SGB Anchor

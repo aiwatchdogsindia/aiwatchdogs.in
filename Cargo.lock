@@ -201,6 +201,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "url",
 ]
 
@@ -225,10 +226,12 @@ version = "1.8.0"
 dependencies = [
  "aiwatchdogs-core",
  "aiwatchdogs-projects",
+ "csv",
  "percent-encoding",
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "url",
 ]
 

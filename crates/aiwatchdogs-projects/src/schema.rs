@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
+use aiwatchdogs_core::models::METHODOLOGY_CONTEXT_OWNERS;
 use aiwatchdogs_core::safety::{
     is_classified_sensitive_key, normalize_sensitive_key, scan_forbidden_terms,
     scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
@@ -15,6 +16,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 use url::Url;
 
+use crate::reading::{resolved_fields, MAX_EXTRACTION_ROWS};
 use crate::redos::{is_unsafe_regex, MAX_PATTERN_LEN};
 
 pub const PROJECT_ID_PREFIX: &str = "project-";
@@ -121,7 +123,7 @@ pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "source_discovery",
 ];
 
-/// Canonical sequential public project codes (`P1`..`P29`).
+/// Permanent codes for reviewed projects. Multiple projects can use the same methodology.
 pub const CANONICAL_PROJECT_CODES: &[(&str, &str)] = &[
     ("police-finances", "P1"),
     ("gov-in-public-information", "P2"),
@@ -152,6 +154,10 @@ pub const CANONICAL_PROJECT_CODES: &[(&str, &str)] = &[
     ("chennai-metro-phase-2-porur-connectivity", "P27"),
     ("just-released", "P28"),
     ("ap-liquor-procurement", "P29"),
+    ("only-one-bid-round-2", "P30"),
+    ("only-one-bid-round-3", "P31"),
+    ("greater-hyderabad-municipal-ulb-coverage", "P32"),
+    ("constituency-size-before-delimitation", "P33"),
 ];
 
 const HUB_SPAWNED_REF_KEYS: &[&str] = &[
@@ -1569,18 +1575,6 @@ fn validate_p1_part(part: &Map<String, Value>, pwhere: &str, errors: &mut Vec<St
             ));
         }
     }
-    for wkey in ["lines_before", "lines_after"] {
-        if let Some(win_val) = part.get(wkey) {
-            let valid_win = win_val
-                .as_i64()
-                .is_some_and(|v| (0..=MAX_PART_WINDOW_LINES).contains(&v));
-            if !valid_win {
-                errors.push(format!(
-                    "{pwhere}.{wkey} must be a whole number from 0 to {MAX_PART_WINDOW_LINES}."
-                ));
-            }
-        }
-    }
 }
 
 fn validate_p1_context<'a>(
@@ -1589,6 +1583,9 @@ fn validate_p1_context<'a>(
     caches: &mut ValidationCaches<'a>,
     errors: &mut Vec<String>,
 ) {
+    if let Err(reason) = crate::police::comparisons(ctx) {
+        errors.push(format!("{where_}.payload.context.comparisons {reason}."));
+    }
     let Some(budget_lines_val) = ctx.get("budget_lines") else {
         return;
     };
@@ -1623,6 +1620,9 @@ fn validate_p1_context<'a>(
             if !seen_bl_keys.insert(bkey) {
                 errors.push(format!("{bwhere}.key '{bkey}' is used twice."));
             }
+        }
+        if let Err(reason) = crate::police::budget_parts(spec) {
+            errors.push(format!("{bwhere}: {reason}."));
         }
         let parts_val = spec.get("parts");
         let parts_opt = match parts_val {
@@ -1691,39 +1691,157 @@ fn validate_p1_context<'a>(
     }
 }
 
+fn valid_min_rows(v: &Value) -> bool {
+    v.as_u64()
+        .is_some_and(|n| (1..=MAX_EXTRACTION_ROWS as u64).contains(&n))
+}
+
+fn validate_extraction_schema_fields(
+    obj: &Map<String, Value>,
+    prefix: &str,
+    max_goal_chars: usize,
+    errors: &mut Vec<String>,
+) {
+    if let Some(dt) = obj.get("document_type").filter(|v| !v.is_null()) {
+        if !dt
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 64)
+        {
+            errors.push(format!(
+                "{prefix}.document_type must be a short non-empty string."
+            ));
+        }
+    }
+    if let Some(mr) = obj.get("min_rows").filter(|v| !v.is_null()) {
+        if !valid_min_rows(mr) {
+            errors.push(format!(
+                "{prefix}.min_rows must be a positive integer up to {MAX_EXTRACTION_ROWS}."
+            ));
+        }
+    }
+    if let Some(eg) = obj.get("extraction_goal").filter(|v| !v.is_null()) {
+        let ok = eg
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= max_goal_chars);
+        if !ok {
+            errors.push(format!(
+                "{prefix}.extraction_goal must be a non-empty string (<= {max_goal_chars} chars)."
+            ));
+        }
+    }
+    for list_key in ["required_fields", "numeric_fields"] {
+        if let Some(lv) = obj.get(list_key).filter(|v| !v.is_null()) {
+            let ok = lv.as_array().is_some_and(|arr| {
+                arr.len() <= 20
+                    && arr
+                        .iter()
+                        .all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+            if !ok {
+                errors.push(format!(
+                    "{prefix}.{list_key} must be a list of up to 20 non-empty field names."
+                ));
+            }
+        }
+    }
+    if let Some(scc) = obj.get("spawn_cross_check").filter(|v| !v.is_null()) {
+        if !scc.is_boolean() {
+            errors.push(format!("{prefix}.spawn_cross_check must be a boolean."));
+        }
+    }
+    if let Some(gt_val) = obj.get("expected_grand_total").filter(|v| !v.is_null()) {
+        match gt_val.as_object() {
+            None => errors.push(format!(
+                "{prefix}.expected_grand_total must be a non-empty object."
+            )),
+            Some(gt_map) if gt_map.is_empty() => errors.push(format!(
+                "{prefix}.expected_grand_total must be a non-empty object."
+            )),
+            Some(gt_map) => {
+                for (col, val) in gt_map {
+                    if col.trim().is_empty() {
+                        errors.push(format!(
+                            "{prefix}.expected_grand_total keys must be strings."
+                        ));
+                    }
+                    if !val.as_f64().is_some_and(f64::is_finite) {
+                        errors.push(format!(
+                            "{prefix}.expected_grand_total['{col}'] must be finite."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &mut Vec<String>) {
-    let Some(reading) = ctx
-        .and_then(|c| c.get("reading"))
-        .and_then(Value::as_object)
-    else {
+    let Some(raw_reading_val) = ctx.and_then(|c| c.get("reading")) else {
         errors.push(format!(
             "{where_}.payload.context.reading is required for {READING_EXTRACTION_METHODOLOGY} tasks."
         ));
         return;
     };
+    let Some(raw_reading) = raw_reading_val.as_object() else {
+        errors.push(format!(
+            "{where_}.payload.context.reading is required for {READING_EXTRACTION_METHODOLOGY} tasks."
+        ));
+        return;
+    };
+    let reading_prefix = format!("{where_}.payload.context.reading");
+    let mut nested_es_map: Option<&Map<String, Value>> = None;
+    if let Some(es) = raw_reading
+        .get("extraction_schema")
+        .filter(|v| !v.is_null())
+    {
+        match es.as_object() {
+            None => errors.push(format!(
+                "{reading_prefix}.extraction_schema must be an object."
+            )),
+            Some(es_map) => {
+                nested_es_map = Some(es_map);
+                validate_extraction_schema_fields(
+                    es_map,
+                    &format!("{reading_prefix}.extraction_schema"),
+                    500,
+                    errors,
+                );
+            }
+        }
+    }
+    // Validate raw direct reading fields BEFORE `resolved_fields` masks blank/invalid values.
+    validate_extraction_schema_fields(raw_reading, &reading_prefix, 500, errors);
+
+    let reading = resolved_fields(raw_reading_val);
     let doc_type = reading
         .get("document_type")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if doc_type.is_empty() || doc_type.chars().count() > 64 {
+    let has_non_null_raw_doc_type = raw_reading
+        .get("document_type")
+        .is_some_and(|v| !v.is_null())
+        || nested_es_map
+            .and_then(|m| m.get("document_type"))
+            .is_some_and(|v| !v.is_null());
+    if (doc_type.is_empty() || doc_type.chars().count() > 64) && !has_non_null_raw_doc_type {
         errors.push(format!(
-            "{where_}.payload.context.reading.document_type must be a short non-empty string."
+            "{reading_prefix}.document_type must be a short non-empty string."
         ));
     }
     const MAX_R1_PAGE_COUNT: i64 = 50_000;
     let mut valid_page_count: Option<i64> = None;
-    if let Some(pc) = reading.get("page_count") {
+    if let Some(pc) = raw_reading.get("page_count") {
         if !pc.is_null() {
             match pc.as_i64() {
                 Some(v) if (1..=MAX_R1_PAGE_COUNT).contains(&v) => valid_page_count = Some(v),
                 _ => errors.push(format!(
-                    "{where_}.payload.context.reading.page_count must be an integer between 1 and {MAX_R1_PAGE_COUNT}."
+                    "{reading_prefix}.page_count must be an integer between 1 and {MAX_R1_PAGE_COUNT}."
                 )),
             }
         }
     }
-    if let Some(tp) = reading.get("table_pages") {
+    if let Some(tp) = raw_reading.get("table_pages") {
         if !tp.is_null() {
             let mut end_page: Option<i64> = None;
             let valid = tp.as_array().is_some_and(|arr| {
@@ -1740,12 +1858,12 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
             });
             if !valid {
                 errors.push(format!(
-                    "{where_}.payload.context.reading.table_pages must be [start_page, end_page]."
+                    "{reading_prefix}.table_pages must be [start_page, end_page]."
                 ));
             } else if let (Some(b), Some(pc)) = (end_page, valid_page_count) {
                 if b > pc {
                     errors.push(format!(
-                        "{where_}.payload.context.reading.table_pages end_page ({b}) exceeds page_count ({pc})."
+                        "{reading_prefix}.table_pages end_page ({b}) exceeds page_count ({pc})."
                     ));
                 }
             }
@@ -1758,36 +1876,10 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
             .is_some_and(|m| !m.is_empty())
     {
         errors.push(format!(
-            "{where_}.payload.context.reading.expected_grand_total is required for union_budget_sbe tasks."
+            "{reading_prefix}.expected_grand_total is required for union_budget_sbe tasks."
         ));
     }
-    if let Some(gt_val) = exp_gt {
-        if !gt_val.is_null() {
-            match gt_val.as_object() {
-                None => errors.push(format!(
-                    "{where_}.payload.context.reading.expected_grand_total must be a non-empty object."
-                )),
-                Some(gt_map) if gt_map.is_empty() => errors.push(format!(
-                    "{where_}.payload.context.reading.expected_grand_total must be a non-empty object."
-                )),
-                Some(gt_map) => {
-                    for (col, val) in gt_map {
-                        if col.trim().is_empty() {
-                            errors.push(format!(
-                                "{where_}.payload.context.reading.expected_grand_total keys must be strings."
-                            ));
-                        }
-                        if !val.as_f64().is_some_and(f64::is_finite) {
-                            errors.push(format!(
-                                "{where_}.payload.context.reading.expected_grand_total['{col}'] must be finite."
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(pt_val) = reading.get("page_texts_path") {
+    if let Some(pt_val) = raw_reading.get("page_texts_path") {
         if !pt_val.is_null() {
             let safe_path = pt_val.as_str().is_some_and(|pt_path| {
                 let cleaned = pt_path.trim();
@@ -1803,71 +1895,28 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
             });
             if !safe_path {
                 errors.push(format!(
-                    "{where_}.payload.context.reading.page_texts_path must be a safe relative path under projects/."
+                    "{reading_prefix}.page_texts_path must be a safe relative path under projects/."
                 ));
             }
-            let sha_ok = reading
+            let sha_ok = raw_reading
                 .get("page_texts_sha256")
                 .and_then(Value::as_str)
                 .is_some_and(|s| SHA256_RE.is_match(s));
             if !sha_ok {
                 errors.push(format!(
-                    "{where_}.payload.context.reading.page_texts_sha256 must be a 64-character lowercase SHA-256 when page_texts_path is set."
+                    "{reading_prefix}.page_texts_sha256 must be a 64-character lowercase SHA-256 when page_texts_path is set."
                 ));
             }
         }
     }
-    if let Some(mr) = reading.get("min_rows") {
-        if !mr.is_null() && !mr.as_i64().is_some_and(|v| v >= 1) {
-            errors.push(format!(
-                "{where_}.payload.context.reading.min_rows must be a positive integer."
-            ));
-        }
-    }
-    if let Some(mga) = reading.get("min_golden_accuracy") {
+    if let Some(mga) = raw_reading.get("min_golden_accuracy") {
         if !mga.is_null()
             && !mga
                 .as_f64()
                 .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
         {
             errors.push(format!(
-                "{where_}.payload.context.reading.min_golden_accuracy must be between 0.0 and 1.0."
-            ));
-        }
-    }
-    if let Some(eg) = reading.get("extraction_goal") {
-        if !eg.is_null() {
-            let ok = eg
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 500);
-            if !ok {
-                errors.push(format!(
-                    "{where_}.payload.context.reading.extraction_goal must be a non-empty string (<= 500 chars)."
-                ));
-            }
-        }
-    }
-    for list_key in ["required_fields", "numeric_fields"] {
-        if let Some(lv) = reading.get(list_key) {
-            if !lv.is_null() {
-                let ok = lv.as_array().is_some_and(|arr| {
-                    arr.len() <= 20
-                        && arr
-                            .iter()
-                            .all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
-                });
-                if !ok {
-                    errors.push(format!(
-                        "{where_}.payload.context.reading.{list_key} must be a list of up to 20 non-empty field names."
-                    ));
-                }
-            }
-        }
-    }
-    if let Some(scc) = reading.get("spawn_cross_check") {
-        if !scc.is_null() && !scc.is_boolean() {
-            errors.push(format!(
-                "{where_}.payload.context.reading.spawn_cross_check must be a boolean."
+                "{reading_prefix}.min_golden_accuracy must be between 0.0 and 1.0."
             ));
         }
     }
@@ -2024,6 +2073,12 @@ fn validate_s1_context<'a>(
             ));
         }
     }
+    validate_extraction_schema_fields(
+        disc,
+        &format!("{where_}.payload.context.discovery"),
+        1000,
+        errors,
+    );
     if let Some(es) = disc.get("extraction_schema") {
         if !es.is_null() {
             match es.as_object() {
@@ -2031,34 +2086,12 @@ fn validate_s1_context<'a>(
                     "{where_}.payload.context.discovery.extraction_schema must be an object."
                 )),
                 Some(es_map) => {
-                    if let Some(dt) = es_map.get("document_type") {
-                        if !dt.is_null()
-                            && !dt
-                                .as_str()
-                                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 64)
-                        {
-                            errors.push(format!(
-                                "{where_}.payload.context.discovery.extraction_schema.document_type must be <= 64 chars."
-                            ));
-                        }
-                    }
-                    for lk in ["required_fields", "numeric_fields"] {
-                        if let Some(lv) = es_map.get(lk) {
-                            if !lv.is_null() {
-                                let ok = lv.as_array().is_some_and(|arr| {
-                                    arr.len() <= 20
-                                        && arr.iter().all(|x| {
-                                            x.as_str().is_some_and(|s| !s.trim().is_empty())
-                                        })
-                                });
-                                if !ok {
-                                    errors.push(format!(
-                                        "{where_}.payload.context.discovery.extraction_schema.{lk} must be a list of up to 20 strings."
-                                    ));
-                                }
-                            }
-                        }
-                    }
+                    validate_extraction_schema_fields(
+                        es_map,
+                        &format!("{where_}.payload.context.discovery.extraction_schema"),
+                        1000,
+                        errors,
+                    );
                 }
             }
         }
@@ -2447,6 +2480,13 @@ fn validate_p5_context<'a>(
         errors.push(format!(
             "{base}.state_key must match [a-z0-9-] (<= 49 chars)."
         ));
+    }
+    if sname_ok && skey_ok {
+        let name = spec["state_name"].as_str().unwrap_or_default();
+        let key = spec["state_key"].as_str().unwrap_or_default();
+        if crate::udise::canonical_state_key(name) != crate::udise::canonical_state_key(key) {
+            errors.push(format!("{base}.state_key does not identify state_name."));
+        }
     }
     match spec.get("table_pages").and_then(Value::as_object) {
         None => errors.push(format!("{base}.table_pages must be an object.")),
@@ -3020,16 +3060,35 @@ fn validate_p8_context<'a>(
         }
     }
 
-    let min_date = NaiveDate::from_ymd_opt(1947, 8, 15);
-    let max_date = NaiveDate::from_ymd_opt(2027, 12, 31);
+    let cutoff = as_of
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date)
+        .or_else(|| {
+            spec.get("as_of_date")
+                .and_then(Value::as_str)
+                .and_then(parse_iso_date)
+        });
+    for key in [
+        "promise_date",
+        "walkback_date",
+        "actual_end_date",
+        "discontinuation_date",
+    ] {
+        let event = spec
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(parse_iso_date);
+        if event.zip(cutoff).is_some_and(|(day, limit)| day > limit) {
+            errors.push(format!("{base}.{key} must not be after as_of_date."));
+        }
+    }
     let pdt = spec
         .get("promise_date")
         .and_then(Value::as_str)
         .and_then(parse_iso_date);
     let pdt_valid = pdt
-        .zip(min_date)
-        .zip(max_date)
-        .is_some_and(|((d, lo), hi)| d >= lo && d <= hi);
+        .as_ref()
+        .is_some_and(aiwatchdogs_core::models::valid_p8_event_date);
     if !pdt_valid {
         errors.push(format!(
             "{base}.promise_date must be a valid YYYY-MM-DD date (1947-08-15 to 2027-12-31)."
@@ -3046,9 +3105,8 @@ fn validate_p8_context<'a>(
     } else {
         let wdt = wdate_val.and_then(Value::as_str).and_then(parse_iso_date);
         let wdt_valid = wdt
-            .zip(min_date)
-            .zip(max_date)
-            .is_some_and(|((d, lo), hi)| d >= lo && d <= hi);
+            .as_ref()
+            .is_some_and(aiwatchdogs_core::models::valid_p8_event_date);
         if !wdt_valid {
             errors.push(format!(
                 "{base}.walkback_date must be a valid YYYY-MM-DD date."
@@ -3464,6 +3522,18 @@ fn validate_p9_context<'a>(
                         errors.push(format!(
                             "{prefix}.delay_days must be null or 0 when disruption_type is 'flawless_conduct'."
                         ));
+                    }
+                    // Mirror the unconditional pre-document check in run_p9.
+                    // Smaller differences may be explained by an explicit duration.
+                    if d > 0 && matches!(dtype, Some("delayed" | "postponed" | "rescheduled")) {
+                        if let Some((start, end)) = sdt.zip(edt).filter(|(s, e)| e >= s) {
+                            let span = (end - start).num_days();
+                            if (d - span).abs() > 30 {
+                                errors.push(format!(
+                                    "{prefix}.delay_days ({d}) differs from the scheduled-to-event interval ({span} days) by more than 30 days. Check the date pair or leave the delay null if unmeasured."
+                                ));
+                            }
+                        }
                     }
                 }
                 _ => errors.push(format!(
@@ -4240,6 +4310,19 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             }
             Some(raw_code) => {
                 let trimmed_code = raw_code.trim();
+                if trimmed_code[1..].parse::<u32>().is_err() {
+                    errors.push("'project_code' number exceeds the supported range.".to_string());
+                }
+                if let Some((_, expected)) = CANONICAL_PROJECT_CODES
+                    .iter()
+                    .find(|(s, _)| Some(*s) == slug_str)
+                {
+                    if trimmed_code != *expected {
+                        errors.push(format!(
+                            "This project's assigned 'project_code' is {expected}."
+                        ));
+                    }
+                }
                 if let Some(&(owner_slug, _)) = CANONICAL_PROJECT_CODES
                     .iter()
                     .find(|&&(_, c)| c.eq_ignore_ascii_case(trimmed_code))
@@ -5167,26 +5250,6 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                             ));
                         }
                     }
-                    const METHODOLOGY_CONTEXT_OWNERS: &[(&str, &str)] = &[
-                        ("budget_lines", "P1"),
-                        ("union_budget", UNION_BUDGET_METHODOLOGY),
-                        ("reading", READING_EXTRACTION_METHODOLOGY),
-                        ("discovery", SWARM_DISCOVERY_METHODOLOGY),
-                        ("cross_check", SWARM_CROSS_CHECK_METHODOLOGY),
-                        ("one_road_two_bills", ONE_ROAD_TWO_BILLS_METHODOLOGY),
-                        (
-                            "one_teacher_five_grades",
-                            ONE_TEACHER_FIVE_GRADES_METHODOLOGY,
-                        ),
-                        ("parliaments_to_do_list", PARLIAMENTS_TO_DO_LIST_METHODOLOGY),
-                        ("only_one_bid", ONLY_ONE_BID_METHODOLOGY),
-                        ("sovereign_lies", SOVEREIGN_LIES_METHODOLOGY),
-                        (
-                            "auditing_government_exams",
-                            AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
-                        ),
-                        ("innocent_but_locked_up", INNOCENT_BUT_LOCKED_UP_METHODOLOGY),
-                    ];
                     for &(blk_key, owner_code) in METHODOLOGY_CONTEXT_OWNERS {
                         if ctx.get(blk_key).is_some_and(|v| !v.is_null())
                             && code != Some(owner_code)

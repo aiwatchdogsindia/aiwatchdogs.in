@@ -198,11 +198,10 @@ fn pos_days(value: Option<&Value>) -> String {
     let Some(n) = num(value) else {
         return String::new();
     };
-    let rounded = n.round();
-    if !rounded.is_finite() || !(1.0..=1_000_000.0).contains(&rounded) {
+    if n.fract() != 0.0 || n <= 0.0 {
         return String::new();
     }
-    fmt_days_f64(rounded)
+    fmt_days_f64(n)
 }
 
 fn times(n: u64) -> String {
@@ -301,7 +300,22 @@ fn render_inner(finding: &Value) -> (String, String) {
 
     let rule = clean_val(finding.get("rule_triggered")).to_ascii_uppercase();
     let category = clean_val(m.get("signal_category")).to_ascii_lowercase();
-    let status = clean_val(m.get("recorded_status")).to_ascii_lowercase();
+    let recorded = clean_val(m.get("recorded_status"));
+    // Legacy reports may have a rule without a register label. Never let an
+    // old rule or a numeric duration override an explicit register decision.
+    let status = if recorded.is_empty() {
+        match (rule.as_str(), category.as_str()) {
+            ("P6-OVERDUE-PENDING", _) | (_, "overdue_pending_assurance") => "pending",
+            ("P6-DROPPED-ASSURANCE", _) | (_, "dropped_without_fulfillment") => "dropped",
+            ("P6-PARTLY-IMPLEMENTED", _) | (_, "partly_implemented_assurance") => {
+                "partly_implemented"
+            }
+            ("P6-FOLLOWUP-GAP", _) | (_, "delayed_or_unreadable_followup") => "fully_implemented",
+            _ => "unknown",
+        }
+    } else {
+        crate::parliament::canonical_recorded_status(&recorded)
+    };
     let text_status = clean_val(m.get("followup_text_status")).to_ascii_lowercase();
 
     let subj = subject(&m);
@@ -316,6 +330,13 @@ fn render_inner(finding: &Value) -> (String, String) {
     let followup_date = fmt_date(m.get("followup_date"));
     let elapsed = pos_days(m.get("days_elapsed"));
     let took = pos_days(m.get("fulfillment_days"));
+    let interval = if num(m.get("fulfillment_days")) == Some(0.0) {
+        " on the same day".to_string()
+    } else if !took.is_empty() {
+        format!(" after {took}")
+    } else {
+        String::new()
+    };
     let norm = count_opt(m.get("norm_days"));
     let norm_note = norm
         .map(|n| format!("The norm is {n} days."))
@@ -326,10 +347,7 @@ fn render_inner(finding: &Value) -> (String, String) {
     let named = |hl: &str| !subj.is_empty() && hl.contains(&subj);
     let open = |hl: &str| opening(&min_s, house_s, &subj, &promise_date, hl);
 
-    if rule == "P6-OVERDUE-PENDING"
-        || category == "overdue_pending_assurance"
-        || status == "pending"
-    {
+    if status == "pending" {
         let tails = if !elapsed.is_empty() {
             vec![
                 format!("still pending after {elapsed}"),
@@ -342,9 +360,9 @@ fn render_inner(finding: &Value) -> (String, String) {
         let by = if as_of.is_empty() {
             String::new()
         } else {
-            format!(" by {as_of}")
+            format!(" as of {as_of}")
         };
-        let second = format!("No implementation statement had been laid{by}.");
+        let second = format!("The register lists it as pending{by}.");
         let third = if let Some(ext) = extensions {
             let latest = if extended_to.is_empty() {
                 String::new()
@@ -363,51 +381,25 @@ fn render_inner(finding: &Value) -> (String, String) {
         );
     }
 
-    if rule == "P6-DROPPED-ASSURANCE"
-        || category == "dropped_without_fulfillment"
-        || status == "dropped"
-    {
-        let tails = vec![
-            "dropped with no implementation statement".to_string(),
-            "dropped without a statement".to_string(),
-        ];
+    if status == "dropped" || status == "partly_implemented" {
+        let decision = if status == "dropped" {
+            "dropped"
+        } else {
+            "partly implemented"
+        };
+        let tails = vec![format!("{decision}{interval}")];
         let headline = lead(house_s, &subj, &tails, &min_s);
         let when = if followup_date.is_empty() {
             String::new()
         } else {
             format!(" on {followup_date}")
         };
-        let after = if !took.is_empty() && !followup_date.is_empty() && named(&headline) {
-            format!(", {took} after it was given")
-        } else {
-            String::new()
-        };
-        let second = format!(
-            "Parliament records list it as dropped{when}{after}, with no implementation statement laid."
-        );
+        let second = format!("The register records the assurance as {decision}{when}.");
         return (headline.clone(), join_brief(vec![open(&headline), second]));
     }
 
-    if rule == "P6-PARTLY-IMPLEMENTED"
-        || category == "partly_implemented_assurance"
-        || status == "partly_implemented"
-    {
-        let tails = if !elapsed.is_empty() {
-            vec![format!("only partly met after {elapsed}")]
-        } else {
-            vec!["only partly met".to_string()]
-        };
-        let headline = lead(house_s, &subj, &tails, &min_s);
-        let by = if as_of.is_empty() {
-            String::new()
-        } else {
-            format!(" as of {as_of}")
-        };
-        let second = format!("Parliament records list it as partly implemented{by}.");
-        return (
-            headline.clone(),
-            join_brief(vec![open(&headline), second, norm_note]),
-        );
+    if status != "fully_implemented" {
+        return (String::new(), String::new());
     }
 
     if text_status == "scanned_ir_pdf_no_text_layer" {
@@ -430,69 +422,33 @@ fn render_inner(finding: &Value) -> (String, String) {
         return (headline.clone(), join_brief(vec![open(&headline), second]));
     }
 
-    if text_status == "missing_followup_reference" {
-        let tails = vec![
-            "marked fulfilled, but no follow-up text is on record".to_string(),
-            "marked fulfilled, follow-up missing".to_string(),
-        ];
-        let headline = lead(house_s, &subj, &tails, &min_s);
-        let when = if followup_date.is_empty() {
-            String::new()
-        } else {
-            format!(" on {followup_date}")
-        };
-        let after = if !took.is_empty() {
-            format!(", {took} later")
-        } else {
-            String::new()
-        };
-        let second = format!(
-            "Records mark it fully implemented{when}{after}, but no follow-up statement is on record."
-        );
-        return (
-            headline.clone(),
-            join_brief(vec![open(&headline), second, norm_note]),
-        );
-    }
-
-    if !took.is_empty() {
-        let tails = vec![
-            format!("marked fulfilled after {took}"),
-            format!("fulfilled after {took}"),
-        ];
-        let headline = lead(house_s, &subj, &tails, &min_s);
-        let laid = if followup_date.is_empty() {
-            String::new()
-        } else if named(&headline) {
-            format!(" in a statement laid on {followup_date}")
-        } else {
-            format!(" on {followup_date}")
-        };
-        let second = format!("Records mark it fully implemented{laid}, {took} later.");
-        let note = if text_status == "statement_ref_only" {
-            "The statement's text is not shown online.".to_string()
-        } else {
-            String::new()
-        };
-        return (
-            headline.clone(),
-            join_brief(vec![open(&headline), second, norm_note, note]),
-        );
-    }
-
-    if category == "delayed_or_unreadable_followup" || status == "fully_implemented" {
-        let tails = vec![
-            "marked fulfilled, but no follow-up text is on record".to_string(),
-            "marked fulfilled, follow-up missing".to_string(),
-        ];
-        let headline = lead(house_s, &subj, &tails, &min_s);
-        let second =
-            "Records mark it fully implemented, but no readable follow-up statement is linked."
-                .to_string();
-        return (headline.clone(), join_brief(vec![open(&headline), second]));
-    }
-
-    (String::new(), String::new())
+    let missing = text_status == "missing_followup_reference";
+    let tails = if missing {
+        vec!["marked fulfilled, follow-up reference missing".to_string()]
+    } else {
+        vec![
+            format!("marked fulfilled{interval}"),
+            format!("fulfilled{interval}"),
+        ]
+    };
+    let headline = lead(house_s, &subj, &tails, &min_s);
+    let when = if followup_date.is_empty() {
+        String::new()
+    } else {
+        format!(" on {followup_date}")
+    };
+    let qualifier = match text_status.as_str() {
+        "missing_followup_reference" => " The entry has no linked follow-up reference.",
+        "statement_ref_only" => " The entry cites the statement without its text.",
+        "ir_url_unloaded" => " The linked report was unavailable for this check.",
+        _ => "",
+    };
+    let timing = if missing { interval.as_str() } else { "" };
+    let second = format!("Records mark it fully implemented{timing}{when}.{qualifier}");
+    (
+        headline.clone(),
+        join_brief(vec![open(&headline), second, norm_note]),
+    )
 }
 
 /// Render `(headline, brief)` for one P6 finding.
@@ -502,4 +458,86 @@ pub fn render(finding: &Value) -> (String, String) {
         return (String::new(), String::new());
     }
     (headline, brief)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn briefing(status: &str, text: &str, after: Value) -> String {
+        let (headline, brief) = render(&json!({
+            "anomaly_metrics": {"house": "Lok Sabha", "subject":"RAIL ROUTES",
+                "recorded_status": status, "days_elapsed": 997, "fulfillment_days": after,
+                "followup_text_status": text},
+        }));
+        format!("{headline} {brief}")
+    }
+
+    #[test]
+    fn missing_duration_does_not_mean_missing_document() {
+        let same = briefing("FIMP", "readable_ir_pdf", json!(0));
+        assert!(same.contains("same day"), "{same}");
+        for value in [json!(-1), json!(5.7), json!(null)] {
+            let report = briefing("fully_implemented", "readable_ir_pdf", value);
+            assert!(report.contains("fully implemented"), "{report}");
+            assert!(
+                !report.contains("missing")
+                    && !report.contains("no follow-up")
+                    && !report.contains("days"),
+                "{report}"
+            );
+        }
+        let gap = briefing("fully_implemented", "missing_followup_reference", json!(6));
+        assert!(gap.contains("reference"), "{gap}");
+    }
+
+    #[test]
+    fn only_recorded_actions_support_a_completion_interval() {
+        let partial = briefing("PIMP", "statement_ref_only", json!(11));
+        assert!(
+            partial.contains("11 days") && !partial.contains("997"),
+            "{partial}"
+        );
+        let drop = briefing("dropped", "dropped_by_committee", json!(12));
+        assert!(
+            drop.contains("12 days") && !drop.contains("no implementation statement"),
+            "{drop}"
+        );
+        let pending = briefing("pending", "no_implementation_statement", json!(5));
+        assert!(
+            pending.contains("997 days") && !pending.contains("No implementation"),
+            "{pending}"
+        );
+        assert_eq!(briefing("unknown", "readable_ir_pdf", json!(20)).trim(), "");
+    }
+
+    #[test]
+    fn legacy_recorded_status_aliases_render_plain_briefs_instead_of_blank() {
+        for (legacy_status, expected_phrase) in [
+            ("implemented", "fully implemented"),
+            ("fulfilled", "fully implemented"),
+            ("partly_fulfilled", "partly implemented"),
+            ("partially fulfilled", "partly implemented"),
+            ("partially implemented", "partly implemented"),
+            ("in progress", "pending"),
+            ("under consideration", "pending"),
+            ("not fulfilled", "pending"),
+            ("not_fulfilled", "pending"),
+            ("pending", "pending"),
+            ("dropped", "dropped"),
+            ("withdrawn", "dropped"),
+            ("lapsed", "dropped"),
+        ] {
+            let rendered = briefing(legacy_status, "readable_ir_pdf", json!(14));
+            assert!(
+                !rendered.trim().is_empty() && rendered.contains(expected_phrase),
+                "legacy status {legacy_status:?} rendered {rendered:?}"
+            );
+        }
+        assert_eq!(
+            briefing("NOT PENDING", "readable_ir_pdf", json!(14)).trim(),
+            ""
+        );
+    }
 }

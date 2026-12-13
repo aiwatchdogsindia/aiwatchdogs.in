@@ -60,6 +60,8 @@ RUN mkdir -p \
         -p aiwatchdogs-cli \
     && rm -rf crates/*/src
 
+# Embed W1 scope membership for workers without a runtime project directory.
+COPY projects/gov-in-public-information/host-scopes.json projects/gov-in-public-information/batch-*.csv ./projects/gov-in-public-information/
 COPY crates/ ./crates/
 RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \

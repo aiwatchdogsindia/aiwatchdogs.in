@@ -6,7 +6,7 @@ Preserves EVERY post-cutover state transition made on the Option B VPS if rollin
 to Vercel + Neon during the 7-day soak window:
   1. Freeze writes on the VPS (`AIWATCHDOGS_READ_ONLY=1`, verified via live HTTP 403 probe)
      while Vercel remains frozen (`AIWATCHDOGS_READ_ONLY=1`), preventing split-brain writes.
-  2. Run with default `--dry-run` first to audit exact post-cutover deletes/updates/inserts
+  2. Run without `--apply` first to audit exact post-cutover deletes/updates/inserts
      per table (read-only transaction on Neon; zero mutations).
   3. Run with `--apply` to atomically reconcile inside a single PostgreSQL transaction:
        - Phase 0: Fail-closed validation of table/column completeness and `schema_migrations` version parity (>= v44).
@@ -16,8 +16,8 @@ to Vercel + Neon during the 7-day soak window:
          staging changed nullable/non-null UNIQUE keys first so non-PK UNIQUE constraints
          (`lease_id`, `handle`, `api_token_hash`, `github_user_id`, `slug`, `url`, etc.)
          never collide, while streaming row payloads in O(batch_size) RAM.
-       - Phase 3: Reset `events.id` BIGSERIAL sequence (asserting non-NULL sequence and
-         handling empty tables cleanly) and verify 0 missing PKs + exact row counts BEFORE commit.
+       - Phase 3: Verify row contents and counts, then reset the `events.id` BIGSERIAL
+         sequence (handling empty tables) immediately before commit.
   4. Read Neon DSN strictly from env (`DATABASE_URL_UNPOOLED` / `DATABASE_URL` / `NEON_DATABASE_URL`);
      CLI `--postgres-url` is rejected to prevent credential exposure via `/proc/<pid>/cmdline`.
 
@@ -34,7 +34,8 @@ import json
 import os
 import sqlite3
 import sys
-from typing import Any, Mapping, Sequence
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Sequence
 
 MIN_SCHEMA_VERSION = 44
 
@@ -55,9 +56,11 @@ TABLE_PLAN: list[tuple[str, tuple[str, ...], bool]] = [
     ("peer_verifications", ("id",), False),
     ("rti_drafts", ("id",), False),
     ("rti_draft_versions", ("id",), False),
-    ("whispers", ("id",), True),
+    # Quarantine deletes whispers and project renames update them.
+    ("whispers", ("id",), False),
     ("events", ("id",), True),
-    ("score_events", ("id",), True),
+    # Reversing a reward removes its score event so it can be re-earned.
+    ("score_events", ("id",), False),
     ("sponsors", ("id",), False),
     ("treasury_ledger", ("id",), False),
     ("site_counters", ("counter_key",), False),
@@ -74,6 +77,7 @@ TABLE_PLAN: list[tuple[str, tuple[str, ...], bool]] = [
 NULLABLE_UNIQUE_COLS: dict[str, tuple[str, ...]] = {
     "agents": ("registration_key_hash", "github_user_id"),
     "tasks": ("lease_id", "claim_request_id", "instance_id"),
+    "score_events": ("ref_id",),
 }
 
 NONNULL_UNIQUE_TEXT_COLS: dict[str, tuple[str, ...]] = {
@@ -143,9 +147,9 @@ def normalize_for_hash(val: Any) -> str:
         return f"i:{int(val)}"
     if isinstance(val, Decimal):
         fval = float(val)
-        return f"f:{0.0 if fval == 0.0 else fval:.15g}"
+        return normalize_for_hash(fval)
     if isinstance(val, float):
-        return f"f:{0.0 if val == 0.0 else val:.15g}"
+        return f"f:{(0.0 if val == 0.0 else val).hex()}"
     if isinstance(val, int):
         return f"i:{val}"
     if isinstance(val, (dict, list)):
@@ -162,8 +166,9 @@ def normalize_for_hash(val: Any) -> str:
 def row_digest(row: Sequence[Any]) -> str:
     h = hashlib.sha256()
     for cell in row:
-        h.update(normalize_for_hash(cell).encode("utf-8"))
-        h.update(b"\x1f")
+        encoded = normalize_for_hash(cell).encode("utf-8")
+        h.update(len(encoded).to_bytes(8, "big"))
+        h.update(encoded)
     return h.hexdigest()
 
 
@@ -310,31 +315,29 @@ def _fetch_pg_rows_by_pks(
     return out
 
 
-def _fetch_pg_existing_pks(
-    pg_cur,
-    pg_conn: Any,
-    table: str,
-    pk_cols: Sequence[str],
-    pks: Sequence[tuple[Any, ...]],
-    batch_size: int,
-) -> set[tuple[Any, ...]]:
-    if not pks:
-        return set()
-    table_q = quote_pg_ident(table, pg_conn)
-    pk_cols_q = [quote_pg_ident(pk, pg_conn) for pk in pk_cols]
-    pk_sql = ", ".join(pk_cols_q)
-    limit = _sqlite_chunk_limit(len(pk_cols), batch_size)
-    found: set[tuple[Any, ...]] = set()
-    for start in range(0, len(pks), limit):
-        chunk = pks[start : start + limit]
-        where_sql = _pk_in_clause(pk_cols_q, len(chunk), "%s")
-        pg_cur.execute(
-            f"SELECT {pk_sql} FROM {table_q} WHERE {where_sql}",
-            _flatten_pks(chunk),
-        )
-        for row in pg_cur.fetchall():
-            found.add(tuple(row))
-    return found
+class _PendingKeys:
+    """Spill changed primary keys to temporary SQLite storage between staging passes."""
+
+    def __init__(self, sq: sqlite3.Connection, name: str, width: int) -> None:
+        self.sq = sq
+        self.table = "temp." + quote_sqlite_ident(name)
+        self.count = 0
+        self.sq.execute(f"DROP TABLE IF EXISTS {self.table}")
+        columns = ", ".join(f"k{i}" for i in range(width))
+        self.sq.execute(f"CREATE TEMP TABLE {self.table} ({columns})")
+        self.sql = f"INSERT INTO {self.table} VALUES ({', '.join('?' for _ in range(width))})"
+
+    def append(self, key: tuple[Any, ...]) -> None:
+        self.sq.execute(self.sql, key)
+        self.count += 1
+
+    def __len__(self) -> int:
+        return self.count
+
+    def batches(self, size: int) -> Iterator[list[tuple[Any, ...]]]:
+        cursor = self.sq.execute(f"SELECT * FROM {self.table}")
+        while batch := cursor.fetchmany(size):
+            yield batch
 
 
 def reconcile(
@@ -350,6 +353,8 @@ def reconcile(
     if not os.path.exists(sqlite_path):
         raise SystemExit(f"ERROR: source SQLite DB not found: {sqlite_path}")
 
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
     plan = list(TABLE_PLAN if table_plan is None else table_plan)
     owns_pg = pg_conn is None
     if owns_pg:
@@ -362,15 +367,26 @@ def reconcile(
     else:
         pg = pg_conn
 
-    sq = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+    sq = sqlite3.connect(Path(sqlite_path).resolve().as_uri() + "?mode=ro", uri=True)
     mode_label = "APPLY" if apply_changes else "DRY-RUN (READ-ONLY)"
     print(f"=== Rollback Reconciliation SQLite -> Neon PostgreSQL [{mode_label}] ===", flush=True)
 
     stats: dict[str, dict[str, int]] = {}
     try:
         pg_cur = pg.cursor()
-        if not apply_changes:
-            pg_cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        # Keep each side on a single snapshot across comparison, writes and verification.
+        sq.execute("PRAGMA temp_store = FILE")
+        sq.execute("BEGIN")
+        pg_cur.execute(
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE"
+            if apply_changes else "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+        )
+
+        # Never use a damaged or inconsistent snapshot as the basis for deletions.
+        if sq.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise SystemExit("ERROR: source SQLite integrity_check failed.")
+        if sq.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise SystemExit("ERROR: source SQLite foreign_key_check failed.")
 
         # Phase 0: Fail-closed table, column & schema_migrations version parity verification.
         planned_names = {t for t, _, _ in plan}
@@ -444,7 +460,7 @@ def reconcile(
             table_q = quote_pg_ident(table, pg)
             pk_cols_q = [quote_pg_ident(pk, pg) for pk in pk_cols]
             pk_sql = ", ".join(pk_cols_q)
-            delete_pks: list[tuple[Any, ...]] = []
+            delete_pks = _PendingKeys(sq, "pending_delete", len(pk_cols))
             with pg.cursor(name=f"awd_rb_del_{rev_idx}") as stream_cur:
                 stream_cur.itersize = batch_size
                 stream_cur.execute(f"SELECT {pk_sql} FROM {table_q}")
@@ -463,8 +479,8 @@ def reconcile(
             if apply_changes and delete_pks:
                 where_eq = " AND ".join(f"{pk_q} = %s" for pk_q in pk_cols_q)
                 del_sql = f"DELETE FROM {table_q} WHERE {where_eq}"
-                for start in range(0, len(delete_pks), batch_size):
-                    pg_cur.executemany(del_sql, delete_pks[start : start + batch_size])
+                for chunk in delete_pks.batches(batch_size):
+                    pg_cur.executemany(del_sql, chunk)
 
         # Phase 2: Reconcile updates BEFORE inserts in FORWARD topological FK order,
         # streaming row payloads in O(batch_size) RAM and staging changed non-PK UNIQUE keys.
@@ -481,8 +497,8 @@ def reconcile(
             nullable_ucols = [c for c in NULLABLE_UNIQUE_COLS.get(table, ()) if c in cols]
             nonnull_ucols = [c for c in NONNULL_UNIQUE_TEXT_COLS.get(table, ()) if c in cols]
 
-            insert_pks: list[tuple[Any, ...]] = []
-            update_pks: list[tuple[Any, ...]] = []
+            insert_pks = _PendingKeys(sq, "pending_insert", len(pk_cols))
+            update_pks = _PendingKeys(sq, "pending_update", len(pk_cols))
 
             sq_cur = sq.execute(f"SELECT {sq_col_sql} FROM {sq_table_q}")
             while True:
@@ -490,19 +506,15 @@ def reconcile(
                 if not batch:
                     break
                 chunk_pks = [tuple(row[i] for i in pk_indices) for row in batch]
-                if append_only:
-                    existing_pg = _fetch_pg_existing_pks(pg_cur, pg, table, pk_cols, chunk_pks, batch_size)
-                    for pk_key in chunk_pks:
-                        if pk_key not in existing_pg:
-                            insert_pks.append(pk_key)
-                else:
-                    pg_rows = _fetch_pg_rows_by_pks(pg_cur, pg, table, cols, pk_cols, chunk_pks, batch_size)
-                    for row, pk_key in zip(batch, chunk_pks):
-                        pg_row = pg_rows.get(pk_key)
-                        if pg_row is None:
-                            insert_pks.append(pk_key)
-                        elif row_digest(row) != row_digest(pg_row):
-                            update_pks.append(pk_key)
+                pg_rows = _fetch_pg_rows_by_pks(pg_cur, pg, table, cols, pk_cols, chunk_pks, batch_size)
+                for row, pk_key in zip(batch, chunk_pks):
+                    pg_row = pg_rows.get(pk_key)
+                    if pg_row is None:
+                        insert_pks.append(pk_key)
+                    elif row_digest(row) != row_digest(pg_row):
+                        if append_only:
+                            raise SystemExit(f"ERROR: conflicting append-only row in {table}, refusing rollback.")
+                        update_pks.append(pk_key)
 
             del_cnt = deletes_by_table[table]
             ins_cnt = len(insert_pks)
@@ -526,16 +538,15 @@ def reconcile(
                 if update_pks and nullable_ucols:
                     set_null_sql = ", ".join(f"{quote_pg_ident(c, pg)} = NULL" for c in nullable_ucols)
                     stage_sql = f"UPDATE {pg_table_q} SET {set_null_sql} WHERE {where_pk_sql}"
-                    for start in range(0, len(update_pks), batch_size):
-                        pg_cur.executemany(stage_sql, update_pks[start : start + batch_size])
+                    for chunk in update_pks.batches(batch_size):
+                        pg_cur.executemany(stage_sql, chunk)
 
                 # 2b. Stage NOT-NULL UNIQUE text columns to temporary unique sentinels on all updated rows.
                 if update_pks and nonnull_ucols:
                     set_stage_sql = ", ".join(f"{quote_pg_ident(c, pg)} = %s" for c in nonnull_ucols)
                     stage_sql = f"UPDATE {pg_table_q} SET {set_stage_sql} WHERE {where_pk_sql}"
                     seq = 0
-                    for start in range(0, len(update_pks), batch_size):
-                        chunk = update_pks[start : start + batch_size]
+                    for chunk in update_pks.batches(batch_size):
                         params = []
                         for pk_key in chunk:
                             seq += 1
@@ -551,8 +562,7 @@ def reconcile(
                     set_upd_sql = ", ".join(f"{quote_pg_ident(c, pg)} = %s" for c in non_pk_cols)
                     update_sql = f"UPDATE {pg_table_q} SET {set_upd_sql} WHERE {where_pk_sql}"
                     non_pk_indices = [cols.index(c) for c in non_pk_cols]
-                    for start in range(0, len(update_pks), batch_size):
-                        pk_chunk = update_pks[start : start + batch_size]
+                    for pk_chunk in update_pks.batches(batch_size):
                         sq_chunk = _fetch_sqlite_rows_by_pks(sq, table, cols, pk_cols, pk_chunk, batch_size)
                         upd_params = []
                         for pk_key in pk_chunk:
@@ -583,8 +593,7 @@ def reconcile(
                             f"INSERT INTO {pg_table_q} ({pg_col_sql}) VALUES ({placeholders}) "
                             f"ON CONFLICT ({pg_pk_sql}) DO UPDATE SET {set_conflict_sql}"
                         )
-                    for start in range(0, len(insert_pks), batch_size):
-                        pk_chunk = insert_pks[start : start + batch_size]
+                    for pk_chunk in insert_pks.batches(batch_size):
                         sq_chunk = _fetch_sqlite_rows_by_pks(sq, table, cols, pk_cols, pk_chunk, batch_size)
                         ins_params = [
                             tuple(coerce_for_pg(v, pg_col_types[c]) for v, c in zip(sq_chunk[pk_key], cols))
@@ -593,7 +602,46 @@ def reconcile(
                         pg_cur.executemany(insert_sql, ins_params)
 
         if apply_changes:
-            # Phase 3a: Advance `events.id` BIGSERIAL sequence safely (asserting non-NULL sequence
+            # Phase 3a: A dropped UPDATE leaves keys and counts intact. Check
+            # every source row after all writes, including cross-table triggers.
+            verify_errors: list[str] = []
+            for table, pk_cols, append_only in plan:
+                cols, _ = table_meta[table]
+                pk_indices = [cols.index(pk) for pk in pk_cols]
+                sq_table_q = quote_sqlite_ident(table)
+                pg_table_q = quote_pg_ident(table, pg)
+                sq_col_sql = ", ".join(quote_sqlite_ident(c) for c in cols)
+                missing_count = changed_count = sq_total = 0
+                sq_cur = sq.execute(f"SELECT {sq_col_sql} FROM {sq_table_q}")
+                while batch := sq_cur.fetchmany(batch_size):
+                    pks = [tuple(row[i] for i in pk_indices) for row in batch]
+                    sq_total += len(batch)
+                    pg_rows = _fetch_pg_rows_by_pks(pg_cur, pg, table, cols, pk_cols, pks, batch_size)
+                    for pk, row in zip(pks, batch):
+                        if pk not in pg_rows:
+                            missing_count += 1
+                        elif row_digest(row) != row_digest(pg_rows[pk]):
+                            changed_count += 1
+                if changed_count:
+                    verify_errors.append(f"{table}: {changed_count} row(s) differ from SQLite")
+
+                pg_cur.execute(f"SELECT COUNT(*) FROM {pg_table_q}")
+                pg_total = int(pg_cur.fetchone()[0])
+
+                if missing_count > 0:
+                    verify_errors.append(f"{table}: {missing_count} SQLite PK(s) missing in PostgreSQL")
+                if not append_only and pg_total != sq_total:
+                    verify_errors.append(f"{table}: mutable row count pg={pg_total} != sqlite={sq_total}")
+                elif append_only and pg_total < sq_total:
+                    verify_errors.append(f"{table}: append-only row count pg={pg_total} < sqlite={sq_total}")
+
+            if verify_errors:
+                raise SystemExit(
+                    f"ERROR: pre-commit rollback verification failed (rolling back): {verify_errors}"
+                )
+
+            # setval is not undone by rollback, so run it only after verification.
+            # Phase 3b: Advance `events.id` BIGSERIAL sequence safely (asserting non-NULL sequence
             # and handling empty `events` with is_called=false so the next INSERT receives id=1).
             if any(t == "events" for t, _, _ in plan):
                 pg_cur.execute("SELECT pg_get_serial_sequence('events', 'id')")
@@ -611,41 +659,6 @@ def reconcile(
                     pg_cur.execute("SELECT setval(%s, 1, false)", (seq_name,))
                 else:
                     pg_cur.execute("SELECT setval(%s, %s, true)", (seq_name, int(max_event_id)))
-
-            # Phase 3b: Pre-commit verification — assert 0 missing PKs and row-count integrity
-            # across every reconciled table before committing.
-            verify_errors: list[str] = []
-            for table, pk_cols, append_only in plan:
-                sq_table_q = quote_sqlite_ident(table)
-                pg_table_q = quote_pg_ident(table, pg)
-                sq_pk_sql = ", ".join(quote_sqlite_ident(pk) for pk in pk_cols)
-
-                missing_count = 0
-                sq_total = 0
-                sq_cur = sq.execute(f"SELECT {sq_pk_sql} FROM {sq_table_q}")
-                while True:
-                    sq_pk_batch = sq_cur.fetchmany(batch_size)
-                    if not sq_pk_batch:
-                        break
-                    chunk_pks = [tuple(r) for r in sq_pk_batch]
-                    sq_total += len(chunk_pks)
-                    found_pg = _fetch_pg_existing_pks(pg_cur, pg, table, pk_cols, chunk_pks, batch_size)
-                    missing_count += len(chunk_pks) - len(found_pg)
-
-                pg_cur.execute(f"SELECT COUNT(*) FROM {pg_table_q}")
-                pg_total = int(pg_cur.fetchone()[0])
-
-                if missing_count > 0:
-                    verify_errors.append(f"{table}: {missing_count} SQLite PK(s) missing in PostgreSQL")
-                if not append_only and pg_total != sq_total:
-                    verify_errors.append(f"{table}: mutable row count pg={pg_total} != sqlite={sq_total}")
-                elif append_only and pg_total < sq_total:
-                    verify_errors.append(f"{table}: append-only row count pg={pg_total} < sqlite={sq_total}")
-
-            if verify_errors:
-                raise SystemExit(
-                    f"ERROR: pre-commit rollback verification failed (rolling back): {verify_errors}"
-                )
 
             pg.commit()
             print(
@@ -688,6 +701,9 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     parser.add_argument("--batch-size", type=int, default=1000)
     args = parser.parse_args(argv)
 
+    if args.batch_size <= 0:
+        parser.error("--batch-size must be a positive integer")
+
     if args.postgres_url is not None:
         print(
             "ERROR: --postgres-url on CLI argv is disabled because it leaks DB passwords to "
@@ -705,7 +721,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         )
         return 2
 
-    reconcile(args.sqlite_in, pg_url, apply_changes=args.apply, batch_size=max(100, args.batch_size))
+    reconcile(args.sqlite_in, pg_url, apply_changes=args.apply, batch_size=args.batch_size)
     return 0
 
 

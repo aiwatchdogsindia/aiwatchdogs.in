@@ -199,7 +199,8 @@ test('P6 drawer and card headline metrics show recorded status ahead of monetary
     monetary_exposure_inr: 100000,
     anomaly_metrics: {
       recorded_status: 'DROPPED',
-      days_elapsed: 215,
+      days_elapsed: 997,
+      fulfillment_days: 215,
     },
   };
   assert.deepEqual(utilsMod.resolveFindingDrawerMetric(droppedP6), {
@@ -210,6 +211,12 @@ test('P6 drawer and card headline metrics show recorded status ahead of monetary
     value: 'Dropped · 215d',
     prominent: true,
   });
+
+  delete droppedP6.anomaly_metrics.fulfillment_days;
+  assert.equal(utilsMod.resolveFindingCardMetric(droppedP6).value, 'Dropped');
+  assert.equal(utilsMod.resolveFindingDrawerMetric(droppedP6).value, 'Dropped');
+  assert.equal(utilsMod.assuranceTiming('pending', 1, 997).description, 'Pending for 1 day');
+  assert.equal(utilsMod.assuranceTiming('partly', 997, 5).description, 'Partial follow-up after 5 days');
 
   // Quarantined P6 finding stays withheld on card
   assert.deepEqual(
@@ -318,4 +325,36 @@ test('p6MinistryFilterQuery formats exact `${ministry} ·` prefix and has zero s
     ),
     false,
   );
+});
+
+test('Parliament uses the recorded event duration for closed assurances', () => {
+  for (const [status, label] of [
+    ['FIMP', 'Fully implemented'], ['DROPPED', 'Dropped'], ['PIMP', 'Partly implemented'],
+  ]) {
+    const finding = {
+      methodology_code: 'P6',
+      anomaly_metrics: { recorded_status: status, days_elapsed: 997, fulfillment_days: 13 },
+    };
+    assert.equal(utilsMod.resolveFindingCardMetric(finding).value, `${label} · 13d`);
+    assert.equal(utilsMod.resolveFindingDrawerMetric(finding).value, `${label} · 13d`);
+    finding.anomaly_metrics.fulfillment_days = 0;
+    assert.equal(utilsMod.resolveFindingCardMetric(finding).value, `${label} · 0d`);
+  }
+});
+
+test('Parliament distinguishes register codes from incidental words and invalid counts', () => {
+  for (const status of ['suspended', 'not dropped', 'implementation note', 'proposed partial change']) {
+    assert.equal(utilsMod.formatAssuranceStatus(status).key, 'other');
+  }
+  const summary = visualsMod.p6NormalizeRecordedStatuses({
+    suspended: 1, 'not dropped': 3, 'implementation note': 2, 'proposed partial change': 1,
+    PIMP: 1, FIMP: 4, DRP: 2, pending: 1.5, P: 7, completed: true,
+  });
+  assert.deepEqual(summary, { pending: 7, partly: 1, fulfilled: 4, dropped: 2, other: 7, total: 21 });
+  const metrics = utilsMod.extractAssuranceMetrics({
+    recorded_status: 'pending', days_elapsed: -2, fulfillment_days: 3.5, extensions_count: '0x05',
+  });
+  assert.equal(metrics.daysElapsed, null);
+  assert.equal(metrics.fulfillmentDays, null);
+  assert.equal(metrics.extensionsCount, null);
 });
