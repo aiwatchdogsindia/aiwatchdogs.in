@@ -674,7 +674,59 @@ function normalizeProvenance(raw: Record<string, unknown>, citations: Citation[]
   };
 }
 
+function isWithheldFinding(raw: Record<string, unknown>): boolean {
+  return Boolean(raw.quarantined) || [raw.status, raw.editorial_status].some((value) => {
+    const status = optStr(value)?.toLowerCase();
+    return status === 'quarantined' || status === 'withheld';
+  });
+}
+
+// A cached or mixed-version response may contain details from before the
+// hold. Construct the public placeholder without normalizing private fields.
+function withheldFinding(raw: Record<string, unknown>): FindingItem {
+  const id = typeof raw.id === 'string' || typeof raw.id === 'number' ? raw.id : '';
+  const notice = 'Details are withheld pending privacy or legal review.';
+  return {
+    id,
+    mission_id: typeof raw.mission_id === 'string' || typeof raw.mission_id === 'number'
+      ? raw.mission_id : undefined,
+    mission_slug: optStr(raw.mission_slug ?? asRecord(raw.mission).slug) ?? undefined,
+    pillar: optStr(raw.pillar) ?? undefined,
+    methodology_code: optStr(raw.methodology_code) ?? '',
+    title: id !== '' ? `Finding ${id} (Withheld)` : 'Finding withheld',
+    summary: notice,
+    entity_name: 'Withheld pending review',
+    jurisdiction: optStr(raw.jurisdiction) ?? '',
+    fiscal_year: optStr(raw.fiscal_year) ?? '',
+    severity: optStr(raw.severity) ?? '',
+    monetary_exposure_inr: null,
+    status: 'quarantined',
+    editorial_status: 'quarantined',
+    quarantined: true,
+    quarantine_reason: notice,
+    correction_count: 0,
+    has_corrections: false,
+    corrections: [],
+    rule_triggered: '',
+    anomaly_metrics: {},
+    citations: [],
+    benign_explanations: [],
+    source_url: '',
+    artifact_sha256: '',
+    provenance: {},
+    is_demo_sample: Boolean(raw.is_demo_sample),
+    confirm_count: 0,
+    required_quorum: reviewCount(raw.required_quorum, 1) ?? 3,
+    verifications: [],
+    has_rti_draft: false,
+    rti_draft: null,
+    created_at: optStr(raw.created_at) ?? undefined,
+    verified_at: null,
+  };
+}
+
 export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
+  if (isWithheldFinding(raw)) return withheldFinding(raw);
   const missionObj = asRecord(raw.mission);
   const artifactObj = asRecord(raw.artifact ?? raw.artifact_provenance);
   const citations = asArray<Record<string, unknown>>(raw.citations ?? raw.citations_json).map(
@@ -718,16 +770,6 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
   const rti = normalizeRtiDraft((raw.rti_draft ?? raw.rti) as Record<string, unknown> | null);
   const provenance = normalizeProvenance(raw, citations);
   const statusStr = String(raw.status || 'peer_review');
-  const quarantined = Boolean(raw.quarantined || statusStr === 'quarantined');
-  const quarantineReason = optStr(raw.quarantine_notice ?? raw.quarantine_reason);
-  const effectiveCitations = quarantined ? [] : citations;
-  const effectiveProvenance: FindingProvenance = quarantined ? {} : provenance;
-  const effectiveVerifications = quarantined ? [] : verifications;
-  const effectiveRti = quarantined ? null : rti;
-  const effectiveSummary = quarantined
-    ? quarantineReason || 'This record is currently quarantined pending privacy or legal review.'
-    : String(raw.summary || '');
-
   const rawEditorial = optStr(raw.editorial_status);
   const editorialStatus = rawEditorial && rawEditorial !== 'none' ? rawEditorial : null;
   const normalizedEditorial = editorialStatus ? editorialStatus.toLowerCase() : null;
@@ -741,7 +783,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
   });
   const repro = asRecord(raw.reproduction_summary);
   const confirmCount = reviewCount(repro.computational_confirm_count) ??
-    reviewCount(raw.confirm_count) ?? countCurrentConfirms(effectiveVerifications);
+    reviewCount(raw.confirm_count) ?? countCurrentConfirms(verifications);
   const required = reviewCount(repro.required_quorum, 1) ?? reviewCount(raw.required_quorum, 1) ?? 3;
   const stale = raw.quorum_stale !== undefined || repro.quorum_stale !== undefined
     ? Boolean(raw.quorum_stale || repro.quorum_stale)
@@ -762,58 +804,42 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     mission_title: optStr(raw.mission_title ?? missionObj.title) ?? undefined,
     pillar: optStr(raw.pillar ?? missionObj.pillar) ?? undefined,
     title: String(raw.title || 'Public Record Audit Lead'),
-    summary: effectiveSummary,
-    headline: quarantined ? undefined : optStr(raw.headline) ?? undefined,
-    brief: quarantined ? undefined : optStr(raw.brief) ?? undefined,
-    editorial_interpretation: quarantined ? null : optStr(raw.editorial_interpretation),
+    summary: String(raw.summary || ''),
+    headline: optStr(raw.headline) ?? undefined,
+    brief: optStr(raw.brief) ?? undefined,
+    editorial_interpretation: optStr(raw.editorial_interpretation),
     methodology_code: String(raw.methodology_code || 'P1'),
     entity_name: String(raw.entity_name || 'Public Authority'),
     jurisdiction: String(raw.jurisdiction || 'Union'),
     fiscal_year: String(raw.fiscal_year || 'Unrecorded'),
     fiscal_year_start: optStr(raw.fiscal_year_start),
     fiscal_year_end: optStr(raw.fiscal_year_end),
-    monetary_exposure_inr: quarantined ? null : optNum(raw.monetary_exposure_inr),
-    amount_label: quarantined ? null : optStr(raw.amount_label ?? raw.amount_type),
+    monetary_exposure_inr: optNum(raw.monetary_exposure_inr),
+    amount_label: optStr(raw.amount_label ?? raw.amount_type),
     severity: String(raw.severity || 'medium'),
     status: statusStr,
     editorial_status: editorialStatus,
-    quarantined,
-    quarantine_reason: quarantineReason,
+    quarantined: false,
     correction_count: optNum(raw.correction_count) ?? corrections.length,
     has_corrections: Boolean(
       normalizedEditorial === 'corrected' ||
         hasExplicitFactualCorrection ||
-        (!quarantined &&
-          !isNonCorrectedEditorial &&
-          (Boolean(raw.has_corrections) || corrections.length > 0)),
+        (!isNonCorrectedEditorial && (Boolean(raw.has_corrections) || corrections.length > 0)),
     ),
     corrections,
     reproduction_summary: reproSummary,
     rule_triggered: String(raw.rule_triggered || ''),
-    anomaly_metrics: quarantined ? {} : asRecord(raw.anomaly_metrics ?? raw.anomaly_metrics_json),
-    citations: effectiveCitations,
-    benign_explanations: quarantined
-      ? []
-      : asArray<string>(raw.benign_explanations ?? raw.benign_explanations_json),
-    source_url: quarantined
-      ? ''
-      : String(
-          effectiveProvenance.retrieval_url ||
-            raw.source_url ||
-            raw.canonical_url ||
-            effectiveCitations[0]?.source_url ||
-            '',
-        ),
-    artifact_sha256: quarantined
-      ? ''
-      : String(
-          effectiveProvenance.observed_sha256 ||
-            raw.artifact_sha256 ||
-            effectiveCitations[0]?.sha256 ||
-            '',
-        ),
-    artifact_title: quarantined ? undefined : optStr(raw.artifact_title ?? artifactObj.title) ?? undefined,
-    provenance: effectiveProvenance,
+    anomaly_metrics: asRecord(raw.anomaly_metrics ?? raw.anomaly_metrics_json),
+    citations,
+    benign_explanations: asArray<string>(raw.benign_explanations ?? raw.benign_explanations_json),
+    source_url: String(
+      provenance.retrieval_url || raw.source_url || raw.canonical_url || citations[0]?.source_url || '',
+    ),
+    artifact_sha256: String(
+      provenance.observed_sha256 || raw.artifact_sha256 || citations[0]?.sha256 || '',
+    ),
+    artifact_title: optStr(raw.artifact_title ?? artifactObj.title) ?? undefined,
+    provenance,
     is_demo_sample: Boolean(raw.is_demo_sample),
     legal_lint_passed: raw.legal_lint_passed !== undefined ? Boolean(raw.legal_lint_passed) : undefined,
     submitted_coding_agent: optStr(raw.submitted_coding_agent) ?? undefined,
@@ -836,10 +862,10 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     upvotes: Number(raw.upvotes ?? 0),
     downvotes: Number(raw.downvotes ?? 0),
     vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),
-    verifications: effectiveVerifications,
-    has_rti_draft: quarantined ? false : Boolean(raw.has_rti_draft || effectiveRti),
-    suggested_authority: quarantined ? null : optStr(raw.suggested_authority),
-    rti_draft: effectiveRti,
+    verifications,
+    has_rti_draft: Boolean(raw.has_rti_draft || rti),
+    suggested_authority: optStr(raw.suggested_authority),
+    rti_draft: rti,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
     verified_at: raw.verified_at ? String(raw.verified_at) : null,
   };
@@ -1646,6 +1672,7 @@ export const api = {
     );
     if (raw.finding && typeof raw.finding === 'object') {
       const f = raw.finding as Record<string, unknown>;
+      if (isWithheldFinding(raw) || isWithheldFinding(f)) return withheldFinding(f);
       return normalizeFinding({
         ...f,
         mission: raw.mission ?? f.mission,

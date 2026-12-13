@@ -388,3 +388,63 @@ test('AW-013: mergeSseWhispersIntoSnapshot stores trimmed whisper messages and i
   assert.equal(merged.live_whispers[1].whisper, 'Already stored');
   assert.equal(merged.generated_at, '2026-12-06T12:04:00Z');
 });
+
+const unreleasedRecord = {
+  id: 'f-withheld', mission_slug: 'project-7', methodology_code: 'P7',
+  title: 'private-detail', headline: 'private-detail', brief: 'private-detail', summary: 'private-detail',
+  entity_name: 'private-detail', rule_triggered: 'private-detail', suggested_authority: 'private-detail',
+  submitted_by: 'private-detail', submitted_model: 'private-detail', agent_trace: { script_hash: 'private-detail' },
+  quarantine_reason: 'private-detail', quarantine_notice: 'private-detail',
+  corrections: [{ summary: 'private-detail', correction_type: 'correction' }],
+  source_url: 'https://example.gov.in/private-detail', citations: [{ excerpt: 'private-detail' }],
+  rti_draft: { body_text: 'private-detail' }, has_rti_draft: true,
+  anomaly_metrics: { name: 'private-detail' }, monetary_exposure_inr: 500000,
+  confirm_count: 3, reproduction_summary: { computational_confirm_count: 3 },
+  verifications: [{ verdict: 'confirm', notes: 'private-detail' }], verified_at: '2026-03-05',
+};
+
+function assertWithheld(finding) {
+  assert.equal(finding.quarantined, true);
+  assert.equal(finding.status, 'quarantined');
+  assert.equal(finding.id, unreleasedRecord.id);
+  assert.equal(finding.mission_slug, 'project-7');
+  assert.match(finding.title, /withheld/i);
+  assert.doesNotMatch(JSON.stringify(finding), /private-detail/);
+  assert.deepEqual(finding.corrections, []);
+  assert.deepEqual(finding.verifications, []);
+  assert.equal(finding.has_corrections, false);
+  assert.equal(finding.confirm_count, 0);
+  assert.equal(finding.monetary_exposure_inr, null);
+  assert.equal(finding.has_rti_draft, false);
+  assert.equal(finding.rti_draft, null);
+  assert.equal(finding.verified_at, null);
+}
+
+test('Withholding a record excludes obsolete titles, corrections, reviewer notes and private reasons', () => {
+  for (const signals of [
+    { quarantined: true },
+    { status: 'quarantined' },
+    { status: 'verified', editorial_status: ' Quarantined ', quarantined: false },
+    { editorial_status: 'withheld' },
+  ]) {
+    assertWithheld(normalizeFinding({ ...unreleasedRecord, ...signals }));
+  }
+  const restored = normalizeFinding({ ...unreleasedRecord, status: 'verified', editorial_status: 'restored', quarantined: false });
+  assert.equal(restored.title, unreleasedRecord.title);
+  assert.equal(restored.confirm_count, 3);
+});
+
+test('A quarantine on either level of a finding detail envelope covers the entire record', async () => {
+  const previous = globalThis.fetch;
+  try {
+    for (const body of [
+      { editorial_status: 'quarantined', finding: { ...unreleasedRecord, quarantined: false } },
+      { finding: { ...unreleasedRecord, status: 'quarantined' }, quarantined: false, corrections: unreleasedRecord.corrections },
+    ]) {
+      globalThis.fetch = async () => makeJsonResponse(body);
+      assertWithheld(await api.getFindingDetail(body.finding.id));
+    }
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
