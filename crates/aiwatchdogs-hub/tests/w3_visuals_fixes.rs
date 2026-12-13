@@ -1438,3 +1438,64 @@ async fn p8_unlinked_report_adds_exposure_without_inventing_task_coverage() {
     assert_eq!(scheme["tasks"], 0);
     assert_eq!(scheme["leads"], 1);
 }
+
+#[tokio::test]
+async fn road_summary_counts_the_same_cited_exposure_once_across_tasks() {
+    let tmp = TempDir::new().unwrap();
+    let (app, state) = make_hub(&tmp, None).await;
+    let now = "2026-12-08T00:00:00Z";
+    let mut tx = state.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at)
+         VALUES ('mis-or1', 'one-road-two-bills', 'Roads', 'd', 'budget', 'OR1', 'Union of India', 'MoF', 'active', ?)",
+        &[DbValue::from(now)],
+    ).await.unwrap();
+    let summary = |id: &str| json!({"exposure_reference_kind":"summary","exposure_reference_key":id.repeat(64)});
+    for (id, year, exposure, metrics) in [
+        ("sum1", "2024", 30_000_000_i64, summary("a")),
+        ("sum2", "2024", 30_000_000, summary("a")),
+        (
+            "detail",
+            "2024",
+            30_000_000,
+            json!({"exposure_reference_kind":"detail","exposure_reference_key":"a".repeat(64)}),
+        ),
+        ("sum3", "2025", 10_000_000, summary("b")),
+        ("sum4", "2025", 10_000_000, summary("b")),
+        ("legacy", "2025", 20_000_000, json!({"report_year":"2023"})),
+        (
+            "withheld",
+            "2025",
+            90_000_000,
+            json!({"amount_disclosed":false}),
+        ),
+    ] {
+        let payload = json!({"context":{"one_road_two_bills":{"report":{"year":year,"cag_id":year},"windows":[{"page":3}]}}});
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at)
+             VALUES (?, 'mis-or1', 'one-road-two-bills', 'OR1', 'audit', 'Task', 'inst', 'completed', ?, ?, ?)",
+            &[DbValue::from(id),DbValue::from(payload.to_string()),DbValue::from(now),DbValue::from(now)],
+        ).await.unwrap();
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at)
+             VALUES (?, 'mis-or1', 'one-road-two-bills', ?, 'OR1', 'budget', 'Union of India', ?, 'high', 'OR1', 'https://cag.gov.in/report.pdf', 'Lead', 's', 'HC', 'verified', 0, ?, ?, 'bot1', ?)",
+            &[DbValue::from(id),DbValue::from(id),DbValue::from(year),DbValue::from(metrics.to_string()),DbValue::from(exposure),DbValue::from(now)],
+        ).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (st, body) = get_json(&app, "/api/missions/one-road-two-bills").await;
+    assert_eq!(st, StatusCode::OK);
+    let audit = &body["visual_summary"]["one_road_two_bills"];
+    assert_eq!(audit["leads"], 7);
+    assert_eq!(audit["flagged_inr_cr"], 6.0);
+    assert_eq!(audit["report_years"], json!(["2024", "2025"]));
+    assert_eq!(audit["years"][0]["flagged_inr_cr"], 3.0);
+    assert_eq!(audit["years"][1]["flagged_inr_cr"], 3.0);
+    let leads = audit["top_leads"].as_array().unwrap();
+    assert_eq!(leads.len(), 7);
+    assert_eq!(leads[0]["flagged_inr_cr"], 3.0);
+    assert_eq!(leads[6]["flagged_inr_cr"], 0.0);
+    let (st, detail) = get_json(&app, "/api/findings/withheld").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["monetary_exposure_inr"], 0.0);
+}

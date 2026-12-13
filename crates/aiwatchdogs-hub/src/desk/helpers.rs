@@ -4,8 +4,15 @@ use aiwatchdogs_core::numbers::{parse_decimal, within_tolerance, METRIC_TOLERANC
 
 /// Preserve a legacy stored exposure when the engine did not send any
 /// verification fields. Explicit rejections or withdrawals take precedence
-/// over stale amounts on public P8 cards and dashboards.
+/// over stale amounts on public finding cards and dashboards.
 pub(super) fn public_exposure_inr(method: &str, stored: f64, metrics: &Value) -> f64 {
+    if method == "OR1"
+        && metrics
+            .get("amount_disclosed")
+            .is_some_and(|v| v.as_bool() != Some(true))
+    {
+        return 0.0;
+    }
     if method == "P8" {
         let failed = metrics
             .get("estimated_exposure_inr_verified")

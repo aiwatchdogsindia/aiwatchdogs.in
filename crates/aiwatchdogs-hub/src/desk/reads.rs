@@ -2050,9 +2050,11 @@ impl DeskService {
             file_sig_async("host-scopes.json"),
         );
 
-        // W1 summary fields evolve independently of other project types.
+        // Invalidate affected summaries when the public projection changes.
         let projection = if method.eq_ignore_ascii_case("W1") {
             "w1-public-v3|"
+        } else if method.eq_ignore_ascii_case("OR1") {
+            "or1-exposure-v1|"
         } else {
             ""
         };

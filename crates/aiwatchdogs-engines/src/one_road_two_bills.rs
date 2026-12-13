@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
 use aiwatchdogs_core::numbers::parse_decimal;
+use aiwatchdogs_core::road_exposure::{amount_to_paise, RoadExposure};
 use aiwatchdogs_core::safety::{compute_sha256, sanitize_external_neutrality_text, scrub_pii};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -589,11 +590,11 @@ fn extract_amounts_inr(text: &str) -> Option<Vec<f64>> {
             }
             _ => return None,
         };
-        let cents = amount_to_cents_i128(parse_decimal(number)? * mult)?;
-        if cents <= 0 {
+        let paise = amount_to_paise(parse_decimal(number)? * mult)?;
+        if paise <= 0 {
             return None;
         }
-        amounts.push(cents as f64 / 100.0);
+        amounts.push(paise as f64 / 100.0);
     }
     Some(amounts)
 }
@@ -1442,62 +1443,12 @@ fn format_inr(amount_inr: f64) -> String {
     }
 }
 
-fn amount_to_cents_i128(amt: f64) -> Option<i128> {
-    if !amt.is_finite() || amt <= 0.0 {
-        return None;
-    }
-    let scaled = amt * 100.0;
-    if !scaled.is_finite() || scaled >= 1e36 {
-        return None;
-    }
-    let rounded = scaled.round();
-    if !rounded.is_finite() || rounded >= 1e36 {
-        return None;
-    }
-    Some(rounded as i128)
-}
-
 fn aggregate_exposure_inr(leads: &[AuditLead]) -> f64 {
-    let mut amounts_cents: Vec<i128> = Vec::new();
-    let mut detailed: HashSet<(String, i128)> = HashSet::new();
-    let mut summaries: Vec<(String, i128)> = Vec::new();
-    let mut seen_summaries: HashSet<(String, i128)> = HashSet::new();
-
+    let mut exposure = RoadExposure::default();
     for lead in leads {
-        let Some(cents) = amount_to_cents_i128(lead.monetary_exposure_inr) else {
-            continue;
-        };
-        let key = lead
-            .anomaly_metrics
-            .get("exposure_reference_key")
-            .and_then(Value::as_str);
-        let kind = lead
-            .anomaly_metrics
-            .get("exposure_reference_kind")
-            .and_then(Value::as_str);
-        if let Some(k) = key.filter(|k| SHA256_RE.is_match(k)) {
-            if kind == Some("summary") {
-                if seen_summaries.insert((k.to_string(), cents)) {
-                    summaries.push((k.to_string(), cents));
-                }
-                continue;
-            }
-            if kind == Some("detail") {
-                detailed.insert((k.to_string(), cents));
-            }
-        }
-        amounts_cents.push(cents);
+        exposure.record(lead.monetary_exposure_inr, Some(&lead.anomaly_metrics));
     }
-    let mut total_cents: i128 = 0;
-    for cents in amounts_cents {
-        total_cents = total_cents.saturating_add(cents);
-    }
-    for (k, cents) in summaries {
-        if !detailed.contains(&(k, cents)) {
-            total_cents = total_cents.saturating_add(cents);
-        }
-    }
-    clamp_nonneg_finite((total_cents as f64) / 100.0)
+    exposure.total_inr()
 }
 
 enum WindowOutcome {

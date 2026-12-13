@@ -12,6 +12,7 @@ pub mod metrics;
 pub mod models;
 pub mod numbers;
 pub mod plain;
+pub mod road_exposure;
 pub mod rti;
 pub mod safety;
 pub mod usage;

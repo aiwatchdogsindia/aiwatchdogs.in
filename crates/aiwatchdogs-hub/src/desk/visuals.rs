@@ -1,4 +1,5 @@
 use super::*;
+use aiwatchdogs_core::road_exposure::RoadExposure;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -938,7 +939,7 @@ async fn load_visual_corpus(
         active_findings.push(rec);
     }
     // Ranking uses the same exposure that is shown in the response.
-    if method == "P8" {
+    if matches!(method, "P8" | "OR1") {
         active_findings.sort_by(|a, b| b.exposure_inr.total_cmp(&a.exposure_inr));
     }
     for (idx, f) in active_findings.iter().enumerate() {
@@ -1018,7 +1019,7 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
         claimed: i64,
         open: i64,
         leads: i64,
-        flagged_inr: f64,
+        exposure: RoadExposure,
     }
 
     let mut report_ids = HashSet::new();
@@ -1063,22 +1064,22 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
         }
     }
 
-    let mut flagged_inr = 0.0f64;
+    let mut exposure = RoadExposure::default();
     let mut top_leads = Vec::new();
     for f in &c.active_findings {
-        flagged_inr += f.exposure_inr;
+        exposure.record(f.exposure_inr, f.metrics.as_object());
         let t_spec = task_for_finding(c, f)
             .map(|t| extract_task_ctx(&t.payload, "one_road_two_bills"))
             .unwrap_or(&Value::Null);
         let t_rep = t_spec.get("report").unwrap_or(&Value::Null);
-        let yr_raw = jopt_str(&f.metrics, "report_year")
-            .or_else(|| jopt_str(t_rep, "year"))
+        let yr_raw = jopt_str(t_rep, "year")
             .or_else(|| jopt_str(t_rep, "report_year"))
+            .or_else(|| jopt_str(&f.metrics, "report_year"))
             .unwrap_or_else(|| f.fiscal_year.trim_start_matches("FY").to_string());
         if !yr_raw.is_empty() {
             let y = by_year.entry(yr_raw.clone()).or_default();
             y.leads += 1;
-            y.flagged_inr += f.exposure_inr;
+            y.exposure.record(f.exposure_inr, f.metrics.as_object());
         }
         if top_leads.len() < 25 {
             top_leads.push(json!({
@@ -1116,7 +1117,7 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
                 "open": y.open,
                 "pct": pct_of(y.done, y.tasks),
                 "leads": y.leads,
-                "flagged_inr_cr": round2(y.flagged_inr / 1e7),
+                "flagged_inr_cr": round2(y.exposure.total_inr() / 1e7),
             })
         })
         .collect();
@@ -1132,7 +1133,7 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
         "verified": c.verified,
         "peer_review": c.peer_review,
         "cleared_tasks": c.cleared_tasks,
-        "flagged_inr_cr": round2(flagged_inr / 1e7),
+        "flagged_inr_cr": round2(exposure.total_inr() / 1e7),
         "by_signal": c.by_signal,
         "years": years,
         "top_leads": top_leads,
