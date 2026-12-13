@@ -248,11 +248,11 @@ pub struct ReadingPagesOutput {
     pub truncated: bool,
 }
 
-fn scope_pages_strict(
-    all_pages: &BTreeMap<usize, String>,
+fn scope_pages_strict<T: Clone>(
+    all_pages: &BTreeMap<usize, T>,
     table_pages: Option<&[usize]>,
     target_pages: Option<&[usize]>,
-) -> Result<BTreeMap<usize, String>, String> {
+) -> Result<BTreeMap<usize, T>, String> {
     if let Some(tp) = target_pages {
         if !tp.is_empty() {
             if tp.contains(&0) {
@@ -274,7 +274,7 @@ fn scope_pages_strict(
                     all_pages.len()
                 ));
             }
-            let scoped: BTreeMap<usize, String> = all_pages
+            let scoped: BTreeMap<usize, T> = all_pages
                 .iter()
                 .filter(|(p, _)| wanted.contains(p))
                 .map(|(&p, t)| (p, t.clone()))
@@ -309,7 +309,7 @@ fn scope_pages_strict(
                         all_pages.len()
                     ));
                 }
-                let scoped: BTreeMap<usize, String> = all_pages
+                let scoped: BTreeMap<usize, T> = all_pages
                     .iter()
                     .filter(|(&p, _)| p >= start_p && p <= end_p)
                     .map(|(&p, t)| (p, t.clone()))
@@ -405,11 +405,26 @@ pub fn extract_records_to_reading_pages(
     let total_records = records.len();
     let limit = max_records.max(1).min(total_records);
     let chunk_size = rows_per_page.max(1);
+    let scoped = has_page_selection(table_pages, target_pages);
+    // Select from the full page index, then materialize just the requested
+    // records. Keep the original page and row numbers in every citation.
+    let indexed: BTreeMap<_, _> = records[..if scoped { total_records } else { limit }]
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(idx, chunk)| (idx + 1, chunk))
+        .collect();
+    let selected = if scoped {
+        scope_pages_strict(&indexed, table_pages, target_pages)?
+    } else {
+        indexed
+    };
+    let included_records: usize = selected.values().map(|chunk| chunk.len()).sum();
+    if included_records > limit {
+        return Err(format!("Requested pages contain {included_records} records, exceeding the {limit}-record reading limit."));
+    }
     let mut pages = BTreeMap::new();
-    let mut page_record_counts: BTreeMap<usize, usize> = BTreeMap::new();
-    for (idx, chunk) in records[..limit].chunks(chunk_size).enumerate() {
-        let page_no = idx + 1;
-        let base_row = idx * chunk_size;
+    for (page_no, chunk) in selected {
+        let base_row = (page_no - 1) * chunk_size;
         let lines: Vec<String> = chunk
             .iter()
             .enumerate()
@@ -419,23 +434,52 @@ pub fn extract_records_to_reading_pages(
                 format!("Row {row_num}: {row_json}")
             })
             .collect();
-        page_record_counts.insert(page_no, chunk.len());
         pages.insert(page_no, lines.join("\n"));
     }
-    let scoped = scope_pages_strict(&pages, table_pages, target_pages)?;
-    let included_records: usize = scoped
-        .keys()
-        .filter_map(|p| page_record_counts.get(p).copied())
-        .sum();
     let omitted_records = total_records.saturating_sub(included_records);
     let truncated = omitted_records > 0;
     Ok(ReadingPagesOutput {
-        pages: scoped,
+        pages,
         total_records,
         included_records,
         omitted_records,
         truncated,
     })
+}
+
+fn has_page_selection(table: Option<&[usize]>, target: Option<&[usize]>) -> bool {
+    table.is_some_and(|pages| !pages.is_empty()) || target.is_some_and(|pages| !pages.is_empty())
+}
+
+/// Manual bundles expose their omission counts for inspection. An automatic
+/// reader may only submit when it receives the entire requested scope.
+pub(crate) fn automatic_reading_pages(
+    records: &[Map<String, Value>],
+    table_pages: Option<&[usize]>,
+    target_pages: Option<&[usize]>,
+) -> Result<BTreeMap<usize, String>, String> {
+    let reading = extract_records_to_reading_pages(records, table_pages, target_pages, 200, 25)?;
+    if reading.truncated && !has_page_selection(table_pages, target_pages) {
+        return Err(format!("Only {} of {} rows fit in an automatic reading. Select a smaller page range or inspect the source manually.",reading.included_records,reading.total_records));
+    }
+    Ok(reading.pages)
+}
+
+fn reading_page_block(page: usize, text: &str) -> String {
+    format!("--- PAGE {page} ---\n{text}\n")
+}
+
+fn check_reading_prompt_size(pages: &BTreeMap<usize, String>) -> Result<(), ReadingError> {
+    let mut remaining = MAX_READING_PROMPT_CHARS;
+    for (&number, text) in pages {
+        let length = reading_page_block(number, "")
+            .len()
+            .saturating_add(text.chars().count());
+        remaining = remaining.checked_sub(length).ok_or_else(|| ReadingError::ExtractionFailed(
+            format!("Page {number} would be omitted or truncated at the {MAX_READING_PROMPT_CHARS}-character reading limit. Select a smaller page range or inspect the source manually.")
+        ))?;
+    }
+    Ok(())
 }
 
 fn clean_hex64(raw: &str) -> String {
@@ -491,7 +535,7 @@ pub fn build_budget_reading_prompt(
         if remaining == 0 {
             break;
         }
-        let chunk = format!("--- PAGE {pno} ---\n{txt}\n");
+        let chunk = reading_page_block(pno, txt);
         let taken: String = chunk.chars().take(remaining).collect();
         remaining = remaining.saturating_sub(taken.chars().count());
         if !taken.is_empty() {
@@ -667,7 +711,7 @@ pub fn build_generalized_reading_prompt(
     }
     let mut total_chars = 0usize;
     for (&pno, txt) in page_texts {
-        let block = format!("--- PAGE {pno} ---\n{txt}\n");
+        let block = reading_page_block(pno, txt);
         let b_len = block.chars().count();
         if total_chars + b_len > MAX_READING_PROMPT_CHARS {
             let rem = MAX_READING_PROMPT_CHARS.saturating_sub(total_chars);
@@ -841,6 +885,10 @@ pub async fn run_llm_budget_extraction<F>(
 where
     F: Fn() -> bool,
 {
+    if abort_check() {
+        return Err(ReadingError::LeaseLost);
+    }
+    check_reading_prompt_size(page_texts)?;
     let empty_map = Map::new();
     let payload = task
         .get("payload")
@@ -2928,6 +2976,30 @@ mod tests {
             "payload": {"context": {"reading": {"document_type": "union_budget_sbe"}}}
         });
 
+        // A small valid first page must not hide a truncated second page.
+        for kind in ["public_record", "union_budget_sbe"] {
+            let too_long = BTreeMap::from([
+                (1, "Official table with numbers".to_owned()),
+                (2, "न".repeat(MAX_READING_PROMPT_CHARS)),
+            ]);
+            let mut scoped = task.clone();
+            scoped["payload"]["context"]["reading"]["document_type"] = json!(kind);
+            let result = run_llm_budget_extraction(
+                &scoped,
+                &too_long,
+                &"a".repeat(64),
+                &cfg,
+                &tracker,
+                1,
+                Duration::from_secs(5),
+                None,
+                || false,
+            )
+            .await;
+            assert!(matches!(result, Err(ReadingError::ExtractionFailed(_))));
+            assert_eq!(tracker.snapshot().calls_made, 0);
+        }
+
         let res = run_llm_budget_extraction(
             &task,
             &pages,
@@ -3009,6 +3081,49 @@ mod tests {
         let scoped_table =
             extract_pdf_pages_for_reading(&records, Some(&[1, 2]), None).expect("table 1..=2 ok");
         assert_eq!(scoped_table.len(), 2);
+    }
+
+    #[test]
+    fn automatic_reading_size_includes_headers_and_counts_characters() {
+        let room = MAX_READING_PROMPT_CHARS - reading_page_block(13, "").len();
+        let mut pages = BTreeMap::from([(13, "न".repeat(room))]);
+        assert!(check_reading_prompt_size(&pages).is_ok());
+        pages.get_mut(&13).unwrap().push('x');
+        assert!(check_reading_prompt_size(&pages).is_err());
+    }
+
+    #[test]
+    fn scoped_structured_reading_selects_pages_before_limiting_rows() {
+        let records: Vec<_> = (1..=226)
+            .map(|i| Map::from_iter([("value".to_owned(), json!(i))]))
+            .collect();
+        assert!(automatic_reading_pages(&records, None, None).is_err());
+        assert!(automatic_reading_pages(&records, None, Some(&[])).is_err());
+        assert_eq!(
+            automatic_reading_pages(&records, None, Some(&[9, 10]))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            automatic_reading_pages(&records[..200], None, None)
+                .unwrap()
+                .len(),
+            8
+        );
+        let target =
+            extract_records_to_reading_pages(&records, None, Some(&[9, 10]), 200, 25).unwrap();
+        assert_eq!(target.included_records, 26);
+        assert_eq!(target.omitted_records, 200);
+        assert!(target.pages[&9].starts_with("Row 201:"));
+        assert!(target.pages[&10].starts_with("Row 226:"));
+        let table =
+            extract_records_to_reading_pages(&records, Some(&[9, 10]), None, 200, 25).unwrap();
+        assert_eq!(target.pages, table.pages);
+        assert!(extract_records_to_reading_pages(&records, None, Some(&[11]), 200, 25).is_err());
+        // The previous implementation silently returned half a requested page.
+        assert!(extract_records_to_reading_pages(&records, None, Some(&[2]), 23, 25).is_err());
+        assert!(extract_records_to_reading_pages(&records, None, Some(&[1, 2]), 49, 25).is_err());
     }
 
     #[test]
