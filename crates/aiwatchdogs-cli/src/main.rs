@@ -20,7 +20,6 @@ use serde_json::{json, Map, Value};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
-use url::Url;
 
 use aiwatchdogs_cli::config::{
     clean_handle, current_process_uid, ensure_private_dir, explicit_config_path,
@@ -75,7 +74,7 @@ use aiwatchdogs_engines::gigw_matrix::validate_website_report;
 use aiwatchdogs_engines::reading_verifier::verify_document_extraction;
 use aiwatchdogs_engines::registry::{is_supported_methodology, list_engines, run_engine};
 use aiwatchdogs_engines::reproduce_suite::run_reproduce_suite;
-use aiwatchdogs_engines::swarm_verifier::is_official_public_record_url;
+use aiwatchdogs_engines::swarm_verifier::{discovery_landing_page, is_official_public_record_url};
 use aiwatchdogs_hub::{create_hub, HubConfig, HUB_VERSION};
 use aiwatchdogs_projects::{
     default_projects_dir, export_csc_manifest, export_csc_manifest_with_limit, load_projects,
@@ -131,7 +130,10 @@ enum Commands {
     ReadSubmit(ReadSubmitArgs),
     /// Deterministically verify an AI reading extraction JSON against a PDF or bundle.
     VerifyReading(VerifyReadingArgs),
-    /// Safely fetch an official public URL (SSRF-checked) and print its SHA-256 fingerprint JSON.
+    /// Fetch an official public URL and print its SHA-256 fingerprint JSON.
+    ///
+    /// Check relevance_quote against the publication before submission. A
+    /// null value means the helper could not suggest a suitable excerpt.
     FetchSource(FetchSourceArgs),
     /// Claim an S1/R1/X1 swarm task and save a self-contained coding-agent bundle JSON.
     SwarmClaim(SwarmClaimArgs),
@@ -4736,9 +4738,32 @@ async fn cmd_fetch_source(args: FetchSourceArgs) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let sha = compute_sha256(&fetched.bytes);
-    let mut ctype = fetched
-        .content_type
+    let summary = fetched_source_summary(&fetched.bytes, &final_url, &fetched.content_type);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+    );
+    ExitCode::SUCCESS
+}
+
+/// A discovery excerpt must be copyable from the source. Withhold a
+/// candidate if reporting it would require redaction or lossy decoding.
+fn discovery_excerpt(text: &str) -> Option<String> {
+    let preview: String = text.chars().take(4096).collect();
+    let collapsed = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.contains(char::REPLACEMENT_CHARACTER)
+        || collapsed.chars().any(char::is_control)
+        || scrub_pii(&collapsed) != collapsed
+    {
+        return None;
+    }
+    let snippet: String = collapsed.chars().take(260).collect();
+    (snippet.chars().count() >= 10).then_some(snippet)
+}
+
+fn fetched_source_summary(bytes: &[u8], final_url: &str, content_type: &str) -> Value {
+    let sha = compute_sha256(bytes);
+    let mut ctype = content_type
         .split(';')
         .next()
         .unwrap_or("")
@@ -4748,49 +4773,54 @@ async fn cmd_fetch_source(args: FetchSourceArgs) -> ExitCode {
         ctype = "application/octet-stream".to_string();
     }
 
-    let mut page_count: Option<usize> = None;
-    let mut sample_quote = String::new();
-    if ctype == "application/pdf" || fetched.bytes.starts_with(b"%PDF-") {
+    let mut page_count = None;
+    let mut sample_quote = None;
+    if ctype == "application/pdf" || looks_like_pdf_bytes(bytes) {
         ctype = "application/pdf".to_string();
-        if let Ok((records, _preview, _loc)) =
-            parse_pdf_bytes(&fetched.bytes, &final_url, 250, 2_000_000, Some(true))
-        {
-            page_count = Some(records.len().max(1));
-            for rec in records.iter().take(3) {
-                if let Some(txt) = rec.get("raw_text").and_then(Value::as_str) {
-                    let collapsed = txt.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if collapsed.len() >= 20 {
-                        let snippet: String = collapsed.chars().take(260).collect();
-                        sample_quote = scrub_pii(&snippet);
-                        break;
-                    }
-                }
-            }
+        if let Ok((records, _, _)) = parse_pdf_bytes(bytes, final_url, 250, 2_000_000, Some(true)) {
+            page_count = (!records.is_empty()).then_some(records.len());
+            sample_quote = records
+                .iter()
+                .take(3)
+                .filter_map(|rec| rec.get("raw_text").and_then(Value::as_str))
+                .find_map(discovery_excerpt);
         }
     } else {
-        let prefix_len = fetched.bytes.len().min(4096);
-        let preview = String::from_utf8_lossy(&fetched.bytes[..prefix_len]);
-        let collapsed = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-        let snippet: String = collapsed.chars().take(260).collect();
-        sample_quote = scrub_pii(&snippet);
+        let prefix = &bytes[..bytes.len().min(32_768)];
+        // A bounded prefix can end mid-character. Reject actual decoding
+        // errors and only drop an incomplete final code point at the cut.
+        let decoded = match std::str::from_utf8(prefix) {
+            Ok(s) => Some(s),
+            Err(e) if prefix.len() < bytes.len() && e.error_len().is_none() => {
+                std::str::from_utf8(&prefix[..e.valid_up_to()]).ok()
+            }
+            _ => None,
+        };
+        if let Some(text) = decoded {
+            sample_quote = match ctype.as_str() {
+                "text/html" | "application/xhtml+xml" => {
+                    discovery_excerpt(&aiwatchdogs_connectors::formats::extract_html_visible_text(
+                        text.as_bytes(),
+                        4096,
+                    ))
+                }
+                "text/plain"
+                | "text/csv"
+                | "application/csv"
+                | "text/tab-separated-values"
+                | "application/json" => discovery_excerpt(text.trim_start_matches('\u{feff}')),
+                _ => None,
+            };
+        }
     }
-
-    let landing_page = Url::parse(&final_url)
-        .ok()
-        .map(|u| format!("{}://{}/", u.scheme(), u.host_str().unwrap_or("")))
-        .unwrap_or_else(|| final_url.clone());
-
+    let landing_page = discovery_landing_page(final_url);
     let mut summary = json!({
         "url": final_url,
         "sha256": sha,
-        "byte_length": fetched.bytes.len(),
+        "byte_length": bytes.len(),
         "content_type": ctype,
         "source_landing_page": landing_page,
-        "relevance_quote": if sample_quote.is_empty() {
-            "<copy a short verbatim excerpt proving relevance>"
-        } else {
-            &sample_quote
-        },
+        "relevance_quote": sample_quote,
     });
     if let Some(pc) = page_count {
         if let Some(obj) = summary.as_object_mut() {
@@ -4798,11 +4828,7 @@ async fn cmd_fetch_source(args: FetchSourceArgs) -> ExitCode {
         }
     }
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
-    );
-    ExitCode::SUCCESS
+    summary
 }
 
 async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
@@ -6224,6 +6250,86 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_source_does_not_quote_binary_data_templates_or_corrupted_text() {
+        for (data, ctype) in [
+            (
+                &b"PK\x03\x04\x00\x00binary report archive contents"[..],
+                "application/zip",
+            ),
+            (
+                b"\x01\x02\x03\x00not a readable publication",
+                "application/octet-stream",
+            ),
+            (
+                b"\xEF\xBB\xBF   %PDF-1.4\ntruncated pdf content",
+                "application/octet-stream",
+            ),
+            (b"Bad text \xff bytes inside are invalid", "text/plain"),
+            (b"", "text/plain"),
+        ] {
+            let summary = fetched_source_summary(data, "https://cag.gov.in/reports/report", ctype);
+            assert_eq!(summary["sha256"], compute_sha256(data));
+            assert_eq!(summary["byte_length"], data.len());
+            assert!(summary["relevance_quote"].is_null(), "{ctype}");
+            assert!(summary.get("page_count").is_none());
+            if data.starts_with(b"\xEF\xBB\xBF") {
+                assert_eq!(summary["content_type"], "application/pdf");
+            }
+        }
+    }
+
+    #[test]
+    fn fetch_source_uses_visible_text_and_omits_redacted_passages() {
+        let page=br#"<html><head><script>hidden script text should not become evidence</script></head><body>
+            <p>Budget &amp; accounts for district schools</p></body></html>"#;
+        let url = "https://cag.gov.in/report";
+        let html = fetched_source_summary(page, url, "text/html; charset=utf-8");
+        assert_eq!(
+            html["relevance_quote"],
+            "Budget & accounts for district schools"
+        );
+        let pii = fetched_source_summary(
+            b"Contact private.manager123@example.com about the publication",
+            url,
+            "text/plain",
+        );
+        assert!(pii["relevance_quote"].is_null());
+    }
+
+    #[test]
+    fn fetch_source_can_round_trip_scoped_mirror_through_discovery() {
+        let url = format!(
+            "https://raw.githubusercontent.com/orgA/repoA/{}/reports/data.csv",
+            "a".repeat(40)
+        );
+        let csv=b"department,expenditure,financial_year\nHealth Department,20000,2025\nEducation,50000,2025\nTransport Department,70000,2025\n";
+        let mut source = fetched_source_summary(csv, &url, "text/csv; charset=UTF-8");
+        source["title"] = json!("Official expenditure report");
+        source["official_publisher"] = json!("CAG of India");
+        let result = aiwatchdogs_engines::swarm_verifier::verify_source_discovery(
+            &json!([source]),
+            &json!({"discovery":{"seed_urls":["https://github.com/orgA/repoA"]}}),
+        );
+        assert!(result.accepted, "{:?}", result.errors);
+        assert_eq!(
+            source["source_landing_page"],
+            "https://github.com/orga/repoa"
+        );
+        let ctx = json!({"discovery":{"seed_urls":["https://github.com/orgA/repoA"]}});
+        let mut wrong = source.clone();
+        wrong["source_landing_page"] = json!("https://github.com/orga/other");
+        assert!(
+            !aiwatchdogs_engines::swarm_verifier::verify_source_discovery(&json!([wrong]), &ctx)
+                .accepted
+        );
+        source["url"] = json!("https://raw.githubusercontent.com/orgA/repoA/main/reports/data.csv");
+        assert!(
+            !aiwatchdogs_engines::swarm_verifier::verify_source_discovery(&json!([source]), &ctx)
+                .accepted
+        );
+    }
 
     #[test]
     fn f118_hub_read_only_parses_flexible_bool_variants() {

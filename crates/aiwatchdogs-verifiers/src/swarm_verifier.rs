@@ -2915,6 +2915,24 @@ fn extract_configured_seed_urls(context: &Value) -> Vec<String> {
     out
 }
 
+/// Default landing page for an already validated source. Repository
+/// mirrors belong to the specific project, never to the bare file host.
+pub fn discovery_landing_page(url: &str) -> String {
+    if let Some((host, owner, repo)) = extract_github_repo_scope(url) {
+        return match host.as_str() {
+            "raw.githubusercontent.com"
+            | "media.githubusercontent.com"
+            | "github.com"
+            | "api.github.com" => format!("https://github.com/{owner}/{repo}"),
+            _ => url.to_owned(),
+        };
+    }
+    Url::parse(url)
+        .ok()
+        .map(|p| format!("{}/", p.origin().ascii_serialization()))
+        .unwrap_or_default()
+}
+
 /// Older CLI and HTTP bundles contained prompts long enough to satisfy
 /// the structural length checks. Match the prompts, leaving real excerpts
 /// (including XML or other angle-bracketed text) eligible for review.
@@ -3385,7 +3403,13 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let landing = if !landing_raw.is_empty() {
+        let default_landing = discovery_landing_page(&url);
+        // A validated, pinned source may point back to its own repository.
+        // Only the exact derived metadata URL gets this treatment. The file
+        // and every other supplied landing URL still require their usual checks.
+        let landing = if landing_raw.is_empty() || landing_raw == default_landing {
+            default_landing
+        } else {
             if let Err(land_reason) =
                 check_official_public_record_url(landing_raw, &allowed_domains)
             {
@@ -3396,24 +3420,6 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
                 continue;
             }
             landing_raw.to_string()
-        } else if let Some((canon_host, owner, repo)) = extract_github_repo_scope(&url) {
-            // Default raw/GitHub repo files to `https://github.com/{owner}/{repo}` instead of
-            // invalid bare `https://raw.githubusercontent.com/` (`VB-M72`).
-            match canon_host.as_str() {
-                "raw.githubusercontent.com"
-                | "media.githubusercontent.com"
-                | "github.com"
-                | "api.github.com" => format!("https://github.com/{owner}/{repo}"),
-                _ => url.clone(),
-            }
-        } else if let Ok(p) = Url::parse(&url) {
-            let host_str = p.host_str().unwrap_or("");
-            match p.port() {
-                Some(port) => format!("{}://{host_str}:{port}/", p.scheme()),
-                None => format!("{}://{host_str}/", p.scheme()),
-            }
-        } else {
-            String::new()
         };
 
         let doc_type = item
