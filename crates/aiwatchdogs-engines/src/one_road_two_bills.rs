@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::parse_decimal;
 use aiwatchdogs_core::safety::{compute_sha256, sanitize_external_neutrality_text, scrub_pii};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -63,11 +64,12 @@ static ABBREV_DOT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(Rs|Cr|No|Nos|Sr|Dr|Mr|Mrs|Ms|Fig|Sec|Art|Vol|Ltd|Pvt|Para|Dept|Govt|pp|p|M/s|sl)\.\s+")
         .expect("valid")
 });
-static RUPEE_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?",
-    )
-    .expect("valid")
+const RUPEE_AMOUNT: &str = r"(?:₹|\b(?:INR|Rs\.?))\s*([0-9](?:[0-9,]*[0-9])?(?:\.[0-9]+)?)(?:\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?|millions?|billions?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?)?";
+static RUPEE_AMOUNT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i){RUPEE_AMOUNT}")).expect("valid"));
+static UNRESOLVED_AMOUNT_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // A range, a cut-off number or an unsupported scale cannot establish a single amount.
+    Regex::new(r"(?i)^\s*(?:[%0-9]|per\s*cent\b|(?:to\b|[-–—])\s*(?:₹|rs|inr|[0-9])|(?:crore|lakh|lac|thousand|million|billion|trillion|hundred)\w*)").expect("valid")
 });
 
 static METHODOLOGY_BOILERPLATE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -240,9 +242,8 @@ static INDEPENDENT_SUBJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid")
 });
 static OVERPAYMENT_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let amt = r"(?:₹|INR|Rs\.?)\s*[\d,]+(?:\.\d+)?\s*(?:crores?|crs?\.?|lakhs?|lacs?|thousands?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?";
     Regex::new(&format!(
-        r"(?i)^the\s+overpayment\s+(?:was|amounted\s+to)\s+{amt}\s*[.!?]?$"
+        r"(?i)^the\s+overpayment\s+(?:was|amounted\s+to)\s+{RUPEE_AMOUNT}\s*[.!?]?$"
     ))
     .expect("valid")
 });
@@ -514,39 +515,50 @@ fn window_sentences(
         .collect()
 }
 
-fn extract_amounts_inr(text: &str) -> Vec<f64> {
+// None means a currency figure was present but ambiguous. A second readable
+// amount in the same claim must not be treated as the only amount in that case.
+fn extract_amounts_inr(text: &str) -> Option<Vec<f64>> {
     let mut amounts = Vec::new();
     for caps in RUPEE_AMOUNT_RE.captures_iter(text) {
-        let Some(full) = caps.get(0) else { continue };
-        let next_ch = text[full.end()..].chars().next();
-        if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
-            continue;
+        let full = caps.get(0)?;
+        let suffix = &text[full.end()..];
+        if text[..full.start()].trim_end().ends_with(['-', '−'])
+            || suffix.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            || (suffix.starts_with(['.', ','])
+                && suffix
+                    .trim_start_matches(['.', ','])
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit()))
+            || UNRESOLVED_AMOUNT_SUFFIX_RE.is_match(suffix)
+        {
+            return None;
         }
-        let Some(num_str) = caps.get(1).map(|m| m.as_str()) else {
-            continue;
+        let number = caps.get(1)?.as_str();
+        let unit = caps.get(2).map(|m| m.as_str().to_ascii_lowercase());
+        let mult = match unit.as_deref() {
+            Some(u) if u.starts_with("cr") => INR_CRORE,
+            Some(u) if u.starts_with("la") => INR_LAKH,
+            Some(u) if u.starts_with("thousand") => INR_THOUSAND,
+            Some(u) if u.starts_with("million") => 1_000_000.0,
+            Some(u) if u.starts_with("billion") => 1_000_000_000.0,
+            None => {
+                if number
+                    .split_once('.')
+                    .is_some_and(|(_, frac)| frac.len() > 2)
+                {
+                    return None;
+                }
+                1.0
+            }
+            _ => return None,
         };
-        let Some(unit_str) = caps.get(2).map(|m| m.as_str().to_ascii_lowercase()) else {
-            continue;
-        };
-        let Ok(num) = num_str.replace(',', "").parse::<f64>() else {
-            continue;
-        };
-        if !num.is_finite() || num <= 0.0 {
-            continue;
+        let cents = amount_to_cents_i128(parse_decimal(number)? * mult)?;
+        if cents <= 0 {
+            return None;
         }
-        let mult = if unit_str.starts_with("cr") {
-            INR_CRORE
-        } else if unit_str.starts_with("lakh") || unit_str.starts_with("lac") {
-            INR_LAKH
-        } else {
-            INR_THOUSAND
-        };
-        let inr = ((num * mult) * 100.0).round() / 100.0;
-        if inr.is_finite() && inr > 0.0 {
-            amounts.push(inr);
-        }
+        amounts.push(cents as f64 / 100.0);
     }
-    amounts
+    Some(amounts)
 }
 
 fn is_independent_subject(s: &str) -> bool {
@@ -563,6 +575,14 @@ fn payment_clauses(sentence: &str) -> Vec<(usize, &str)> {
         }
         let mut next_start = marker.end();
         let right = &sentence[marker.end()..];
+        // Keep broken OCR grouping such as "2, 50 crore" in one clause so
+        // the parser cannot treat the first digits as a complete rupee figure.
+        if marker.as_str().starts_with(',')
+            && right.starts_with(|c: char| c.is_ascii_digit())
+            && sentence[..marker.start()].ends_with(|c: char| c.is_ascii_digit())
+        {
+            continue;
+        }
         if let Some(conj) = caps.name("conjunction") {
             if PAYMENT_ACTOR_RE.is_match(right) || is_independent_subject(right) {
                 let remainder = &sentence[start..];
@@ -632,7 +652,7 @@ fn exposure_amount(sentence: &str, kind: SignalKind) -> Option<f64> {
     for (_, clause) in payment_clauses(sentence) {
         let has_sig = !affirmative_signal_matches_in_clause(clause, kind).is_empty();
         if has_sig || (preceding_signal && OVERPAYMENT_AMOUNT_RE.is_match(clause.trim())) {
-            for amt in extract_amounts_inr(clause) {
+            for amt in extract_amounts_inr(clause)? {
                 if !unique_amounts.iter().any(|&x| (x - amt).abs() < 1e-6) {
                     unique_amounts.push(amt);
                 }
@@ -655,7 +675,7 @@ fn followup_exposure_amount(sentence: &str, kind: SignalKind) -> Option<f64> {
         if NEGATED_PAYMENT_VERB_RE.is_match(clause) {
             continue;
         }
-        for amt in extract_amounts_inr(clause) {
+        for amt in extract_amounts_inr(clause)? {
             if !unique_amounts.iter().any(|&x| (x - amt).abs() < 1e-6) {
                 unique_amounts.push(amt);
             }
@@ -2618,13 +2638,81 @@ mod tests {
     }
 
     #[test]
+    fn road_amounts_require_currency_and_valid_grouping() {
+        for text in [
+            "Rs. 1,2 crore",
+            "INR 1,,000 lakh",
+            "₹ 1,23,45.70 crore",
+            "contractors 5 crore",
+            "Rs. 4.20 percent",
+            "₹ 4.30%",
+            "Rs. 0.125",
+            "₹ 12.30.40 lakh",
+            "Rs 1.2 to 2.4 crore",
+            "Rs. 1,23,456 lakhsworth",
+            "INR 2 000 millionths",
+        ] {
+            assert!(
+                extract_amounts_inr(text).is_none_or(|v| v.is_empty()),
+                "{text}"
+            );
+        }
+        for (text, expected) in [
+            ("Rs. 1,23,456.50 was paid twice", 123_456.50),
+            ("The same bill for ₹2,450/- was paid twice", 2450.0),
+            ("duplicate billing of INR 120000.", 120_000.0),
+            ("Rs 1,250.25 lakh", 125_025_000.0),
+            ("₹ 1,00,000.125 crore", 1_000_001_250_000.0),
+            ("Rs. 5.21 crore²", 52_100_000.0),
+            ("Rs 2 million", 2_000_000.0),
+        ] {
+            assert_eq!(extract_amounts_inr(text), Some(vec![expected]), "{text}");
+        }
+    }
+
+    #[test]
+    fn malformed_or_competing_road_amounts_do_not_establish_exposure() {
+        for text in [
+            "Audit noted duplicate payment of Rs. 2,50 crore.",
+            "Audit noted duplicate payment of Rs. 2, 50 crore.",
+            "Audit noted duplicate payment of Rs. 5,00,000 and Rs. 2.50 crore.",
+            "Audit noted duplicate payment of Rs. 7,,05 lakh and Rs. 2.50 crore.",
+        ] {
+            let rec =
+                serde_json::from_value(json!({"page":42,"text":format!("6.3 Roads\n{text}")}))
+                    .unwrap();
+            let out = run_or1(&[rec], &base_ctx(42, 2)).unwrap();
+            assert_eq!(out.leads.len(), 1);
+            assert_eq!(out.monetary_audited_inr, 0.0, "{text}");
+            assert_eq!(out.leads[0].anomaly_metrics["amount_disclosed"], false);
+        }
+    }
+
+    #[test]
+    fn unscaled_rupees_reach_the_road_threshold_and_citation() {
+        let rec = serde_json::from_value(json!({
+            "page":42,"text":"6.3 Roads\nAudit observed duplicate payment of ₹ 10,00,000 to the contractor."
+        })).unwrap();
+        let mut ctx = base_ctx(42, 2);
+        ctx["one_road_two_bills"]["thresholds"]["min_amount_inr"] = json!(1_000_000);
+        let out = run_or1(&[rec], &ctx).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.monetary_audited_inr, 1_000_000.0);
+        assert!(out.leads[0].citations[0]
+            .excerpt
+            .as_deref()
+            .unwrap()
+            .contains("10,00,000"));
+    }
+
+    #[test]
     fn audit48_extract_amounts_inr_rejects_post_multiplication_overflow() {
         let huge = format!(
             "Audit observed double payment of Rs. {} crore for road works.",
             "9".repeat(305)
         );
         assert!(
-            extract_amounts_inr(&huge).is_empty(),
+            extract_amounts_inr(&huge).is_none(),
             "post-multiplication infinity must be rejected"
         );
         let rec: Record = serde_json::from_value(json!({
