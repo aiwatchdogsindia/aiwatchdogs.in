@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::is_valid_comma_grouping;
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, unicode_nd_digit, validate_safe_http_url_opts,
 };
@@ -123,6 +124,20 @@ fn neutralize_text(text: &str) -> String {
     sanitize_external_neutrality_text(cleaned.as_ref())
 }
 
+// Some state budgets print thousands or lakhs with two-digit groups
+// after the major unit (351,12,33 or 10,763,07,20). The major unit may
+// itself have standard grouping. Keep this convention local to P1.
+fn valid_budget_groups(integer: &str) -> bool {
+    let mut prefix = integer;
+    while let Some((left, right)) = prefix.rsplit_once(',') {
+        if right.len() != 2 {
+            return is_valid_comma_grouping(prefix);
+        }
+        prefix = left;
+    }
+    !prefix.is_empty()
+}
+
 pub fn parse_number(token: &str) -> Option<f64> {
     if NIL_TOKENS.contains(&token) {
         return Some(0.0);
@@ -133,22 +148,51 @@ pub fn parse_number(token: &str) -> Option<f64> {
         // the token would be dropped and every later figure on the line would shift a position.
         let normalized: String = token
             .chars()
-            .filter(|&c| c != ',')
             .map(|c| match c {
                 '\u{2212}' => '-',
                 c => unicode_nd_digit(c).unwrap_or(c),
             })
             .collect();
-        let val: f64 = normalized.parse().ok()?;
+        let integer = normalized.split('.').next()?.trim_start_matches('-');
+        if !valid_budget_groups(integer) {
+            return None;
+        }
+        let val: f64 = normalized.replace(',', "").parse().ok()?;
         return val.is_finite().then_some(val);
     }
     None
 }
 
+fn checked_numbers(line: &str) -> Option<Vec<f64>> {
+    let mut values = Vec::new();
+    for (i, token) in line.split_whitespace().enumerate() {
+        if let Some(n) = parse_number(token) {
+            values.push(n);
+            continue;
+        }
+        // Section numbers such as "5." and empty "..." cells do not
+        // occupy figure positions in the Notes on Demands.
+        if i == 0
+            && token
+                .strip_suffix('.')
+                .is_some_and(|s| s.chars().all(|c| unicode_nd_digit(c).is_some()))
+        {
+            continue;
+        }
+        let digit = |c: char| unicode_nd_digit(c).is_some();
+        if token.chars().any(digit)
+            && token
+                .chars()
+                .all(|c| digit(c) || matches!(c, '-' | '−' | '+' | ',' | '.'))
+        {
+            return None;
+        }
+    }
+    Some(values)
+}
+
 pub fn numbers_on_line(line: &str) -> Vec<f64> {
-    line.split_whitespace()
-        .filter_map(|tok| parse_number(tok.trim()))
-        .collect()
+    checked_numbers(line).unwrap_or_default()
 }
 
 struct PrintedRow {
@@ -199,7 +243,7 @@ fn find_line(
     let end = i.saturating_add(after).saturating_add(1).min(lines.len());
     let mut figures = Vec::new();
     for (relative, line) in lines[start..end].iter().enumerate() {
-        for (index, value) in numbers_on_line(line).into_iter().enumerate() {
+        for (index, value) in checked_numbers(line)?.into_iter().enumerate() {
             figures.push((start + relative, index, value));
         }
     }
@@ -1243,6 +1287,52 @@ mod tests {
             find_line(&pages, "primary", 1, r"180 2055", None, 0, 0).map(|row| row.text),
             None
         );
+    }
+
+    #[test]
+    fn regional_digit_groups_are_not_empty_or_broken_separators() {
+        for (token, expected) in [
+            ("47,46,878", 4746878.),
+            ("10,763,07,20", 107630720.),
+            ("9152,28.61", 915228.61),
+            ("10900,00.32", 1090000.32),
+            ("९,२७,८२", 92782.),
+            ("351,12,33", 3511233.),
+            ("1,490.25", 1490.25),
+        ] {
+            assert_eq!(parse_number(token), Some(expected), "{token}");
+        }
+        for token in [
+            "1,",
+            "1,,00",
+            "1,3,456",
+            "20,1",
+            "१,,००",
+            "2,3456.00",
+            "17,.10",
+        ] {
+            assert_eq!(parse_number(token), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn unreadable_numeric_cells_do_not_shift_later_columns() {
+        let ctx = serde_json::from_value(json!({"budget_lines":[{"key":"line","page":1,
+            "pattern":"Police","values":{"be":0,"re":1}}]}))
+        .unwrap();
+        for invalid in ["1,2,30", "120.0.0", "1,,2", "1.0,0", "10,,110.00", ",100"] {
+            let rows: Vec<Record> = serde_json::from_value(
+                json!([{"page":1,"raw_text":format!("5. Police {invalid} 150 150")}]),
+            )
+            .unwrap();
+            let out = run_p1(&rows, &ctx).unwrap();
+            assert_eq!(
+                (out.leads.len(), out.cleared_count, out.unevaluable_count),
+                (0, 0, 1),
+                "{invalid}"
+            );
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
     }
 
     #[test]
