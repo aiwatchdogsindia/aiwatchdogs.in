@@ -138,17 +138,7 @@ pub const GRAVEYARD_FINDING_STATUSES: &[&str] = &[
     "editorial_review",
 ];
 
-pub const PEER_VERIFY_BLOCKED_FINDING_STATUSES: &[&str] = &[
-    "quarantined",
-    "retracted",
-    "retracted_false_positive",
-    "under_review",
-    "under_editorial_review",
-    "editorial_review",
-    "disputed",
-    "cleared",
-    "resolved_explained",
-];
+pub use aiwatchdogs_core::constants::PEER_VERIFY_BLOCKED_FINDING_STATUSES;
 
 pub(crate) const VERIFIED_FINDING_STATUSES_SQL: &str =
     "('verified', 'rti_filed', 'corrected', 'official_response_logged')";

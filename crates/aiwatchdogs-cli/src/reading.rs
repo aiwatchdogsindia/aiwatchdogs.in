@@ -2457,13 +2457,8 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
-        let target_fid = task
-            .get("target_finding_id")
-            .or_else(|| f_obj.get("id"))
-            .or_else(|| payload.get("finding_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
+        let resolved = crate::runner::peer_target_id(task, unwrapped_finding).ok();
+        let target_fid = resolved.as_deref().unwrap_or("");
 
         let untrusted_pv_meta = json!({
             "_untrusted": true,

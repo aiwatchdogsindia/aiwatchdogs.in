@@ -53,8 +53,8 @@ use aiwatchdogs_cli::runner::{
     build_task_context_for_methodology, enforce_secondary_document_gating, extract_as_of_date,
     extract_expected_secondary_sha256, extract_expected_sha256, extract_observed_secondary_sha256,
     extract_secondary_url, extract_target_ref, finding_closed_for_peer_verify, is_http_url,
-    sanitize_error_body_for_display, AgentRunner, AgentRunnerOptions, HubClient, HubError,
-    RunSummary, TaskExecError, FORBIDDEN_CONTEXT_KEYS,
+    peer_target_id, sanitize_error_body_for_display, AgentRunner, AgentRunnerOptions, HubClient,
+    HubError, RunSummary, TaskExecError, FORBIDDEN_CONTEXT_KEYS,
 };
 use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
 
@@ -5452,7 +5452,13 @@ async fn cmd_swarm_claim_with_cancel(
         // waste contributor tokens on a missing/closed/quarantined finding or Hub fetch error.
         let mut peer_skip_err: Option<(String, String, bool)> = None;
         if peer_review {
-            if let Some(closed_reason) = finding_detail
+            let target = task
+                .as_object()
+                .ok_or("Missing review assignment")
+                .and_then(|task| peer_target_id(task, finding_detail.as_ref()));
+            if let Err(msg) = &target {
+                peer_skip_err = Some(("execution_error".to_string(), msg.to_string(), false));
+            } else if let Some(closed_reason) = finding_detail
                 .as_ref()
                 .and_then(Value::as_object)
                 .and_then(finding_closed_for_peer_verify)
@@ -5466,72 +5472,56 @@ async fn cmd_swarm_claim_with_cancel(
                 ));
             } else {
                 let needs_fetch = finding_detail.as_ref().is_none_or(|v| {
-                    v.get("verifications").is_none()
+                    v.get("id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id.trim().is_empty())
+                        || v.get("verifications").is_none()
                         || v.get("title").and_then(Value::as_str).is_none()
                 });
-                if needs_fetch {
-                    if let Some(fid) = task
-                        .get("target_finding_id")
-                        .or_else(|| payload.get("finding_id"))
-                        .or_else(|| finding_detail.as_ref().and_then(|f| f.get("id")))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        match run_cancellable(runner.fetch_finding(fid), &cancel_rx).await {
-                            None => {
-                                cancelled_post_claim = true;
-                            }
-                            Some(Ok(Some(fetched))) => {
-                                if let Some(closed_reason) =
-                                    finding_closed_for_peer_verify(&fetched)
-                                {
-                                    peer_skip_err = Some((
+                if let Some(fid) = target.as_deref().ok().filter(|_| needs_fetch) {
+                    match run_cancellable(runner.fetch_finding(fid), &cancel_rx).await {
+                        None => {
+                            cancelled_post_claim = true;
+                        }
+                        Some(Ok(Some(fetched))) => {
+                            if let Some(closed_reason) = finding_closed_for_peer_verify(&fetched) {
+                                peer_skip_err = Some((
                                         "released".to_string(),
                                         format!(
                                             "Target finding {fid} is already {closed_reason}; skipping peer verification."
                                         ),
                                         false,
                                     ));
-                                } else {
-                                    finding_detail = Some(Value::Object(fetched));
-                                }
+                            } else {
+                                finding_detail = Some(Value::Object(fetched));
                             }
-                            Some(Ok(None)) => {
-                                peer_skip_err = Some((
+                        }
+                        Some(Ok(None)) => {
+                            peer_skip_err = Some((
                                     "released".to_string(),
                                     format!(
                                         "Target finding {fid} is missing or closed on Hub; skipping peer verification."
                                     ),
                                     false,
                                 ));
-                            }
-                            Some(Err(err)) => {
-                                let is_auth_err = matches!(
-                                    err,
-                                    HubError::HttpStatus {
-                                        status: 401 | 403,
-                                        ..
-                                    }
-                                );
-                                let (reason, safe_note) =
-                                    AgentRunner::release_reason_for_task_error(
-                                        &TaskExecError::Hub(err),
-                                    );
-                                peer_skip_err = Some((
-                                    reason.to_string(),
-                                    format!("Failed fetching target finding {fid}: {safe_note}"),
-                                    is_auth_err,
-                                ));
-                            }
                         }
-                    } else if finding_detail.is_none() {
-                        peer_skip_err = Some((
-                            "execution_error".to_string(),
-                            "peer_verify task missing target_finding_id and finding payload."
-                                .to_string(),
-                            false,
-                        ));
+                        Some(Err(err)) => {
+                            let is_auth_err = matches!(
+                                err,
+                                HubError::HttpStatus {
+                                    status: 401 | 403,
+                                    ..
+                                }
+                            );
+                            let (reason, safe_note) = AgentRunner::release_reason_for_task_error(
+                                &TaskExecError::Hub(err),
+                            );
+                            peer_skip_err = Some((
+                                reason.to_string(),
+                                format!("Failed fetching target finding {fid}: {safe_note}"),
+                                is_auth_err,
+                            ));
+                        }
                     }
                 }
             }
@@ -8103,6 +8093,12 @@ mod tests {
                     (
                         StatusCode::OK,
                         axum::Json(json!({
+                            "finding_detail":match s.mode.load(Ordering::SeqCst) {
+                                4=>json!({"id":"other","title":"Wrong inline finding","verifications":[]}),
+                                5=>json!({"id":"f-m88","title":"Held finding","verifications":[],
+                                    "editorial_status":"under_review"}),
+                                _=>Value::Null,
+                            },
                             "lease_id": "lse-x1-m88",
                             "lease_expires_at": "2099-01-01T00:00:00Z",
                             "task": {
@@ -8120,7 +8116,7 @@ mod tests {
                 }),
             )
             .route(
-                "/api/findings/f-m88",
+                "/api/findings/{id}",
                 get(|State(s): State<X1MockState>| async move {
                     match s.mode.load(Ordering::SeqCst) {
                         0 => (
@@ -8133,6 +8129,7 @@ mod tests {
                             axum::Json(json!({"detail": "db error"})),
                         )
                             .into_response(),
+                        3 => axum::Json(json!({"id":"other","title":"Wrong fetched finding","verifications":[]})).into_response(),
                         _ => (
                             StatusCode::OK,
                             axum::Json(json!({
@@ -8185,8 +8182,8 @@ mod tests {
         let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
         std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
 
-        // VB-M88: All 3 failure modes (404 missing, 500 error, quarantined) must release lease and write NO bundle!
-        for mode in [0usize, 1, 2] {
+        // Missing, failed, quarantined, wrong target (inline or fetched), or held.
+        for mode in 0usize..=5 {
             st.mode.store(mode, Ordering::SeqCst);
             st.releases.lock().clear();
             let out_path = tmp.path().join(format!("x1-bundle-{mode}.json"));
@@ -8214,6 +8211,12 @@ mod tests {
                 },
                 rx,
             ));
+            if mode == 1 {
+                assert_eq!(st.releases.lock()[0]["reason"], "network_error");
+            }
+            if mode == 2 {
+                assert!(st.releases.lock()[0].to_string().contains("quarantined"));
+            }
             assert_eq!(code, ExitCode::from(1), "mode={mode} must exit 1");
             assert!(
                 !out_path.exists(),

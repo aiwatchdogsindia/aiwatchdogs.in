@@ -5115,10 +5115,13 @@ impl AgentRunner {
         }
         self.hub.ensure_success(&path, &resp)?;
         let data = resp.json_value()?;
-        if let Some(inner) = data.get("finding").and_then(Value::as_object) {
-            return Ok(Some(inner.clone()));
+        let finding = data.get("finding").unwrap_or(&data);
+        if finding.get("id").and_then(Value::as_str).map(str::trim) != Some(cleaned) {
+            return Err(HubError::InvalidResponse(
+                "Hub finding detail does not match the requested finding ID".to_string(),
+            ));
         }
-        Ok(data.as_object().cloned())
+        Ok(finding.as_object().cloned())
     }
 
     fn map_connector_error(err: ConnectorError) -> TaskExecError {
@@ -6619,6 +6622,7 @@ impl AgentRunner {
         &mut self,
         lease_id: &str,
         task: &Map<String, Value>,
+        detail: Option<&Value>,
         keepalive: &mut KeepaliveGuard,
         cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<Value, TaskExecError> {
@@ -6632,30 +6636,14 @@ impl AgentRunner {
             .cloned()
             .unwrap_or_default();
 
-        let mut finding_id = task
-            .get("target_finding_id")
-            .and_then(Value::as_str)
-            .or_else(|| payload.get("finding_id").and_then(Value::as_str))
-            .or_else(|| {
-                payload
-                    .get("finding")
-                    .and_then(|f| f.get("id"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let finding_id = peer_target_id(task, detail)
+            .map_err(|msg| TaskExecError::Execution(msg.to_string()))?;
 
         if !self
             .heartbeat_for_task(
                 lease_id,
                 Some(&format!(
-                    "Starting independent peer verification for finding {}",
-                    if finding_id.is_empty() {
-                        task_id.as_str().unwrap_or("task")
-                    } else {
-                        &finding_id
-                    }
+                    "Starting independent peer verification for finding {finding_id}"
                 )),
                 Some(20),
                 None,
@@ -6668,32 +6656,29 @@ impl AgentRunner {
             );
         }
 
-        let mut finding = if let Some(f) = payload.get("finding").and_then(Value::as_object) {
+        let legacy = task.get("payload").filter(|v| {
+            v.get("title").is_some() && v.get("summary").is_some() && v.get("finding").is_none()
+        });
+        let inline = [payload.get("finding"), detail, legacy]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .find(|f| {
+                f.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.trim() == finding_id)
+            });
+        let mut finding = if let Some(f) = inline {
             f.clone()
-        } else if payload.get("title").and_then(Value::as_str).is_some()
-            && payload.get("summary").and_then(Value::as_str).is_some()
-        {
-            payload.clone()
-        } else if !finding_id.is_empty() {
-            match Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id)).await?? {
-                Some(f) => f,
-                None => {
-                    return Err(TaskExecError::Execution(format!(
-                        "peer_verify task missing finding payload for finding_id='{finding_id}'"
-                    )));
-                }
-            }
         } else {
-            return Err(TaskExecError::Execution(
-                "peer_verify task missing finding payload".to_string(),
-            ));
+            Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id))
+                .await??
+                .ok_or_else(|| {
+                    TaskExecError::Execution(format!(
+                        "peer_verify task missing finding payload for finding_id='{finding_id}'"
+                    ))
+                })?
         };
-
-        if finding_id.is_empty() {
-            if let Some(fid) = finding.get("id").and_then(Value::as_str) {
-                finding_id = fid.trim().to_string();
-            }
-        }
 
         // Finding #32: Short-circuit cleanly if the target finding is already quarantined/retracted
         // instead of downloading datasets, running engines, and hitting HTTP 409 on submit.
@@ -6776,10 +6761,15 @@ impl AgentRunner {
                 .is_empty()
             || !finding.contains_key("editorial_interpretation");
 
-        if !finding_id.is_empty() && needs_enrichment {
-            if let Ok(Some(fetched)) =
-                Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id)).await?
-            {
+        if needs_enrichment {
+            let response =
+                Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id)).await?;
+            // Older hubs may not support enrichment, but never mix two
+            // different findings or ignore an explicit identity mismatch.
+            if let Err(err @ HubError::InvalidResponse(_)) = response {
+                return Err(TaskExecError::Hub(err));
+            }
+            if let Ok(Some(fetched)) = response {
                 if let Some(closed_reason) = finding_closed_for_peer_verify(&fetched) {
                     keepalive.stop().await;
                     let released = self
@@ -7114,12 +7104,7 @@ impl AgentRunner {
             if let Some(conflict) = finding_engine_or_ruleset_mismatch(&finding, &methodology_code)
             {
                 return Err(TaskExecError::RulesetMismatch(format!(
-                    "Finding {} was produced under {conflict}; releasing without a vote.",
-                    if finding_id.is_empty() {
-                        "?"
-                    } else {
-                        &finding_id
-                    }
+                    "Finding {finding_id} was produced under {conflict}; releasing without a vote."
                 )));
             }
         }
@@ -7154,12 +7139,7 @@ impl AgentRunner {
                 Some(&engine_context),
             ) {
                 return Err(TaskExecError::RulesetMismatch(format!(
-                    "Finding {} was produced under {conflict}; releasing without a vote.",
-                    if finding_id.is_empty() {
-                        "?"
-                    } else {
-                        &finding_id
-                    }
+                    "Finding {finding_id} was produced under {conflict}; releasing without a vote."
                 )));
             }
         }
@@ -7603,8 +7583,14 @@ impl AgentRunner {
         let mut keepalive = self.start_keepalive(&lease_id);
 
         let exec_res: Result<Value, TaskExecError> = if task_type == "peer_verify" {
-            self.run_peer_verify(&lease_id, &task, &mut keepalive, cancel_rx.as_ref())
-                .await
+            self.run_peer_verify(
+                &lease_id,
+                &task,
+                lease.get("finding_detail"),
+                &mut keepalive,
+                cancel_rx.as_ref(),
+            )
+            .await
         } else if task_type == "anomaly_scan" || task_type == "ingest_parse" {
             self.run_anomaly_scan(&lease_id, &task, &mut keepalive, cancel_rx.as_ref())
                 .await
@@ -8349,24 +8335,64 @@ fn sanitize_verification_notes(notes_parts: &[String], verdict: &str) -> String 
     }
 }
 
-/// Return `Some(reason)` when a target finding is already quarantined/retracted and no longer
-/// accepts peer verifications (Finding #32).
+/// Require any embedded finding IDs to agree with the assigned target.
+/// Older envelopes may carry only one of these fields.
+pub fn peer_target_id(
+    task: &Map<String, Value>,
+    detail: Option<&Value>,
+) -> Result<String, &'static str> {
+    let payload = task.get("payload");
+    let embedded = payload.and_then(|v| v.get("finding"));
+    let legacy = payload
+        .filter(|v| embedded.is_none() && v.get("title").is_some() && v.get("summary").is_some());
+    let mut expected = None;
+    for value in [
+        task.get("target_finding_id"),
+        payload.and_then(|v| v.get("finding_id")),
+        embedded.and_then(|v| v.get("id")),
+        detail.and_then(|v| v.get("id")),
+        legacy.and_then(|v| v.get("id")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    {
+        let id = value.as_str().ok_or("Invalid peer finding ID")?.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !safe_finding_id_re().is_match(id) {
+            return Err("Invalid peer finding ID");
+        }
+        if expected.is_some_and(|fid| fid != id) {
+            return Err("Peer finding does not match the assigned finding ID");
+        }
+        expected = Some(id);
+    }
+    expected
+        .map(str::to_string)
+        .ok_or("Missing peer finding ID")
+}
+
+/// Return the reason an assigned finding no longer accepts peer verification.
 pub fn finding_closed_for_peer_verify(finding: &Map<String, Value>) -> Option<String> {
     if finding.get("quarantined").and_then(Value::as_bool) == Some(true) {
         return Some("quarantined".to_string());
     }
     if let Some(st) = finding.get("status").and_then(Value::as_str) {
         let low = st.trim().to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "quarantined" | "retracted" | "retracted_false_positive" | "withdrawn"
-        ) {
+        if low == "withdrawn"
+            || aiwatchdogs_core::constants::PEER_VERIFY_BLOCKED_FINDING_STATUSES
+                .contains(&low.as_str())
+        {
             return Some(low);
         }
     }
     if let Some(ed) = finding.get("editorial_status").and_then(Value::as_str) {
         let low = ed.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "quarantined" | "retracted") {
+        if aiwatchdogs_core::constants::PEER_VERIFY_BLOCKED_EDITORIAL_STATUSES
+            .contains(&low.as_str())
+        {
             return Some(format!("editorial_status={low}"));
         }
     }
@@ -12074,6 +12100,55 @@ mod tests {
         assert_eq!(release_reasons.lock().as_slice(), &["interrupted"]);
     }
 
+    #[test]
+    fn peer_targets_resolve_legacy_ids_and_reject_contradictions() {
+        let task = json!({"target_finding_id":null,"payload":{"finding_id":" f-1 ","finding":{"id":"f-1"}}});
+        let fields = task.as_object().unwrap();
+        assert_eq!(peer_target_id(fields, None).unwrap(), "f-1");
+        assert!(peer_target_id(fields, Some(&json!({"id":"f-2"}))).is_err());
+        let flat = json!({"payload":{"id":"f-3","title":"Flat","summary":"Archived shape"}});
+        assert_eq!(
+            peer_target_id(flat.as_object().unwrap(), None).unwrap(),
+            "f-3"
+        );
+        for invalid in [
+            json!({"target_finding_id":true}),
+            json!({"target_finding_id":"/broken"}),
+            json!({"payload":{}}),
+            json!({"target_finding_id":"f-2","payload":{"finding_id":"f-1"}}),
+        ] {
+            assert!(peer_target_id(invalid.as_object().unwrap(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn peer_review_respects_hub_holds_and_still_allows_adjudication() {
+        for status in [
+            "under_review",
+            "under_editorial_review",
+            "editorial_review",
+            "disputed",
+            "cleared",
+            "resolved_explained",
+            "retracted",
+            "withdrawn",
+        ] {
+            let f = json!({"status":format!(" {} ",status.to_ascii_uppercase())});
+            assert_eq!(
+                finding_closed_for_peer_verify(f.as_object().unwrap()).as_deref(),
+                Some(status)
+            );
+        }
+        for status in ["under_review", "editorially_verified"] {
+            let f = json!({"editorial_status":status});
+            assert!(finding_closed_for_peer_verify(f.as_object().unwrap()).is_some());
+        }
+        for status in ["peer_review", "needs_adjudication", "raw_lead"] {
+            let f = json!({"status":status,"editorial_status":"restored"});
+            assert!(finding_closed_for_peer_verify(f.as_object().unwrap()).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn audit_32_fetch_finding_errors_and_peer_verify_skips_quarantined_retracted() {
         use axum::{
@@ -12113,6 +12188,8 @@ mod tests {
                             Json(json!({"detail": "unauthorized"})),
                         )
                             .into_response(),
+                        "f-other" => Json(json!({"finding":{"id":"other"}})).into_response(),
+                        "f-empty" => Json(json!({"title":"No identity"})).into_response(),
                         "f-quar" => Json(json!({
                             "finding": {
                                 "id": "f-quar",
@@ -12189,6 +12266,12 @@ mod tests {
             Err(HubError::HttpStatus { status: 401, .. })
         ));
 
+        for wrong in ["f-other", "f-empty"] {
+            assert!(matches!(
+                runner.fetch_finding(wrong).await,
+                Err(HubError::InvalidResponse(_))
+            ));
+        }
         // peer_verify short-circuits cleanly on already-quarantined finding fetched during enrichment
         let lease = json!({
             "lease_id": "lse-pv-quar",
@@ -12211,13 +12294,18 @@ mod tests {
             }
         });
         let res = runner.execute_task(&lease).await;
+        let mut mismatched = lease.clone();
+        mismatched["task"]["payload"]["finding"]["id"] = json!("other");
+        let rejected = runner.execute_task(&mismatched).await;
+        assert_ne!(rejected["reason"], "finding_closed", "{rejected}");
+        assert_eq!(st.releases.lock().len(), 2, "{rejected}");
+        assert_eq!(st.releases.lock()[1]["reason"], "execution_error");
         srv.abort();
 
         assert_eq!(res["status"], "released");
         assert_eq!(res["reason"], "finding_closed");
         assert_eq!(st.dataset_hits.load(Ordering::SeqCst), 0);
         assert_eq!(st.submit_hits.load(Ordering::SeqCst), 0);
-        assert_eq!(st.releases.lock().len(), 1);
         assert_eq!(st.releases.lock()[0]["reason"], "released");
     }
 
