@@ -2070,7 +2070,7 @@ async fn union_budget_keeps_printed_nil_distinct_from_estimated_zero_and_legacy_
     assert_eq!(s["other_shortfall_cr"], 1.0);
 }
 
-async fn exposure_archive(tmp: &TempDir) -> Router {
+async fn exposure_archive(tmp: &TempDir) -> (Router, aiwatchdogs_hub::HubState) {
     let (app, state) = make_hub(tmp, None).await;
     let now = "2026-12-08T00:00:00Z";
     let mut tx = state.db.tx().await.unwrap();
@@ -2118,13 +2118,13 @@ async fn exposure_archive(tmp: &TempDir) -> Router {
         ).await.unwrap();
     }
     tx.commit().await.unwrap();
-    app
+    (app, state)
 }
 
 #[tokio::test]
 async fn public_exposure_in_the_graveyard_matches_the_finding_detail() {
     let tmp = TempDir::new().unwrap();
-    let app = exposure_archive(&tmp).await;
+    let (app, _) = exposure_archive(&tmp).await;
     let (status, body) = get_json(&app, "/api/graveyard").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["total"], 8);
@@ -2140,4 +2140,94 @@ async fn public_exposure_in_the_graveyard_matches_the_finding_detail() {
         sum += entry["monetary_exposure_inr_cr"].as_f64().unwrap();
     }
     assert_eq!(sum, 22.0);
+}
+
+#[tokio::test]
+async fn public_exposure_sort_uses_visible_amounts_before_pagination_and_mixing() {
+    let tmp = TempDir::new().unwrap();
+    let (app, _) = exposure_archive(&tmp).await;
+    for (extra, expected) in [
+        (
+            "",
+            vec![
+                "h-disclosed",
+                "g-legacy",
+                "f-verified",
+                "e-legacy",
+                "d-null",
+                "c-claim",
+                "b-rejected",
+                "a-undisclosed",
+            ],
+        ),
+        (
+            "&mix=projects",
+            vec![
+                "h-disclosed",
+                "f-verified",
+                "g-legacy",
+                "e-legacy",
+                "d-null",
+                "a-undisclosed",
+                "c-claim",
+                "b-rejected",
+            ],
+        ),
+        (
+            "&methodology=p8",
+            vec!["f-verified", "e-legacy", "d-null", "c-claim", "b-rejected"],
+        ),
+    ] {
+        let mut seen = Vec::new();
+        for offset in (0..expected.len()).step_by(3) {
+            let url = format!("/api/findings?sort=largest&limit=3&offset={offset}{extra}");
+            let (status, page) = get_json(&app, &url).await;
+            assert_eq!(status, StatusCode::OK, "{url}: {page}");
+            assert_eq!(page["total"], expected.len());
+            assert_eq!(page["has_more"], offset + 3 < expected.len());
+            for entry in page["findings"].as_array().unwrap() {
+                seen.push(entry["id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(seen, expected, "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn public_exposure_sort_preserves_json_types_and_legacy_amounts() {
+    let tmp = TempDir::new().unwrap();
+    let (app, state) = exposure_archive(&tmp).await;
+    let mut tx = state.db.tx().await.unwrap();
+    for (id, raw) in [
+        ("a-undisclosed", r#"{"amount_disclosed":1}"#),
+        (
+            "b-rejected",
+            r#"{"estimated_exposure_inr_verified":"true"}"#,
+        ),
+        ("c-claim", r#"{"estimated_exposure_inr":"980000000"}"#),
+        ("d-null", r#"{"estimated_exposure_inr":0}"#),
+        ("e-legacy", "legacy non-JSON"),
+        (
+            "f-verified",
+            r#"{"unverified_estimated_exposure_claimed":null,"estimated_exposure_inr":0.5}"#,
+        ),
+        ("g-legacy", r#"{"amount_disclosed":null}"#),
+    ] {
+        tx.execute(
+            "UPDATE findings SET anomaly_metrics_json=? WHERE id=?",
+            &[DbValue::from(raw), DbValue::from(id)],
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (status, body) = get_json(&app, "/api/findings?sort=largest").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let amounts: Vec<_> = body["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["monetary_exposure_inr_cr"].as_f64().unwrap())
+        .collect();
+    assert_eq!(amounts, [7.0, 5.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
 }
