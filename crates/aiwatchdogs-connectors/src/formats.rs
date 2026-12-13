@@ -1912,26 +1912,34 @@ fn parse_xlsx_styles(
     })
 }
 
+/// Preserve time-of-day for tender windows. Round to a millisecond before
+/// splitting date and time to avoid losing a second to floating-point noise.
 fn excel_serial_to_iso_date(serial: f64, date_1904: bool) -> Option<String> {
-    if !serial.is_finite() || serial < 0.0 || serial > 2_958_465.0 {
+    const DAY_MS: u64 = 86_400_000;
+    if !(0.0..2_958_466.0).contains(&serial) {
         return None;
     }
-    let whole_days = serial.floor() as u64;
-    if date_1904 {
-        let base = chrono::NaiveDate::from_ymd_opt(1904, 1, 1)?;
-        let d = base.checked_add_days(chrono::Days::new(whole_days))?;
-        return Some(d.format("%Y-%m-%d").to_string());
-    }
-    if whole_days == 0 {
-        return None;
-    }
-    let base = if whole_days < 60 {
-        chrono::NaiveDate::from_ymd_opt(1899, 12, 31)?
-    } else {
-        chrono::NaiveDate::from_ymd_opt(1899, 12, 30)?
+    let millis = (serial * DAY_MS as f64).round() as u64;
+    let days = millis / DAY_MS;
+    let time = millis % DAY_MS;
+    let base = match (date_1904, days) {
+        (true, _) => chrono::NaiveDate::from_ymd_opt(1904, 1, 1)?,
+        // Excel's fictitious 1900-02-29 has no corresponding calendar date.
+        (false, 0 | 60) => return None,
+        (false, 1..=59) => chrono::NaiveDate::from_ymd_opt(1899, 12, 31)?,
+        _ => chrono::NaiveDate::from_ymd_opt(1899, 12, 30)?,
     };
-    let d = base.checked_add_days(chrono::Days::new(whole_days))?;
-    Some(d.format("%Y-%m-%d").to_string())
+    let date = base.checked_add_days(chrono::Days::new(days))?;
+    if date > chrono::NaiveDate::from_ymd_opt(9999, 12, 31)? {
+        return None;
+    }
+    if time == 0 {
+        return Some(date.format("%Y-%m-%d").to_string());
+    }
+    let stamp = date
+        .and_hms_opt(0, 0, 0)?
+        .checked_add_signed(chrono::TimeDelta::milliseconds(time as i64))?;
+    Some(stamp.format("%Y-%m-%dT%H:%M:%S%.f").to_string())
 }
 
 fn xlsx_row_number(raw: &str, sheet: &str) -> Result<usize, ConnectorError> {
@@ -2058,11 +2066,9 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
             && styles.is_some_and(|st| st.is_date_xf(cell_style_idx))
         {
             if let Ok(serial) = val.trim().parse::<f64>() {
-                if let Some(iso) =
-                    excel_serial_to_iso_date(serial, styles.is_some_and(|st| st.date_1904))
-                {
-                    val = iso;
-                }
+                // Leave unrepresentable dates empty so the serial cannot become numeric evidence.
+                val = excel_serial_to_iso_date(serial, styles.is_some_and(|st| st.date_1904))
+                    .unwrap_or_default();
             }
         }
         let trimmed = val.trim().to_string();
@@ -10557,6 +10563,60 @@ mod tests {
         let html = b"<table><tr><th>Dept</th><th>Budget</th></tr><tr><td>PWD</td><td>100</td></tr></table>";
         let (html_recs, _, _) = parse_html_bytes(html, "/tmp/local.html", 100).unwrap();
         assert_eq!(html_recs[0].get("source_url"), None);
+    }
+
+    #[test]
+    fn spreadsheet_datetimes_control_the_actual_bid_window() {
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row>
+            <c t="inlineStr"><is><t>ocid</t></is></c><c t="inlineStr"><is><t>tender/id</t></is></c>
+            <c t="inlineStr"><is><t>tender/tenderPeriod/startDate</t></is></c>
+            <c t="inlineStr"><is><t>tender/tenderPeriod/endDate</t></is></c></row>
+            <row><c t="inlineStr"><is><t>ocds-1</t></is></c><c><v>1</v></c>
+            <c s="1"><v>45292.75</v></c><c s="1"><v>45306.25</v></c></row>
+            <row><c t="inlineStr"><is><t>ocds-2</t></is></c><c><v>2</v></c>
+            <c s="1"><v>45292.75</v></c><c s="1"><v>45292.25</v></c></row>
+        </sheetData></worksheet>"#;
+        let workbook = make_xlsx(&[("Data", sheet)], "worksheets/");
+        let mut writer = zip::ZipWriter::new_append(Cursor::new(workbook)).unwrap();
+        writer
+            .start_file("xl/styles.xml", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(br#"<styleSheet><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="22" applyNumberFormat="1"/></cellXfs></styleSheet>"#).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let parsed = parse_xlsx_bytes(
+            &bytes,
+            "data.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed.records[0]["bid_window_days"], 13);
+        assert!(parsed.records[1]["bid_window_days"].is_null());
+    }
+
+    #[test]
+    fn spreadsheet_datetimes_preserve_dates_across_both_epochs() {
+        for (n, epoch, expected) in [
+            (59.0, false, "1900-02-28"),
+            (61.0, false, "1900-03-01"),
+            (45292.0, false, "2024-01-01"),
+            (45292.5, false, "2024-01-01T12:00:00"),
+            (0.0, true, "1904-01-01"),
+            (0.75, true, "1904-01-01T18:00:00"),
+            (45292.0 + 0.125 / 86400.0, false, "2024-01-01T00:00:00.125"),
+        ] {
+            assert_eq!(
+                excel_serial_to_iso_date(n, epoch).as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(excel_serial_to_iso_date(60.0, false).is_none());
+        assert!(excel_serial_to_iso_date(2_958_465.0, true).is_none());
+        assert!(excel_serial_to_iso_date(2_958_465.5, false).is_some());
     }
 
     #[test]
