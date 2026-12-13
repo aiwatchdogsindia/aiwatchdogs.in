@@ -4519,7 +4519,7 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         return ExitCode::from(2);
     }
     let mut require_text = false;
-    let mut eci_state = None;
+    let mut ctx = Map::new();
     let mut doc_type = "union_budget_sbe".to_string();
     let mut exp_gt: Option<Value> = None;
     let mut req_fields: Option<Value> = None;
@@ -4586,7 +4586,11 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                 };
                 require_text = flag;
             }
-            eci_state = rctx.get("eci_state").cloned();
+            for key in ["eci_state", "table_pages", "target_pages", "page_count"] {
+                if let Some(value) = rctx.get(key) {
+                    ctx.insert(key.into(), value.clone());
+                }
+            }
             if let Some(dt) = rctx.get("document_type").and_then(Value::as_str) {
                 if !dt.trim().is_empty() {
                     doc_type = dt.trim().to_string();
@@ -4606,13 +4610,6 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                 if nf.is_array() {
                     num_fields = Some(nf.clone());
                 }
-            }
-            if let Some(pc) = rctx
-                .get("page_count")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-            {
-                max_page = Some(pc);
             }
             if let Some(mr) = rctx
                 .get("min_rows")
@@ -4688,7 +4685,6 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         None
     };
 
-    let mut ctx = Map::new();
     ctx.insert("document_type".to_string(), json!(doc_type));
     if let Some(sha) = exp_sha {
         ctx.insert("expected_sha256".to_string(), json!(sha));
@@ -4701,9 +4697,6 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
     }
     if let Some(nf) = num_fields {
         ctx.insert("numeric_fields".to_string(), nf);
-    }
-    if let Some(state) = eci_state {
-        ctx.insert("eci_state".into(), state);
     }
     ctx.insert("min_rows".to_string(), json!(min_rows));
     ctx.insert("require_text_verification".to_string(), json!(require_text));

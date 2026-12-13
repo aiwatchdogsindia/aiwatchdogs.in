@@ -84,6 +84,22 @@ impl ReadingPageSelection {
         Ok(Self::Table([start, end]))
     }
 
+    pub fn contains(&self, page: usize) -> bool {
+        match self {
+            Self::All => page > 0,
+            Self::Table([start, end]) => (*start..=*end).contains(&page),
+            Self::Targets(pages) => pages.binary_search(&page).is_ok(),
+        }
+    }
+
+    pub fn selected_count(&self) -> Option<usize> {
+        match self {
+            Self::All => None,
+            Self::Table([start, end]) => Some(end - start + 1),
+            Self::Targets(pages) => Some(pages.len()),
+        }
+    }
+
     pub fn hints(&self) -> (Option<&[usize]>, Option<&[usize]>) {
         match self {
             Self::All => (None, None),

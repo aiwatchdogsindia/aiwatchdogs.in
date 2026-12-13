@@ -6,12 +6,15 @@
 //! horizontal triple checks, cross-line figure-mixing anti-spoofing, contextual scale-unit
 //! grounding, and seeded golden calibration.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::numbers::is_valid_comma_grouping;
 use aiwatchdogs_core::safety::{scan_forbidden_terms, scrub_pii_in_value_with_tags};
-use aiwatchdogs_projects::reading::{eci_state_label, ECI_SEGMENT_REPORT};
+use aiwatchdogs_projects::reading::{
+    eci_state_label, reading_page_count, ReadingPageSelection, ECI_SEGMENT_REPORT,
+};
 use aiwatchdogs_projects::SHA256_RE;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -2475,6 +2478,69 @@ pub fn normalize_reading_rows(extraction: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Bind both structured citations and the text used for headings, units and
+/// totals to the assignment. A full PDF may contain many other tables.
+fn assigned_reading_pages<'a>(
+    sub: &Value,
+    pages: &'a BTreeMap<usize, String>,
+    context: &Value,
+) -> Result<Cow<'a, BTreeMap<usize, String>>, String> {
+    let declared = reading_page_count(ctx_get(context, "page_count"))?;
+    let maximum = ctx_get(context, "max_page")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    let limit = declared.into_iter().chain(maximum).min();
+    let selection = ReadingPageSelection::parse(
+        ctx_get(context, "table_pages"),
+        ctx_get(context, "target_pages"),
+        limit,
+    )?;
+    let allowed = |page| selection.contains(page) && limit.is_none_or(|last| page <= last);
+    let check = |value: Option<&Value>, field: &str| {
+        if let Some(page) = parse_pos_page(value) {
+            if !allowed(page) {
+                return Err(format!("{field} ({page}) is outside the assigned pages."));
+            }
+        }
+        Ok(())
+    };
+    for key in ["page", "evidence_page"] {
+        check(sub.get(key), key)?;
+    }
+    if let Some(cited) = sub.get("pages").and_then(Value::as_array) {
+        for (i, page) in cited.iter().enumerate() {
+            check(Some(page), &format!("pages[{i}]"))?;
+        }
+    }
+    if let Some(rows) = sub.get("rows").and_then(Value::as_array) {
+        for (i, row) in rows.iter().enumerate() {
+            check(row.get("page"), &format!("rows[{i}].page"))?;
+        }
+    }
+    if sub.get("no_qualifying_records").and_then(Value::as_bool) == Some(true) {
+        if let Some(count) = selection.selected_count() {
+            if parse_pos_page(sub.get("pages_checked")) != Some(count) {
+                return Err(format!(
+                    "pages_checked must cover the {count} assigned pages."
+                ));
+            }
+        }
+    }
+
+    if pages.keys().all(|&p| allowed(p)) {
+        return Ok(Cow::Borrowed(pages));
+    }
+    let selected: BTreeMap<_, _> = pages
+        .iter()
+        .filter(|(p, _)| allowed(**p))
+        .map(|(&p, text)| (p, text.clone()))
+        .collect();
+    if selected.is_empty() {
+        return Err("No text pages from the document match the assigned pages.".into());
+    }
+    Ok(Cow::Owned(selected))
+}
+
 fn reading_shape_failure(mut checks: Map<String, Value>, message: String) -> VerificationOutcome {
     checks.insert("schema_fields".into(), json!("fail"));
     build_outcome(
@@ -2574,6 +2640,11 @@ pub fn verify_budget_extraction(
     if let Err(msg) = normalize_reading_rows(&mut clean_sub) {
         return reading_shape_failure(checks, msg);
     }
+    let assigned = match assigned_reading_pages(&clean_sub, page_texts, context) {
+        Ok(pages) => pages,
+        Err(msg) => return reading_shape_failure(checks, msg),
+    };
+    let page_texts = assigned.as_ref();
     verify_budget_extraction_sanitized(&clean_sub, page_texts, context)
 }
 
@@ -3673,6 +3744,11 @@ pub fn verify_document_extraction(
     if let Err(msg) = normalize_reading_rows(&mut clean_sub) {
         return reading_shape_failure(checks, msg);
     }
+    let assigned = match assigned_reading_pages(&clean_sub, page_texts, context) {
+        Ok(pages) => pages,
+        Err(msg) => return reading_shape_failure(checks, msg),
+    };
+    let page_texts = assigned.as_ref();
 
     if opts.document_type == "union_budget_sbe" {
         let mut res = verify_budget_extraction_sanitized(&clean_sub, page_texts, context);
@@ -5182,6 +5258,74 @@ mod tests {
     use serde_json::json;
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn selected_pages_apply_to_every_citation_with_or_without_source_text() {
+        let ctx = json!({"document_type":"public_record","page_count":5,
+            "table_pages":[1,5],"target_pages":[2,4],"required_fields":["label"],"numeric_fields":["count"]});
+        let text = "South district registered 14 cases";
+        let pages = BTreeMap::from([
+            (2, text.to_owned()),
+            (3, text.to_owned()),
+            (4, text.to_owned()),
+        ]);
+        let good = json!({"document_sha256":SHA_A,"page":2,"pages":[2,4],
+            "rows":[{"page":4,"label":"South district","count":14,"verbatim_quote":text}]});
+        for source in [&pages, &BTreeMap::new()] {
+            let result = verify_document_extraction(&good, source, &ctx);
+            assert!(result.accepted, "{:?}", result.errors);
+            for location in ["/page", "/pages/1", "/rows/0/page"] {
+                let mut wrong = good.clone();
+                *wrong.pointer_mut(location).unwrap() = json!(3);
+                let result = verify_document_extraction(&wrong, source, &ctx);
+                assert!(!result.accepted, "{location}");
+                assert!(
+                    result.errors.iter().any(|e| e.contains("assigned pages")),
+                    "{:?}",
+                    result.errors
+                );
+            }
+            let mut negative = json!({"document_sha256":SHA_A,"page":2,"pages_checked":2,"rows":[],
+                "no_qualifying_records":true,"no_qualifying_reason":"Only district totals appear in this table.",
+                "evidence_page":2,"evidence_quote":text});
+            assert!(verify_document_extraction(&negative, source, &ctx).accepted);
+            for n in [1, 3] {
+                negative["pages_checked"] = json!(n);
+                assert!(!verify_document_extraction(&negative, source, &ctx).accepted);
+            }
+            negative["pages_checked"] = json!(2);
+            negative["evidence_page"] = json!(3);
+            assert!(!verify_document_extraction(&negative, source, &ctx).accepted);
+        }
+        // More supplied text must never extend a declared document boundary.
+        let shorter = json!({"document_type":"public_record","page_count":3});
+        assert!(!verify_document_extraction(&good, &pages, &shorter).accepted);
+        let nested = json!({"reading":{"document_type":"public_record","table_pages":[2,3]}});
+        assert!(!verify_document_extraction(&good, &pages, &nested).accepted);
+        let invalid = json!({"document_type":"public_record","target_pages":[2,null,4]});
+        assert!(!verify_document_extraction(&good, &pages, &invalid).accepted);
+    }
+
+    #[test]
+    fn selected_budget_tables_require_in_range_rows_and_anchors() {
+        let text = "Budget 2024-25 Total\n1. Road Works 100.00\nGrand Total 100.00";
+        let pages = BTreeMap::from([(1, text.to_string()), (2, text.to_string())]);
+        let ctx = json!({"document_type":"union_budget_sbe","table_pages":[2,2],"expected_grand_total":{"be":100}});
+        let mut sub = json!({"document_sha256":SHA_A,"page":2,"column_headers":["Budget 2024-25"],
+            "printed_grand_total":{"be":100},"rows":[{"page":2,"label":"Road Works","be":100,"verbatim_quote":"1. Road Works 100.00"}]});
+        for verify in [verify_document_extraction, verify_budget_extraction] {
+            let ok = verify(&sub, &pages, &ctx);
+            assert!(ok.accepted, "{:?}", ok.errors);
+            sub["rows"][0]["page"] = json!(1);
+            assert!(!verify(&sub, &pages, &ctx).accepted);
+            sub["rows"][0]["page"] = json!(2);
+            let only_outside = BTreeMap::from([
+                (1, text.to_string()),
+                (2, "1. Road Works 100.00".to_string()),
+            ]);
+            assert!(!verify(&sub, &only_outside, &ctx).accepted);
+        }
+    }
 
     #[test]
     fn reading_shape_rejects_conflicting_empty_and_invalid_page_claims() {

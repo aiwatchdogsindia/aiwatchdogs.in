@@ -989,13 +989,17 @@ where
     {
         verify_ctx.insert("require_text_verification".into(), json!(require_text));
     }
-    let mut max_page = reading_ctx
+    for key in ["table_pages", "target_pages"] {
+        if let Some(value) = reading_ctx.get(key) {
+            verify_ctx.insert(key.into(), value.clone());
+        }
+    }
+    // A bundle can cover just part of a longer assigned document.
+    let max_page = reading_ctx
         .get("page_count")
         .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    if let Some(&last_p) = page_texts.keys().next_back() {
-        max_page = Some(max_page.map_or(last_p, |m| m.max(last_p)));
-    }
+        .and_then(|v| usize::try_from(v).ok())
+        .or_else(|| page_texts.keys().next_back().copied());
     if let Some(mp) = max_page {
         verify_ctx.insert("max_page".into(), json!(mp));
     }

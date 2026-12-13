@@ -2812,6 +2812,13 @@ async fn reading_shape_structural_submissions_honor_project_fields_and_page_boun
         ext["rows"][0][key] = bad;
         assert!(validate(&ext).is_err(), "accepted {ext}");
     }
+    let mut scoped_task = task.clone();
+    scoped_task["context"]["reading"]["target_pages"] = json!([1]);
+    let off_page = json!({"document_sha256":TEST_SHA,"page":1,"rows":[row]});
+    let err = desk
+        .validate_r1_extraction_completeness(&scoped_task, &off_page, &json!({}), None)
+        .unwrap_err();
+    assert!(err.message.contains("assigned pages"), "{}", err.message);
     let legacy = json!({"artifact_sha256":TEST_SHA,"records":[row]});
     let (mode, clean) = validate(&legacy).unwrap();
     assert_eq!(mode, "structural_only");

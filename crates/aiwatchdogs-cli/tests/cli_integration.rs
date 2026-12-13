@@ -706,6 +706,35 @@ fn verify_reading_checks_evidence_near_the_end_of_a_280_page_pdf() {
         String::from_utf8_lossy(&output.stderr),
         String::from_utf8_lossy(&output.stdout)
     );
+    let original: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
+    for (key, value) in [
+        ("target_pages", json!([280])),
+        ("table_pages", json!([280, 280])),
+        ("page_count", json!(278)),
+        ("target_pages", json!([279, "bad"])),
+    ] {
+        let mut data = original.clone();
+        data["reading_context"][key] = value;
+        data["page_texts"] = json!({"279":pages[278]});
+        fs::write(&bundle, data.to_string()).unwrap();
+        let mut command = Command::new(cli_bin());
+        command
+            .arg("verify-reading")
+            .arg(&submission)
+            .arg("--bundle")
+            .arg(&bundle);
+        assert!(!command.output().unwrap().status.success(), "{key}");
+        assert!(
+            !command
+                .arg("--pdf")
+                .arg(&pdf)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "{key} with PDF"
+        );
+    }
 }
 
 #[test]
