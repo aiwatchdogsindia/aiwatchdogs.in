@@ -173,30 +173,6 @@ fn protocol_r1_submission_template(
     }))
 }
 
-fn metric_placeholder(key: &str, value: &Value, depth: usize) -> Value {
-    if depth > aiwatchdogs_core::MAX_VALUE_PII_DEPTH {
-        return Value::Null;
-    }
-    match value {
-        Value::Number(_) => json!(0.0),
-        Value::Bool(_) => json!(false),
-        Value::String(_) => json!(format!("<{key}>")),
-        Value::Object(entries) => Value::Object(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), metric_placeholder(k, v, depth + 1)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|v| metric_placeholder(key, v, depth + 1))
-                .collect(),
-        ),
-        Value::Null => Value::Null,
-    }
-}
-
 fn protocol_non_r1_submission_template(
     method_upper: &str,
     unit_kind: &str,
@@ -284,19 +260,6 @@ fn protocol_non_r1_submission_template(
             let f_obj = finding_detail
                 .filter(|v| v.is_object())
                 .or_else(|| payload.get("finding").filter(|v| v.is_object()));
-            let mut repro_metrics = Map::new();
-            if let Some(am) = f_obj
-                .and_then(|f| f.get("anomaly_metrics"))
-                .and_then(Value::as_object)
-            {
-                for (k, v) in am {
-                    let placeholder = metric_placeholder(k, v, 1);
-                    repro_metrics.insert(k.clone(), placeholder);
-                }
-            }
-            if repro_metrics.is_empty() {
-                repro_metrics.insert("metric_name".into(), json!(0.0));
-            }
             let has_secondary_sha = task_field(payload, SECONDARY_PINS)
                 .or_else(|| f_obj.and_then(|f| task_field(f, SECONDARY_PINS)))
                 .or_else(|| {
@@ -306,21 +269,9 @@ fn protocol_non_r1_submission_template(
                 })
                 .is_some();
 
-            let mut ver = Map::new();
-            ver.insert(
-                "verdict".into(),
-                json!("confirm | dispute | reject_false_positive | needs_review"),
+            let mut ver = aiwatchdogs_core::metrics::peer_review_fields(
+                f_obj.and_then(|f| f.get("anomaly_metrics")),
             );
-            ver.insert(
-                "checks".into(),
-                json!({
-                    "bytes_digest": "pass",
-                    "deterministic_reproduction": "pass",
-                    "metric_tolerance": "pass",
-                    "neutrality_privacy": "pass",
-                }),
-            );
-            ver.insert("reproduced_metrics".into(), Value::Object(repro_metrics));
             ver.insert(
                 "artifact_sha256".into(),
                 json!("<64-char lowercase SHA-256 computed from independently downloaded source file>"),
@@ -2790,8 +2741,12 @@ fn build_protocol_submit_payload(
         }
         "result" | "finding" => {
             submit_payload.insert("outcome".into(), json!("finding"));
-            if let Some(m) = art.get("metrics").cloned() {
-                submit_payload.insert("metrics".into(), m);
+            // Keep duplicate declarations visible to the same checks as a
+            // direct desk submission, including an outer demo marker.
+            for key in ["metrics", "monetary_audited_inr", "is_demo_sample"] {
+                if let Some(value) = art.get(key) {
+                    submit_payload.insert(key.into(), value.clone());
+                }
             }
             if let Some(arr) = art.get("findings").and_then(Value::as_array) {
                 submit_payload.insert("findings".into(), Value::Array(arr.clone()));
@@ -4818,7 +4773,8 @@ mod tests {
         // 5. finding preserves sibling metrics
         let fnd_art = json!({
             "finding": {"title": "Lead"},
-            "metrics": {"is_demo_sample": true, "rows_checked": 5}
+            "metrics": {"is_demo_sample": false, "rows_checked": 5},
+            "is_demo_sample":true,"monetary_audited_inr":160.5
         });
         let p_fnd = build_protocol_submit_payload(
             "lease-4",
@@ -4829,7 +4785,9 @@ mod tests {
             None,
         )
         .expect("finding payload");
-        assert_eq!(p_fnd["metrics"]["is_demo_sample"], json!(true));
+        assert_eq!(p_fnd["metrics"]["is_demo_sample"], json!(false));
+        assert_eq!(p_fnd["is_demo_sample"], json!(true));
+        assert_eq!(p_fnd["monetary_audited_inr"], json!(160.5));
 
         // 6. reading_extraction with nested extraction preserves sibling artifact_sha256
         let ext_art = json!({
@@ -4997,12 +4955,17 @@ mod tests {
         for kind in ["verify", "adjudicate"] {
             let template =
                 protocol_non_r1_submission_template("M5", kind, &json!({}), Some(&detail)).unwrap();
-            let fields = &template["verification"]["reproduced_metrics"];
+            let verification = &template["verification"];
+            assert!(crate::quorum::normalize_checks(verification.get("checks"), true).is_err());
+            for verdict in crate::quorum::KNOWN_DISPUTE_VERDICTS {
+                assert!(verification["verdict"].as_str().unwrap().contains(verdict));
+            }
+            let fields = &verification["reproduced_metrics"];
             assert_eq!(
                 fields["lots"],
-                json!([{"amount":0.0,"id":"<id>"},{"amount":0.0,"id":"<id>"}])
+                json!([{"amount":"<number>","id":"<id>"},{"amount":"<number>","id":"<id>"}])
             );
-            assert_eq!(fields["values"], json!([0.0, 0.0]));
+            assert_eq!(fields["values"], json!(["<number>", "<number>"]));
         }
     }
 
@@ -5424,30 +5387,18 @@ mod tests {
         let pv_lid = pv_json["lease"]["lease_id"].as_str().unwrap().to_string();
         let mut pv_tpl = pv_json["unit"]["submission_template"].clone();
         assert_eq!(pv_tpl["outcome"], json!("verification"));
-        assert_eq!(
-            pv_tpl["verification"]["checks"]["bytes_digest"],
-            json!("pass")
-        );
-        assert_eq!(
-            pv_tpl["verification"]["checks"]["deterministic_reproduction"],
-            json!("pass")
-        );
-        assert_eq!(
-            pv_tpl["verification"]["checks"]["metric_tolerance"],
-            json!("pass")
-        );
-        assert_eq!(
-            pv_tpl["verification"]["checks"]["neutrality_privacy"],
-            json!("pass")
-        );
-        assert_eq!(
-            pv_tpl["verification"]["reproduced_metrics"]["budget_cr"],
-            json!(0.0)
-        );
-        assert_eq!(
-            pv_tpl["verification"]["reproduced_metrics"]["actual_cr"],
-            json!(0.0)
-        );
+        for key in crate::quorum::CANONICAL_CHECKS {
+            assert_eq!(
+                pv_tpl["verification"]["checks"][*key],
+                "<pass | fail | unrecorded>"
+            );
+        }
+        for key in ["budget_cr", "actual_cr"] {
+            assert_eq!(
+                pv_tpl["verification"]["reproduced_metrics"][key],
+                "<number>"
+            );
+        }
         assert!(pv_tpl["verification"]["artifact_sha256"].is_string());
         assert!(pv_tpl["verification"]["secondary_sha256"].is_string());
 
@@ -5460,6 +5411,25 @@ mod tests {
         pv_tpl["verification"]["notes"] = json!(
             "Independently reproduced both documents and verified all four canonical checks."
         );
+        // Even if the verdict, notes, metrics and digests are complete,
+        // untouched check prompts cannot count as an independent confirmation.
+        let (status, _, _, rejected) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/desk/leases/{pv_lid}/submit"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_v)
+                .body(Body::from(
+                    json!({"outcome":pv_tpl["outcome"],"artifact":pv_tpl}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+        assert!(rejected.to_string().contains("checks."), "{rejected}");
+        for key in crate::quorum::CANONICAL_CHECKS {
+            pv_tpl["verification"]["checks"][*key] = json!("pass");
+        }
         let (st_sub, _, _, sub_json) = send(
             Request::builder()
                 .method(Method::POST)

@@ -30,6 +30,7 @@ fn shared_project_rules_are_part_of_the_recorded_script_hash() {
         &[
             "police.rs",
             "reading.rs",
+            "reading/bundle.rs",
             "redos.rs",
             "schema.rs",
             "udise.rs",

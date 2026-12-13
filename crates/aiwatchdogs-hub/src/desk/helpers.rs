@@ -971,10 +971,7 @@ pub(super) fn finding_accepts_peer_verification(
         return false;
     }
     let ed = editorial_status.trim().to_ascii_lowercase();
-    !matches!(
-        ed.as_str(),
-        "under_review" | "retracted" | "quarantined" | "editorially_verified"
-    )
+    !aiwatchdogs_core::constants::PEER_VERIFY_BLOCKED_EDITORIAL_STATUSES.contains(&ed.as_str())
 }
 
 /// Sanitize a caller-provided worker `instance_id` (ASCII printable identifier, <= 96 chars).

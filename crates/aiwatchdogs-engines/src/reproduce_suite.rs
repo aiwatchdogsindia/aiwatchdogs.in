@@ -32,7 +32,6 @@ use crate::{Context, EngineError, Record};
 pub const REPRODUCE_AS_OF_DATE: &str = "2026-11-28";
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const MAX_READING_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PROJECT_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(unix)]
@@ -1082,25 +1081,34 @@ fn verify_pinned_reading_bundles(
             }
             let tid = tobj.get("id").and_then(Value::as_str).unwrap_or("");
             let payload = tobj.get("payload").and_then(Value::as_object);
-            let ctx = payload
-                .and_then(|p| p.get("context"))
-                .and_then(Value::as_object);
-            let rc = ctx
-                .and_then(|c| c.get("reading"))
-                .and_then(Value::as_object);
-            let rel_path = rc
-                .and_then(|r| r.get("page_texts_path"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if rel_path.is_empty() {
-                continue;
-            }
-            let expected_sha = rc
-                .and_then(|r| r.get("page_texts_sha256"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
+            let reading = task
+                .pointer("/payload/context/reading")
+                .unwrap_or(&Value::Null);
+            let rel_path = match aiwatchdogs_projects::reading::pinned_page_texts_path(reading) {
+                Ok(Some(rel)) => rel,
+                Ok(None) => continue,
+                Err(err) => {
+                    errors.push(format!("{slug}/{tid}: {err}"));
+                    continue;
+                }
+            };
+            let page_texts = match aiwatchdogs_projects::reading::load_pinned_reading_bundle(
+                &base_dir,
+                tid,
+                &task["payload"],
+            ) {
+                Ok(pages) => pages,
+                Err(err) => {
+                    errors.push(format!("{slug}/{tid}: {err}"));
+                    continue;
+                }
+            };
+            let actual_sha = reading["page_texts_sha256"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let settings = payload.map(aiwatchdogs_projects::reading::reading_settings);
+            let rc = settings.as_ref();
             let expected_pdf_sha = payload
                 .and_then(|p| p.get("expected_sha256"))
                 .and_then(Value::as_str)
@@ -1114,74 +1122,6 @@ fn verify_pinned_reading_bundles(
                 .and_then(Value::as_u64)
                 .map(|v| usize::try_from(v).unwrap_or(usize::MAX).clamp(1, 10_000))
                 .unwrap_or(2);
-
-            let joined = base_dir.join(rel_path);
-            let target = match fs::canonicalize(&joined) {
-                Ok(p) => p,
-                Err(_) => {
-                    errors.push(format!(
-                        "{slug}/{tid}: missing pinned page_texts_path ({rel_path:?})"
-                    ));
-                    continue;
-                }
-            };
-            if !target.starts_with(&base_dir) {
-                errors.push(format!(
-                    "{slug}/{tid}: page_texts_path escapes projects directory ({rel_path:?})"
-                ));
-                continue;
-            }
-            let raw_bytes =
-                match read_regular_file_bounded_nofollow(&target, MAX_READING_BUNDLE_BYTES) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        errors.push(format!("{slug}/{tid}: unreadable page_texts file ({e})"));
-                        continue;
-                    }
-                };
-            let actual_sha = compute_sha256(&raw_bytes);
-            if expected_sha.is_empty() {
-                errors.push(format!(
-                    "{slug}/{tid}: pinned page_texts_path ({rel_path:?}) is missing required page_texts_sha256"
-                ));
-                continue;
-            }
-            if actual_sha != expected_sha {
-                let ep: String = expected_sha.chars().take(12).collect();
-                let ap: String = actual_sha.chars().take(12).collect();
-                errors.push(format!(
-                    "{slug}/{tid}: page_texts SHA-256 mismatch (expected {ep}, got {ap})"
-                ));
-                continue;
-            }
-
-            let bundle_doc: Value = match serde_json::from_slice(&raw_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    errors.push(format!("{slug}/{tid}: unreadable page_texts JSON ({e})"));
-                    continue;
-                }
-            };
-            let raw_pages = bundle_doc
-                .get("pages")
-                .or_else(|| bundle_doc.get("page_texts"))
-                .and_then(Value::as_object);
-            let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
-            if let Some(pmap) = raw_pages {
-                for (k, v) in pmap {
-                    if let Ok(pnum) = k.trim().parse::<usize>() {
-                        if let Some(txt) = v.as_str() {
-                            page_texts.insert(pnum, txt.to_string());
-                        }
-                    }
-                }
-            }
-            if page_texts.is_empty() || !page_texts.values().any(|v| v.trim().len() >= 20) {
-                errors.push(format!(
-                    "{slug}/{tid}: pinned page_texts contains no extractable text"
-                ));
-                continue;
-            }
 
             // Live anti-spoofing check against real pinned page_texts
             let doc_type = rc
@@ -1759,6 +1699,53 @@ mod tests {
     }
 
     #[test]
+    fn pinned_reading_rejects_mixed_task_or_document_evidence_and_malformed_pages() {
+        let dir = TempDir::new().unwrap();
+        let sha = "a".repeat(64);
+        let valid = json!({"task_id":"sample","document_sha256":sha,
+            "source_url":"https://example.org/report.pdf",
+            "pages":{"1":"District office total expenditure 10.00"}});
+        let check = |bundle: Value| {
+            let bytes = serde_json::to_vec(&bundle).unwrap();
+            fs::write(dir.path().join("pages.json"), &bytes).unwrap();
+            let pf = ProjectFile {
+                path: dir.path().join("sample.json"),
+                errors: vec![],
+                data: json!({
+                    "slug":"test-pinned","methodology_code":"R1",
+                    "tasks":[{"id":"sample","methodology_code":"R1","payload":{
+                        "expected_sha256":sha,"retrieval_url":"https://example.org/report.pdf",
+                        "context":{"reading":{"page_count":2,"document_type":"public_record","min_rows":2,
+                        "page_texts_path":"pages.json","page_texts_sha256":compute_sha256(&bytes)}}
+                    }}]
+                }),
+            };
+            verify_pinned_reading_bundles(dir.path(), &[&pf])
+        };
+        assert_eq!(check(valid.clone()).unwrap().0, 1);
+        for (pointer, value) in [
+            ("/task_id", json!("other")),
+            ("/document_sha256", json!("b".repeat(64))),
+            ("/source_url", json!("https://example.org/other.pdf")),
+            ("/pages/0", json!("zero")),
+            ("/pages/3", json!("beyond end")),
+            ("/pages/2", json!(2)),
+            ("/pages/01", json!("alias")),
+            ("/pages/bad", json!("mistyped")),
+            ("/page_texts", json!({"1":"conflicting map"})),
+        ] {
+            let mut bad = valid.clone();
+            if let Some(page) = pointer.strip_prefix("/pages/") {
+                bad["pages"][page] = value;
+            } else {
+                bad[&pointer[1..]] = value;
+            }
+            assert!(check(bad).is_err(), "accepted {pointer}");
+        }
+        assert_eq!(check(json!({"page_texts":valid["pages"]})).unwrap().0, 1);
+    }
+
+    #[test]
     fn ec10_reading_bundle_verifier_fails_closed_on_missing_page_hash_or_sha_or_sbe_gt() {
         let valid_sha = "a".repeat(64);
         let pt_bytes = serde_json::to_vec(&json!({
@@ -1938,6 +1925,7 @@ mod tests {
             .and_then(Value::as_object_mut)
         {
             reading.remove("page_texts_path");
+            reading.remove("page_texts_sha256");
             reading.remove("expected_extraction_path");
             reading.remove("golden_expected");
         }

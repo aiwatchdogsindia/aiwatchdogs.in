@@ -1,5 +1,6 @@
 use super::*;
 use crate::evidence::Digests;
+use aiwatchdogs_core::metrics::{normalize_clearance_metrics, reported_audited_inr};
 
 #[derive(Default)]
 pub(super) struct ReadingPipelineAdvance {
@@ -22,31 +23,6 @@ struct X1SpawnSpec<'a> {
     financial_quantity_type: &'a str,
     source_release_task_id: Option<&'a str>,
     now: &'a str,
-}
-
-/// Scan workload is a task metric. A task can emit many leads with overlapping
-/// exposures, or carry no financial information at all.
-fn reported_audited_inr(metrics: &Value, payload: &Value) -> Result<Option<f64>, HubError> {
-    const MAX_AUDITED_INR: f64 = 1e14;
-    let mut canonical = None;
-    for raw in [metrics, payload]
-        .into_iter()
-        .filter_map(|src| src.get("monetary_audited_inr"))
-        .filter(|v| !v.is_null())
-    {
-        let amount = raw.as_f64()
-            .filter(|n| (0.0..=MAX_AUDITED_INR).contains(n))
-            .ok_or_else(|| HubError::unprocessable(format!(
-                "metrics.monetary_audited_inr must be a finite number within [0, {MAX_AUDITED_INR:.0}]."
-            )))?;
-        if canonical.is_some_and(|prior| prior != amount) {
-            return Err(HubError::unprocessable(
-                "Conflicting values for monetary_audited_inr and metrics.monetary_audited_inr.",
-            ));
-        }
-        canonical = Some(amount);
-    }
-    Ok(canonical)
 }
 
 fn is_sample(src: &Value) -> bool {
@@ -78,80 +54,6 @@ async fn record_audit_totals(
     )
     .await?;
     Ok(())
-}
-
-/// Legacy clients send totals at the top level, newer clients in metrics.
-/// Validate both representations and persist the same values used to
-/// increment counters. Catalog refreshes rebuild counts from these metrics.
-fn normalize_clearance_metrics(
-    metrics: &mut Value,
-    payload: &Value,
-) -> Result<(i64, f64), HubError> {
-    // VB-M24: Bound unverified clearance totals per task.
-    const MAX_CLEARED_COUNT: i64 = 100_000;
-    let audited = reported_audited_inr(metrics, payload)?;
-    let fields = metrics
-        .as_object_mut()
-        .ok_or_else(|| HubError::unprocessable("A clearance requires an object for metrics."))?;
-    if let Some(amount) = audited {
-        fields.insert("monetary_audited_inr".into(), json!(amount));
-    }
-    for key in [
-        "records_scanned",
-        "records_checked",
-        "unevaluable_count",
-        "cleared_count",
-    ] {
-        let mut canonical = None;
-        for raw in [fields.get(key), payload.get(key)]
-            .into_iter()
-            .flatten()
-            .filter(|v| !v.is_null())
-        {
-            let normalized = match key {
-                "cleared_count" => {
-                    let count = raw.as_i64()
-                        .filter(|v| (1..=MAX_CLEARED_COUNT).contains(v))
-                        .ok_or_else(|| HubError::unprocessable(format!(
-                            "metrics.cleared_count must be a positive integer within [1, {MAX_CLEARED_COUNT}]."
-                        )))?;
-                    json!(count)
-                }
-                "unevaluable_count" => {
-                    if aiwatchdogs_core::numbers::to_int_opt(Some(raw)) != Some(0) {
-                        return Err(HubError::unprocessable(
-                            "metrics.unevaluable_count must be 0 for a clearance. Release unevaluable records as unevaluable_source.",
-                        ));
-                    }
-                    json!(0)
-                }
-                _ => {
-                    let count = aiwatchdogs_core::numbers::to_int_opt(Some(raw))
-                        .filter(|n| *n > 0)
-                        .ok_or_else(|| HubError::unprocessable(format!(
-                            "metrics.{key} must be a positive integer. Release empty records as content_not_found or unevaluable_source."
-                        )))?;
-                    json!(count)
-                }
-            };
-            if canonical.as_ref().is_some_and(|prior| prior != &normalized) {
-                return Err(HubError::unprocessable(format!(
-                    "Conflicting values for {key} and metrics.{key}."
-                )));
-            }
-            canonical = Some(normalized);
-        }
-        if let Some(value) = canonical {
-            fields.insert(key.to_owned(), value);
-        }
-    }
-    Ok((
-        fields
-            .get("cleared_count")
-            .and_then(Value::as_i64)
-            .unwrap_or(1),
-        audited.unwrap_or(0.0),
-    ))
 }
 
 /// Deduplicate equivalent `evidence_path_key` entries inside `pages` for legacy pre-#345
@@ -431,70 +333,29 @@ fn load_w1_expected_domains_from_disk(
     })
 }
 
-/// Load & verify a pinned R1 `page_texts_path` JSON from `projects_dir` on a blocking thread
-/// BEFORE acquiring any database write transaction lock (VB-L18).
-fn load_r1_page_texts_from_disk(
-    projects_dir: &Path,
-    reading_ctx: &Value,
-    rel_path: &str,
-) -> Result<BTreeMap<usize, String>, HubError> {
-    if rel_path.contains("..") || Path::new(rel_path).is_absolute() {
-        return Err(HubError::internal(format!(
-            "Invalid pinned reading page_texts_path '{rel_path}' on hub."
-        )));
-    }
-    let candidate = projects_dir.join(rel_path);
-    let base_canon = projects_dir.canonicalize().map_err(|e| {
-        HubError::internal(format!(
-            "Unable to resolve hub projects_dir for pinned page_texts '{rel_path}': {e}"
-        ))
-    })?;
-    let file_canon = candidate.canonicalize().map_err(|e| {
-        HubError::internal(format!(
-            "Pinned reading page_texts file '{rel_path}' is unavailable on hub ({e}); refusing structural-only approval."
-        ))
-    })?;
-    if !file_canon.starts_with(&base_canon) || !file_canon.is_file() {
-        return Err(HubError::internal(format!(
-            "Pinned reading page_texts file '{rel_path}' failed containment/file check on hub."
-        )));
-    }
-    let raw_bytes = std::fs::read(&file_canon).map_err(|e| {
-        HubError::internal(format!(
-            "Failed reading pinned reading page_texts file '{rel_path}': {e}"
-        ))
-    })?;
-    if let Some(exp_pt_sha) = reading_ctx
-        .get("page_texts_sha256")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        if compute_sha256(&raw_bytes) != exp_pt_sha {
-            return Err(HubError::internal(format!(
-                "Pinned reading page_texts file '{rel_path}' checksum mismatch on hub."
-            )));
+/// Read evidence outside the write lock. Use it only if the locked
+/// assignment still has the same identity and inputs.
+struct PreloadedReading {
+    task_id: String,
+    payload: Value,
+    pages: Result<BTreeMap<usize, String>, String>,
+}
+
+impl PreloadedReading {
+    fn for_task(
+        &self,
+        task_id: &str,
+        payload: &Value,
+    ) -> Result<&BTreeMap<usize, String>, HubError> {
+        if self.task_id != task_id || &self.payload != payload {
+            return Err(HubError::conflict(
+                "The reading assignment changed while loading evidence. Retry the submission.",
+            ));
         }
+        self.pages.as_ref().map_err(|e| {
+            HubError::internal(format!("Failed loading pinned reading page_texts: {e}"))
+        })
     }
-    let doc_json = serde_json::from_slice::<Value>(&raw_bytes).map_err(|e| {
-        HubError::internal(format!(
-            "Pinned reading page_texts file '{rel_path}' contains malformed JSON: {e}"
-        ))
-    })?;
-    let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
-    if let Some(pages_obj) = doc_json.get("pages").and_then(Value::as_object) {
-        for (k, v) in pages_obj {
-            if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
-                page_texts.insert(pno, txt.to_string());
-            }
-        }
-    }
-    if page_texts.is_empty() {
-        return Err(HubError::internal(format!(
-            "Pinned reading page_texts file '{rel_path}' has an empty pages map; refusing structural-only approval."
-        )));
-    }
-    Ok(page_texts)
 }
 
 fn is_task_seeded_url(candidate: &str, parent_task_payload: &Value) -> bool {
@@ -1091,12 +952,12 @@ impl DeskService {
         // VB-L18: Preload static W1 batch CSV or R1 page_texts JSON via `spawn_blocking` BEFORE
         // opening any DB write transaction so synchronous filesystem I/O never blocks DB locks.
         let mut preloaded_w1_expected: Option<Result<HashSet<String>, HubError>> = None;
-        let mut preloaded_r1_pages: Option<Result<BTreeMap<usize, String>, HubError>> = None;
+        let mut preloaded_r1_pages = None;
         if matches!(outcome.as_str(), "observations" | "reading_extraction") {
             let preload_row = {
                 let read = self.db.read().await;
                 read.query_opt(
-                    "SELECT claimed_by_agent_id, status, mission_slug, methodology_code, task_type, payload_json \
+                    "SELECT id, claimed_by_agent_id, status, mission_slug, methodology_code, task_type, payload_json \
                      FROM tasks WHERE lease_id = ? LIMIT 1",
                     &[DbValue::from(lease_id)],
                 )
@@ -1145,30 +1006,29 @@ impl DeskService {
                     } else if outcome == "reading_extraction"
                         && p_ttype != "peer_verify"
                         && p_method == "R1"
+                        && p_payload
+                            .pointer("/context/reading/page_texts_path")
+                            .is_some_and(|v| !v.is_null())
                     {
-                        let r_ctx = p_payload
-                            .pointer("/context/reading")
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        if let Some(rel_path) = r_ctx
-                            .get("page_texts_path")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                        {
-                            let pdir = self.projects_dir.clone();
-                            let loaded = tokio::task::spawn_blocking(move || {
-                                load_r1_page_texts_from_disk(&pdir, &r_ctx, &rel_path)
-                            })
-                            .await
-                            .map_err(|e| {
-                                HubError::internal(format!(
-                                    "R1 page_texts loader task panicked/cancelled: {e}"
-                                ))
-                            })?;
-                            preloaded_r1_pages = Some(loaded);
-                        }
+                        let pdir = self.projects_dir.clone();
+                        let task_id = prow.get_str("id");
+                        let loaded = tokio::task::spawn_blocking(move || {
+                            let pages = aiwatchdogs_projects::reading::load_pinned_reading_bundle(
+                                &pdir, &task_id, &p_payload,
+                            );
+                            PreloadedReading {
+                                task_id,
+                                payload: p_payload,
+                                pages,
+                            }
+                        })
+                        .await
+                        .map_err(|e| {
+                            HubError::internal(format!(
+                                "R1 page_texts loader task panicked/cancelled: {e}"
+                            ))
+                        })?;
+                        preloaded_r1_pages = Some(loaded);
                     }
                 }
             }
@@ -1808,7 +1668,8 @@ impl DeskService {
                 let audited = if method_up == "X1" {
                     None
                 } else {
-                    reported_audited_inr(&payload["metrics"], payload)?
+                    reported_audited_inr(&payload["metrics"], payload)
+                        .map_err(HubError::unprocessable)?
                 };
                 let demo_scan = is_sample(&parent_task_payload)
                     || is_sample(payload)
@@ -2219,8 +2080,8 @@ impl DeskService {
                         metrics = x1_outcome.sanitized.clone();
                     }
                 }
-                let (cleared_cnt, audited_inr) =
-                    normalize_clearance_metrics(&mut metrics, payload)?;
+                let (cleared_cnt, audited_inr) = normalize_clearance_metrics(&mut metrics, payload)
+                    .map_err(HubError::unprocessable)?;
 
                 // Persist a public cleared finding record so readers can inspect clearance evidence (D-23).
                 let cleared_fid = format!("fnd-clr-{}", rand_hex(6));
@@ -2508,7 +2369,10 @@ impl DeskService {
                     &parent_task_payload,
                     &ext,
                     payload,
-                    preloaded_r1_pages.as_ref(),
+                    preloaded_r1_pages
+                        .as_ref()
+                        .map(|cached| cached.for_task(&tid, &parent_task_payload))
+                        .transpose()?,
                 )?;
                 // VB-C01 + VB-M24: Persist ONLY verifier-sanitized extraction & whitelisted keys.
                 stored_output = json!({
@@ -3821,7 +3685,7 @@ impl DeskService {
         task_payload: &Value,
         ext: &Value,
         submit_payload: &Value,
-        preloaded_pages: Option<&Result<BTreeMap<usize, String>, HubError>>,
+        preloaded_pages: Option<&BTreeMap<usize, String>>,
     ) -> Result<(&'static str, Value), HubError> {
         let mut canonical = ext.clone();
         reading_verifier::normalize_reading_rows(&mut canonical)
@@ -3878,45 +3742,41 @@ impl DeskService {
                 .unwrap_or_default(),
         );
 
-        // D-22 + VB-L18: If the task pins a checked-in page_texts_path JSON under projects_dir, FAIL CLOSED
-        // on any path, I/O, checksum, JSON parse, or empty-pages error; use preloaded pages when available.
-        if let Some(raw_rel_path) = reading_ctx.get("page_texts_path").and_then(Value::as_str) {
-            let rel_path = raw_rel_path.trim();
-            if !rel_path.is_empty() {
-                let page_texts = match preloaded_pages {
-                    Some(Ok(map)) => map.clone(),
-                    Some(Err(err)) => return Err(HubError::new(err.status, err.message.clone())),
-                    None => {
-                        load_r1_page_texts_from_disk(&self.projects_dir, &reading_ctx, rel_path)?
-                    }
-                };
-                let outcome =
-                    reading_verifier::verify_document_extraction(ext, &page_texts, &reading_ctx);
-                if !outcome.accepted {
-                    return Err(HubError::unprocessable(format!(
-                        "Reading extraction failed deterministic verification: {}",
-                        outcome.errors.join("; ")
-                    )));
-                }
-                let sanitized_ext = if outcome.sanitized.is_object() {
-                    outcome.sanitized
-                } else {
-                    return Err(HubError::unprocessable(
-                        "Reading extraction verifier returned non-object sanitized payload.",
-                    ));
-                };
-                // EC-03: Award full "verified" credit ONLY when deterministic text-layer grounding
-                // passed (`verification_mode == "deterministic_verified"`), never on scan-only fallbacks.
-                let det_mode = outcome
-                    .meta
-                    .get("verification_mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if det_mode == "deterministic_verified" {
-                    return Ok(("verified", sanitized_ext));
-                }
-                return Ok(("requires_second_model", sanitized_ext));
+        // D-22 + VB-L18: never fall back to structural credit on a missing
+        // pin, or open a file synchronously under the submission lock.
+        if aiwatchdogs_projects::reading::pinned_page_texts_path(&reading_ctx)
+            .map_err(HubError::internal)?
+            .is_some()
+        {
+            let page_texts = preloaded_pages.ok_or_else(|| {
+                HubError::internal("Pinned reading page_texts were not preloaded.")
+            })?;
+            let outcome =
+                reading_verifier::verify_document_extraction(ext, page_texts, &reading_ctx);
+            if !outcome.accepted {
+                return Err(HubError::unprocessable(format!(
+                    "Reading extraction failed deterministic verification: {}",
+                    outcome.errors.join("; ")
+                )));
             }
+            let sanitized_ext = if outcome.sanitized.is_object() {
+                outcome.sanitized
+            } else {
+                return Err(HubError::unprocessable(
+                    "Reading extraction verifier returned non-object sanitized payload.",
+                ));
+            };
+            // EC-03: Award full "verified" credit ONLY when deterministic text-layer grounding
+            // passed (`verification_mode == "deterministic_verified"`), never on scan-only fallbacks.
+            let det_mode = outcome
+                .meta
+                .get("verification_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if det_mode == "deterministic_verified" {
+                return Ok(("verified", sanitized_ext));
+            }
+            return Ok(("requires_second_model", sanitized_ext));
         }
 
         // Never upgrade a structural result to verified credit. When a
@@ -4809,5 +4669,23 @@ impl DeskService {
             disagreement_summary: Some(summary),
             ..Default::default()
         })
+    }
+}
+
+#[test]
+fn preloaded_pages_belong_to_one_unchanged_task() {
+    let payload = json!({"expected_sha256":"document"});
+    let cached = PreloadedReading {
+        task_id: "original".into(),
+        payload: payload.clone(),
+        pages: Ok(BTreeMap::from([(1, "page".to_string())])),
+    };
+    assert_eq!(cached.for_task("original", &payload).unwrap()[&1], "page");
+    for (id, current) in [
+        ("different", payload),
+        ("original", json!({"expected_sha256":"changed"})),
+    ] {
+        let error = cached.for_task(id, &current).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
     }
 }

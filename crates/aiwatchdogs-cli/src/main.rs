@@ -53,8 +53,8 @@ use aiwatchdogs_cli::runner::{
     build_task_context_for_methodology, enforce_secondary_document_gating, extract_as_of_date,
     extract_expected_secondary_sha256, extract_expected_sha256, extract_observed_secondary_sha256,
     extract_secondary_url, extract_target_ref, finding_closed_for_peer_verify, is_http_url,
-    sanitize_error_body_for_display, AgentRunner, AgentRunnerOptions, HubClient, HubError,
-    RunSummary, TaskExecError, FORBIDDEN_CONTEXT_KEYS,
+    peer_target_id, sanitize_error_body_for_display, AgentRunner, AgentRunnerOptions, HubClient,
+    HubError, RunSummary, TaskExecError, FORBIDDEN_CONTEXT_KEYS,
 };
 use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
 
@@ -68,6 +68,7 @@ use aiwatchdogs_core::coding_agents::{
     detect_coding_agent, detect_coding_agent_model_for, normalize_coding_agent,
     normalize_coding_agent_model,
 };
+use aiwatchdogs_core::metrics::{normalize_clearance_metrics, reported_audited_inr};
 use aiwatchdogs_core::rti::{format_inr, generate_rti_draft};
 use aiwatchdogs_core::safety::{
     compute_sha256, contains_pii_in_value, scan_forbidden_terms, scrub_pii,
@@ -3270,7 +3271,23 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
             );
         }
     }
-    let eff_outcome = arg_outcome.or(sub_outcome).unwrap_or_default();
+    let artifact_outcome = artifact_val
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let declared = arg_outcome.or(sub_outcome);
+    if let (Some(outer), Some(inner)) = (declared.as_deref(), artifact_outcome.as_deref()) {
+        // Other outcomes have protocol aliases. A clearance is always explicit.
+        if (outer == "cleared") != (inner == "cleared") {
+            return emit_verifier_verdict(
+                "rejected",
+                "Artifact and submission disagree on clearance.",
+                1,
+            );
+        }
+    }
+    let eff_outcome = declared.or(artifact_outcome).unwrap_or_default();
 
     let method = unit_val
         .as_ref()
@@ -3383,20 +3400,24 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
     }
 
     if eff_outcome == "cleared" {
-        let records_scanned_val = artifact_val
-            .get("records_scanned")
-            .or_else(|| artifact_val.pointer("/metrics/records_scanned"))
-            .or_else(|| {
-                submission_val
-                    .as_ref()
-                    .and_then(|s| s.pointer("/metrics/records_scanned"))
-            });
-        if records_scanned_val.is_some_and(json_value_is_zero_number) {
-            return emit_verifier_verdict(
-                "rejected",
-                "Refusing 'cleared' submission with records_scanned == 0.",
-                1,
-            );
+        // Merge only validated counters. Every supplied copy must agree,
+        // whether it appears in the artifact or the submission envelope.
+        let mut canonical = json!({});
+        for record in std::iter::once(&artifact_val).chain(submission_val.as_ref()) {
+            for source in
+                std::iter::once(record).chain(record.get("metrics").filter(|v| !v.is_null()))
+            {
+                if !source.is_object() {
+                    return emit_verifier_verdict(
+                        "rejected",
+                        "Clearance data and metrics must be objects.",
+                        1,
+                    );
+                }
+                if let Err(err) = normalize_clearance_metrics(&mut canonical, source) {
+                    return emit_verifier_verdict("rejected", &err, 1);
+                }
+            }
         }
     }
 
@@ -3901,12 +3922,6 @@ async fn load_pdf_bytes_for_scan_render(
     .map_err(|e| format!("Scan render PDF validation task failed: {e}"))?
 }
 
-fn json_value_is_zero_number(v: &Value) -> bool {
-    v.as_u64() == Some(0)
-        || v.as_i64() == Some(0)
-        || v.as_f64().is_some_and(|f| f.is_finite() && f == 0.0)
-}
-
 async fn run_cancellable<T, F: std::future::Future<Output = T>>(
     fut: F,
     cancel_rx: &watch::Receiver<bool>,
@@ -4066,6 +4081,12 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     cmd_read_claim_with_cancel(args, spawn_signal_cancel()).await
 }
 
+fn is_peer_review(task: &Value) -> bool {
+    task.get("task_type")
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.trim().eq_ignore_ascii_case("peer_verify"))
+}
+
 async fn cmd_read_claim_with_cancel(
     args: ReadClaimArgs,
     cancel_rx: watch::Receiver<bool>,
@@ -4092,6 +4113,9 @@ async fn cmd_read_claim_with_cancel(
     );
     cfg.coding_agent = eff_ca;
     cfg.coding_agent_model = eff_cm;
+    // This one-shot command only emits primary reading bundles. A peer review
+    // can use the same methodology but requires a verification submission.
+    cfg.mode = "investigate".to_string();
 
     let eff_instance_id = resolve_instance_id_with_sticky_warning(
         "read-claim",
@@ -4188,6 +4212,20 @@ async fn cmd_read_claim_with_cancel(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+
+    if is_peer_review(&task) {
+        release_claimed_lease_and_disconnect(
+            &runner,
+            &lease_id,
+            "released",
+            Some("read-claim requires a primary R1 task"),
+        )
+        .await;
+        eprintln!(
+            "ERROR: Hub returned a peer review to read-claim. Use swarm-claim to review findings."
+        );
+        return ExitCode::from(1);
+    }
 
     let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) else {
         let released = release_claimed_lease_and_disconnect(
@@ -5253,7 +5291,8 @@ async fn cmd_swarm_claim_with_cancel(
         let mut skip_err: Option<(String, String, bool)> = None;
         let mut cancelled_post_claim = false;
 
-        if method == "R1" {
+        let peer_review = is_peer_review(&task);
+        if method == "R1" && !peer_review {
             if let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) {
                 let expected_sha = extract_expected_sha256(&payload, None);
                 let expected_sec_sha = extract_expected_secondary_sha256(&payload, None);
@@ -5476,7 +5515,7 @@ async fn cmd_swarm_claim_with_cancel(
         }
 
         // D-20: Unwrap verified_readings and finding_detail from lease / task.payload, and fetch
-        // full finding detail from Hub if an X1 peer_verify lease lacks enriched detail.
+        // full finding detail from Hub if a peer_verify lease lacks enriched detail.
         let verified_readings: Vec<Value> = lease
             .get("verified_readings")
             .or_else(|| payload.get("verified_readings"))
@@ -5484,28 +5523,28 @@ async fn cmd_swarm_claim_with_cancel(
             .cloned()
             .unwrap_or_default();
 
-        let task_type_low = task
-            .get("task_type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
         let mut finding_detail: Option<Value> = lease
             .get("finding_detail")
             .filter(|v| v.is_object())
             .cloned()
             .or_else(|| payload.get("finding").filter(|v| v.is_object()).cloned());
 
-        // VB-M88: Never emit a broken X1 peer_verify bundle with `finding_detail: null` or
+        // VB-M88: Never emit a broken peer_verify bundle with `finding_detail: null` or
         // waste contributor tokens on a missing/closed/quarantined finding or Hub fetch error.
-        let mut x1_skip_err: Option<(String, String, bool)> = None;
-        if method == "X1" && task_type_low == "peer_verify" {
-            if let Some(closed_reason) = finding_detail
+        let mut peer_skip_err: Option<(String, String, bool)> = None;
+        if peer_review {
+            let target = task
+                .as_object()
+                .ok_or("Missing review assignment")
+                .and_then(|task| peer_target_id(task, finding_detail.as_ref()));
+            if let Err(msg) = &target {
+                peer_skip_err = Some(("execution_error".to_string(), msg.to_string(), false));
+            } else if let Some(closed_reason) = finding_detail
                 .as_ref()
                 .and_then(Value::as_object)
                 .and_then(finding_closed_for_peer_verify)
             {
-                x1_skip_err = Some((
+                peer_skip_err = Some((
                     "released".to_string(),
                     format!(
                         "Target finding is already {closed_reason}; skipping peer verification."
@@ -5514,72 +5553,56 @@ async fn cmd_swarm_claim_with_cancel(
                 ));
             } else {
                 let needs_fetch = finding_detail.as_ref().is_none_or(|v| {
-                    v.get("verifications").is_none()
+                    v.get("id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id.trim().is_empty())
+                        || v.get("verifications").is_none()
                         || v.get("title").and_then(Value::as_str).is_none()
                 });
-                if needs_fetch {
-                    if let Some(fid) = task
-                        .get("target_finding_id")
-                        .or_else(|| payload.get("finding_id"))
-                        .or_else(|| finding_detail.as_ref().and_then(|f| f.get("id")))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        match run_cancellable(runner.fetch_finding(fid), &cancel_rx).await {
-                            None => {
-                                cancelled_post_claim = true;
-                            }
-                            Some(Ok(Some(fetched))) => {
-                                if let Some(closed_reason) =
-                                    finding_closed_for_peer_verify(&fetched)
-                                {
-                                    x1_skip_err = Some((
+                if let Some(fid) = target.as_deref().ok().filter(|_| needs_fetch) {
+                    match run_cancellable(runner.fetch_finding(fid), &cancel_rx).await {
+                        None => {
+                            cancelled_post_claim = true;
+                        }
+                        Some(Ok(Some(fetched))) => {
+                            if let Some(closed_reason) = finding_closed_for_peer_verify(&fetched) {
+                                peer_skip_err = Some((
                                         "released".to_string(),
                                         format!(
                                             "Target finding {fid} is already {closed_reason}; skipping peer verification."
                                         ),
                                         false,
                                     ));
-                                } else {
-                                    finding_detail = Some(Value::Object(fetched));
-                                }
+                            } else {
+                                finding_detail = Some(Value::Object(fetched));
                             }
-                            Some(Ok(None)) => {
-                                x1_skip_err = Some((
+                        }
+                        Some(Ok(None)) => {
+                            peer_skip_err = Some((
                                     "released".to_string(),
                                     format!(
                                         "Target finding {fid} is missing or closed on Hub; skipping peer verification."
                                     ),
                                     false,
                                 ));
-                            }
-                            Some(Err(err)) => {
-                                let is_auth_err = matches!(
-                                    err,
-                                    HubError::HttpStatus {
-                                        status: 401 | 403,
-                                        ..
-                                    }
-                                );
-                                let (reason, safe_note) =
-                                    AgentRunner::release_reason_for_task_error(
-                                        &TaskExecError::Hub(err),
-                                    );
-                                x1_skip_err = Some((
-                                    reason.to_string(),
-                                    format!("Failed fetching target finding {fid}: {safe_note}"),
-                                    is_auth_err,
-                                ));
-                            }
                         }
-                    } else if finding_detail.is_none() {
-                        x1_skip_err = Some((
-                            "execution_error".to_string(),
-                            "X1 peer_verify task missing target_finding_id and finding payload."
-                                .to_string(),
-                            false,
-                        ));
+                        Some(Err(err)) => {
+                            let is_auth_err = matches!(
+                                err,
+                                HubError::HttpStatus {
+                                    status: 401 | 403,
+                                    ..
+                                }
+                            );
+                            let (reason, safe_note) = AgentRunner::release_reason_for_task_error(
+                                &TaskExecError::Hub(err),
+                            );
+                            peer_skip_err = Some((
+                                reason.to_string(),
+                                format!("Failed fetching target finding {fid}: {safe_note}"),
+                                is_auth_err,
+                            ));
+                        }
                     }
                 }
             }
@@ -5595,7 +5618,7 @@ async fn cmd_swarm_claim_with_cancel(
             };
         }
 
-        if let Some((reason, note, is_local_error)) = x1_skip_err {
+        if let Some((reason, note, is_local_error)) = peer_skip_err {
             cleanup_rendered_pngs(&rendered_pngs);
             let released = runner
                 .release(&lease_id, &reason, Some(&note), None, 1, 1)
@@ -5603,7 +5626,7 @@ async fn cmd_swarm_claim_with_cancel(
                 .is_some();
             if !released {
                 eprintln!(
-                    "ERROR: Failed releasing lease {lease_id} after X1 peer_verify error ({reason}: {note}); disconnecting with release_leases=true and stopping."
+                    "ERROR: Failed releasing lease {lease_id} after peer_verify error ({reason}: {note}); disconnecting with release_leases=true and stopping."
                 );
                 break ClaimLoopExit::Disconnect {
                     code: ExitCode::from(1),
@@ -5611,7 +5634,7 @@ async fn cmd_swarm_claim_with_cancel(
                 };
             }
             if is_local_error || args.task_id.is_some() {
-                eprintln!("ERROR: X1 peer_verify task '{raw_task_id}' aborted ({reason}): {note}");
+                eprintln!("ERROR: peer_verify task '{raw_task_id}' aborted ({reason}): {note}");
                 break ClaimLoopExit::Disconnect {
                     code: ExitCode::from(1),
                     release_leases: false,
@@ -5732,7 +5755,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         MAX_PROTOCOL_UNIT_BYTES,
         "swarm payload JSON",
     ) {
-        Ok(o) => o,
+        Ok(o) => Value::Object(o),
         Err(e) => {
             eprintln!("ERROR: {e}");
             return ExitCode::from(2);
@@ -5830,7 +5853,11 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
     let mut discovered_sources = None;
     let mut seed_outcomes = None;
     let mut verification = None;
-    let mut metrics = raw_obj.get("metrics").filter(|v| v.is_object()).cloned();
+    let mut metrics = raw_obj.get("metrics").filter(|v| !v.is_null()).cloned();
+    if metrics.as_ref().is_some_and(|v| !v.is_object()) {
+        eprintln!("ERROR: Submission metrics must be an object.");
+        return ExitCode::from(2);
+    }
 
     match outcome.as_str() {
         "source_discovery" => {
@@ -5850,7 +5877,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
                     .get("extraction")
                     .and_then(Value::as_object)
                     .map(|m| Value::Object(m.clone()))
-                    .unwrap_or_else(|| Value::Object(raw_obj.clone())),
+                    .unwrap_or_else(|| raw_obj.clone()),
             );
         }
         "observations" => {
@@ -5871,13 +5898,23 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
             observations = Some(obs);
         }
         "finding" => {
+            match reported_audited_inr(&raw_obj["metrics"], &raw_obj) {
+                Ok(Some(amount)) => {
+                    metrics.get_or_insert_with(|| json!({}))["monetary_audited_inr"] = json!(amount)
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("ERROR: {err}");
+                    return ExitCode::from(2);
+                }
+            }
             finding = raw_obj
                 .get("finding")
                 .filter(|v| v.is_object())
                 .cloned()
                 .or_else(|| {
                     if looks_like_flat_finding {
-                        Some(Value::Object(raw_obj.clone()))
+                        Some(raw_obj.clone())
                     } else {
                         None
                     }
@@ -5889,18 +5926,12 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
                 .get("verification")
                 .filter(|v| v.is_object())
                 .cloned()
-                .or_else(|| Some(Value::Object(raw_obj.clone())));
+                .or_else(|| Some(raw_obj.clone()));
         }
         "cleared" => {
-            if metrics.is_none() {
-                metrics = Some(Value::Object(raw_obj.clone()));
-            }
-            if metrics
-                .as_ref()
-                .and_then(|m| m.get("records_scanned"))
-                .is_some_and(json_value_is_zero_number)
-            {
-                eprintln!("ERROR: Refusing 'cleared' submission with records_scanned == 0.");
+            let report = metrics.get_or_insert_with(|| raw_obj.clone());
+            if let Err(err) = normalize_clearance_metrics(report, &raw_obj) {
+                eprintln!("ERROR: {err}");
                 return ExitCode::from(2);
             }
         }
@@ -5908,6 +5939,12 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
             eprintln!("ERROR: Unsupported swarm outcome '{other}'.");
             return ExitCode::from(2);
         }
+    }
+
+    // AgentRunner submits only the metrics object for task-level totals.
+    // Preserve a true sample flag even if the nested flag says otherwise.
+    if matches!(outcome.as_str(), "cleared" | "finding") && raw_obj["is_demo_sample"] == true {
+        metrics.get_or_insert_with(|| json!({}))["is_demo_sample"] = json!(true);
     }
 
     match runner
@@ -7057,6 +7094,72 @@ mod tests {
     }
 
     #[test]
+    fn clearance_checks_every_declared_counter_before_accepting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let art = tmp.path().join("artifact.json");
+        let sub = tmp.path().join("submission.json");
+        let verify = |artifact: Value, submission: Value, outcome: Option<&str>| {
+            fs::write(&art, artifact.to_string()).unwrap();
+            fs::write(&sub, submission.to_string()).unwrap();
+            cmd_verify_submission(VerifySubmissionArgs {
+                artifact_path: Some(art.clone()),
+                submission_path: Some(sub.clone()),
+                unit_path: None,
+                outcome: outcome.map(str::to_owned),
+                project_slug: None,
+                base_dir: None,
+            })
+        };
+        for bad in [
+            json!({"outcome":"cleared","records_scanned":0}),
+            json!({"outcome":"cleared","records_scanned":2,"metrics":{"records_scanned":1}}),
+            json!({"outcome":"cleared","records_scanned":null,"metrics":{"records_scanned":"0"}}),
+            json!({"outcome":"cleared","records_checked":0.5}),
+            json!({"outcome":"cleared","metrics":{"unevaluable_count":1}}),
+            json!({"outcome":"cleared","metrics":false}),
+            json!({"outcome":"cleared","monetary_audited_inr":-1}),
+            json!({"outcome":"cleared","cleared_count":100001}),
+        ] {
+            assert_eq!(
+                verify(bad.clone(), json!({}), None),
+                ExitCode::from(1),
+                "{bad}"
+            );
+            assert_eq!(verify(bad, json!({}), Some("cleared")), ExitCode::from(1));
+        }
+        let artifact =
+            json!({"outcome":"cleared","records_scanned":2,"metrics":{"records_scanned":null}});
+        assert_eq!(
+            verify(
+                artifact.clone(),
+                json!({"metrics":{"records_scanned":3}}),
+                Some("cleared")
+            ),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            verify(
+                artifact.clone(),
+                json!({"records_scanned":0}),
+                Some("cleared")
+            ),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            verify(
+                artifact.clone(),
+                json!({"metrics":{"records_scanned":"2"}}),
+                None
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            verify(artifact, json!({}), Some("finding")),
+            ExitCode::from(1)
+        );
+    }
+
+    #[test]
     fn audit18_verify_submission_rejects_nested_zero_records_scanned() {
         let tmp = tempfile::TempDir::new().expect("tmp");
 
@@ -7380,6 +7483,48 @@ mod tests {
         }));
         assert_eq!(c3, ExitCode::SUCCESS);
 
+        // A nested object must not hide a contradictory flat count.
+        let check = |body: Value| {
+            let file = tmp.path().join("clearance.json");
+            fs::write(&file, body.to_string()).unwrap();
+            rt.block_on(cmd_swarm_submit(SwarmSubmitArgs {
+                lease_id: "lse-null-4".to_string(),
+                payload_file: file,
+                outcome: None,
+                whisper: None,
+                handle: Some("null_tester".to_string()),
+                hub: Some(format!("http://{addr}")),
+                allow_insecure_http: true,
+            }))
+        };
+        for bad in [
+            json!({"outcome":"cleared","metrics":{"records_scanned":2},"records_scanned":1}),
+            json!({"outcome":"cleared","metrics":{},"unevaluable_count":1}),
+            json!({"outcome":"cleared","metrics":[]}),
+        ] {
+            assert_eq!(check(bad), ExitCode::from(2));
+        }
+        assert_eq!(
+            check(
+                json!({"outcome":"cleared","metrics":{"records_scanned":null,"memo":"test"},
+            "records_scanned":"7","cleared_count":3,"monetary_audited_inr":12.5})
+            ),
+            ExitCode::SUCCESS
+        );
+
+        for artifact in [
+            json!({"outcome":"finding","finding":{"title":"Example"},"metrics":{"is_demo_sample":false},
+            "monetary_audited_inr":10.25,"is_demo_sample":true}),
+            json!({"outcome":"cleared","metrics":{"is_demo_sample":false},"is_demo_sample":true}),
+        ] {
+            assert_eq!(check(artifact), ExitCode::SUCCESS);
+        }
+        assert_eq!(
+            check(json!({"outcome":"finding","finding":{"title":"Conflict"},
+            "metrics":{"monetary_audited_inr":5},"monetary_audited_inr":6})),
+            ExitCode::from(2)
+        );
+
         match prev_cfg_env {
             Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
             None => std::env::remove_var(ENV_CONFIG_PATH),
@@ -7387,10 +7532,15 @@ mod tests {
         srv.abort();
 
         let subs = submitted.lock();
+        assert_eq!(subs.len(), 5);
         assert_eq!(
-            subs.len(),
-            2,
-            "only finding and verification should have been submitted"
+            subs[3]["metrics"],
+            json!({"is_demo_sample":true,"monetary_audited_inr":10.25})
+        );
+        assert_eq!(subs[4]["metrics"]["is_demo_sample"], true);
+        assert_eq!(
+            subs[2]["metrics"],
+            json!({"memo":"test","records_scanned":7,"cleared_count":3,"monetary_audited_inr":12.5})
         );
         assert!(subs[0]["finding"].is_object());
         assert_eq!(subs[0]["finding"]["title"], "Neutral observation title");
@@ -8342,6 +8492,12 @@ mod tests {
                     (
                         StatusCode::OK,
                         axum::Json(json!({
+                            "finding_detail":match s.mode.load(Ordering::SeqCst) {
+                                4=>json!({"id":"other","title":"Wrong inline finding","verifications":[]}),
+                                5=>json!({"id":"f-m88","title":"Held finding","verifications":[],
+                                    "editorial_status":"under_review"}),
+                                _=>Value::Null,
+                            },
                             "lease_id": "lse-x1-m88",
                             "lease_expires_at": "2099-01-01T00:00:00Z",
                             "task": {
@@ -8359,7 +8515,7 @@ mod tests {
                 }),
             )
             .route(
-                "/api/findings/f-m88",
+                "/api/findings/{id}",
                 get(|State(s): State<X1MockState>| async move {
                     match s.mode.load(Ordering::SeqCst) {
                         0 => (
@@ -8372,6 +8528,7 @@ mod tests {
                             axum::Json(json!({"detail": "db error"})),
                         )
                             .into_response(),
+                        3 => axum::Json(json!({"id":"other","title":"Wrong fetched finding","verifications":[]})).into_response(),
                         _ => (
                             StatusCode::OK,
                             axum::Json(json!({
@@ -8424,8 +8581,8 @@ mod tests {
         let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
         std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
 
-        // VB-M88: All 3 failure modes (404 missing, 500 error, quarantined) must release lease and write NO bundle!
-        for mode in [0usize, 1, 2] {
+        // Missing, failed, quarantined, wrong target (inline or fetched), or held.
+        for mode in 0usize..=5 {
             st.mode.store(mode, Ordering::SeqCst);
             st.releases.lock().clear();
             let out_path = tmp.path().join(format!("x1-bundle-{mode}.json"));
@@ -8453,6 +8610,12 @@ mod tests {
                 },
                 rx,
             ));
+            if mode == 1 {
+                assert_eq!(st.releases.lock()[0]["reason"], "network_error");
+            }
+            if mode == 2 {
+                assert!(st.releases.lock()[0].to_string().contains("quarantined"));
+            }
             assert_eq!(code, ExitCode::from(1), "mode={mode} must exit 1");
             assert!(
                 !out_path.exists(),

@@ -1872,18 +1872,9 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
     }
     if let Some(pt_val) = raw_reading.get("page_texts_path") {
         if !pt_val.is_null() {
-            let safe_path = pt_val.as_str().is_some_and(|pt_path| {
-                let cleaned = pt_path.trim();
-                let norm = cleaned.replace('\\', "/");
-                let first_seg = norm.split('/').next().unwrap_or("");
-                !cleaned.is_empty()
-                    && pt_path == cleaned
-                    && !cleaned.contains('\0')
-                    && !norm.starts_with('/')
-                    && !norm.split('/').any(|s| s == "..")
-                    && !norm.contains("..")
-                    && !first_seg.contains(':')
-            });
+            let safe_path = pt_val
+                .as_str()
+                .is_some_and(crate::reading::safe_page_texts_path);
             if !safe_path {
                 errors.push(format!(
                     "{reading_prefix}.page_texts_path must be a safe relative path under projects/."
@@ -1899,6 +1890,17 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
                 ));
             }
         }
+    }
+    if raw_reading
+        .get("page_texts_path")
+        .is_none_or(Value::is_null)
+        && raw_reading
+            .get("page_texts_sha256")
+            .is_some_and(|v| !v.is_null())
+    {
+        errors.push(format!(
+            "{reading_prefix}.page_texts_path is required with page_texts_sha256."
+        ));
     }
     if let Some(mga) = raw_reading.get("min_golden_accuracy") {
         if !mga.is_null()

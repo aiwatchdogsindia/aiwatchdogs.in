@@ -309,6 +309,10 @@ fn projects_source_sha256() -> &'static str {
                 include_str!("../../aiwatchdogs-projects/src/reading.rs"),
             ),
             (
+                "reading/bundle.rs",
+                include_str!("../../aiwatchdogs-projects/src/reading/bundle.rs"),
+            ),
+            (
                 "redos.rs",
                 include_str!("../../aiwatchdogs-projects/src/redos.rs"),
             ),
