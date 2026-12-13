@@ -2613,41 +2613,98 @@ fn merge_award_rows_into_base(
             aw_rows.len()
         )));
     }
-    let mut next_slot = base
-        .keys()
-        .filter_map(|k| split_flat_award_key(k).map(|(idx, _)| idx + 1))
-        .max()
-        .unwrap_or(0);
-
+    // The tender itself can already contain awards, and the second
+    // sheet can repeat a row or contribute more fields to an existing ID.
+    // Scope IDs to this procurement. Equal amounts alone never identify an award.
+    let mut used = HashSet::new();
+    let mut by_id = HashMap::new();
+    for (key, value) in base.iter() {
+        let Some((slot, suffix)) = split_flat_award_key(key) else {
+            continue;
+        };
+        if val_to_str(Some(value)).is_empty() {
+            continue;
+        }
+        used.insert(slot);
+        if suffix == "id" && by_id.insert(val_to_str(Some(value)), slot).is_some() {
+            return Err(ConnectorError::Parse(
+                "Duplicated award ID in one tender row.".into(),
+            ));
+        }
+    }
+    if used.len() > MAX_XLSX_AWARDS_PER_OCID {
+        return Err(ConnectorError::SizeLimitExceeded(format!(
+            "XLSX tender exceeds {MAX_XLSX_AWARDS_PER_OCID} awards per ocid."
+        )));
+    }
+    let mut next_slot = 0;
     for aw in aw_rows {
-        let mut sub_indices: BTreeMap<usize, usize> = BTreeMap::new();
-        for (k, v) in *aw {
-            if val_to_str(Some(v)).is_empty() {
+        let mut slots = BTreeMap::new();
+        let mut ids = HashMap::new();
+        let mut aliases = false;
+        for (key, value) in *aw {
+            if val_to_str(Some(value)).is_empty() {
                 continue;
             }
-            if let Some((orig_idx, _)) = split_flat_award_key(k) {
-                sub_indices.entry(orig_idx).or_insert_with(|| {
-                    let s = next_slot;
-                    next_slot += 1;
-                    s
-                });
+            if let Some((idx, suffix)) = split_flat_award_key(key) {
+                slots.insert(idx, 0usize);
+                if suffix == "id" {
+                    ids.insert(idx, val_to_str(Some(value)));
+                }
+            } else if matches!(key.as_str(), "award/date" | "award/status" | "award_status") {
+                aliases = true;
             }
         }
-        let fallback_slot = if sub_indices.is_empty() {
-            let s = next_slot;
-            next_slot += 1;
-            Some(s)
-        } else {
-            sub_indices.values().next().copied()
-        };
-
-        for (k, v) in *aw {
-            if k == "source_row_index" || val_to_str(Some(v)).is_empty() {
+        if slots.is_empty() && aliases {
+            slots.insert(0, 0);
+        }
+        for (index, slot) in &mut slots {
+            let id = ids.remove(index).unwrap_or_default();
+            if let Some(existing) = by_id.get(&id) {
+                *slot = *existing;
                 continue;
             }
-            if let Some((orig_idx, suffix)) = split_flat_award_key(k) {
-                let slot = sub_indices[&orig_idx];
+            if used.len() >= MAX_XLSX_AWARDS_PER_OCID {
+                return Err(ConnectorError::SizeLimitExceeded(format!(
+                    "XLSX join exceeds {MAX_XLSX_AWARDS_PER_OCID} awards per ocid."
+                )));
+            }
+            while used.contains(&next_slot) {
+                next_slot += 1;
+            }
+            *slot = next_slot;
+            used.insert(next_slot);
+            if !id.is_empty() {
+                by_id.insert(id, next_slot);
+            }
+        }
+        for (k, v) in *aw {
+            let text = val_to_str(Some(v));
+            if k == "source_row_index" || text.is_empty() {
+                continue;
+            }
+            let target = if let Some((idx, suffix)) = split_flat_award_key(k) {
+                Some((slots[&idx], suffix))
+            } else {
+                match k.as_str() {
+                    "award/date" => slots.values().next().map(|&idx| (idx, "date")),
+                    "award/status" | "award_status" => {
+                        slots.values().next().map(|&idx| (idx, "status"))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((slot, suffix)) = target {
                 let out_key = format!("awards/{slot}/{suffix}");
+                let prior = val_to_str(base.get(&out_key));
+                if !prior.is_empty() {
+                    if prior == text {
+                        continue;
+                    }
+                    return Err(ConnectorError::Parse(
+                        "Conflicting values for the same award in the XLSX tenders and awards join.".into()
+                    ));
+                }
                 charge_xlsx_join_entry(
                     total_join_entries,
                     join_materialized_bytes,
@@ -2656,34 +2713,6 @@ fn merge_award_rows_into_base(
                     v,
                 )?;
                 base.insert(out_key, v.clone());
-                continue;
-            }
-            if k == "award/date" {
-                if let Some(slot) = fallback_slot {
-                    let out_key = format!("awards/{slot}/date");
-                    charge_xlsx_join_entry(
-                        total_join_entries,
-                        join_materialized_bytes,
-                        max_materialized_bytes,
-                        out_key.len(),
-                        v,
-                    )?;
-                    base.entry(out_key).or_insert_with(|| v.clone());
-                }
-                continue;
-            }
-            if k == "award/status" || k == "award_status" {
-                if let Some(slot) = fallback_slot {
-                    let out_key = format!("awards/{slot}/status");
-                    charge_xlsx_join_entry(
-                        total_join_entries,
-                        join_materialized_bytes,
-                        max_materialized_bytes,
-                        out_key.len(),
-                        v,
-                    )?;
-                    base.entry(out_key).or_insert_with(|| v.clone());
-                }
                 continue;
             }
             let base_empty = base
@@ -10617,6 +10646,80 @@ mod tests {
         assert!(excel_serial_to_iso_date(60.0, false).is_none());
         assert!(excel_serial_to_iso_date(2_958_465.0, true).is_none());
         assert!(excel_serial_to_iso_date(2_958_465.5, false).is_some());
+    }
+
+    fn joined_awards(base: Value, awards: &[Value]) -> Result<Map<String, Value>, ConnectorError> {
+        let mut tender = base.as_object().unwrap().clone();
+        let refs = awards
+            .iter()
+            .map(|v| v.as_object().unwrap())
+            .collect::<Vec<_>>();
+        merge_award_rows_into_base(
+            &mut tender,
+            &refs,
+            &mut 0,
+            &mut 0,
+            DEFAULT_MAX_XLSX_MATERIALIZED_BYTES,
+        )?;
+        Ok(normalize_ocds_flat_row(&tender, "test.xlsx", 2))
+    }
+
+    #[test]
+    fn spreadsheet_award_repeats_do_not_multiply_spend() {
+        let tender = json!({"ocid":"ocds-1","tender/id":"T1","awards/0/id":"A1","awards/0/value/amount":"250","awards/0/value/currency":"INR"});
+        let row = json!({"ocid":"ocds-1","awards/0/id":"A1","awards/0/value/amount":"250","awards/0/value/currency":"INR","awards/0/suppliers/0/name":"Supplier"});
+        let output = joined_awards(tender, &[row.clone(), row.clone()]).unwrap();
+        assert_eq!(output["total_award_value_inr"], 250.0);
+        assert_eq!(output["awards"].as_array().unwrap().len(), 1);
+        assert_eq!(output["awards"][0]["suppliers"][0]["name"], "Supplier");
+        let mut distinct = row.clone();
+        distinct["awards/0/id"] = json!("A2");
+        let output = joined_awards(json!({}), &[row.clone(), distinct]).unwrap();
+        assert_eq!(output["total_award_value_inr"], 500.0);
+        let mut anonymous = row;
+        anonymous.as_object_mut().unwrap().remove("awards/0/id");
+        assert_eq!(
+            joined_awards(json!({}), &[anonymous.clone(), anonymous]).unwrap()
+                ["total_award_value_inr"],
+            500.0
+        );
+    }
+
+    #[test]
+    fn spreadsheet_award_conflicts_cannot_overwrite_money_or_status() {
+        let row = json!({"awards/0/id":"A1","awards/0/value/amount":"250","awards/0/value/currency":"INR","awards/0/status":"active"});
+        for (key, bad) in [
+            ("awards/0/value/amount", "500"),
+            ("awards/0/value/currency", "USD"),
+            ("awards/0/status", "cancelled"),
+            ("award_status", "cancelled"),
+        ] {
+            let mut other = json!({"awards/0/id":"A1"});
+            other[key] = json!(bad);
+            assert!(
+                matches!(
+                    joined_awards(json!({}), &[row.clone(), other]),
+                    Err(ConnectorError::Parse(_))
+                ),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn spreadsheet_award_limit_counts_all_slots_within_a_sheet_row() {
+        let mut row = json!({});
+        for i in 0..=MAX_XLSX_AWARDS_PER_OCID {
+            row[format!("awards/{i}/id")] = json!(format!("A{i}"));
+        }
+        assert!(matches!(
+            joined_awards(json!({}), std::slice::from_ref(&row)),
+            Err(ConnectorError::SizeLimitExceeded(_))
+        ));
+        assert!(matches!(
+            joined_awards(row, &[]),
+            Err(ConnectorError::SizeLimitExceeded(_))
+        ));
     }
 
     #[test]
