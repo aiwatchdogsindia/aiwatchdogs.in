@@ -695,6 +695,28 @@ mod tests {
     }
 
     #[test]
+    fn police_comparisons_reject_bad_thresholds_and_repeated_pairs() {
+        let mut project = make_valid_project("police-comparisons", "P1", "active");
+        let valid = json!({"a":"re","b":"be","threshold_pct":10.0});
+        for comparisons in [
+            json!([valid, valid]),
+            json!([valid, false]),
+            json!([{"a":"re","b":"re"}]),
+            json!([{"a":"re","b":"be","threshold_pct":-1}]),
+        ] {
+            project["tasks"][0]["payload"]["context"] = json!({
+                "budget_lines":[{"key":"A","page":1,"pattern":"Police","values":{"be":0,"re":1}}],
+                "comparisons":comparisons,
+            });
+            let errors = validate_project(&project, Some("police-comparisons"));
+            assert!(
+                errors.iter().any(|e| e.contains("context.comparisons")),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn police_heads_require_distinct_printed_figures_and_valid_pages() {
         let mut project = make_valid_project("police-layout", "P1", "active");
         let row = json!({"page":1,"pattern":"Police","values":{"be":0,"re":1}});

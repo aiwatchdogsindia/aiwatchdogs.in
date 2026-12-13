@@ -365,6 +365,28 @@ fn comparison_evidence(
     }
 }
 
+fn invalid_configuration(heads: usize, reason: &str, detail: &str) -> EngineOutput {
+    let amount_type = "budget_and_treasury_expenditure";
+    let meta = Map::from_iter([
+        ("verdict".into(), json!("unevaluable")),
+        ("reason".into(), json!(reason)),
+        ("omitted_leads".into(), json!(0)),
+        ("unevaluable_count".into(), json!(heads)),
+        ("amount_type".into(), json!(amount_type)),
+        ("readings".into(), json!([])),
+        (
+            "summary".into(),
+            json!(format!("P1 unevaluable: {detail}.")),
+        ),
+    ]);
+    EngineOutput {
+        unevaluable_count: heads,
+        amount_type: amount_type.into(),
+        engine_meta: meta,
+        ..Default::default()
+    }
+}
+
 /// Run the P1 deterministic police budget-head variance engine.
 pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
     if let Some(fail) =
@@ -373,70 +395,47 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         return Ok(fail);
     }
 
-    let lines: Vec<&Map<String, Value>> = ctx
+    let lines = ctx
         .get("budget_lines")
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+        .map(Vec::as_slice)
         .unwrap_or_default();
-
-    let default_comp_val = json!([
-        {
-            "a": "re",
-            "b": "be",
-            "label": "Revised estimate vs budget estimate (same year)",
-            "threshold_pct": 10.0
+    if lines.is_empty() {
+        return Ok(invalid_configuration(
+            1,
+            "missing_budget_lines",
+            "no budget lines supplied",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for line in lines {
+        let key = line
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !line.is_object() || key.is_some_and(|k| !seen.insert(k)) {
+            return Ok(invalid_configuration(
+                lines.len(),
+                "invalid_budget_lines",
+                "a budget line is malformed or a key is repeated",
+            ));
         }
-    ]);
-    let explicit_comparisons = ctx.get("comparisons").and_then(Value::as_array);
-    let comparisons: Vec<&Map<String, Value>> = match explicit_comparisons {
-        Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
-        _ => default_comp_val
-            .as_array()
-            .map(|arr| arr.iter().filter_map(Value::as_object).collect())
-            .unwrap_or_default(),
+    }
+    let comparisons = match aiwatchdogs_projects::police::comparisons(ctx) {
+        Ok(comparisons) => comparisons,
+        Err(detail) => {
+            return Ok(invalid_configuration(
+                lines.len(),
+                "invalid_comparisons",
+                detail,
+            ))
+        }
     };
-
     let flag_equal = ctx
         .get("flag_re_equals_be")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-
-    if lines.is_empty()
-        || (comparisons.is_empty() && !flag_equal)
-        || (explicit_comparisons.is_some_and(|a| !a.is_empty()) && comparisons.is_empty())
-    {
-        let uneval = lines.len().max(1);
-        let reason = if lines.is_empty() {
-            "missing_budget_lines"
-        } else {
-            "invalid_comparisons"
-        };
-        let summary = if lines.is_empty() {
-            "P1 unevaluable: no valid budget_lines configured in task context.".to_string()
-        } else {
-            "P1 unevaluable: comparisons contains no valid comparison objects.".to_string()
-        };
-        let mut meta = Map::new();
-        meta.insert("verdict".into(), Value::String("unevaluable".into()));
-        meta.insert("reason".into(), Value::String(reason.into()));
-        meta.insert("omitted_leads".into(), json!(0));
-        meta.insert("unevaluable_count".into(), json!(uneval));
-        meta.insert(
-            "amount_type".into(),
-            Value::String("budget_and_treasury_expenditure".into()),
-        );
-        meta.insert("readings".into(), Value::Array(Vec::new()));
-        meta.insert("summary".into(), Value::String(summary));
-        return Ok(EngineOutput {
-            leads: Vec::new(),
-            cleared_count: 0,
-            unevaluable_count: uneval,
-            monetary_audited_inr: 0.0,
-            omitted_leads: 0,
-            amount_type: "budget_and_treasury_expenditure".into(),
-            engine_meta: meta,
-        });
-    }
     let raw_src = first_non_blank_value(ctx, &["retrieval_url", "source_url"])
         .and_then(Value::as_str)
         .unwrap_or("");
@@ -538,7 +537,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut audited_inr = 0.0f64;
     let mut readings: Vec<Value> = Vec::new();
 
-    for spec in &lines {
+    for spec in lines.iter().filter_map(Value::as_object) {
         let key = spec
             .get("key")
             .and_then(Value::as_str)
@@ -755,8 +754,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }));
 
         for comp in &comparisons {
-            let a_name = comp.get("a").and_then(Value::as_str).unwrap_or("");
-            let b_name = comp.get("b").and_then(Value::as_str).unwrap_or("");
+            let (a_name, b_name) = (comp.a, comp.b);
             let (Some(&a_val), Some(&b_val)) = (values.get(a_name), values.get(b_name)) else {
                 unevaluable += 1;
                 continue;
@@ -772,16 +770,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 unevaluable += 1;
                 continue;
             }
-            let threshold = comp
-                .get("threshold_pct")
-                .and_then(|v| match v {
-                    Value::Number(n) => n.as_f64(),
-                    Value::String(s) => s.trim().parse::<f64>().ok(),
-                    _ => None,
-                })
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(10.0);
-            let kind = comp.get("kind").and_then(Value::as_str).unwrap_or("re_be");
+            let threshold = comp.threshold;
+            let kind = comp.kind;
 
             // Strict `>` threshold comparison (with IEEE-754 epsilon): matches rule_triggered `>{threshold:.0}%`
             if pct.abs() <= threshold + 1e-9 {
@@ -795,11 +785,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
 
             let default_comp_lbl = format!("{a_name} vs {b_name}");
-            let comp_label = neutralize_text(
-                comp.get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&default_comp_lbl),
-            );
+            let comp_label = neutralize_text(comp.label.unwrap_or(&default_comp_lbl));
             let a_year = years
                 .get(a_name)
                 .and_then(Value::as_str)
@@ -1065,6 +1051,51 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn invalid_comparisons_cannot_become_default_signals_or_clearances() {
+        let records: Vec<Record> =
+            serde_json::from_value(json!([{"page":1,"raw_text":"Police 100 125"}])).unwrap();
+        let comp = json!({"a":"re","b":"be"});
+        let mut ctx: Context = serde_json::from_value(json!({"budget_lines":[
+            {"page":1,"pattern":"Police","values":{"be":0,"re":1}}
+        ]}))
+        .unwrap();
+        let default_out = run_p1(&records, &ctx).unwrap();
+        assert_eq!(default_out.leads.len(), 1);
+        assert_eq!(default_out.leads[0].rule_triggered, "P1-RE-VS-BE>10%");
+        for comparisons in [
+            json!(false),
+            json!({}),
+            json!([comp, null]),
+            json!([comp, comp]),
+            json!([{"a":"be","b":"be"}]),
+            json!([{"a":"re","b":"be","threshold_pct":-5}]),
+            json!([{"a":"re","b":"be","threshold_pct":true}]),
+            json!([{"a":"re","b":"be","threshold_pct":"n/a"}]),
+            json!([{"a":"re","b":"be","threshold_pct":"NaN"}]),
+        ] {
+            ctx.insert("comparisons".into(), comparisons.clone());
+            let out = run_p1(&records, &ctx).unwrap();
+            assert_eq!(out.unevaluable_count, 1, "{comparisons}");
+            assert_eq!(out.cleared_count, 0);
+            assert!(out.leads.is_empty());
+        }
+    }
+
+    #[test]
+    fn partially_malformed_heads_do_not_silently_disappear() {
+        let records =
+            serde_json::from_value::<Vec<Record>>(json!([{"page":1,"raw_text":"Police 100 107"}]))
+                .unwrap();
+        let valid = json!({"key":"A","page":1,"pattern":"Police","values":{"be":0,"re":1}});
+        for heads in [json!([valid, "bad"]), json!([valid, valid])] {
+            let ctx = serde_json::from_value(json!({"budget_lines":heads})).unwrap();
+            let out = run_p1(&records, &ctx).unwrap();
+            assert!(out.unevaluable_count > 0, "{heads}");
+            assert!(out.cleared_count < 2);
+        }
+    }
 
     #[test]
     fn a_budget_figure_needs_a_distinct_printed_position() {

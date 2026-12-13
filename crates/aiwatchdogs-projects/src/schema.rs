@@ -1583,6 +1583,9 @@ fn validate_p1_context<'a>(
     caches: &mut ValidationCaches<'a>,
     errors: &mut Vec<String>,
 ) {
+    if let Err(reason) = crate::police::comparisons(ctx) {
+        errors.push(format!("{where_}.payload.context.comparisons {reason}."));
+    }
     let Some(budget_lines_val) = ctx.get("budget_lines") else {
         return;
     };

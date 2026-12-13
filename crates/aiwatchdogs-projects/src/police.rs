@@ -118,3 +118,65 @@ pub fn budget_parts(spec: &Map<String, Value>) -> Result<Vec<BudgetPart<'_>>, &'
     }
     Ok(result)
 }
+
+pub struct Comparison<'a> {
+    pub a: &'a str,
+    pub b: &'a str,
+    pub threshold: f64,
+    pub label: Option<&'a str>,
+    pub kind: &'a str,
+}
+
+/// Omitted comparisons use the historical same-year rule. Never substitute
+/// that rule for an explicit malformed list, threshold or field name.
+pub fn comparisons(ctx: &Map<String, Value>) -> Result<Vec<Comparison<'_>>, &'static str> {
+    if ctx
+        .get("flag_re_equals_be")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err("requires a boolean flag_re_equals_be");
+    }
+    let rows = match ctx.get("comparisons") {
+        None => &[][..],
+        Some(Value::Array(rows)) => rows.as_slice(),
+        _ => return Err("must be a list of comparisons"),
+    };
+    if rows.is_empty() {
+        return Ok(vec![Comparison {
+            a: "re",
+            b: "be",
+            label: Some("Revised estimate vs budget estimate (same year)"),
+            kind: "re_be",
+            threshold: 10.0,
+        }]);
+    }
+    let mut seen = BTreeSet::new();
+    let mut comparisons = Vec::with_capacity(rows.len());
+    for row in rows {
+        let field = |k: &str| {
+            row.get(k)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty() && v.trim() == *v)
+                .ok_or("each comparison must name both figures")
+        };
+        let (a, b) = (field("a")?, field("b")?);
+        if a == b || !seen.insert((a, b)) {
+            return Err("each pair must be unique and compare distinct figures");
+        }
+        let threshold = match row.get("threshold_pct") {
+            None => Some(10.0),
+            Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+            Some(v) => v.as_f64(),
+        }
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or("threshold_pct must be finite and nonnegative")?;
+        comparisons.push(Comparison {
+            a,
+            b,
+            threshold,
+            label: row.get("label").and_then(Value::as_str),
+            kind: row.get("kind").and_then(Value::as_str).unwrap_or("re_be"),
+        });
+    }
+    Ok(comparisons)
+}
