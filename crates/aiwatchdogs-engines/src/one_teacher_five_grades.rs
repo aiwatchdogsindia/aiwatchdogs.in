@@ -257,6 +257,14 @@ impl UdiseStateMetrics {
         if self.single_teacher_schools > self.total_schools {
             return Err("single_teacher_schools_exceed_total_schools");
         }
+        if self.single_teacher_schools > self.total_teachers {
+            return Err("single_teacher_schools_exceed_total_teachers");
+        }
+        if self.teachers_in_zero_enrolment_schools > self.total_teachers
+            || (self.zero_enrolment_schools == 0 && self.teachers_in_zero_enrolment_schools != 0)
+        {
+            return Err("invalid_teachers_in_zero_enrolment_schools");
+        }
         if self.zero_enrolment_schools > self.total_schools {
             return Err("zero_enrolment_schools_exceed_total_schools");
         }
@@ -277,6 +285,20 @@ impl UdiseStateMetrics {
         }
         if self.gov_primary_1_5_teachers > self.gov_total_teachers {
             return Err("gov_primary_teachers_exceed_gov_total_teachers");
+        }
+        if self.gov_upper_primary_1_8_schools
+            > self.gov_total_schools - self.gov_primary_1_5_schools
+            || self.gov_upper_primary_1_8_teachers
+                > self.gov_total_teachers - self.gov_primary_1_5_teachers
+        {
+            return Err("gov_primary_categories_exceed_totals");
+        }
+        if (self.gov_primary_1_5_schools == 0 && self.gov_primary_1_5_teachers > 0)
+            || (self.gov_upper_primary_1_8_schools == 0 && self.gov_upper_primary_1_8_teachers > 0)
+            || (self.gov_total_schools == 0
+                && (self.gov_total_teachers > 0 || self.gov_total_enrolments > 0))
+        {
+            return Err("gov_counts_without_schools");
         }
         if self.gov_total_enrolments > self.total_enrolments {
             return Err("gov_total_enrolments_exceed_total_enrolments");
@@ -629,6 +651,18 @@ pub fn extract_state_metrics_from_pages(
     let (_, v33) = rows33.get(&key)?;
     let (_, v43) = rows43.get(&key)?;
     let (_, v52) = rows52.get(&key)?;
+
+    // School categories in Tables 3.3 and 4.3 partition the totals. In
+    // Table 5.2, elementary is a subtotal of primary and upper primary.
+    // Check the whole row before discarding the unused categories.
+    let sum = |counts: &[i64]| counts.iter().copied().try_fold(0_i64, i64::checked_add);
+    if sum(&v33[1..]) != Some(v33[0])
+        || sum(&v43[1..]) != Some(v43[0])
+        || sum(&v52[2..4]) != Some(v52[4])
+        || sum(&[v52[1], v52[4], v52[5], v52[6]]) != Some(v52[0])
+    {
+        return None;
+    }
 
     Some(UdiseStateMetrics {
         academic_year: academic_year.to_string(),
@@ -1324,6 +1358,66 @@ mod tests {
     }
 
     #[test]
+    fn rejects_counts_that_do_not_add_up_within_the_source_table() {
+        for (page, original, changed) in [
+            (42, "21261", "21260"),
+            (54, "45088", "45089"),
+            (86, "2220821", "2220822"),
+            (86, "468734", "468733"),
+            (42, "11426", "9223372036854775807"),
+        ] {
+            let mut pages = school_pages("Jharkhand");
+            pages.insert(page, pages[&page].replace(original, changed));
+            assert!(
+                extract_state_metrics_from_pages(&pages, "2025-26", "Jharkhand", None, None)
+                    .is_none(),
+                "page {page}, {changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn teacher_subsets_require_matching_schools_and_cannot_exceed_totals() {
+        let metrics = extract_state_metrics_from_pages(
+            &school_pages("Jharkhand"),
+            "2025-26",
+            "Jharkhand",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(metrics.validate_metric_bounds(), Ok(()));
+        for changed in [
+            UdiseStateMetrics {
+                single_teacher_schools: 9000,
+                total_teachers: 8999,
+                gov_total_teachers: 8500,
+                gov_primary_1_5_teachers: 4000,
+                gov_upper_primary_1_8_teachers: 2000,
+                ..metrics.clone()
+            },
+            UdiseStateMetrics {
+                teachers_in_zero_enrolment_schools: metrics.total_teachers + 1,
+                ..metrics.clone()
+            },
+            UdiseStateMetrics {
+                zero_enrolment_schools: 0,
+                ..metrics.clone()
+            },
+            UdiseStateMetrics {
+                gov_primary_1_5_schools: 0,
+                ..metrics.clone()
+            },
+            UdiseStateMetrics {
+                gov_upper_primary_1_8_schools: 0,
+                ..metrics.clone()
+            },
+        ] {
+            assert!(changed.validate_metric_bounds().is_err());
+        }
+    }
+
+    #[test]
     fn merges_five_line_wrapped_state_ut_row() {
         let page = "\
 Table 2.2: Single Teacher
@@ -1680,7 +1774,7 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
             },
             {
                 "page": 42,
-                "raw_text": "42\nTable 3.3: Government\nJharkhand 800 500 200 17 14 7 2 4 4 3 1\n"
+                "raw_text": "42\nTable 3.3: Government\nJharkhand 752 500 200 17 14 7 2 4 4 3 1\n"
             },
             {
                 "page": 54,
