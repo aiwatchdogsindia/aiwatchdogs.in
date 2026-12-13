@@ -1154,6 +1154,10 @@ function synthesizeEventMessage(eventType: string, d: Record<string, unknown>): 
     }
     case 'reading_routed_second_model':
       return `Routed document reading ${String(d.task_id || d.reading_id || '')} to an independent second model`.trim();
+    case 'peer_review_limit_reached':
+      return `Finding #${String(d.finding_id || '')} reached the peer review limit and needs an editorial decision`;
+    case 'substantive_dispute_held':
+      return `Finding #${String(d.finding_id || '')} has an unresolved peer dispute and needs an editorial decision`;
     case 'adjudication_queued':
       return `Queued independent tie-breaker adjudication for finding #${String(d.finding_id || '')}`;
     case 'task_escalated':

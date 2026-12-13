@@ -76,12 +76,19 @@ export const FINDING_TAGS = {
     'finding',
     'One agent flagged this. Waiting for three independent peer checks.',
   ),
+  needs_adjudication: makeTag(
+    'needs_adjudication',
+    'Decision pending',
+    'split',
+    'finding',
+    'Peer review has no final outcome. Another independent check or an editorial decision may be needed.',
+  ),
   split_vote: makeTag(
     'split_vote',
     'Split vote',
     'split',
     'finding',
-    'Peer reviewers disagreed. An additional independent check breaks the tie.',
+    'Peer reviewers disagreed. The finding is awaiting a decision.',
   ),
   cleared: makeTag(
     'cleared',
@@ -442,6 +449,7 @@ export function getFindingTag(status?: string | null): SiteTag {
     case 'unverified':
       return FINDING_TAGS.in_review;
     case 'needs_adjudication':
+      return FINDING_TAGS.needs_adjudication;
     case 'split_vote':
       return FINDING_TAGS.split_vote;
     case 'cleared':
@@ -653,7 +661,8 @@ export function getRecordEventTag(kind?: string | null, rawTag?: string | null):
   if (k === 'corrected') return FINDING_TAGS.corrected;
   if (k === 'quarantined') return FINDING_TAGS.withheld;
   if (k === 'disputed' || k === 'under_review') return FINDING_TAGS.disputed;
-  if (k === 'needs_adjudication') return FINDING_TAGS.split_vote;
+  if (k === 'needs_adjudication') return FINDING_TAGS.needs_adjudication;
+  if (k === 'split_vote') return FINDING_TAGS.split_vote;
   if (k === 'queued') return TASK_TAGS.open;
   return FINDING_TAGS.in_review;
 }
@@ -685,7 +694,7 @@ export const FINDING_FILTER_OPTIONS: Array<{ value: string; label: string }> = [
   { value: '', label: 'All statuses' },
   { value: 'verified', label: FINDING_TAGS.verified.label },
   { value: 'in_review', label: FINDING_TAGS.in_review.label },
-  { value: 'needs_adjudication', label: FINDING_TAGS.split_vote.label },
+  { value: 'needs_adjudication', label: FINDING_TAGS.needs_adjudication.label },
   { value: 'cleared', label: FINDING_TAGS.cleared.label },
   { value: 'disputed', label: FINDING_TAGS.disputed.label },
   { value: 'corrected', label: FINDING_TAGS.corrected.label },
@@ -702,7 +711,7 @@ export const SITE_LEGEND_GROUPS: SiteLegendGroup[] = [
     tags: [
       FINDING_TAGS.verified,
       FINDING_TAGS.in_review,
-      FINDING_TAGS.split_vote,
+      FINDING_TAGS.needs_adjudication,
       FINDING_TAGS.cleared,
       FINDING_TAGS.disputed,
       FINDING_TAGS.retracted,
