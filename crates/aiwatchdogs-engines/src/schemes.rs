@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
 use aiwatchdogs_core::numbers::{to_float_opt_strict as to_float_opt, to_int_opt};
 use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
-use chrono::NaiveDate;
+use chrono::{Datelike, Months, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -653,6 +653,26 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     (Some(lead), audited, false)
 }
 
+// Whole months use anniversaries of the original date. Chrono clamps an
+// anniversary to the last day of a shorter month, including leap-day starts.
+fn elapsed_calendar_months(start: NaiveDate, end: NaiveDate) -> Option<f64> {
+    if end < start {
+        return None;
+    }
+    let mut whole =
+        u32::try_from((end.year() - start.year()) * 12 + end.month() as i32 - start.month() as i32)
+            .ok()?;
+    if start.checked_add_months(Months::new(whole))? > end {
+        whole = whole.checked_sub(1)?;
+    }
+    let anchor = start.checked_add_months(Months::new(whole))?;
+    if anchor == end {
+        return Some(f64::from(whole));
+    }
+    let next = start.checked_add_months(Months::new(whole + 1))?;
+    Some(f64::from(whole) + (end - anchor).num_days() as f64 / (next - anchor).num_days() as f64)
+}
+
 fn eval_mplads(
     idx: usize,
     rec: &Record,
@@ -717,25 +737,31 @@ fn eval_mplads(
     );
 
     let explicit_elapsed = to_float_opt(rec.get("months_elapsed"));
-    let s_dt = parse_date(first_non_blank_value(
-        rec,
-        &["sanction_date", "RECOMMENDED DATE"],
-    ));
+    let (start, date_basis) = if let Some(value) = first_non_blank_value(rec, &["sanction_date"]) {
+        (parse_date(Some(value)), "sanction_date")
+    } else {
+        (parse_date(rec.get("RECOMMENDED DATE")), "recommended_date")
+    };
     let effective_as_of = as_of_override
         .or_else(|| parse_date(rec.get("as_of_date")))
         .or_else(|| parse_date(rec.get("snapshot_date")));
 
     // Strictly deterministic: NEVER fall back to wall clock!
-    let months_elapsed: Option<f64> = if let Some(ee) = explicit_elapsed.filter(|&v| v >= 0.0) {
-        Some(ee)
-    } else if let (Some(sd), Some(asof)) = (s_dt, effective_as_of) {
-        if asof >= sd {
-            Some((asof - sd).num_days() as f64 / 30.44)
-        } else {
-            None
-        }
+    let (months_elapsed, basis) = if let Some(ee) = explicit_elapsed {
+        ((ee >= 0.0).then_some(ee), "months_elapsed")
     } else {
-        None
+        (
+            start
+                .zip(effective_as_of)
+                .and_then(|(start, end)| elapsed_calendar_months(start, end))
+                .map(|elapsed| round_dp(elapsed, 2)),
+            date_basis,
+        )
+    };
+    let duration_label = match basis {
+        "sanction_date" => "since sanction",
+        "recommended_date" => "since recommendation",
+        _ => "as reported",
     };
 
     let mut triggers: Vec<String> = Vec::new();
@@ -746,7 +772,7 @@ fn eval_mplads(
             if me > 12.0 && rp + 1e-9 >= 80.0 {
                 delay_fired = true;
                 triggers.push(format!(
-                    "incomplete_after_{me:.1}m (>12m)_with_{rp:.1}%_released (>=80%)"
+                    "incomplete_after_{me}m (>12m)_with_{rp:.1}%_released (>=80%)"
                 ));
             }
         }
@@ -764,9 +790,9 @@ fn eval_mplads(
                 delay_fired = true;
                 let asof_s = effective_as_of
                     .map(|d| d.format("%Y-%m-%d").to_string())
-                    .unwrap_or_else(|| "recorded".to_string());
+                    .unwrap_or_else(|| "unrecorded".to_string());
                 triggers.push(format!(
-                    "status={safe_status}_exceeding_12m_guideline ({me:.1}m since recommendation as of {asof_s})"
+                    "status={safe_status}_exceeding_12m_guideline ({me}m {duration_label} as of {asof_s})"
                 ));
             }
         }
@@ -860,7 +886,7 @@ fn eval_mplads(
     };
     let as_of_iso = effective_as_of.map(|d| d.format("%Y-%m-%d").to_string());
     let elapsed_str = months_elapsed
-        .map(|m| format!("{m:.1} months"))
+        .map(|m| format!("{m} months {duration_label}"))
         .unwrap_or_else(|| "elapsed duration unrecorded".to_string());
     let geotag_str = if has_geotag_col {
         let g = if geotag_opt == Some(true) {
@@ -903,7 +929,7 @@ fn eval_mplads(
         )
     } else {
         format!(
-            "allocated outlay INR {} remains in '{safe_status}' status after {elapsed_str} since recommendation (as_of_date={}; portal extract omits disbursement/geotag fields).",
+            "allocated outlay INR {} remains in '{safe_status}' status after {elapsed_str} (as_of_date={}; portal extract omits disbursement/geotag fields).",
             format_commas_0(sanctioned),
             as_of_iso.as_deref().unwrap_or("unrecorded")
         )
@@ -916,7 +942,7 @@ fn eval_mplads(
 
     let title = match (delay_fired, missing_geotag_fired, months_elapsed) {
         (true, _, Some(me)) => {
-            format!("MPLADS Asset Verification Lead: Delayed Work ({me:.0}m) — {work_id}")
+            format!("MPLADS Asset Verification Lead: Delayed Work ({me}m) — {work_id}")
         }
         (false, true, _) => {
             format!("MPLADS Asset Verification Lead: Missing Geotag Photo — {work_id}")
@@ -957,12 +983,14 @@ fn eval_mplads(
             .map(|v| json!(round_dp(v, 2)))
             .unwrap_or(Value::Null),
     );
-    metrics.insert(
-        "months_elapsed".into(),
-        months_elapsed
-            .map(|v| json!(round_dp(v, 1)))
-            .unwrap_or(Value::Null),
-    );
+    metrics.insert("months_elapsed".into(), json!(months_elapsed));
+    metrics.insert("elapsed_basis".into(), json!(months_elapsed.map(|_| basis)));
+    if months_elapsed.is_some() && explicit_elapsed.is_none() {
+        metrics.insert(
+            "elapsed_start_date".into(),
+            json!(start.map(|d| d.to_string())),
+        );
+    }
     metrics.insert("as_of_date".into(), json!(as_of_iso));
     metrics.insert("work_status".into(), json!(safe_status));
     metrics.insert("has_geotag_photo".into(), json!(geotag_opt));
@@ -977,7 +1005,7 @@ fn eval_mplads(
     cit_extra.insert("row_id".into(), json!(row_num));
 
     let me_ex = months_elapsed
-        .map(|m| format!("{m:.1}m"))
+        .map(|m| format!("{m}m ({basis})"))
         .unwrap_or_else(|| "N/A".to_string());
 
     let safe_jurisdiction = neutralize_text(&jurisdiction);
@@ -1518,6 +1546,65 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn mplads_delay_starts_after_the_calendar_anniversary() {
+        let run = |start: &str, as_of: &str, released: Option<f64>| {
+            let row = rec(
+                json!({"scheme":"MPLADS","work_id":"A1","work_status":"in progress",
+                "sanctioned_inr":1_000_000, "sanction_date":start, "as_of_date":as_of,
+                "funds_released_pct":released}),
+            );
+            run_m7(&[row], &Context::new()).unwrap()
+        };
+        for released in [None, Some(80.0)] {
+            for (start, anniversary, following) in [
+                ("2023-04-01", "2024-04-01", "2024-04-02"),
+                ("2024-02-29", "2025-02-28", "2025-03-01"),
+                ("2023-02-28T18:30:00Z", "2024-03-01", "2024-03-02"),
+            ] {
+                let at = run(start, anniversary, released);
+                assert_eq!((at.cleared_count, at.leads.len()), (1, 0), "{start}");
+                let later = run(start, following, released);
+                assert_eq!(later.leads.len(), 1);
+                let lead = &later.leads[0];
+                assert!(lead.anomaly_metrics["months_elapsed"].as_f64().unwrap() > 12.0);
+                assert_eq!(lead.anomaly_metrics["elapsed_basis"], "sanction_date");
+                assert!(!lead.summary.contains("since recommendation"));
+                assert!(lead.citations[0]
+                    .excerpt
+                    .as_deref()
+                    .unwrap()
+                    .contains("sanction_date"));
+            }
+            assert_eq!(
+                run("2025-04-01", "2024-04-01", released).unevaluable_count,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn mplads_delay_differentiates_reported_duration_and_recommendation_date() {
+        for (extra, expected) in [
+            (json!({"months_elapsed":18}), "months_elapsed"),
+            (
+                json!({"RECOMMENDED DATE":"31/01/2024","as_of_date":"28/02/2025"}),
+                "recommended_date",
+            ),
+        ] {
+            let mut row =
+                rec(json!({"scheme":"MPLADS","work_status":"ongoing","sanctioned_inr":1_000_000}));
+            row.extend(rec(extra));
+            let out = run_m7(&[row], &Context::new()).unwrap();
+            let lead = &out.leads[0];
+            assert_eq!(lead.anomaly_metrics["elapsed_basis"], expected);
+            assert_eq!(
+                lead.summary.contains("since recommendation"),
+                expected == "recommended_date"
+            );
+        }
     }
 
     #[test]
