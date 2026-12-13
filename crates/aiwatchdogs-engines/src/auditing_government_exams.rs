@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::to_int_opt;
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
 };
@@ -249,21 +250,36 @@ static P9_NOTICE_DATED_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:notice|press\s+release|corrigendum|addendum|notification|circular|office\s+order|record)\s+dated\b")
         .expect("valid static regex")
 });
-static CANDIDATE_CONTEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:candidates?|applicants?|students?|examinees?|aspirants?|test[\s-]?takers?|registrations?|registered|appeared|appearing|enrolled|enrolment|enrollment|admit\s+cards?|roll\s+numbers?|hall\s+tickets?|participants?|attendees?|attendance|sat\s+for|shortlisted|qualified)\b",
-    )
-    .expect("valid CANDIDATE_CONTEXT_RE")
+// A number in the vicinity of the word "candidate" may just be a fee, room
+// count, year, percentage or roll number. Match a count label or a headcount
+// phrase directly on either side of the printed number.
+const CANDIDATE_NOUN: &str = r"(?:candidates?|applicants?|students?|examinees?|aspirants?|test[\s-]?takers?|registrations?|participants?|attendees?)";
+static CANDIDATE_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?ix)\b(?:{CANDIDATE_NOUN}|attendance|enrol+ment|registered|appeared|enrolled|shortlisted|qualified)
+        (?:\s+(?:who\s+)?(?:appeared|sat|registered|qualified))?
+        (?:\s+(?:in|for)\s+[^.;:!?\n]{{1,80}}?(?:\s+(?:was|were|is|are)|\s*[:=])
+         |(?:\s+(?:was|were|is|are|stood\s+at|totalled|totaled|count|total))?\s*(?:[:=]|\s-\s)?)
+        \s*(?:(?:approx\.?|approximately|about)\s+)?$"
+    )).expect("valid candidate label")
+});
+static CANDIDATE_PHRASE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?ix)^\s*(?:\((?:[a-z\s-]+|[0-9,\s+]+)\)\s*)?
+        (?:(?:unique|registered|affected|appeared|enrolled|shortlisted|qualified|recommended|rescheduled|class\s+[ivx0-9]+)\s+)*
+        (?:{CANDIDATE_NOUN}|registered|appeared|appearing|enrolled|sat\s+for|shortlisted|qualified)\b"
+    )).expect("valid candidate phrase")
 });
 static NON_CANDIDATE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:rs\.?|inr|₹|rupees?|fee|fees|fine|penalty|section|sec\.?|act|advt\.?\s*no\.?|notification\s+no\.?|order\s+no\.?|f\.?\s*no\.?|notice\s+no\.?)\s*$",
+        r"(?i)(?:\b(?:rs\.?|inr|rupees?|fees?|fine|penalty|section|sec\.?|act|advt\.?\s*no\.?|notification\s+no\.?|order\s+no\.?|f\.?\s*no\.?|notice\s+no\.?|more\s+than|less\s+than|up\s+to|at\s+(?:least|most)|over|under|between)|[₹/+−]|\d\s*(?:[-–—:]|\bto))\s*$",
     )
     .expect("valid NON_CANDIDATE_PREFIX_RE")
 });
 static NON_CANDIDATE_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^\s*(?:posts?|vacanc(?:y|ies)|seats?|centres?|centers?|cities|districts?|shifts?|slots?|papers?|questions?|marks?|minutes?|hours?|days?|months?|years?|crore\s+rupees|lakhs?\s+rupees|rupees|inr)\b",
+        r"(?ix)^\s*(?:[%₹/+−]|(?:[-–—]|to\b)\s*\d|(?:per\s*cent|percent(age)?|(?:exam(?:ination)?\s+)?cent(?:re|er)s?|
+        posts?|vacanc(?:y|ies)|seats?|cities|districts?|shifts?|slots?|papers?|questions?|marks?|minutes?|hours?|days?|months?|years?|rupees|inr|fees?|submissions?|feedback|roll\s+numbers?|identifiers?|ids?|tickets?|cards?|complaints?)\b)",
     )
     .expect("valid NON_CANDIDATE_SUFFIX_RE")
 });
@@ -271,7 +287,7 @@ static TIME_SPAN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b\d{1,2}:\d{2}(?::\d{2})?\b").expect("valid static regex"));
 static CANDIDATE_NUM_SCALE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(\d[\d,]*(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|millions?|mn|thousands?|k)?\b",
+        r"(?i)\b([0-9]+(?:,+[0-9]+)*(?:\.[0-9]+)?)(?:\s*(crores?|crs?|lakhs?|lacs?|millions?|mn|thousands?|k))?\b",
     )
     .expect("valid static regex")
 });
@@ -1404,19 +1420,18 @@ fn extract_p9_ref_dates(text: &str) -> Vec<NaiveDate> {
     dates
 }
 
-fn candidate_scale_multiplier(unit: Option<&str>) -> f64 {
-    let u = unit.unwrap_or("").trim().to_ascii_lowercase();
-    if u.starts_with("crore") || u.starts_with("cr") {
-        10_000_000.0
-    } else if u.starts_with("lakh") || u.starts_with("lac") {
-        100_000.0
-    } else if u.starts_with("million") || u == "mn" {
-        1_000_000.0
-    } else if u.starts_with("thousand") || u == "k" {
-        1_000.0
-    } else {
-        1.0
-    }
+// Scale the decimal before converting it to an exact integer. Relative
+// rounding can turn 4.99 lakh into a claim of 500,000 and change severity.
+fn printed_count(number: &str, unit: Option<&str>) -> Option<i64> {
+    let exponent = match unit.unwrap_or("").to_ascii_lowercase().as_str() {
+        "crore" | "crores" | "cr" | "crs" => 7,
+        "million" | "millions" | "mn" => 6,
+        "lakh" | "lakhs" | "lac" | "lacs" => 5,
+        "thousand" | "thousands" | "k" => 3,
+        "" => 0,
+        _ => return None,
+    };
+    to_int_opt(Some(&Value::String(format!("{number}e{exponent}"))))
 }
 
 fn verify_delay_days_in_segments<'a, I>(delay_days: i64, segments: I) -> bool
@@ -1509,91 +1524,41 @@ where
     if count <= 0 {
         return false;
     }
-    let target = count as f64;
-    let scaled_tol = (target * 0.005).max(1.0);
     for seg in segments {
-        // Mask out dates and clock times so calendar days (e.g. 29.06.2024) never match small counts.
-        let s0 = P9_REF_ORDINAL_RE.replace_all(&seg.raw_text, "$1");
-        let s1 = P9_REF_ISO_RE.replace_all(&s0, " ");
-        let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " ");
-        let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " ");
-        let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " ");
-        let masked = TIME_SPAN_RE.replace_all(&s4, " ");
-
+        let folded = nfkc_compat_fold(&seg.raw_text);
+        let normalized = DASH_VARIANTS_RE.replace_all(&folded, "-");
+        // Leave a separator when masking a date. Removing it completely could
+        // attach an adjacent number to a label on the other side of the date.
+        let s0 = P9_REF_ORDINAL_RE.replace_all(&normalized, " | ");
+        let s1 = P9_REF_ISO_RE.replace_all(&s0, " | ");
+        let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " | ");
+        let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " | ");
+        let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " | ");
+        let masked = TIME_SPAN_RE.replace_all(&s4, " | ");
         for caps in CANDIDATE_NUM_SCALE_RE.captures_iter(&masked) {
-            let Some(m) = caps.get(1) else { continue };
-            let start = m.start();
-            let end = caps.get(0).map(|x| x.end()).unwrap_or(m.end());
-            let prev_char = masked[..start].chars().next_back();
-            let prev_prev_char = masked[..start].chars().rev().nth(1);
-            // Allow compact colon prefixes ("Candidates:50000") and spaced dashes (" - 50,000");
-            // reject dotted decimals/sections (".500"), slashes ("/500"), clock/ratios ("10:500"),
-            // and identifier dashes ("ID-500").
-            let prev_sep = match prev_char {
-                Some('.' | '/') => true,
-                Some(':') => prev_prev_char.is_some_and(|c| c.is_ascii_digit()),
-                Some('-') => prev_prev_char.is_some_and(|c| c.is_ascii_alphanumeric()),
-                _ => false,
-            };
-            let mut next_chars = masked[end..].chars();
-            let next_char = next_chars.next();
-            let next_next_char = next_chars.next();
-            // Allow sentence-ending period (e.g. "was 9,08,580." or "24 lakh."); reject dotted
-            // version/section/date fragments where '.' is followed by alphanumeric (e.g. "15.06").
-            let next_sep = match next_char {
-                Some('/') => true,
-                Some('.') | Some(':') => next_next_char.is_some_and(|c| c.is_ascii_alphanumeric()),
-                Some('-') => next_next_char.is_some_and(|c| c.is_ascii_alphabetic()),
-                _ => false,
-            };
-            if prev_sep || next_sep {
+            if printed_count(&caps[1], caps.get(2).map(|u| u.as_str())) != Some(count) {
                 continue;
             }
-            let unit = caps.get(2).map(|u| u.as_str());
-            let mult = candidate_scale_multiplier(unit);
-            let num_clean = m.as_str().replace(',', "");
-            let Ok(base) = num_clean.parse::<f64>() else {
-                continue;
-            };
-            if !base.is_finite() {
-                continue;
-            }
-            // Require candidate/applicant/student context nearby and exclude currency/vacancy/notice numbers.
-            let mut ctx_start = start.saturating_sub(140);
-            while ctx_start < start && !masked.is_char_boundary(ctx_start) {
-                ctx_start += 1;
-            }
-            let mut ctx_end = (end + 140).min(masked.len());
-            while ctx_end > end && !masked.is_char_boundary(ctx_end) {
-                ctx_end -= 1;
-            }
-            let mut prefix_start = start.saturating_sub(32);
-            while prefix_start < start && !masked.is_char_boundary(prefix_start) {
-                prefix_start += 1;
-            }
-            let mut suffix_end = (end + 32).min(masked.len());
-            while suffix_end > end && !masked.is_char_boundary(suffix_end) {
-                suffix_end -= 1;
-            }
-            if NON_CANDIDATE_PREFIX_RE.is_match(&masked[prefix_start..start])
-                || NON_CANDIDATE_SUFFIX_RE.is_match(&masked[end..suffix_end])
+            let found = caps.get(0).unwrap();
+            let before = &masked[..found.start()];
+            let after = &masked[found.end()..];
+            let prefix = &before[before.ceil_char_boundary(before.len().saturating_sub(160))..];
+            let suffix = &after[..after.floor_char_boundary(140)];
+            if prefix.ends_with(['.', '-', ','])
+                || suffix.starts_with('-')
+                || suffix
+                    .strip_prefix(['.', ':'])
+                    .is_some_and(|s| s.starts_with(char::is_alphanumeric))
+                || NON_CANDIDATE_PREFIX_RE.is_match(prefix)
+                || NON_CANDIDATE_SUFFIX_RE.is_match(suffix)
             {
                 continue;
             }
-            if !CANDIDATE_CONTEXT_RE.is_match(&masked[ctx_start..ctx_end]) {
-                continue;
-            }
-            if unit.is_some() {
-                if ((base * mult) - target).abs() <= scaled_tol {
+            if let Some(phrase) = CANDIDATE_PHRASE_RE.find(suffix) {
+                if !NON_CANDIDATE_SUFFIX_RE.is_match(&suffix[phrase.end()..]) {
                     return true;
                 }
-            } else if !num_clean.contains('.') {
-                if let Ok(exact) = num_clean.parse::<i64>() {
-                    if exact == count {
-                        return true;
-                    }
-                }
-            } else if (base - target).abs() <= 1e-6 {
+            } else if CANDIDATE_LABEL_RE.is_match(prefix) {
                 return true;
             }
         }
@@ -1672,34 +1637,7 @@ fn indian_fy_from_date(dt: Option<NaiveDate>) -> String {
 }
 
 fn parse_optional_nonneg_int(val: Option<&Value>, max_val: i64) -> Option<i64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) => None,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                return (0..=max_val).contains(&i).then_some(i);
-            }
-            if let Some(u) = n.as_u64() {
-                return (u <= max_val as u64).then_some(u as i64);
-            }
-            if let Some(f) = n.as_f64() {
-                if !f.is_finite() || f.fract() != 0.0 || f < 0.0 || f > max_val as f64 {
-                    return None;
-                }
-                return Some(f as i64);
-            }
-            None
-        }
-        Value::String(s) => {
-            let cleaned = s.trim().replace(',', "");
-            if cleaned.is_empty() {
-                return None;
-            }
-            let parsed = cleaned.parse::<i64>().ok()?;
-            (0..=max_val).contains(&parsed).then_some(parsed)
-        }
-        _ => None,
-    }
+    to_int_opt(val).filter(|n| (0..=max_val).contains(n))
 }
 
 fn value_as_nonempty_str(val: Option<&Value>) -> Option<String> {
@@ -4595,6 +4533,91 @@ mod tests {
         let out_null = run_p9(&recs, &ctx_null).expect("run_p9 null notice_date");
         assert_eq!(out_null.leads.len(), 1);
         assert_eq!(out_null.unevaluable_count, 0);
+    }
+
+    fn printed_candidate_count(count: i64, text: &str) -> bool {
+        let segments = build_segments(&[&page_rec("primary", text, None)], "primary");
+        verify_affected_candidates_in_segments(count, &segments)
+    }
+
+    #[test]
+    fn candidate_count_is_exact_and_keeps_the_printed_units() {
+        for (count, text) in [
+            (500_000, "4.99 lakh candidates attended."),
+            (50_000, "0.499 lakh applicants sat for the exam."),
+            (100_000, "1,00,00,0 registered candidates."),
+            (50_000, "50,000.00000001 candidates attended."),
+            (50, "50% of candidates attended."),
+            (50, "Attendance: 50 per cent of the registered candidates."),
+            (50, "Registration is open. Candidates: -50."),
+            (50, "Between 25–50 students sat for this exam."),
+            (50, "Applications from 50 to 100 candidates."),
+            (50, "Candidate roll number: 50."),
+            (50, "Candidates paid a processing charge of 50."),
+            (
+                50,
+                "Registration for candidates closed. There were 50 vacancies.",
+            ),
+            (50, "Candidates were present. There were 50 rooms."),
+            (50, "50 candidate feedback submissions."),
+            (50, "Candidates: 50 exam centres."),
+            (2024, "Candidates registered in 2024."),
+            (2024, "Candidates who appeared in the June 2024 exam: 50."),
+            (50, "Over 50 applicants."),
+            (50, "The 50th candidate appeared for the exam."),
+            (50, "At least 50 candidates were shortlisted."),
+            (50, "50 candidate ID cards."),
+            (50, "The fee is ₹50 per candidate."),
+            (50, "A total of 50,000 candidates were affected."),
+        ] {
+            assert!(!printed_candidate_count(count, text), "{text}");
+        }
+        for (count, text) in [
+            (500_000, "5 lakh registered candidates attended."),
+            (50_000, "0.05 million applicants appeared."),
+            (1_200_000, "1,200,000 shortlisted students."),
+            (908_580, "Appeared: 9,08,580."),
+            (369, "Results of 369 Class X students were withheld."),
+            (302, "302 (190 + 85 + 27) candidates were recommended."),
+            (60, "60 (Sixty) candidates appeared."),
+            (50, "Candidates - 50."),
+            (50, "Total attendance: 50."),
+            (50, "50 appeared for the examination."),
+            (50, "Candidates who appeared in the June 2024 exam: 50."),
+        ] {
+            assert!(printed_candidate_count(count, text), "{text}");
+        }
+        assert_eq!(
+            parse_optional_nonneg_int(Some(&json!("1,00,00,0")), MAX_CANDIDATES_COUNT),
+            None
+        );
+        assert_eq!(
+            parse_optional_nonneg_int(Some(&json!("1,00,000")), MAX_CANDIDATES_COUNT),
+            Some(100_000)
+        );
+    }
+
+    #[test]
+    fn rounded_candidate_figure_cannot_push_a_lead_to_critical() {
+        let mut spec = base_spec("delayed", "administrative_or_logistical", false);
+        spec.insert("is_anchor_case".into(), json!(false));
+        spec.insert("delay_days".into(), json!(1));
+        spec.insert("affected_candidates_count".into(), json!(500_000));
+        let mut ctx = Map::new();
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        let recs = [page_rec("primary",
+            "Public Notice: UGC-NET scheduled on 18.06.2024 is delayed to 19.06.2024 affecting 4.99 lakh candidates.", None)];
+        let result = run_p9(&recs, &ctx).unwrap();
+        let lead = &result.leads[0];
+        assert_eq!(lead.severity, Severity::Medium);
+        assert_eq!(
+            lead.anomaly_metrics["affected_candidates_count"],
+            Value::Null
+        );
+        assert_eq!(
+            lead.anomaly_metrics["unverified_affected_candidates_claimed"],
+            json!(500_000)
+        );
     }
 
     #[test]
