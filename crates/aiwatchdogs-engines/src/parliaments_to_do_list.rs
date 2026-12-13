@@ -13,12 +13,12 @@ use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, scan_forbidden_terms, scrub_pii,
 };
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
-    digest_gate_failure_reason_for_code, parse_rfc3339_date_ist, slice_scrubbed_char_window,
+    digest_gate_failure_reason_for_code, parse_reporting_date, slice_scrubbed_char_window,
     truncate_scrubbed_then_neutralize, validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
@@ -199,83 +199,53 @@ fn normalize_recorded_status(raw_status: &str) -> String {
         .replace_all(raw_status, " ")
         .trim()
         .to_uppercase();
-    if text.is_empty() {
-        return "unknown".to_string();
+    // A pending request to drop an assurance is not a recorded decision.
+    // Recognize the register values and their documented annotations only.
+    match text.as_str() {
+        "" => "unknown",
+        "PENDING" | "P" => "pending",
+        "PARTLY IMPLEMENTED"
+        | "PARTLY_IMPLEMENTED"
+        | "PIMP"
+        | "PARTIALLY IMPLEMENTED"
+        | "PARTLY FULFILLED"
+        | "PARTIAL"
+        | "PARTLY IMPLEMENTED (PENDING)" => "partly_implemented",
+        "DROPPED" | "DROP" | "DRP" | "DROPPED (PENDING CONFIRMATION)" => "dropped",
+        "FULLY IMPLEMENTED" | "FULLY_IMPLEMENTED" | "FIMP" | "IMPLEMENTED" | "FULFILLED"
+        | "FULLY FULFILLED" => "fully_implemented",
+        _ => return text.to_lowercase().replace(' ', "_"),
     }
-    // Check partly-implemented and dropped BEFORE substring "PENDING" so statuses like
-    // "PARTLY IMPLEMENTED (PENDING)" or "DROPPED (PENDING CONFIRMATION)" are classified accurately.
-    if matches!(
-        text.as_str(),
-        "PARTLY IMPLEMENTED" | "PIMP" | "PARTIALLY IMPLEMENTED" | "PARTLY FULFILLED" | "PARTIAL"
-    ) || (text.contains("PART")
-        && (text.contains("IMPL") || text.contains("FULF"))
-        && !text.contains("NOT PART"))
-    {
-        return "partly_implemented".to_string();
-    }
-    if matches!(text.as_str(), "DROPPED" | "DROP" | "DRP")
-        || (text.contains("DROP") && !text.contains("NOT DROP"))
-    {
-        return "dropped".to_string();
-    }
-    if matches!(
-        text.as_str(),
-        "FULLY IMPLEMENTED" | "FIMP" | "IMPLEMENTED" | "FULFILLED" | "FULLY FULFILLED"
-    ) {
-        return "fully_implemented".to_string();
-    }
-    if text == "PENDING"
-        || text == "P"
-        || (text.contains("PENDING") && !text.contains("NOT PENDING"))
-    {
-        return "pending".to_string();
-    }
-    let fallback = NON_ALNUM_SPACE_RE
-        .replace_all(&text.to_lowercase(), "_")
-        .replace(' ', "_")
-        .trim_matches('_')
-        .to_string();
-    if fallback.is_empty() {
-        "unknown".to_string()
-    } else {
-        fallback
-    }
+    .to_string()
 }
 
 fn parse_parliament_date(val: Option<&Value>) -> Option<NaiveDate> {
-    let raw = val_to_str(val).trim().to_string();
-    if raw.is_empty()
-        || matches!(
-            raw.to_lowercase().as_str(),
-            "null" | "none" | "na" | "n/a" | "-" | "--"
-        )
-    {
+    let raw = val?.as_str()?.trim();
+    if raw.is_empty() {
         return None;
     }
-    if let Some(ist_dt) = parse_rfc3339_date_ist(&raw) {
-        return Some(ist_dt);
-    }
-    let head = raw
-        .split('T')
-        .next()
-        .unwrap_or(&raw)
-        .split(' ')
-        .next()
-        .unwrap_or(&raw)
-        .trim();
-    for fmt in [
-        "%Y-%m-%d", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%d-%b-%Y", "%d/%b/%Y",
-    ] {
-        if let Ok(dt) = NaiveDate::parse_from_str(head, fmt) {
-            return Some(dt);
-        }
-    }
-    for fmt in ["%d %b %Y", "%d %B %Y"] {
-        if let Ok(dt) = NaiveDate::parse_from_str(&raw, fmt) {
-            return Some(dt);
-        }
-    }
-    None
+    parse_reporting_date(raw)
+        .or_else(|| {
+            ["%d.%m.%Y", "%d-%b-%Y", "%d/%b/%Y", "%d %b %Y", "%d %B %Y"]
+                .iter()
+                .find_map(|fmt| NaiveDate::parse_from_str(raw, fmt).ok())
+        })
+        .or_else(|| {
+            [
+                "%d/%m/%Y %H:%M:%S%.f",
+                "%d/%m/%Y %H:%M",
+                "%d-%m-%Y %H:%M:%S%.f",
+                "%d-%m-%Y %H:%M",
+                "%d.%m.%Y %H:%M:%S%.f",
+                "%d.%m.%Y %H:%M",
+            ]
+            .iter()
+            .find_map(|fmt| {
+                NaiveDateTime::parse_from_str(raw, fmt)
+                    .ok()
+                    .map(|dt| dt.date())
+            })
+        })
 }
 
 fn parse_ls_imp_record_no(val: Option<&Value>) -> (Option<String>, Option<NaiveDate>) {
@@ -1352,22 +1322,11 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let fiscal_year = indian_fy_from_date(promise_dt, &safe_session);
 
-    let raw_status_src = {
-        let r = val_to_str(row.get("status")).trim().to_string();
-        if !r.is_empty() {
-            r
-        } else {
-            val_to_str(spec.get("raw_status")).trim().to_string()
-        }
-    };
+    // The task records the catalog snapshot. Only the selected register
+    // row can attest to its status. Classify before shortening for display.
+    let raw_status_src = val_to_str(row.get("status"));
+    let recorded_status = normalize_recorded_status(&raw_status_src);
     let raw_status = clean_parliament_text(&raw_status_src, Some(60));
-    let recorded_status = normalize_recorded_status(if !raw_status.is_empty() {
-        &raw_status
-    } else {
-        spec.get("recorded_status")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    });
 
     let secondary_role_raw = val_to_str(spec.get("secondary_role")).trim().to_lowercase();
     let secondary_role: Option<&str> = match secondary_role_raw.as_str() {
@@ -2291,7 +2250,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_register_queries_match_their_catalog_questions() {
+    fn pinned_register_queries_and_statuses_match_the_catalog() {
         // Build the lookup row from the URL independently of the task's
         // identity. No primary response or follow-up PDF is requested.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2302,6 +2261,13 @@ mod tests {
         for task in tasks {
             let p = &task["payload"];
             let spec = p["context"]["parliaments_to_do_list"].as_object().unwrap();
+            assert_eq!(
+                normalize_recorded_status(spec["raw_status"].as_str().unwrap()),
+                spec["recorded_status"].as_str().unwrap(),
+                "{}",
+                task["id"]
+            );
+            assert!(parse_parliament_date(spec.get("promise_date")).is_some());
             let url = url::Url::parse(p["retrieval_url"].as_str().unwrap()).unwrap();
             let mut row = Record::new();
             for (key, value) in url.query_pairs() {
@@ -2323,6 +2289,74 @@ mod tests {
                 task["id"]
             );
         }
+    }
+
+    #[test]
+    fn only_established_register_statuses_can_decide_an_assurance() {
+        let ctx = rec(json!({"as_of_date":"2025-01-01","parliaments_to_do_list":{
+            "assurance_ref":"LS-101","house_code":"LS","raw_status":"PENDING",
+            "recorded_status":"pending","ministry":"Finance"
+        }}));
+        for status in [
+            Value::Null,
+            json!(""),
+            json!("DROP REQUEST PENDING"),
+            json!("NOT YET DROPPED"),
+            json!("NO LONGER PENDING"),
+            json!("DEPARTMENT IMPLEMENTATION NOTE"),
+            json!("PROPOSED TO BE PARTLY IMPLEMENTED"),
+            json!("PENDING?"),
+        ] {
+            let row = rec(json!({"assuNo":"LS-101","status":status,"date":"2024-01-01"}));
+            let out = run_p6(&[row], &ctx).unwrap();
+            assert_eq!(out.unevaluable_count, 1, "{status}");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 0);
+        }
+        for (raw, expected) in [
+            ("PENDING", "pending"),
+            ("FIMP", "fully_implemented"),
+            ("Fully Implemented", "fully_implemented"),
+            ("DROPPED", "dropped"),
+            ("PARTLY IMPLEMENTED", "partly_implemented"),
+            ("PARTLY IMPLEMENTED (PENDING)", "partly_implemented"),
+            ("DROPPED (PENDING CONFIRMATION)", "dropped"),
+        ] {
+            assert_eq!(normalize_recorded_status(raw), expected);
+        }
+    }
+
+    #[test]
+    fn parliamentary_dates_require_the_entire_value_and_a_valid_time() {
+        for raw in [
+            "2024-01-01T29:70:00",
+            "2024-01-01Tbad",
+            "2024-01-01 revised",
+            "03/01/2024 tentative",
+            "2024-01-01 25:05",
+            "2024-01-01T00:00:00+27:00",
+        ] {
+            assert!(parse_parliament_date(Some(&json!(raw))).is_none(), "{raw}");
+        }
+        for raw in [
+            "2024-04-01T05:00:00",
+            "01/04/2024 11:05",
+            "01.04.2024",
+            "01-Apr-2024",
+            "1 April 2024",
+            "2024-03-31T19:00:00Z",
+        ] {
+            assert_eq!(
+                parse_parliament_date(Some(&json!(raw))),
+                NaiveDate::from_ymd_opt(2024, 4, 1),
+                "{raw}"
+            );
+        }
+        let row = rec(json!({"assuNo":"LS-100","status":"PENDING","date":"2024-01-01T25:01:00"}));
+        let ctx = rec(
+            json!({"as_of_date":"2025-01-01","parliaments_to_do_list":{"assurance_ref":"LS-100","house_code":"LS","ministry":"Finance"}}),
+        );
+        assert_eq!(run_p6(&[row], &ctx).unwrap().unevaluable_count, 1);
     }
 
     #[test]
