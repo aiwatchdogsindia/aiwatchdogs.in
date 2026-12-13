@@ -116,7 +116,7 @@ def _encode_cell_for_hash(val: Any) -> Any:
     if isinstance(norm, bytes):
         return {"b": norm.hex()}
     if isinstance(norm, float):
-        return f"f:{norm:.15g}"
+        return f"f:{norm.hex()}"
     if isinstance(norm, int):
         return f"i:{norm}"
     return f"s:{norm}"
@@ -198,6 +198,10 @@ def migrate(
             "so every table, constraint, and index matches the binary."
         )
 
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    # SQLite derives new WAL/SHM permissions from the database file.
+    _enforce_sqlite_file_permissions(sqlite_path)
     owns_pg = pg_conn is None
     if owns_pg:
         if not pg_url:
@@ -213,7 +217,7 @@ def migrate(
     summary: dict[str, dict[str, Any]] = {}
     try:
         sq.execute("PRAGMA journal_mode = WAL")
-        sq.execute("PRAGMA synchronous = NORMAL")
+        sq.execute("PRAGMA synchronous = FULL")
         sq.execute("PRAGMA cache_size = -64000")
         sq.execute("PRAGMA temp_store = MEMORY")
         sq.execute("PRAGMA foreign_keys = OFF")
@@ -221,6 +225,9 @@ def migrate(
         pg_cur = pg.cursor()
         pg_cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
+        # Explicit BEGIN also protects DDL. Closing the connection rolls back
+        # the entire replacement on any exception, including SystemExit.
+        sq.execute("BEGIN IMMEDIATE")
         sq_tables = list_sqlite_tables(sq)
         pg_tables = list_pg_tables(pg_cur)
 
@@ -306,13 +313,12 @@ def migrate(
         )
 
         # Clear any pre-seeded rows in target SQLite before importing exact Postgres state.
-        with sq:
-            if drop_lower_handle_idx:
-                sq.execute("DROP INDEX IF EXISTS uq_agents_lower_handle")
-            for table in common_tables:
-                sq.execute(f"DELETE FROM {quote_sqlite_ident(table)}")
+        if drop_lower_handle_idx:
+            sq.execute("DROP INDEX IF EXISTS uq_agents_lower_handle")
+        for table in common_tables:
+            sq.execute(f"DELETE FROM {quote_sqlite_ident(table)}")
 
-        mismatches: list[str] = []
+        expected: dict[str, tuple[int, RowMultisetHasher]] = {}
         for idx, table in enumerate(common_tables):
             cols = table_cols[table]
             pg_table_q = quote_pg_ident(table, pg)
@@ -326,22 +332,28 @@ def migrate(
             with pg.cursor(name=f"awd_migrate_{idx}") as stream_cur:
                 stream_cur.itersize = batch_size
                 stream_cur.execute(f"SELECT {pg_col_sql} FROM {pg_table_q}")
-                with sq:
-                    while True:
-                        batch = stream_cur.fetchmany(batch_size)
-                        if not batch:
-                            break
-                        norm_batch = []
-                        for row in batch:
-                            norm_row = tuple(normalize_cell(c) for c in row)
-                            pg_hasher.update_row(norm_row)
-                            norm_batch.append(norm_row)
-                        sq.executemany(insert_sql, norm_batch)
+                while True:
+                    batch = stream_cur.fetchmany(batch_size)
+                    if not batch:
+                        break
+                    norm_batch = []
+                    for row in batch:
+                        norm_row = tuple(normalize_cell(c) for c in row)
+                        pg_hasher.update_row(norm_row)
+                        norm_batch.append(norm_row)
+                    sq.executemany(insert_sql, norm_batch)
 
             pg_cur.execute(f"SELECT COUNT(*) FROM {pg_table_q}")
             pg_cnt = int(pg_cur.fetchone()[0])
 
-            # Stream full-column SHA-256 parity directly from target SQLite in O(1) RAM.
+            expected[table] = (pg_cnt, pg_hasher)
+
+        # Verify the final state. A later table's triggers may have changed
+        # rows in an earlier table after its insert completed.
+        mismatches: list[str] = []
+        for table, (pg_cnt, pg_hasher) in expected.items():
+            sq_table_q = quote_sqlite_ident(table)
+            sq_col_sql = ", ".join(quote_sqlite_ident(c) for c in table_cols[table])
             sq_hasher = RowMultisetHasher()
             sq_cur = sq.execute(f"SELECT {sq_col_sql} FROM {sq_table_q}")
             while True:
@@ -369,20 +381,26 @@ def migrate(
         if mismatches:
             raise SystemExit(f"ERROR: migration count/SHA-256 parity failures detected: {mismatches}")
 
-        # Restore FULL durability, enforce foreign key & B-tree integrity checks + WAL checkpoint.
-        sq.execute("PRAGMA synchronous = FULL")
-        sq.execute("PRAGMA foreign_keys = ON")
-        fk_errors = sq.execute("PRAGMA foreign_key_check").fetchall()
+        # foreign_key_check works even while enforcement is off for unordered imports.
+        fk_errors = sq.execute("PRAGMA foreign_key_check").fetchmany(5)
         if fk_errors:
             raise SystemExit(
-                f"ERROR: SQLite foreign_key_check failed ({len(fk_errors)} violations): {fk_errors[:5]}"
+                f"ERROR: SQLite foreign_key_check failed (first five violations): {fk_errors}"
             )
         integrity = [r[0] for r in sq.execute("PRAGMA integrity_check").fetchall()]
         if integrity != ["ok"]:
             raise SystemExit(f"ERROR: SQLite integrity_check failed: {integrity}")
 
         sq.execute("ANALYZE")
-        sq.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        sq.commit()
+        # The runbook copies just the main file. Never signal a safe copy
+        # while another reader prevents a complete checkpoint.
+        busy, frames, checkpointed = sq.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy or frames != 0 or checkpointed != 0:
+            raise SystemExit(
+                "ERROR: migration committed but WAL checkpoint incomplete. "
+                "Close other connections and checkpoint before copying the database."
+            )
         print("\nAll tables passed full-column SHA-256 parity; PRAGMA integrity_check = ok; foreign_key_check = 0.")
     finally:
         sq.close()
