@@ -156,3 +156,48 @@ fn tamil_nadu_uses_the_revised_budget_column_and_does_not_compare_an_absent_budg
         assert_eq!(out.cleared_count + out.leads.len(), 1);
     }
 }
+
+#[test]
+fn kerala_demand_xii_keeps_police_separate_from_vigilance() {
+    let police = "50846020 1659 50847679 58576501 1734 58578235 XII";
+    let vigilance = "1213110 79068 1292178 1606586 94838 1701424 XII";
+    let id = "police-kerala-2055-2026-27";
+    let left = "2055 യ ൊലീസ് 45096501171 983315 45097484486 50445051 1651 50446702";
+    for right in [
+        format!("{police}\n{vigilance}"),
+        format!("{vigilance}\n{police}"),
+    ] {
+        let out = read_head(id, &[(28, left), (29, &right)]);
+        assert_eq!(out.unevaluable_count, 0);
+        assert_eq!(
+            out.engine_meta["readings"][0]["values"],
+            json!({"be":50446702., "re":50847679., "be_next":58578235.})
+        );
+        assert_eq!(out.leads[0].citations[1].extra["printed_line"], police);
+        assert_eq!(out.leads[0].citations[1].page, Some(29));
+    }
+    let invalid = read_head(id, &[(28, left), (29, vigilance)]);
+    assert_eq!(invalid.unevaluable_count, 1);
+    assert!(invalid.leads.is_empty());
+}
+
+#[test]
+fn kerala_capital_head_reads_estimate_totals_from_both_pages() {
+    let out = read_head(
+        "police-kerala-4055-2026-27",
+        &[
+            (
+                42,
+                "4055 പെലവ് 377345436 860979 378206415 534899 534899\nCapital Outlay on Police",
+            ),
+            (43, "1025107 1025107 546000 546000 XII"),
+        ],
+    );
+    assert_eq!(out.unevaluable_count, 0);
+    assert_eq!(
+        out.engine_meta["readings"][0]["values"],
+        json!({"be":534899., "re":1025107., "be_next":546000.})
+    );
+    assert_eq!(out.leads.len(), 2);
+    assert_eq!(out.monetary_audited_inr, 1_025_107_000.);
+}

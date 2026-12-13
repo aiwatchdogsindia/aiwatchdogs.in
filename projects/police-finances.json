@@ -1577,7 +1577,7 @@
                 },
                 {
                   "page": 29,
-                  "pattern": "^\\d+ \\d+ \\d+ \\d+ \\d+ \\d+ XII$",
+                  "pattern": "^[0-9]+ 1659 [0-9]+ [0-9]+ 1734 [0-9]+ XII$",
                   "values": {
                     "re": 2,
                     "be_next": 5
@@ -1611,7 +1611,7 @@
         "known_caveats": [
           "Kerala presented a Revised Budget for 2026-27 in June 2026 (after the original budget of January 2026). This uses the Revised Annual Financial Statement, so 'BE 2026-27' is the Revised Budget Estimate 2026-27. The revised budget cut 2055 Police non-plan by Rs 721,70,54 thousand (Revised Demand for Grants Abstract, Demand XII: original 65795290, revised 58578236 thousand, gross).",
           "The URL is the Finance Department's file-download endpoint (fileViewer.jsp); it returns the PDF itself (Content-Type application/pdf, Content-Disposition attachment 'Revised-Annual-Financial-Statement12.pdf'), not an HTML viewer.",
-          "Each head spans two facing pages: Accounts 2024-25 and BE 2025-26 on the left page (with the head code and name), RE 2025-26 and Revised BE 2026-27 on the right page, whose rows carry only a Demand Number. On page 29 the first row (Demand XII) is 2055 Police; on page 43 the first row (Demand XII) is 4055. The patterns match the first six-figure (page 29) / four-figure (page 43) row ending in XII; the next XII row on page 29 is 2062 Vigilance, which comes later.",
+          "Read BE on the left page and the revised estimate and next budget on the facing page. Two rows on page 29 have Demand XII. The printed charged columns of 1,659 and 1,734 thousand identify Police (2055) and distinguish it from Vigilance (2062). Read the separate total columns for the comparison. Page 43 has one four-figure Demand XII row for the capital head (4055).",
           "Accounts 2024-25 are printed in rupees while the estimates are in Rs thousand, so Actuals are omitted (three figures per head). For reference the printed Accounts 2024-25 totals are 2055: Rs 45097484486 and 4055: Rs 378206415.",
           "Figures are voted plus charged totals and are net of recoveries; they match the Detailed Budget Estimates Volume I (Demand XII) 'Total_ Net' rows (Plan + Non-plan) to the thousand, e.g. 4055 RE 2025-26 1022608 + 2499 = 1025107 and BE 2026-27 546000 + 0 (gross 548500 less 2500 deduct recoveries)."
         ]
@@ -1647,11 +1647,11 @@
               "parts": [
                 {
                   "page": 42,
-                  "pattern": "^4055\\s*$",
+                  "pattern": "^4055 [ഀ-ൿ ]+ [0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9]+$",
                   "values": {
                     "be": 5
                   },
-                  "lines_after": 2
+                  "lines_after": 1
                 },
                 {
                   "page": 43,
@@ -1689,7 +1689,7 @@
         "known_caveats": [
           "Kerala presented a Revised Budget for 2026-27 in June 2026 (after the original budget of January 2026). This uses the Revised Annual Financial Statement, so 'BE 2026-27' is the Revised Budget Estimate 2026-27. The revised budget cut 2055 Police non-plan by Rs 721,70,54 thousand (Revised Demand for Grants Abstract, Demand XII: original 65795290, revised 58578236 thousand, gross).",
           "The URL is the Finance Department's file-download endpoint (fileViewer.jsp); it returns the PDF itself (Content-Type application/pdf, Content-Disposition attachment 'Revised-Annual-Financial-Statement12.pdf'), not an HTML viewer.",
-          "Each head spans two facing pages: Accounts 2024-25 and BE 2025-26 on the left page (with the head code and name), RE 2025-26 and Revised BE 2026-27 on the right page, whose rows carry only a Demand Number. On page 29 the first row (Demand XII) is 2055 Police; on page 43 the first row (Demand XII) is 4055. The patterns match the first six-figure (page 29) / four-figure (page 43) row ending in XII; the next XII row on page 29 is 2062 Vigilance, which comes later.",
+          "Read BE on the left page and the revised estimate and next budget on the facing page. Two rows on page 29 have Demand XII. The printed charged columns of 1,659 and 1,734 thousand identify Police (2055) and distinguish it from Vigilance (2062). Read the separate total columns for the comparison. Page 43 has one four-figure Demand XII row for the capital head (4055).",
           "Accounts 2024-25 are printed in rupees while the estimates are in Rs thousand, so Actuals are omitted (three figures per head). For reference the printed Accounts 2024-25 totals are 2055: Rs 45097484486 and 4055: Rs 378206415.",
           "Figures are voted plus charged totals and are net of recoveries; they match the Detailed Budget Estimates Volume I (Demand XII) 'Total_ Net' rows (Plan + Non-plan) to the thousand, e.g. 4055 RE 2025-26 1022608 + 2499 = 1025107 and BE 2026-27 546000 + 0 (gross 548500 less 2500 deduct recoveries)."
         ]
