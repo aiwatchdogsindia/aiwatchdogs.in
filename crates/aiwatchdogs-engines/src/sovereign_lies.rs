@@ -183,17 +183,28 @@ static ARREARS_DOCUMENTARY_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid ARREARS_DOCUMENTARY_CUE_RE")
 });
-static NEGATED_ARREARS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:\b(?:no|nil|zero|without|cleared|settled|fully\s+paid|fully\s+disbursed)\s+(?:pending\s+|outstanding\s+|overdue\s+|unpaid\s+|further\s+)?(?:arrears?|dues?|backlog|liabilit(?:y|ies)|shortfall|deficit|default|pending(?:\s+(?:dues?|claims?|amount|payments?|arrears?))?)\b|\b(?:arrears?|dues?|backlog|liabilit(?:y|ies)|shortfall|deficit|default|pending\s+(?:dues?|claims?|amount|payments?|arrears?))\s+(?:(?:are|is|were|was|have\s+been|has\s+been|had\s+been|stand|stood|remained?)\s+)?(?:nil|zero|0(?:\.0+)?|cleared|settled|fully\s+paid|fully\s+disbursed|paid\s+in\s+full|settled\s+in\s+full|disbursed\s+in\s+full|not\s+(?:pending|due|overdue))\b)",
-    )
-    .expect("valid NEGATED_ARREARS_RE")
+static ARREARS_CLAUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[;!\n?]|\.\s+|\b(?:but|however|whereas|yet)\b").expect("valid payment clause")
 });
-static ZERO_RELEASE_PROSE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:\b(?:zero|nil)\s+(?:fund(?:s|ing)?|release(?:s|d)?|disburs(?:al|ement|ements)?|grant(?:s)?|allocation|outlay|sanction|payment|expenditure)\b|\b(?:fund(?:s|ing)?|release(?:s|d)?|disburs(?:al|ement|ements)?|grant(?:s)?|allocation|outlay|sanction|payment|expenditure)\b[^.;\n]{0,40}\b(?:nil|zero|0\.00)\b)",
-    )
-    .expect("valid ZERO_RELEASE_PROSE_RE")
+static NEGATED_ARREARS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ix)
+        \b(?:no|nil|zero|without|not|cleared|settled|fully\s+(?:paid|disbursed))\s+
+         (?:(?:information\s+on|data\s+on|pending|outstanding|overdue|unpaid|further|any)\s+){0,3}
+         (?:arrears?|dues?|backlog|liabilit(?:y|ies)|shortfall|deficit|default|pending|delays?|overdue|outstanding|unpaid|unspent|cut)\b
+        |\b(?:arrears?|dues?|backlog|liabilit(?:y|ies)|shortfall|deficit|default|pending|outstanding|overdue)\b
+         (?:\s+(?:dues?|claims?|amount|payments?|arrears?))?
+         (?:\s+(?:are|is|were|was|have\s+been|has\s+been|had\s+been|stand|stood|remained?))?
+         [\s:=]+(?:nil|zero|none|cleared|settled|(?:fully\s+)?(?:paid|disbursed)|not\s+(?:pending|due|overdue|outstanding|available))\b
+        |\b(?:pending\s+(?:verification|confirmation|validation)|(?:arrears?|dues?)\s+(?:data|information|status)\s+(?:is\s+)?(?:unknown|unavailable|not\s+available)|cut[\s-]?off)\b")
+        .expect("valid negative payment status")
+});
+static ZERO_ARREARS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:arrears?|dues?|pending|outstanding|backlog|shortfall|deficit)\b(?:\s+(?:amount|payments?|claims?|dues?|arrears?))?(?:\s+(?:are|is|was|were|of|stood at))?[\s:=]+(?:(?:rs\.?|inr|₹)\s*)?0+(?:\.0+)?\b")
+        .expect("valid zero balance")
+});
+static OTHER_ARREARS_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:no|not|year|date|since|paid|resolved|cleared|settled|disbursed|recovered|waived|cancelled)\b")
+        .expect("valid status or metadata field")
 });
 static ARREARS_COL_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:arrears?|pending|dues?|unpaid|outstanding|shortfall|deficit|backlog|liabilit(?:y|ies))\b")
@@ -1554,19 +1565,44 @@ fn is_bare_extension_token(tok: &str) -> bool {
 }
 
 fn has_positive_arrears_cue(text: &str) -> bool {
-    if text.trim().is_empty() {
-        return false;
+    let text = text.to_ascii_lowercase().replace("rs. ", "rs ");
+    ARREARS_CLAUSE_RE.split(&text).any(|clause| {
+        if NEGATED_ARREARS_RE.is_match(clause)
+            || ZERO_ARREARS_RE.find_iter(clause).any(|m| {
+                !clause[m.end()..]
+                    .strip_prefix('.')
+                    .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        {
+            return false;
+        }
+        if zero_funding_years(clause).is_some() {
+            return true;
+        }
+        ARREARS_DOCUMENTARY_CUE_RE.find_iter(clause).any(|cue| {
+            !matches!(cue.as_str(), "cut" | "less than")
+                || FUNDING_DOMAIN_RE.is_match(clause)
+                || MONETARY_COL_KEY_RE.is_match(clause)
+        })
+    })
+}
+
+fn affirmative_arrears_value(value: &Value) -> bool {
+    match value {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|v| v.is_finite() && v > 0.0),
+        Value::String(s) => {
+            let amount = strip_currency_and_unit_for_amount(s);
+            if let Some(num) = parse_decimal(&amount) {
+                return num > 0.0;
+            }
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "yes" | "true" | "partly paid" | "partially settled"
+            ) || has_positive_arrears_cue(s)
+        }
+        _ => false,
     }
-    let neg_spans: Vec<(usize, usize)> = NEGATED_ARREARS_RE
-        .find_iter(text)
-        .map(|m| (m.start(), m.end()))
-        .collect();
-    let has_unnegated_cue = ARREARS_DOCUMENTARY_CUE_RE.find_iter(text).any(|m| {
-        !neg_spans
-            .iter()
-            .any(|&(ns, ne)| m.start() < ne && m.end() > ns)
-    });
-    has_unnegated_cue || ZERO_RELEASE_PROSE_RE.is_match(text)
 }
 
 fn verify_arrears_documentary_evidence_with_state(
@@ -1578,10 +1614,23 @@ fn verify_arrears_documentary_evidence_with_state(
     if !walkback_tokens.is_empty() && walkback_tokens.iter().all(|t| is_bare_extension_token(t)) {
         return (false, "bare_extension_not_arrears");
     }
+    // Generic language on an unrelated page is insufficient. Require
+    // at least one of the selected revision terms on the supporting page.
+    let tokens = walkback_tokens
+        .iter()
+        .filter(|t| !is_bare_extension_token(t))
+        .map(|t| norm_search(t))
+        .collect::<Vec<_>>();
     let seg_has_cue = walkback_segments
         .iter()
         .filter(|s| s.is_page_text)
-        .any(|s| has_positive_arrears_cue(&s.raw_text));
+        .any(|s| {
+            (tokens.is_empty()
+                || tokens
+                    .iter()
+                    .any(|t| find_token_in_norm(t, &s.norm_text).is_some()))
+                && has_positive_arrears_cue(&s.raw_text)
+        });
     if seg_has_cue {
         return (true, "");
     }
@@ -1610,50 +1659,9 @@ fn verify_arrears_documentary_evidence_with_state(
             }
             let k_spaced = k.replace('_', " ");
             if ARREARS_COL_KEY_RE.is_match(&k_spaced) {
-                // Arrears/pending/dues column proves arrears ONLY when positive (non-zero)!
-                let amt_clean = strip_currency_and_unit_for_amount(trimmed);
-                if amt_clean.is_empty() {
-                    continue;
-                }
-                let amt_low = amt_clean.to_ascii_lowercase();
-                let trimmed_low = trimmed.to_ascii_lowercase();
-                let combined_kv = format!("{k_spaced} {trimmed}");
-                if let Ok(num) = amt_clean.replace(',', "").parse::<f64>() {
-                    if num.is_finite() && num > 0.0 {
-                        return (true, "");
-                    }
-                } else if !is_zero_or_nil_token(&amt_clean)
-                    && !NEGATED_ARREARS_RE.is_match(trimmed)
-                    && !NEGATED_ARREARS_RE.is_match(&combined_kv)
-                    && !matches!(
-                        amt_low.as_str(),
-                        "false"
-                            | "-"
-                            | "–"
-                            | "—"
-                            | "no"
-                            | "none"
-                            | "n/a"
-                            | "na"
-                            | "cleared"
-                            | "settled"
-                            | "zero"
-                            | "nil"
-                            | "not applicable"
-                            | "paid in full"
-                            | "fully paid"
-                            | "fully disbursed"
-                            | "fully settled"
-                            | "not pending"
-                            | "no dues"
-                            | "no arrears"
-                    )
-                    && !trimmed_low.contains("paid in full")
-                    && !trimmed_low.contains("fully disbursed")
-                    && !trimmed_low.contains("fully settled")
-                    && !trimmed_low.contains("not applicable")
-                    && !trimmed_low.contains("not pending")
-                {
+                // A field label alone cannot turn an unknown or already
+                // settled value into positive evidence of arrears.
+                if !OTHER_ARREARS_FIELD_RE.is_match(&k_spaced) && affirmative_arrears_value(v) {
                     return (true, "");
                 }
             } else if is_funding_or_bare_fy_col(&k_spaced) {
@@ -1661,7 +1669,7 @@ fn verify_arrears_documentary_evidence_with_state(
                 if !amt_clean.is_empty() && is_zero_or_nil_token(&amt_clean) {
                     return (true, "");
                 }
-            } else if has_positive_arrears_cue(trimmed) {
+            } else if v.is_string() && has_positive_arrears_cue(trimmed) {
                 return (true, "");
             }
         }
@@ -4516,6 +4524,89 @@ mod tests {
         let out_ok = run_p8(&records_ok, &ctx).expect("run_p8 ok");
         assert_eq!(out_ok.leads[0].monetary_exposure_inr, 60_000_000_000.0);
         assert_eq!(out_ok.leads[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn arrears_columns_must_supply_an_affirmative_value() {
+        for row in [
+            json!({"pending_dues":"unknown"}),
+            json!({"arrears_status":"Paid"}),
+            json!({"arrears_status":"Information unavailable"}),
+            json!({"arrears_status":"Under verification"}),
+            json!({"arrears_status":"Pending verification"}),
+            json!({"arrears_status":"Disputed"}),
+            json!({"arrears_status":"Arrears data unavailable"}),
+            json!({"arrears_inr":"12,34"}),
+            json!({"arrears_inr":"--"}),
+            json!({"pending_claims":{"count":0}}),
+            json!({"pending_dues":"₹ 0.00 Cr."}),
+            json!({"arrears_paid_inr":12500}),
+            json!({"arrears_cleared":true}),
+            json!({"no_arrears":true}),
+            json!({"pending_cases_year":2024}),
+        ] {
+            assert!(
+                !verify_arrears_documentary_evidence(&[], &[], &[rec(row.clone())]).0,
+                "{row}"
+            );
+        }
+        for row in [
+            json!({"pending_dues":"Rs. 0.25 Cr."}),
+            json!({"arrears_inr":"1,23,456.00"}),
+            json!({"has_arrears":true}),
+            json!({"arrears_status":"still pending"}),
+            json!({"arrears_status":"unpaid"}),
+            json!({"outstanding_dues":20}),
+        ] {
+            assert!(
+                verify_arrears_documentary_evidence(&[], &[], &[rec(row.clone())]).0,
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn arrears_prose_respects_payment_status_and_local_negation() {
+        for text in [
+            "All pending arrears have been cleared.",
+            "There is no delay in release of funds.",
+            "No dues are outstanding as of today.",
+            "All dues have been paid in full.",
+            "The pending amount is Rs. 0.00 crore.",
+            "Outstanding dues: ₹0.",
+            "No information on arrears is available.",
+            "Grant released: INR 450 crore with nil pending certificates.",
+            "The cut-off date for application is 4 June.",
+            "Less than a week remains to file the form.",
+        ] {
+            assert!(!has_positive_arrears_cue(text), "{text}");
+        }
+        for text in [
+            "Outstanding dues: ₹0.50 crore.",
+            "The arrears have not been paid.",
+            "Arrears were settled, but new dues remain unpaid.",
+            "The grant has been delayed.",
+            "No funds were released to the scheme.",
+            "The sanctioned outlay was cut by 25 percent.",
+        ] {
+            assert!(has_positive_arrears_cue(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn another_page_cannot_supply_an_unrelated_arrears_cue() {
+        let (mut records, mut ctx) = dated_scheme_case();
+        ctx["sovereign_lies"]["walkback_mechanism"] = json!("arrears_or_unfunded_promise");
+        ctx["sovereign_lies"]["retroactive_impact"] = json!("unfulfilled_arrears");
+        records.push(rec(json!({"page":2,"raw_text":"Another department has pending arrears for its construction works."})));
+        let out = run_p8(&records, &ctx).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.engine_meta["reason"], "arrears_evidence_not_documented");
+        records[1].insert(
+            "raw_text".into(),
+            json!("The amendment led to pending arrears for the same subscribers."),
+        );
+        assert_eq!(run_p8(&records, &ctx).unwrap().leads.len(), 1);
     }
 
     #[test]
