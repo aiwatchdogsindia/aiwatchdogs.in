@@ -510,6 +510,7 @@ export interface VisualParliamentHouseCounts {
   partly_implemented_count?: number;
   dropped?: number;
   dropped_count?: number;
+  other_count?: number;
   leads?: number;
 }
 
@@ -526,8 +527,10 @@ export interface VisualParliamentAnchorCase {
   subject: string;
   recorded_status: string;
   days_elapsed?: number | null;
-  original_promise: string;
-  followup_answer: string;
+  fulfillment_days?: number | null;
+  followup_date?: string | null;
+  original_promise: string | null;
+  followup_answer: string | null;
   source_url?: string | null;
   secondary_url?: string | null;
 }
@@ -562,8 +565,10 @@ export interface VisualParliamentLead {
   recorded_status: string;
   signal_category: string;
   days_elapsed?: number | null;
-  original_promise: string;
-  followup_answer: string;
+  fulfillment_days?: number | null;
+  followup_date?: string | null;
+  original_promise: string | null;
+  followup_answer: string | null;
   status: string;
 }
 

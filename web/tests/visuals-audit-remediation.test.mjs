@@ -1413,3 +1413,22 @@ test('school dashboard separates reviewed states from report volumes and shows t
       reviewed_state_years:0,flagged_single_teacher_schools:0,flagged_single_teacher_enrolments:0}]});
   assert.doesNotMatch(pending, /2023-24 to 2025-26|0 schools/);
 });
+
+test('Parliament labels the follow-up interval separately from the reporting cutoff', () => {
+  const record = { house: 'Lok Sabha', assurance_ref: 'SQ-18/07/544', ministry: 'Road Transport',
+    recorded_status: 'dropped', days_elapsed: 997, fulfillment_days: 14, followup_date: '2024-01-15',
+    original_promise: 'A statement will be made.', followup_answer: 'Closed by committee.' };
+  const html = renderHtml(wrapProviders(React.createElement(ParliamentsToDoListVisualizer, {
+    mission: { slug: 'parliaments-to-do-list', title: 'P6', methodology_code: 'P6' },
+    visualSummary: {
+      parliaments_to_do_list: {
+        total_tasks: 1, anchor_case: record, as_of_date: '2026-09-24',
+        top_leads: [{ ...record, finding_id: 'one', status: 'verified' }],
+      },
+    },
+  })));
+  assert.match(html, /Dropped after 14 days/);
+  assert.match(html, /2024-01-15/);
+  assert.match(html, /2026-09-24/);
+  assert.doesNotMatch(html, /997d|997 days|Fulfilled in|Three independent agents/);
+});

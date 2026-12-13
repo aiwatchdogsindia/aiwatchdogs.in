@@ -1,4 +1,5 @@
 import type { VisualParliamentHouseCounts, VisualParliamentMinistry } from '../../types';
+import { assuranceCount, formatAssuranceStatus } from '../../utils';
 import { safeArr, safeStr } from './shared';
 
 /* ---------- 3F. P6 Parliament's To-Do List: ministerial assurances & follow-up answers ---------- */
@@ -24,46 +25,14 @@ export function p6NormalizeRecordedStatuses(byStatus?: Record<string, number> | 
   other: number;
   total: number;
 } {
-  let pending = 0;
-  let fulfilled = 0;
-  let partly = 0;
-  let dropped = 0;
-  let other = 0;
-
+  const result = { pending: 0, fulfilled: 0, partly: 0, dropped: 0, other: 0, total: 0 };
   for (const [rawKey, rawVal] of Object.entries(byStatus || {})) {
-    const parsed = Number(rawVal);
-    if (!Number.isFinite(parsed) || parsed <= 0) continue;
-    const n = parsed;
-    const key = rawKey.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    // Match Hub `visuals.rs::classify_p6_status`: check partial, drop, and negative qualifiers
-    // before positive "fulfil"/"implement" substrings.
-    if (key.includes('partly') || key.includes('partial')) {
-      partly += n;
-    } else if (key.includes('drop')) {
-      dropped += n;
-    } else if (
-      key.includes('not_fulfil') ||
-      key.includes('unfulfil') ||
-      key.includes('not_implement') ||
-      key.includes('unimplement') ||
-      key.includes('pend')
-    ) {
-      pending += n;
-    } else if (key === 'fimp' || key.includes('fulfil') || key.includes('implement')) {
-      fulfilled += n;
-    } else {
-      other += n;
-    }
+    const count = assuranceCount(rawVal);
+    if (count == null) continue;
+    result[formatAssuranceStatus(rawKey).key] += count;
+    result.total += count;
   }
-
-  return {
-    pending,
-    fulfilled,
-    partly,
-    dropped,
-    other,
-    total: pending + fulfilled + partly + dropped + other,
-  };
+  return result;
 }
 
 export function p6SummarizeHouses(
@@ -72,13 +41,7 @@ export function p6SummarizeHouses(
   let lokSabha = 0;
   let rajyaSabha = 0;
   for (const [rawKey, val] of Object.entries(byHouse || {})) {
-    const rawCount =
-      typeof val === 'number'
-        ? val
-        : val && typeof val === 'object'
-          ? Number(val.tasks)
-          : 0;
-    const count = Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 0;
+    const count = assuranceCount(val && typeof val === 'object' ? val.tasks : val) ?? 0;
     const k = rawKey.trim().toLowerCase().replace(/[\s_-]+/g, '');
     if (k === 'loksabha' || k === 'ls') lokSabha += count;
     else if (k === 'rajyasabha' || k === 'rs') rajyaSabha += count;

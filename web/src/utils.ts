@@ -884,20 +884,22 @@ export interface AssuranceStatusMeta {
 }
 
 export function formatAssuranceStatus(raw?: string | null): AssuranceStatusMeta {
-  const s = (raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
-  if (s === 'pending' || s === 'overdue_pending') {
+  const clean = typeof raw === 'string' ? raw.trim() : '';
+  const s = clean.toLowerCase().replace(/[\s-]+/g, '_');
+  if (['p', 'pending', 'overdue_pending', 'overdue_pending_assurance',
+       'not_fulfilled', 'not_implemented', 'unfulfilled', 'unimplemented'].includes(s)) {
     return { key: 'pending', label: 'Pending', chipClass: 'p6-status p6-status--pending' };
   }
-  if (s === 'fully_implemented' || s === 'fimp' || s === 'fulfilled' || s === 'implemented') {
+  if (['fully_implemented', 'fimp', 'fulfilled', 'implemented', 'fully_fulfilled'].includes(s)) {
     return { key: 'fulfilled', label: 'Fully implemented', chipClass: 'p6-status p6-status--fulfilled' };
   }
-  if (s === 'partly_implemented' || s === 'partially_implemented' || s === 'partly_fulfilled') {
+  if (['partly_implemented', 'partially_implemented', 'partly_fulfilled', 'partially_fulfilled',
+       'partial', 'pimp', 'partly_implemented_(pending)'].includes(s)) {
     return { key: 'partly', label: 'Partly implemented', chipClass: 'p6-status p6-status--partly' };
   }
-  if (s === 'dropped') {
+  if (['dropped', 'drp', 'drop', 'dropped_without_fulfillment', 'dropped_(pending_confirmation)'].includes(s)) {
     return { key: 'dropped', label: 'Dropped', chipClass: 'p6-status p6-status--dropped' };
   }
-  const clean = (raw || '').trim();
   return {
     key: 'other',
     label: clean ? clean.replace(/_/g, ' ') : 'Unrecorded',
@@ -992,6 +994,36 @@ function metricBool(m: Record<string, unknown>, ...keys: string[]): boolean {
   return false;
 }
 
+export function assuranceCount(value: unknown): number | null {
+  const count = typeof value === 'string' && /^\d+(?:\.0+)?$/.test(value.trim()) ? Number(value) : value;
+  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+// The register cutoff is a measure of age, never a substitute for an action date.
+export function assuranceTiming(
+  key: AssuranceStatusKey | undefined,
+  elapsed?: number | null,
+  followup?: number | null,
+): { days: number; description: string } | null {
+  if (!key || key === 'other') return null;
+  const days = assuranceCount(key === 'pending' ? elapsed : followup);
+  if (days == null) return null;
+  const prefix = {
+    pending: 'Pending for',
+    fulfilled: 'Fulfilled in',
+    partly: 'Partial follow-up after',
+    dropped: 'Dropped after',
+  }[key];
+  return { days, description: `${prefix} ${days.toLocaleString('en-IN')} ${days === 1 ? 'day' : 'days'}` };
+}
+
+function assuranceHeadline(record: ParsedAssuranceMetrics | null): string | null {
+  if (!record?.recordedStatus) return null;
+  const status = formatAssuranceStatus(record.recordedStatus);
+  const timing = assuranceTiming(status.key, record.daysElapsed, record.fulfillmentDays);
+  return timing ? `${status.label} · ${timing.days.toLocaleString('en-IN')}d` : status.label;
+}
+
 export function extractAssuranceMetrics(
   metrics?: Record<string, unknown> | null,
 ): ParsedAssuranceMetrics | null {
@@ -1011,9 +1043,9 @@ export function extractAssuranceMetrics(
     originalPromise,
     followupAnswer,
     followupDate: metricStr(metrics, 'followup_date'),
-    daysElapsed: metricNum(metrics, 'days_elapsed'),
-    fulfillmentDays: metricNum(metrics, 'fulfillment_days'),
-    extensionsCount: metricNum(metrics, 'extensions_count', 'ext_no'),
+    daysElapsed: assuranceCount(metrics.days_elapsed),
+    fulfillmentDays: assuranceCount(metrics.fulfillment_days),
+    extensionsCount: assuranceCount(metrics.extensions_count ?? metrics.ext_no),
     extensionUpto: metricStr(metrics, 'extension_upto', 'ext_upto'),
     impRecordNo: metricStr(metrics, 'imp_record_no', 'impRecordNo'),
     member: metricStr(metrics, 'member'),
@@ -2815,19 +2847,9 @@ export function resolveFindingDrawerMetric(
     finding.methodology_code === 'P6' && !isQuarantined
       ? extractAssuranceMetrics(finding.anomaly_metrics)
       : null;
-  const p6Status = p6Record?.recordedStatus
-    ? formatAssuranceStatus(p6Record.recordedStatus)
-    : null;
-
-  if (p6Status) {
-    return {
-      label: 'Recorded Status',
-      value: `${p6Status.label}${
-        p6Record?.daysElapsed != null
-          ? ` · ${p6Record.daysElapsed.toLocaleString('en-IN')}d`
-          : ''
-      }`,
-    };
+  const p6Headline = assuranceHeadline(p6Record);
+  if (p6Headline) {
+    return { label: 'Recorded Status', value: p6Headline };
   }
 
   if (finding.methodology_code === 'P7' && !isQuarantined) {
@@ -2973,14 +2995,7 @@ export function resolveFindingCardMetric(
     finding.methodology_code === 'P6'
       ? extractAssuranceMetrics(finding.anomaly_metrics)
       : null;
-  const p6RightLabel = p6Record?.recordedStatus
-    ? `${formatAssuranceStatus(p6Record.recordedStatus).label}${
-        p6Record.daysElapsed != null
-          ? ` · ${p6Record.daysElapsed.toLocaleString('en-IN')}d`
-          : ''
-      }`
-    : null;
-
+  const p6RightLabel = assuranceHeadline(p6Record);
   if (p6RightLabel) {
     return { value: p6RightLabel, prominent: true };
   }

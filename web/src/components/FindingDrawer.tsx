@@ -37,6 +37,7 @@ import {
   extractOnlyOneBidMetrics,
   extractSovereignLiesMetrics,
   formatAcquittalOrderType,
+  assuranceTiming,
   formatAssuranceStatus,
   formatBytes,
   formatCandidateCountCompact,
@@ -501,6 +502,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const p6Status = p6Record?.recordedStatus
     ? formatAssuranceStatus(p6Record.recordedStatus)
     : null;
+  const p6Timing = assuranceTiming(p6Status?.key, p6Record?.daysElapsed, p6Record?.fulfillmentDays);
   const p7Record =
     finding?.methodology_code === 'P7' && !isQuarantined
       ? extractOnlyOneBidMetrics(finding.anomaly_metrics)
@@ -984,10 +986,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {p6Record.promiseDate && (
                               <span className="tag-mono tabular">Promised {p6Record.promiseDate}</span>
                             )}
-                            {p6Record.daysElapsed != null && (
-                              <span className="tag-mono tabular">
-                                {p6Record.daysElapsed.toLocaleString('en-IN')} days elapsed
-                              </span>
+                            {p6Timing && (
+                              <span className="tag-mono tabular">{p6Timing.description}</span>
                             )}
                           </div>
                         </div>
@@ -1023,15 +1023,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           <div className="drawer-p6-step-kicker">02 · Recorded Status</div>
                           <div className="drawer-p6-status-row">
                             {p6Status && <span className={p6Status.chipClass}>{p6Status.label}</span>}
-                            {p6Record.daysElapsed != null && (
-                              <span className="tabular drawer-p6-status-detail">
-                                {p6Record.daysElapsed.toLocaleString('en-IN')} days since assurance
-                              </span>
-                            )}
-                            {p6Record.fulfillmentDays != null && (
-                              <span className="tabular drawer-p6-status-detail">
-                                Fulfilled in {p6Record.fulfillmentDays.toLocaleString('en-IN')} days
-                              </span>
+                            {p6Timing && (
+                              <span className="tabular drawer-p6-status-detail">{p6Timing.description}</span>
                             )}
                           </div>
                           {(p6Record.extensionsCount != null && p6Record.extensionsCount > 0) ||
