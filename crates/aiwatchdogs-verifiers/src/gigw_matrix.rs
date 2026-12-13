@@ -18,6 +18,10 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use url::Url;
 
+pub use crate::website_directory::{
+    is_valid_gov_domain, normalize_website_domain, website_batch_domains, website_domain_header,
+};
+
 pub const MATRIX_VERSION: &str = "gigw-3.0-rti-2005-v1";
 pub const TOTAL_DIRECTORY_HOSTS: usize = 12_537;
 
@@ -328,11 +332,6 @@ pub const NON_UNION_SUFFIXES: &[&str] = &[
     "hc.nic.in",
 ];
 
-static GOV_OR_NIC_DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:gov|nic)\.in\z")
-        .expect("valid static regex")
-});
-
 static PATH_FORBIDDEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\s\x00-\x1f\x7f]|[0-9]{7,}").expect("valid static regex"));
 
@@ -349,7 +348,8 @@ static STAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static MATRIX_CACHE: RwLock<Option<Arc<Value>>> = RwLock::new(None);
-static DIRECTORY_NON_UNION_HOSTS_CACHE: RwLock<Option<Arc<HashSet<String>>>> = RwLock::new(None);
+static NON_UNION_HOSTS: LazyLock<HashSet<String>> =
+    LazyLock::new(|| directory_for_candidates(&candidate_gov_info_dirs()));
 
 fn candidate_gov_info_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -367,79 +367,19 @@ fn candidate_gov_info_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn load_directory_non_union_hosts() -> Option<Arc<HashSet<String>>> {
-    if let Ok(guard) = DIRECTORY_NON_UNION_HOSTS_CACHE.read() {
-        if let Some(ref cached) = *guard {
-            return Some(Arc::clone(cached));
+fn directory_for_candidates(dirs: &[PathBuf]) -> HashSet<String> {
+    for dir in dirs {
+        if let Ok(hosts) = crate::website_directory::non_union_hosts(dir) {
+            return hosts;
         }
     }
-    for dir in candidate_gov_info_dirs() {
-        let scopes_path = dir.join("host-scopes.json");
-        if !scopes_path.is_file() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&scopes_path) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let Some(union_arr) = parsed.get("union_hosts").and_then(Value::as_array) else {
-            continue;
-        };
-        let union_set: HashSet<String> = union_arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|h| {
-                let low = h.trim().trim_end_matches('.').to_ascii_lowercase();
-                low.strip_prefix("www.").unwrap_or(&low).to_string()
-            })
-            .filter(|h| !h.is_empty())
-            .collect();
-        let mut non_union: HashSet<String> = HashSet::new();
-        if let Some(md_arr) = parsed.get("ministry_dept_hosts").and_then(Value::as_array) {
-            for item in md_arr {
-                if let Some(h) = item.as_str() {
-                    let low = h.trim().trim_end_matches('.').to_ascii_lowercase();
-                    let bare = low.strip_prefix("www.").unwrap_or(&low);
-                    if !bare.is_empty() && !union_set.contains(bare) {
-                        non_union.insert(bare.to_string());
-                    }
-                }
-            }
-        }
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let is_batch = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("batch-") && n.ends_with(".csv"));
-                if !is_batch || !p.is_file() {
-                    continue;
-                }
-                if let Ok(csv_raw) = std::fs::read_to_string(&p) {
-                    for line in csv_raw.lines().skip(1) {
-                        let dom = line.split(',').next().unwrap_or("").trim();
-                        if dom.is_empty() {
-                            continue;
-                        }
-                        let low = dom.trim_end_matches('.').to_ascii_lowercase();
-                        let bare = low.strip_prefix("www.").unwrap_or(&low);
-                        if !bare.is_empty() && !union_set.contains(bare) {
-                            non_union.insert(bare.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        let arc = Arc::new(non_union);
-        if let Ok(mut guard) = DIRECTORY_NON_UNION_HOSTS_CACHE.write() {
-            *guard = Some(Arc::clone(&arc));
-        }
-        return Some(arc);
-    }
-    None
+
+    // Standalone workers can outlive their source checkout. Embed only the
+    // exact published exclusions so unrelated domains keep the usual rules.
+    include_str!(concat!(env!("OUT_DIR"), "/w1-non-union.txt"))
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn is_valid_utc_timestamp(stamp: &str) -> bool {
@@ -478,80 +418,6 @@ fn is_valid_utc_timestamp(stamp: &str) -> bool {
     (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
 }
 
-/// Preserve the assigned hostname, including an explicit www label. An FQDN
-/// dot and ASCII case do not distinguish two assignments.
-pub fn normalize_website_domain(raw: &str) -> String {
-    raw.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
-pub fn website_domain_header(name: &str) -> bool {
-    ["domain", "host", "hostname"]
-        .iter()
-        .any(|key| name.trim().eq_ignore_ascii_case(key))
-}
-
-/// Read the same assigned hosts in the CLI and the hub. Accept the historical
-/// headerless first column as well as a named column in any position.
-pub fn website_batch_domains(bytes: &[u8]) -> Result<HashSet<String>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "Website batch must be UTF-8")?;
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .trim(csv::Trim::All)
-        .from_reader(text.trim_start_matches('\u{feff}').trim_start().as_bytes());
-    let mut domains = HashSet::new();
-    let mut distinct = HashSet::new();
-    let mut column = None;
-    for (index, record) in reader.records().enumerate() {
-        let row = record.map_err(|e| format!("Invalid website batch CSV: {e}"))?;
-        if row.iter().all(str::is_empty) {
-            continue;
-        }
-        if column.is_none() {
-            let mut headers = row
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| website_domain_header(name));
-            if let Some((i, _)) = headers.next() {
-                if headers.next().is_some()
-                    || row
-                        .iter()
-                        .filter(|key| key.eq_ignore_ascii_case("url"))
-                        .count()
-                        > 1
-                {
-                    return Err("Website batch has multiple domain or URL columns".into());
-                }
-                column = Some(i);
-                continue;
-            }
-            column = Some(0);
-        }
-        let domain = normalize_website_domain(row.get(column.unwrap_or_default()).unwrap_or(""));
-        if !is_valid_gov_domain(&domain) {
-            return Err(format!(
-                "Invalid or missing website host at record {}",
-                index + 1
-            ));
-        }
-        // Report validation treats www and bare variants as a single observation.
-        if !distinct.insert(domain.strip_prefix("www.").unwrap_or(&domain).to_owned()) {
-            return Err(format!("Repeated website host at record {}", index + 1));
-        }
-        domains.insert(domain);
-    }
-    if domains.is_empty() {
-        return Err("Website batch contained zero domains".into());
-    }
-    Ok(domains)
-}
-
-/// Return true if `domain` is a valid lowercase `.gov.in` or `.nic.in` hostname (<= 253 chars).
-pub fn is_valid_gov_domain(domain: &str) -> bool {
-    let host = normalize_website_domain(domain);
-    host.len() <= 253 && GOV_OR_NIC_DOMAIN_RE.is_match(&host)
-}
-
 /// Return true if `domain` matches a verified RTI Act Section 24 / Second Schedule host.
 /// Strips leading/trailing whitespace, trailing `.` (FQDN dot), and leading `www.`.
 pub fn is_rti_sec24_exempt(domain: &str) -> bool {
@@ -579,7 +445,7 @@ pub fn is_non_union_domain(domain: &str) -> bool {
     {
         return true;
     }
-    load_directory_non_union_hosts().is_some_and(|hosts| hosts.contains(host))
+    NON_UNION_HOSTS.contains(host)
 }
 
 /// Validate and normalize a candidate page URL belonging to `domain` (or `www.<domain>`).
@@ -603,7 +469,7 @@ pub fn page_url(base: &str, target: &str, domain: &str) -> Result<String, &'stat
         return Err("unsupported_page");
     };
     let netloc = host_raw.to_ascii_lowercase();
-    if (netloc != bare && netloc != www_bare) || !GOV_OR_NIC_DOMAIN_RE.is_match(&netloc) {
+    if (netloc != bare && netloc != www_bare) || !is_valid_gov_domain(&netloc) {
         return Err("unsupported_page");
     }
     if resolved.query().is_some_and(|q| !q.is_empty()) {
@@ -1321,6 +1187,68 @@ mod tests {
             "checks": unass_checks,
         });
         assert!(validate_website_report(&unass).is_ok());
+    }
+
+    #[test]
+    fn runtime_scope_reads_csv_columns_and_rejects_partial_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::write(
+            dir.join("host-scopes.json"),
+            r#"{"total_web_hosts":2,"union_hosts":["WWW.CENTRAL.GOV.IN."]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("batch-0001.csv"),
+            "\u{feff}name,host\n\"Office, Local\",\"www.local.gov.in\"\nOther,central.gov.in.\n",
+        )
+        .unwrap();
+        let candidates = std::slice::from_ref(&dir);
+        assert_eq!(
+            directory_for_candidates(candidates),
+            HashSet::from(["local.gov.in".to_owned()])
+        );
+        std::fs::write(dir.join("batch-0001.csv"), "host\nlocal.gov.in\n").unwrap();
+        assert_eq!(
+            directory_for_candidates(candidates),
+            directory_for_candidates(&[])
+        );
+    }
+
+    #[test]
+    fn standalone_scope_matches_every_host_in_the_pinned_directory() {
+        // A distributed binary may no longer have its build tree or any project files.
+        let standalone = directory_for_candidates(&[]);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/gov-in-public-information");
+        let scopes: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("host-scopes.json")).unwrap()).unwrap();
+        let union: HashSet<_> = scopes["union_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                normalize_website_domain(h.as_str().unwrap())
+                    .trim_start_matches("www.")
+                    .to_owned()
+            })
+            .collect();
+        let mut total = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            if !entry.file_name().to_string_lossy().starts_with("batch-") {
+                continue;
+            }
+            for host in website_batch_domains(&std::fs::read(entry.path()).unwrap()).unwrap() {
+                let bare = host.strip_prefix("www.").unwrap_or(&host);
+                assert_eq!(standalone.contains(bare), !union.contains(bare), "{host}");
+                total += 1;
+            }
+        }
+        assert_eq!(total, TOTAL_DIRECTORY_HOSTS);
+        assert_eq!(standalone.len() + union.len(), total);
+        assert_eq!(standalone, directory_for_candidates(&[dir]));
+        assert!(!standalone.contains("unknown.gov.in"));
     }
 
     #[test]
