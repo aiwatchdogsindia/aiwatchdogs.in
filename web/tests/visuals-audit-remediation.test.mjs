@@ -1346,3 +1346,33 @@ test('W1 refreshes the matrix when batch results change and retires stale scores
     globalThis.fetch = original;
   }
 });
+
+test('Road dashboard uses reported years and keeps cited amounts below 0.005 crore', () => {
+  const render = (amounts) => renderHtml(wrapProviders(
+    React.createElement(OneRoadTwoBillsVisualizer, {
+      mission: { slug: 'one-road-two-bills', title: 'Roads', methodology_code: 'OR1' },
+      visualSummary: {
+        one_road_two_bills: {
+          reports: 3, pages: 10, blocks: 18, report_years: ['2024', '2025', '2026'],
+          leads: 1, ...amounts,
+          years: [{ year: '2024', tasks: 1, done: 1, claimed: 0, open: 0, reports: 1, pages: 1, ...amounts }],
+          top_leads: [{
+            finding_id: 'bill', title: 'Payment', report_no: 'Report 1', page: 2, status: 'verified',
+            signal_category: 'duplicate_payment_or_billing', ...amounts,
+          }],
+        },
+      },
+    }),
+  ));
+  const small = render({ flagged_inr_cr: 0, flagged_inr: 25_000.25 });
+  assert.doesNotMatch(small, /past two years/);
+  assert.match(small, /2024, 2025 and 2026/);
+  assert.equal((small.match(/₹25,000\.25/g) || []).length, 3);
+  assert.doesNotMatch(small, /Not quantified|₹0 Cr/);
+  assert.match(small, /width:100%/);
+  const legacy = render({ flagged_inr_cr: 3 });
+  assert.equal((legacy.match(/₹3 Cr/g) || []).length, 3);
+  const withdrawn = render({ flagged_inr_cr: 3, flagged_inr: 0 });
+  assert.doesNotMatch(withdrawn, /₹3 Cr/);
+  assert.match(withdrawn, /Not quantified/);
+});

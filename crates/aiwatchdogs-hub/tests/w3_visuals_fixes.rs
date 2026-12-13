@@ -1461,6 +1461,7 @@ async fn road_summary_counts_the_same_cited_exposure_once_across_tasks() {
             json!({"exposure_reference_kind":"detail","exposure_reference_key":"a".repeat(64)}),
         ),
         ("sum3", "2025", 10_000_000, summary("b")),
+        ("small", "2025", 25_000, json!({})),
         ("sum4", "2025", 10_000_000, summary("b")),
         ("legacy", "2025", 20_000_000, json!({"report_year":"2023"})),
         (
@@ -1486,15 +1487,19 @@ async fn road_summary_counts_the_same_cited_exposure_once_across_tasks() {
     let (st, body) = get_json(&app, "/api/missions/one-road-two-bills").await;
     assert_eq!(st, StatusCode::OK);
     let audit = &body["visual_summary"]["one_road_two_bills"];
-    assert_eq!(audit["leads"], 7);
+    assert_eq!(audit["leads"], 8);
+    assert_eq!(audit["flagged_inr"], 60_025_000.0);
+    assert_eq!(audit["years"][1]["flagged_inr"], 30_025_000.0);
     assert_eq!(audit["flagged_inr_cr"], 6.0);
     assert_eq!(audit["report_years"], json!(["2024", "2025"]));
     assert_eq!(audit["years"][0]["flagged_inr_cr"], 3.0);
     assert_eq!(audit["years"][1]["flagged_inr_cr"], 3.0);
     let leads = audit["top_leads"].as_array().unwrap();
-    assert_eq!(leads.len(), 7);
+    assert_eq!(leads.len(), 8);
     assert_eq!(leads[0]["flagged_inr_cr"], 3.0);
     assert_eq!(leads[6]["flagged_inr_cr"], 0.0);
+    assert_eq!(leads[6]["flagged_inr"], 25_000.0);
+    assert_eq!(leads[7]["flagged_inr"], 0.0);
     let (st, detail) = get_json(&app, "/api/findings/withheld").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(detail["monetary_exposure_inr"], 0.0);

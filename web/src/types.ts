@@ -397,6 +397,7 @@ export interface VisualOneRoadTwoBillsYear {
   open: number;
   pct: number;
   leads: number;
+  flagged_inr?: number;
   flagged_inr_cr: number;
 }
 
@@ -410,6 +411,7 @@ export interface VisualOneRoadTwoBillsLead {
   page: number | null;
   para_number: string;
   signal_category: string;
+  flagged_inr?: number;
   flagged_inr_cr: number;
 }
 
@@ -423,6 +425,7 @@ export interface VisualOneRoadTwoBills {
   verified: number;
   peer_review: number;
   cleared_tasks: number;
+  flagged_inr?: number;
   flagged_inr_cr: number;
   by_signal: Record<string, number>;
   years: VisualOneRoadTwoBillsYear[];

@@ -2054,7 +2054,7 @@ impl DeskService {
         let projection = if method.eq_ignore_ascii_case("W1") {
             "w1-public-v3|"
         } else if method.eq_ignore_ascii_case("OR1") {
-            "or1-exposure-v1|"
+            "or1-exposure-v2|"
         } else {
             ""
         };

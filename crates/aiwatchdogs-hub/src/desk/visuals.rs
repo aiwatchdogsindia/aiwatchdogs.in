@@ -1092,6 +1092,7 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
                 "page": f.metrics.get("page").cloned().unwrap_or(Value::Null),
                 "para_number": jstr(&f.metrics, "para_number"),
                 "signal_category": jstr(&f.metrics, "signal_category"),
+                "flagged_inr": round2(f.exposure_inr),
                 "flagged_inr_cr": round2(f.exposure_inr / 1e7),
             }));
         }
@@ -1117,6 +1118,7 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
                 "open": y.open,
                 "pct": pct_of(y.done, y.tasks),
                 "leads": y.leads,
+                "flagged_inr": round2(y.exposure.total_inr()),
                 "flagged_inr_cr": round2(y.exposure.total_inr() / 1e7),
             })
         })
@@ -1133,6 +1135,7 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
         "verified": c.verified,
         "peer_review": c.peer_review,
         "cleared_tasks": c.cleared_tasks,
+        "flagged_inr": round2(exposure.total_inr()),
         "flagged_inr_cr": round2(exposure.total_inr() / 1e7),
         "by_signal": c.by_signal,
         "years": years,
