@@ -23,6 +23,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::parse_decimal;
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, scrub_pii, validate_safe_http_url_opts,
 };
@@ -260,21 +261,42 @@ static STAGE_4_CONDITIONAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static CURRENCY_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:(?:\b(?:rs\.?|inr|rupees)|₹)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|thousands?)?\b|\b([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?)\b)",
+        r"(?i)(?:(?:\b(?:rs\.?|inr|rupees)|₹)\s*([0-9](?:[0-9,]*[0-9])?(?:\.[0-9]+)?)(?:\s*(crores?|crs?|lakhs?|lacs?|thousands?))?\b|\b([0-9](?:[0-9,]*[0-9])?(?:\.[0-9]+)?)\s*(crores?|crs?|lakhs?|lacs?|thousands?)\b)",
     )
     .expect("valid CURRENCY_AMOUNT_RE")
 });
 
 static COMPENSATION_CONTEXT_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:compensation|exemplary\s+costs?|costs?|damages|ex[\s-]?gratia|monetary\s+relief|interim\s+relief|solatium|reparation|restitution|recompense)\b",
+        r"(?i)\b(?:compensation|damages|ex[\s-]?gratia|monetary\s+relief|interim\s+relief|solatium|reparation|restitution|recompense)\b",
     )
     .expect("valid COMPENSATION_CONTEXT_CUE_RE")
 });
 
+static COMPENSATION_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:award(?:s|ed|ing)?|order(?:s|ed|ing)|direct(?:s|ed|ing)|grant(?:s|ed|ing)|sanctioned|paid|payable|disbursed|reduced|enhanced|(?:shall|must|will|to)\s+(?:pay|receive|be\s+paid))\b")
+        .expect("valid compensation action")
+});
+static REQUEST_OR_DENIAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:sought|seek(?:s|ing)?|request(?:s|ed|ing)?|ask(?:s|ed|ing)?|pray(?:s|ed|ing|er)?|claim(?:ed|s|ing)?|proposed|recommended|demand(?:ed)?|whether|no\s+(?:award|direction|grant|payment)|(?:may|would|should|could|might)\s+(?:be|pay|receive)|refused|declined|denied|rejected|dismissed|disallowed|set\s+aside|not\s+(?:to\s+|be\s+|been\s+)?(?:award|order|grant|pay|paid|entitled)\w*)\b")
+        .expect("valid compensation request or denial")
+});
+static DECISION_BREAK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:but|however|instead|whereas|although|while)\b")
+        .expect("valid decision boundary")
+});
+static OTHER_AMOUNT_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:[$€£]|\b(?:usd|eur|gbp|aud|cad|from|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|crores?|lakhs?|lacs?))\s*$")
+        .expect("valid foreign, previous or compound amount")
+});
+static OTHER_AMOUNT_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:[.,][0-9]|\s*(?:%|usd\b|eur\b|gbp\b|(?:and\s+)?(?:[0-9]+|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty)\s*(?:lakhs?|lacs?|thousands?|hundred)\b))")
+        .expect("valid non-INR or compound suffix")
+});
+
 static NON_COMPENSATION_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:personal\s+bond|bail\s+bond|suret(?:y|ies)|bond\s+(?:of|amount|for)|fine\s+(?:of|amount)?|sentence(?:d)?\s+to\s+(?:pay\s+)?(?:a\s+)?fine|penalty\s+of|cheque\s+(?:amount|of)|loan\s+of|theft\s+of|embezzlement\s+of|ransom\s+of|dowry\s+of|salary\s+of|budget\s+of|allocation\s+of)\b",
+        r"(?i)\b(?:costs?|personal\s+bond|bail\s+bond|suret(?:y|ies)|bond\s+(?:of|amount|for)|fine\s+(?:of|amount)?|sentence(?:d)?\s+to\s+(?:pay\s+)?(?:a\s+)?fine|penalty\s+of|cheque\s+(?:amount|of)|loan\s+of|theft\s+of|embezzlement\s+of|ransom\s+of|dowry\s+of|salary\s+of|budget\s+of|allocation\s+of)\b",
     )
     .expect("valid NON_COMPENSATION_PREFIX_RE")
 });
@@ -352,13 +374,6 @@ static NON_OVERRUN_DURATION_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)\b(?:within|list\s+(?:after|on)|returnable\s+(?:within|after|in)|file\s+(?:a\s+)?(?:reply|counter|affidavit|response|report)\s+(?:within|in)|comply\s+(?:within|in)|pay\s+(?:the\s+\w+\s+)?within|sentenced?\s+(?:to|for|of)|imprisonment\s+(?:for|of)|rigorous\s+imprisonment\s+(?:for|of)|simple\s+imprisonment\s+(?:for|of)|punishable\s+(?:with|for)|limitation\s+(?:of|period))\s+(?:a\s+period\s+of\s+)?$",
     )
     .expect("valid NON_OVERRUN_DURATION_PREFIX_RE")
-});
-
-static COMPENSATION_CUE_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:compensation|costs?|damages|ex[\s-]?gratia|monetary\s+relief|interim\s+relief)[^.;\n]{0,50}?(?:(?:rs\.?|inr|₹|rupees)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|thousands?)?\b|\b([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|thousands?)\b)",
-    )
-    .expect("valid COMPENSATION_CUE_AMOUNT_RE")
 });
 
 static COMPENSATION_NEGATION_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -570,7 +585,29 @@ fn is_stage_2_match_disqualified(raw_text: &str, match_start: usize, match_end: 
     STAGE_2_DISMISSAL_TRAIL_RE.is_match(trail)
 }
 
+// A request and the decision on it often share one sentence.
+fn compensation_clause(text: &str, start: usize, end: usize) -> (&str, &str) {
+    let prior = preceding_sentence(text, start, 160);
+    let next = trailing_sentence(text, end, 140);
+    let left = DECISION_BREAK
+        .find_iter(prior)
+        .last()
+        .map_or(0, |m| m.end());
+    let right = DECISION_BREAK.find(next).map_or(next.len(), |m| m.start());
+    (&prior[left..], &next[..right])
+}
+
 fn is_stage_3_match_disqualified(raw_text: &str, match_start: usize, match_end: usize) -> bool {
+    if raw_text[match_start..match_end].eq_ignore_ascii_case("compensation") {
+        let (left, right) = compensation_clause(raw_text, match_start, match_end);
+        let context = format!("{left}compensation{right}");
+        if !COMPENSATION_ACTION.is_match(&context)
+            || REQUEST_OR_DENIAL.is_match(&context)
+            || COMPENSATION_NEGATION_RE.is_match(&context)
+        {
+            return true;
+        }
+    }
     let clause = preceding_local_clause(raw_text, match_start, 120);
     if STAGE_3_NEGATION_RE.is_match(&clause) {
         return true;
@@ -584,17 +621,20 @@ fn is_compensation_match_disqualified(
     match_start: usize,
     match_end: usize,
 ) -> bool {
-    let sent = preceding_sentence(raw_text, match_start, 160);
+    let (sent, trail) = compensation_clause(raw_text, match_start, match_end);
     let matched = &raw_text[match_start..match_end];
-    let combined = format!("{sent}{matched}");
-    if COMPENSATION_NEGATION_RE.is_match(&combined) {
+    let context = format!("{sent}{matched}{trail}");
+    if !COMPENSATION_CONTEXT_CUE_RE.is_match(&context)
+        || !COMPENSATION_ACTION.is_match(&context)
+        || REQUEST_OR_DENIAL.is_match(&context)
+        || COMPENSATION_NEGATION_RE.is_match(&context)
+        || COMPENSATION_DISMISSAL_TRAIL_RE.is_match(trail)
+        || OTHER_AMOUNT_PREFIX.is_match(sent)
+        || OTHER_AMOUNT_SUFFIX.is_match(trail)
+    {
         return true;
     }
-    let trail = trailing_sentence(raw_text, match_end, 140);
-    if COMPENSATION_DISMISSAL_TRAIL_RE.is_match(trail) {
-        return true;
-    }
-    // Exclude bail bonds, surety bonds, fines, and non-monetary counts (e.g. "five lakh undertrial prisoners").
+    // Keep unrelated fines, bonds, court costs and non-monetary counts separate.
     let local_before = preceding_local_clause(raw_text, match_start, 80);
     let last_non_comp_end = NON_COMPENSATION_PREFIX_RE
         .find_iter(&local_before)
@@ -609,13 +649,7 @@ fn is_compensation_match_disqualified(
             return true;
         }
     }
-    let immediate_after = trailing_sentence(raw_text, match_end, 60);
-    if NON_COMPENSATION_SUFFIX_RE.is_match(immediate_after) {
-        return true;
-    }
-    // Require a bidirectional compensation/relief/damages/costs cue within the same sentence.
-    let full_sentence = format!("{sent}{matched}{trail}");
-    !COMPENSATION_CONTEXT_CUE_RE.is_match(&full_sentence)
+    NON_COMPENSATION_SUFFIX_RE.is_match(trail)
 }
 
 fn is_stage_4_match_disqualified_with(
@@ -1065,8 +1099,10 @@ fn verify_compensation_inr_in_segments(comp_inr: f64, segments: &[TextSegment]) 
     if !(comp_inr.is_finite() && comp_inr > 0.0) || segments.is_empty() {
         return false;
     }
-    let tol = (comp_inr * 0.001).max(1.0);
-    let matches_amount = |val: f64| val.is_finite() && (val - comp_inr).abs() <= tol;
+    // An award is a stated amount. Compare it at the same paisa precision
+    // used for the input claim, including when the source uses lakh or crore.
+    let claimed_paise = (comp_inr * 100.0).round();
+    let matches_amount = |val: f64| val.is_finite() && (val * 100.0).round() == claimed_paise;
     for seg in segments {
         let folded = strip_invisible_and_nfkc(&seg.raw_text);
         for caps in CURRENCY_AMOUNT_RE.captures_iter(&folded) {
@@ -1074,33 +1110,13 @@ fn verify_compensation_inr_in_segments(comp_inr: f64, segments: &[TextSegment]) 
             if is_compensation_match_disqualified(&folded, full.start(), full.end()) {
                 continue;
             }
-            let num_str = caps
+            let base = caps
                 .get(1)
                 .or_else(|| caps.get(3))
-                .map(|m| m.as_str().replace(',', ""));
-            let unit_str = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
-            if let Some(base) = num_str.and_then(|s| s.parse::<f64>().ok()) {
-                if matches_amount(base * unit_multiplier(unit_str)) {
-                    return true;
-                }
-            }
-        }
-        for caps in COMPENSATION_CUE_AMOUNT_RE.captures_iter(&folded) {
-            let Some(full) = caps.get(0) else { continue };
-            let Some(num_match) = caps.get(1).or_else(|| caps.get(3)) else {
-                continue;
-            };
-            // Pass the numeric amount's start offset so intervening disqualifiers
-            // (e.g. "personal bond of") between cue word and amount are inspected.
-            if is_compensation_match_disqualified(&folded, num_match.start(), full.end()) {
-                continue;
-            }
-            let num_str = num_match.as_str().replace(',', "");
-            let unit_str = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
-            if let Ok(base) = num_str.parse::<f64>() {
-                if matches_amount(base * unit_multiplier(unit_str)) {
-                    return true;
-                }
+                .and_then(|m| parse_decimal(m.as_str()));
+            let unit = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
+            if base.is_some_and(|v| matches_amount(v * unit_multiplier(unit))) {
+                return true;
             }
         }
         for caps in WORD_UNIT_AMOUNT_RE.captures_iter(&folded) {
@@ -3290,8 +3306,48 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             None => (None, false, None),
         };
     let audited_inr = clamp_nonneg_finite(compensation_inr.unwrap_or(0.0));
-    let judicial_direction_summary =
+    let supplied_direction =
         clean_primary_quote_text(spec.get("judicial_direction_summary"), Some(600));
+    let use_document_text = unverified_compensation_inr_claimed.is_some()
+        || unverified_overrun_days_claimed.is_some()
+        || [
+            &acquittal_quote,
+            &non_release_reason,
+            contempt_quote.as_deref().unwrap_or_default(),
+            &supplied_direction,
+        ]
+        .into_iter()
+        .any(|text| CURRENCY_AMOUNT_RE.is_match(text) || WORD_UNIT_AMOUNT_RE.is_match(text));
+    // Public prose and citation fallbacks must obey the same rejection as the
+    // numeric fields. A supplied paraphrase can repeat the rejected amount.
+    let acquittal_quote = if !stage_1 {
+        String::new()
+    } else if use_document_text {
+        s1_ev.excerpt.clone().unwrap_or_default()
+    } else {
+        acquittal_quote
+    };
+    let non_release_reason = if stage_2 && !use_document_text {
+        non_release_reason
+    } else {
+        String::new()
+    };
+    let contempt_quote = if !stage_3 {
+        None
+    } else if use_document_text {
+        s3_ev.excerpt.clone()
+    } else {
+        contempt_quote
+    };
+    let judicial_direction_summary = if use_document_text {
+        s4_ev
+            .excerpt
+            .clone()
+            .or_else(|| s3_ev.excerpt.clone())
+            .unwrap_or_default()
+    } else {
+        supplied_direction
+    };
     let statutory_anchor = {
         let s = clean_custody_text(spec.get("statutory_anchor"), Some(240));
         if s.is_empty() {
@@ -3564,10 +3620,6 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             " Stage 2 (Detention): {prison_name} / {custody_authority}; continued detention not verified in document bytes."
         )
     };
-    // When F004 rejects claimed compensation or overrun duration, prefer verified verbatim
-    // document excerpts over untrusted spec prose so rejected claims do not leak into summary.
-    let f004_numeric_rejected =
-        unverified_compensation_inr_claimed.is_some() || unverified_overrun_days_claimed.is_some();
     let stage3_clause = if stage_3 {
         let c_court = contempt_court.as_deref().unwrap_or(&acquittal_court);
         let c_case = contempt_case_number.as_deref().unwrap_or(&document_ref);
@@ -3575,20 +3627,14 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .clone()
             .or_else(|| document_date_iso.clone())
             .unwrap_or_else(|| year.to_string());
-        let c_quote = if f004_numeric_rejected {
-            s3_ev
-                .excerpt
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    (!contempt_ver.excerpt.is_empty()).then_some(contempt_ver.excerpt.as_str())
-                })
-                .unwrap_or("contempt or remedial action recorded in cited official document.")
-        } else {
-            contempt_quote
-                .as_deref()
-                .unwrap_or(&judicial_direction_summary)
-        };
+        let c_quote = contempt_quote
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (!judicial_direction_summary.is_empty())
+                    .then_some(judicial_direction_summary.as_str())
+            })
+            .unwrap_or("The cited record documents remedial action.");
         format!(
             " Stage 3 (Contempt/Action): {c_court} ({c_case}, order {c_order_date}) — {c_quote}"
         )
@@ -3607,15 +3653,10 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         (Some(r), true) => format!(" on {r}"),
         _ => String::new(),
     };
-    let outcome_direction = if f004_numeric_rejected {
-        s4_ev
-            .excerpt
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!contempt_ver.excerpt.is_empty()).then_some(contempt_ver.excerpt.as_str()))
-            .unwrap_or("remedial outcome recorded in cited official document.")
+    let outcome_direction = if judicial_direction_summary.is_empty() {
+        "No separate direction verified."
     } else {
-        judicial_direction_summary.as_str()
+        &judicial_direction_summary
     };
     let stage4_clause = format!(
         " Stage 4 (Outcome): release {}{release_date_part}; direction: {outcome_direction}{comp_clause}",
@@ -3687,7 +3728,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         contempt_locator.clone(),
         contempt_sha,
         if contempt_ver.excerpt.is_empty() {
-            if f004_numeric_rejected {
+            if use_document_text {
                 "Custody/remedial outcome verified in cited official document.".to_string()
             } else {
                 truncate_chars(
@@ -5562,6 +5603,139 @@ mod tests {
         assert!(contempt_cit.source_sha256.is_none());
     }
 
+    fn check_award(amount: f64, text: &str) -> bool {
+        verify_compensation_inr_in_segments(amount, &[custody_segment(text)])
+    }
+
+    #[test]
+    fn compensation_evidence_distinguishes_requested_denied_and_ordered_sums() {
+        for text in [
+            "The petitioner sought compensation of Rs 5 lakh.",
+            "The applicant requested Rs 5 lakh as compensation.",
+            "Compensation of Rs. 5,00,000 was claimed by counsel.",
+            "The request to direct payment of compensation of Rs. 5 lakh was rejected.",
+            "The court did not award Rs 5 lakh compensation.",
+            "The petition asked that the State be directed to pay Rs 5 lakh as compensation.",
+            "Compensation of Rs 5 lakh was not awarded.",
+            "The court awarded court costs of Rs 5 lakh.",
+            "The court made no award of compensation of Rs 5 lakh.",
+            "The question was whether Rs 5 lakh compensation should be awarded.",
+            "The interim order proposed that the State pay compensation of Rs 5 lakh.",
+            "The court directed parties to respond to the demand for compensation of Rs 5 lakh.",
+            "The monetary relief sought was USD 5 lakh.",
+        ] {
+            assert!(!check_award(500_000.0, text), "{text}");
+        }
+        let text = "The petitioner sought Rs 5 lakh compensation, but the court awarded compensation of Rs 2 lakh.";
+        assert!(!check_award(500_000.0, text));
+        assert!(check_award(200_000.0, text));
+        let text = "The court awarded Rs 2 lakh compensation and imposed court costs of Rs 50,000.";
+        assert!(check_award(200_000.0, text));
+        assert!(!check_award(50_000.0, text));
+        let text = "The court reduced compensation from Rs 5 lakh to Rs 2 lakh.";
+        assert!(!check_award(500_000.0, text));
+        assert!(check_award(200_000.0, text));
+    }
+
+    #[test]
+    fn compensation_evidence_does_not_round_a_different_award_into_a_match() {
+        let text = "The court awarded interim compensation of Rs 5 lakh.";
+        for claim in [500_001.0, 499_999.99, 500_499.0] {
+            assert!(!check_award(claim, text), "{claim}");
+        }
+        assert!(!check_award(
+            500_000.0,
+            "The court awarded compensation of Rs 5,0,0000."
+        ));
+        assert!(!check_award(
+            500_000.0,
+            "The court awarded compensation of USD 5 lakh."
+        ));
+        assert!(!check_award(
+            500_000.0,
+            "The court awarded compensation of thirty five lakh rupees."
+        ));
+        assert!(!check_award(
+            500_000.0,
+            "The court awarded compensation of Rs 5 lakh 25 thousand."
+        ));
+        for text in [
+            "The court awarded compensation of Rs. 5,00,000/-.",
+            "A sum of INR 500,000 was awarded as compensation.",
+            "INR 5,00,000 provisional compensation directed.",
+            "The State shall pay five lakh rupees as compensation.",
+            "Compensation of ₹5.0 lakh was ordered.",
+        ] {
+            assert!(check_award(500_000.0, text), "{text}");
+        }
+        assert!(check_award(
+            1234.56,
+            "The court awarded compensation of ₹1,234.56."
+        ));
+    }
+
+    #[test]
+    fn compensation_evidence_requests_alone_do_not_verify_remedial_action() {
+        let seg = custody_segment("The petitioner sought compensation of Rs. 5 lakh.");
+        assert!(!verify_stage_passage(3, true, &[], &[seg], None, None).verified);
+        let good = custody_segment(
+            "The applicant sought help, but compensation of Rs. 5 lakh was ordered.",
+        );
+        assert!(verify_stage_passage(3, true, &[], &[good], None, None).verified);
+    }
+
+    #[test]
+    fn compensation_evidence_suppresses_rejected_prose_outside_the_summary() {
+        let mut spec = base_spec("post_acquittal_contempt_overrun");
+        spec.insert("compensation_inr".into(), json!(770_000_000));
+        for key in [
+            "acquittal_quote",
+            "non_release_reason",
+            "contempt_quote",
+            "judicial_direction_summary",
+        ] {
+            spec.insert(key.into(), json!("Unsupported payment of Rs 77 crore."));
+        }
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+        let rows=[make_rec("primary","Order in Crl.A. 1234/2025 directed the prisoner to be released forthwith. The jail at Ghaziabad delayed release for 28 days. The court issued contempt notice. Compensation of Rs 5 lakh was ordered. The prisoner was released on 2025-06-24.",None,None)];
+        let out = run_p10(&rows, &ctx).unwrap();
+        let lead = &out.leads[0];
+        assert_eq!(lead.monetary_exposure_inr, 0.0);
+        assert_eq!(lead.anomaly_metrics["compensation_inr_verified"], false);
+        assert!(!lead.summary.contains("77 crore"));
+        assert!(!serde_json::to_string(&lead.anomaly_metrics)
+            .unwrap()
+            .contains("77 crore"));
+        assert!(!serde_json::to_string(&lead.citations)
+            .unwrap()
+            .contains("77 crore"));
+    }
+
+    #[test]
+    fn compensation_evidence_never_treats_a_manifest_only_sum_as_a_quote() {
+        let mut spec = base_spec("post_acquittal_contempt_overrun");
+        spec.insert("compensation_inr".into(), Value::Null);
+        spec.insert(
+            "judicial_direction_summary".into(),
+            json!("The court awarded compensation of Rs 77 crore."),
+        );
+        spec.insert(
+            "contempt_quote".into(),
+            json!("Compensation ordered at INR 77 crore."),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+        let rows=[make_rec("primary","Order in Crl.A. 1234/2025 directed the prisoner to be released forthwith. The jail at Ghaziabad delayed release for 28 days. The court issued contempt notice. Compensation of Rs 5 lakh was ordered. The prisoner was released on 2025-06-24.",None,None)];
+        let out = run_p10(&rows, &ctx).unwrap();
+        let lead = &out.leads[0];
+        assert_eq!(lead.anomaly_metrics["compensation_inr"], Value::Null);
+        assert!(!lead.summary.contains("77 crore"));
+        assert!(!serde_json::to_string(&lead.anomaly_metrics)
+            .unwrap()
+            .contains("77 crore"));
+    }
+
     #[test]
     fn finding51_compensation_rejects_bail_bonds_fines_and_non_monetary_counts() {
         let make_seg = |txt: &str| TextSegment {
@@ -5608,7 +5782,7 @@ mod tests {
         ));
     }
 
-    fn duration_segment(text: &str) -> TextSegment {
+    fn custody_segment(text: &str) -> TextSegment {
         TextSegment {
             doc_role: "primary",
             locator: "p.1".into(),
@@ -5631,11 +5805,11 @@ mod tests {
             "No delay in release for 28 days was found.",
             "The custody overrun concerned another matter. A 28-day appeal period applied.",
         ] {
-            assert!(!verify_overrun_days_in_segments(28, &[duration_segment(text)], None), "{text}");
+            assert!(!verify_overrun_days_in_segments(28, &[custody_segment(text)], None), "{text}");
         }
         let pages = [
-            duration_segment("The court found continued detention for 28"),
-            duration_segment("days to file an appeal."),
+            custody_segment("The court found continued detention for 28"),
+            custody_segment("days to file an appeal."),
         ];
         assert!(!verify_overrun_days_in_segments(28, &pages, None));
     }
@@ -5649,7 +5823,7 @@ mod tests {
             (2, "A twenty two day custody overrun was recorded."),
         ] {
             assert!(
-                !verify_overrun_days_in_segments(days, &[duration_segment(text)], None),
+                !verify_overrun_days_in_segments(days, &[custody_segment(text)], None),
                 "{text}"
             );
         }
@@ -5661,7 +5835,7 @@ mod tests {
             "The prisoner remained in custody for a further 28 days after the order.",
         ] {
             assert!(
-                verify_overrun_days_in_segments(28, &[duration_segment(text)], None),
+                verify_overrun_days_in_segments(28, &[custody_segment(text)], None),
                 "{text}"
             );
         }
@@ -5686,11 +5860,11 @@ mod tests {
             "Bail granted on 01.05.2025. The continued detention was reviewed at a hearing on 29.05.2025.",
             "Bail order dated 01.05.2025. Continued detention was challenged by a petition filed on 29.05.2025.",
         ] {
-            assert!(!check(duration_segment(text)), "{text}");
+            assert!(!check(custody_segment(text)), "{text}");
         }
-        let good = duration_segment("The bail order dated 01.05.2025 directed immediate release. The prisoner remained in custody and was released on 29.05.2025.");
+        let good = custody_segment("The bail order dated 01.05.2025 directed immediate release. The prisoner remained in custody and was released on 29.05.2025.");
         assert!(check(good));
-        assert!(check(duration_segment(
+        assert!(check(custody_segment(
             "The court granted bail on 01.05.2025. The prisoner was released on 29.05.2025."
         )));
         assert!(!verify_overrun_days_in_segments(0, &[], None));
