@@ -4551,6 +4551,7 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         return ExitCode::from(2);
     }
     let mut require_text = false;
+    let mut eci_state = None;
     let mut doc_type = "union_budget_sbe".to_string();
     let mut exp_gt: Option<Value> = None;
     let mut req_fields: Option<Value> = None;
@@ -4617,6 +4618,7 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                 };
                 require_text = flag;
             }
+            eci_state = rctx.get("eci_state").cloned();
             if let Some(dt) = rctx.get("document_type").and_then(Value::as_str) {
                 if !dt.trim().is_empty() {
                     doc_type = dt.trim().to_string();
@@ -4731,6 +4733,9 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
     }
     if let Some(nf) = num_fields {
         ctx.insert("numeric_fields".to_string(), nf);
+    }
+    if let Some(state) = eci_state {
+        ctx.insert("eci_state".into(), state);
     }
     ctx.insert("min_rows".to_string(), json!(min_rows));
     ctx.insert("require_text_verification".to_string(), json!(require_text));

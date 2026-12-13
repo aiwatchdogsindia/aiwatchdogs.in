@@ -396,6 +396,26 @@ mod tests {
     }
 
     #[test]
+    fn election_state_must_be_a_bounded_report_label() {
+        let mut p = make_valid_project("eci-label", "R1", "active");
+        p["tasks"][0]["payload"]["context"] = json!({"reading":{"document_type":reading::ECI_SEGMENT_REPORT,"eci_state":"Andaman & Nicobar Islands"}});
+        let errors = validate_project(&p, None);
+        assert!(errors.is_empty(), "{errors:?}");
+        for invalid in [
+            json!(""),
+            json!(" & "),
+            json!(2),
+            json!("A\nB"),
+            json!("x".repeat(65)),
+        ] {
+            p["tasks"][0]["payload"]["context"]["reading"]["eci_state"] = invalid;
+            assert!(validate_project(&p, None)
+                .iter()
+                .any(|error| error.contains("eci_state")));
+        }
+    }
+
+    #[test]
     fn reading_schema_checks_minimum_against_verifier_row_cap() {
         let mut r1 = make_valid_project("read-schema", "R1", "active");
         r1["tasks"][0]["payload"]["context"] = json!({"reading":{"extraction_schema":{

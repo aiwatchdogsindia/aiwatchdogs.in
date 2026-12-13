@@ -1722,6 +1722,15 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
             "{where_}.payload.context.reading.document_type must be a short non-empty string."
         ));
     }
+    if let Some(value) = reading.get("eci_state") {
+        if !doc_type.eq_ignore_ascii_case(crate::reading::ECI_SEGMENT_REPORT)
+            || crate::reading::eci_state_label(value).is_none()
+        {
+            errors.push(format!(
+                "{where_}.payload.context.reading.eci_state requires a printed state name in an ECI assembly segment report."
+            ));
+        }
+    }
     const MAX_R1_PAGE_COUNT: i64 = 50_000;
     let mut valid_page_count: Option<i64> = None;
     if let Some(pc) = reading.get("page_count") {

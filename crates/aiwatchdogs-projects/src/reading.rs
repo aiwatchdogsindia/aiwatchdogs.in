@@ -4,6 +4,20 @@ use serde_json::{json, Map, Value};
 
 pub const MAX_EXTRACTION_ROWS: usize = 5_000;
 
+pub const ECI_SEGMENT_REPORT: &str = "eci_assembly_segment_electors";
+
+/// A short printed region name in the pinned election table. This field
+/// belongs to a reviewed assignment and is never inherited from discovery.
+pub fn eci_state_label(value: &Value) -> Option<&str> {
+    let state = value.as_str()?.trim();
+    (state.len() <= 64
+        && state.bytes().any(|b| b.is_ascii_alphabetic())
+        && state
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || matches!(b, b' ' | b'&')))
+    .then_some(state)
+}
+
 /// These are extraction settings only. A project schema cannot supply
 /// provenance, sibling IDs, a slot, or a local text bundle path.
 fn extraction_settings(parent: &Value) -> Map<String, Value> {

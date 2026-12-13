@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use aiwatchdogs_core::safety::{scrub_pii, truncate_preserving_redaction_tokens};
 use aiwatchdogs_engines::{verify_document_extraction, VerificationOutcome};
-use aiwatchdogs_projects::reading::reading_settings;
+use aiwatchdogs_projects::reading::{eci_state_label, reading_settings, ECI_SEGMENT_REPORT};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -197,6 +197,32 @@ fn is_s1_derived_reading(payload: &Map<String, Value>, reading_ctx: &Map<String,
             .get("relevance_quote")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// A state assignment is reviewed project metadata. Never promote
+/// volunteer discovery prose into the extraction template.
+fn election_state<'a>(
+    payload: &Map<String, Value>,
+    ctx: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    if !ctx
+        .get("document_type")?
+        .as_str()?
+        .trim()
+        .eq_ignore_ascii_case(ECI_SEGMENT_REPORT)
+        || is_s1_derived_reading(payload, ctx)
+    {
+        return None;
+    }
+    ctx.get("eci_state").and_then(eci_state_label)
+}
+
+fn set_election_example(row: &mut Map<String, Value>, state: &str) {
+    row.insert("state".into(), json!(state));
+    row.insert(
+        "assembly_segment".into(),
+        json!("<printed segment name, or null for a PC total>"),
+    );
 }
 
 fn format_untrusted_metadata_block(
@@ -756,6 +782,13 @@ pub fn build_generalized_reading_prompt(
         json!("<exact verbatim substring from that page containing the row's label and figures>"),
     );
 
+    let election_rule = if let Some(state) = election_state(payload, reading_ctx) {
+        set_election_example(&mut sample_row, state);
+        "Use the state in the example. Copy every assembly segment and each PC total exactly once. Include PC:- in the total quote and leave assembly_segment null on the total. Exclude other states and state summaries.\n"
+    } else {
+        ""
+    };
+
     let mut schema_example = Map::new();
     schema_example.insert("document_sha256".into(), json!(safe_sha));
     schema_example.insert("page".into(), json!(first_page));
@@ -814,7 +847,7 @@ pub fn build_generalized_reading_prompt(
          Required fields per row: {}\n\
          Numeric fields per row: {}\n\
          {gt_line}\
-         Minimum rows expected: {min_rows}\n\
+         {election_rule}Minimum rows expected: {min_rows}\n\
          Required document_sha256: {safe_sha}\n\n\
          RULES:\n\
          1. Extract every matching public-record item into `rows`.\n\
@@ -904,6 +937,9 @@ where
         .to_string();
 
     let mut verify_ctx = Map::new();
+    if let Some(state) = election_state(payload, reading_ctx) {
+        verify_ctx.insert("eci_state".into(), json!(state));
+    }
     verify_ctx.insert("document_type".into(), Value::String(doc_type));
     verify_ctx.insert(
         "expected_sha256".into(),
@@ -1898,6 +1934,10 @@ pub fn build_coding_agent_reading_bundle_with_meta(
         json!("<exact verbatim substring copied from page_texts>"),
     );
 
+    let assigned_state = election_state(payload, reading_ctx);
+    if let Some(state) = assigned_state {
+        set_election_example(&mut sample_row, state);
+    }
     let mut extraction_template = Map::new();
     extraction_template.insert("document_sha256".into(), json!(sha256));
     extraction_template.insert("page".into(), json!(first_page));
@@ -1975,6 +2015,9 @@ pub fn build_coding_agent_reading_bundle_with_meta(
         "max_records",
     ];
     let mut public_reading_ctx = Map::new();
+    if let Some(state) = assigned_state {
+        public_reading_ctx.insert("eci_state".into(), json!(state));
+    }
     for (k, v) in reading_ctx {
         if !ALLOWED_PUBLIC_READING_KEYS.contains(&k.as_str()) {
             continue;
@@ -2362,22 +2405,28 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
                 "whisper": "<optional short public summary>",
             }),
         );
-        common.insert(
-            "no_qualifying_records_template".into(),
-            json!({
-                "outcome": "reading_extraction",
-                "extraction": {
-                    "document_sha256": eff_sha,
-                    "no_qualifying_records": true,
-                    "rows": [],
-                    "pages_checked": page_texts.len().max(1),
-                    "evidence_page": 1,
-                    "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
-                    "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>",
-                },
-                "whisper": "<optional short public summary>",
-            }),
-        );
+        if common
+            .get("reading_context")
+            .and_then(|ctx| ctx.get("eci_state"))
+            .is_none()
+        {
+            common.insert(
+                "no_qualifying_records_template".into(),
+                json!({
+                    "outcome": "reading_extraction",
+                    "extraction": {
+                        "document_sha256": eff_sha,
+                        "no_qualifying_records": true,
+                        "rows": [],
+                        "pages_checked": page_texts.len().max(1),
+                        "evidence_page": 1,
+                        "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
+                        "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>",
+                    },
+                    "whisper": "<optional short public summary>",
+                }),
+            );
+        }
         return Value::Object(common);
     }
 
@@ -2721,6 +2770,47 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_election_templates_include_the_region_only_for_direct_assignments() {
+        let mut task = json!({"id":"eci-test","methodology_code":"R1","type":"extract_data","payload":{"context":{"reading":{
+            "document_type":ECI_SEGMENT_REPORT, "eci_state":"Dadra & Nagar Haveli and Daman & Diu",
+            "required_fields":["label","state","parliamentary_constituency","total_electors"]
+        }}}});
+        let pages = BTreeMap::from([(266, "Printed election table".to_owned())]);
+        let sha = "a".repeat(64);
+        let bundle_for = |t: &Value| {
+            build_coding_agent_reading_bundle(&json!({"task":t}), &pages, &sha, &BTreeMap::new())
+        };
+        let bundle = bundle_for(&task);
+        let state = "Dadra & Nagar Haveli and Daman & Diu";
+        assert_eq!(bundle["reading_context"]["eci_state"], state);
+        let swarm = build_coding_agent_swarm_bundle(
+            &json!({"task":task}),
+            &pages,
+            Some(&sha),
+            &BTreeMap::new(),
+            &[],
+            None,
+        );
+        assert_eq!(swarm["stage"], "R1_document_reading");
+        assert!(swarm.get("no_qualifying_records_template").is_none());
+        assert_eq!(bundle["extraction_template"]["rows"][0]["state"], state);
+        assert!(bundle["extraction_template"]["rows"][0]
+            .get("assembly_segment")
+            .is_some());
+        let (_, prompt) = build_reading_prompt_for_task(&task, &pages, &sha, None);
+        assert!(prompt.contains(state) && prompt.contains("PC:-"));
+        task["payload"]["discovered_by_task_id"] = json!("volunteer");
+        assert!(bundle_for(&task)["reading_context"]
+            .get("eci_state")
+            .is_none());
+        task["payload"]["discovered_by_task_id"] = Value::Null;
+        task["payload"]["context"]["reading"]["eci_state"] = json!("State\nnot a region");
+        assert!(bundle_for(&task)["reading_context"]
+            .get("eci_state")
+            .is_none());
+    }
 
     #[test]
     fn reading_schema_dispatch_agrees_for_nested_and_legacy_discoveries() {

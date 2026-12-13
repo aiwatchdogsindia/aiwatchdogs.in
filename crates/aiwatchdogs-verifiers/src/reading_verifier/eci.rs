@@ -31,10 +31,14 @@ struct PrintedRow {
     is_pc_total: bool,
     text: String,
     counts: Counts,
+    quoted: bool,
 }
 
 #[derive(Default)]
-pub(super) struct Report(BTreeMap<usize, Vec<PrintedRow>>);
+pub(super) struct Report {
+    pages: BTreeMap<usize, Vec<PrintedRow>>,
+    scoped: bool,
+}
 
 // The label may contain numbers. Only the last 13 cells, ending in
 // total electors and EVM votes, form the numeric part of a printed row.
@@ -65,8 +69,15 @@ fn name(value: &str) -> String {
 }
 
 impl Report {
-    pub(super) fn index(pages: &BTreeMap<usize, IndexedPageLines>) -> Self {
-        let mut report = Self::default();
+    pub(super) fn index(
+        pages: &BTreeMap<usize, IndexedPageLines>,
+        assigned_state: Option<&str>,
+    ) -> Self {
+        let assigned_state = assigned_state.map(name);
+        let mut report = Self {
+            scoped: assigned_state.is_some(),
+            ..Self::default()
+        };
         let (mut state, mut pc) = (String::new(), String::new());
         let mut previous = None;
         for (&page, index) in pages {
@@ -115,7 +126,10 @@ impl Report {
                     }
                     continue;
                 };
-                if state.is_empty() || pc.is_empty() {
+                if state.is_empty()
+                    || pc.is_empty()
+                    || assigned_state.as_ref().is_some_and(|s| s != &state)
+                {
                     continue;
                 }
                 let row_pc = if let Some(total) = label.strip_prefix("PC:-") {
@@ -127,21 +141,37 @@ impl Report {
                 } else {
                     pc.clone()
                 };
-                report.0.entry(page).or_default().push(PrintedRow {
+                report.pages.entry(page).or_default().push(PrintedRow {
                     state: state.clone(),
                     pc: row_pc,
                     label: name(&label),
                     is_pc_total: label.starts_with("PC:-"),
                     text,
                     counts,
+                    quoted: false,
                 });
             }
         }
         report
     }
 
+    pub(super) fn check_complete(&self) -> Result<(), String> {
+        if self.scoped {
+            if self.pages.is_empty() {
+                return Err("No printed election rows were found for the assigned state.".into());
+            }
+            for (page, rows) in &self.pages {
+                let missing = rows.iter().filter(|line| !line.quoted).count();
+                if missing > 0 {
+                    return Err(format!("Missing {missing} printed election row(s) for the assigned state on page {page}."));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_row(
-        &self,
+        &mut self,
         page: usize,
         quote: &str,
         row: &Map<String, Value>,
@@ -157,7 +187,7 @@ impl Report {
             .and_then(Value::as_str)
             .map(name);
         let mut found = false;
-        for line in self.0.get(&page).into_iter().flatten() {
+        for line in self.pages.get_mut(&page).into_iter().flatten() {
             // Some territories print identical numbers and names on the
             // segment and PC lines. Keep the PC marker in the total quote.
             if line.is_pc_total != quote.starts_with("pc -")
@@ -165,6 +195,9 @@ impl Report {
                 || !norm_quote_matches_text(quote, &line.text)
             {
                 continue;
+            }
+            if found || line.quoted {
+                return Err("unique row reference");
             }
             if state.as_ref() != Some(&line.state) {
                 return Err("state");
@@ -181,6 +214,8 @@ impl Report {
                 if !matches {
                     return Err("assembly_segment");
                 }
+            } else if self.scoped && !line.is_pc_total {
+                return Err("assembly_segment");
             }
             for (field, printed) in COLUMNS.iter().zip(line.counts) {
                 if let Some(value) = row.get(*field) {
@@ -194,6 +229,7 @@ impl Report {
                     }
                 }
             }
+            line.quoted = true;
             found = true;
         }
         if found {
@@ -323,5 +359,43 @@ mod tests {
         assert!(!check(ECI, &pages, &good));
         good["assembly_segment"] = Value::Null;
         assert!(check(ECI, &pages, &good));
+    }
+
+    #[test]
+    fn scoped_election_reads_need_every_segment_and_total_exactly_once() {
+        let text=format!("State: NCT OF Delhi\nPC:- New Delhi\n{SEGMENT}\n{PC}\nState: Goa\nPC:- North Goa\nWest 80 90 0 170 1 0 0 1 2 0 2 173 77");
+        let pages = BTreeMap::from([(2, text)]);
+        let ctx = json!({"document_type":ECI,"eci_state":"NCT OF Delhi",
+            "required_fields":["label","state","parliamentary_constituency","total_electors"],
+            "numeric_fields":["total_electors"],"min_rows":2});
+        let mut detail = segment();
+        detail["assembly_segment"] = json!("East");
+        let mut total = segment();
+        total["label"] = json!("PC:- New Delhi");
+        total["verbatim_quote"] = json!(PC);
+        total["assembly_segment"] = Value::Null;
+        let submit = |rows: Value| json!({"document_sha256":"a".repeat(64),"page":2,"rows":rows});
+        let good = submit(json!([total, detail]));
+        assert!(verify_document_extraction(&good, &pages, &ctx).accepted);
+        let mut partial = submit(json!([detail]));
+        partial["single_record_document"] = json!(true);
+        partial["single_record_reason"] = json!("One printed detail row on this page.");
+        assert!(!verify_document_extraction(&partial, &pages, &ctx).accepted);
+        let mut again = detail.clone();
+        again["verbatim_quote"] = json!(SEGMENT.trim_end_matches(" 150"));
+        let extra = json!({"page":2,"assembly_segment":"West","state":"Goa","parliamentary_constituency":"North Goa","label":"West","total_electors":173,"verbatim_quote":"West 80 90 0 170 1 0 0 1 2 0 2 173 77"});
+        for rows in [
+            json!([detail, again]),
+            json!([detail, total, again]),
+            json!([detail, total, extra]),
+            json!([detail, extra]),
+        ] {
+            assert!(!verify_document_extraction(&submit(rows), &pages, &ctx).accepted);
+        }
+        let no_rows = json!({"document_sha256":"a".repeat(64),"page":2,"pages_checked":1,
+            "no_qualifying_records":true,"no_qualifying_reason":"This page contains only the regional summary.",
+            "evidence_page":2,"evidence_quote":PC,"rows":[]});
+        assert!(!verify_document_extraction(&no_rows, &pages, &ctx).accepted);
+        assert!(!verify_document_extraction(&good, &BTreeMap::new(), &ctx).accepted);
     }
 }

@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 
 use aiwatchdogs_core::numbers::is_valid_comma_grouping;
 use aiwatchdogs_core::safety::{scan_forbidden_terms, scrub_pii_in_value_with_tags};
+use aiwatchdogs_projects::reading::{eci_state_label, ECI_SEGMENT_REPORT};
 use aiwatchdogs_projects::SHA256_RE;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -3617,7 +3618,13 @@ pub fn verify_document_extraction(
     page_texts: &BTreeMap<usize, String>,
     context: &Value,
 ) -> VerificationOutcome {
-    let opts = parse_options(context);
+    let mut opts = parse_options(context);
+    let assigned_state = (opts.document_type == ECI_SEGMENT_REPORT)
+        .then(|| ctx_get(context, "eci_state"))
+        .flatten();
+    if assigned_state.is_some() {
+        opts.require_text_verification = true;
+    }
 
     let mut checks: Map<String, Value> = Map::new();
     for k in [
@@ -4146,6 +4153,10 @@ pub fn verify_document_extraction(
     // grounded on evidence_page (verified against page_texts when text layer exists). Still goes
     // through independent dual-model corroboration on the Hub before clearing the document.
     if is_no_qualifying_sub {
+        if assigned_state.is_some() {
+            checks.insert("schema_fields".into(), Value::String("fail".into()));
+            errors.push("A state election assignment requires its printed segments and constituency totals.".into());
+        }
         let expected_gt_nonzero = opts
             .expected_grand_total
             .is_some_and(|m| m.values().filter_map(to_float).any(|v| v.abs() > 1e-6));
@@ -4319,7 +4330,8 @@ pub fn verify_document_extraction(
             .is_some_and(|s| s.chars().count() >= 15);
     let is_single_page_doc =
         effective_max_page == Some(1) || (effective_max_page.is_none() && page_texts.len() == 1);
-    let allow_single_row_relaxation = opts.min_rows > 1
+    let allow_single_row_relaxation = assigned_state.is_none()
+        && opts.min_rows > 1
         && !has_gt_or_multi_golden
         && (is_single_page_doc || single_record_declared);
     let min_rows_eff = if allow_single_row_relaxation {
@@ -4373,8 +4385,10 @@ pub fn verify_document_extraction(
     let mut unverified_scan_rows = 0usize;
     let mut seen_col_unit_mults: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let default_page = page_num.unwrap_or(0);
-    let eci_report = (opts.document_type == "eci_assembly_segment_electors")
-        .then(|| eci::Report::index(&page_indices));
+    let mut eci_report = (opts.document_type == ECI_SEGMENT_REPORT).then(|| {
+        let state = assigned_state.map(|v| eci_state_label(v).unwrap_or_default());
+        eci::Report::index(&page_indices, state)
+    });
 
     for (idx, row_val) in rows_slice.iter().enumerate() {
         let Some(row) = row_val.as_object() else {
@@ -4907,7 +4921,7 @@ pub fn verify_document_extraction(
                             }
                         }
                         let mut row_str_unquoted = false;
-                        if let Some(report) = &eci_report {
+                        if let Some(report) = &mut eci_report {
                             if let Err(field) = report.check_row(r_page, &norm_q, row) {
                                 grounded_failed += 1;
                                 errors.push(format!(
@@ -5004,6 +5018,12 @@ pub fn verify_document_extraction(
         }
     }
 
+    if let Some(report) = &eci_report {
+        if let Err(message) = report.check_complete() {
+            checks.insert("schema_fields".into(), Value::String("fail".into()));
+            errors.push(message);
+        }
+    }
     if checks.get("schema_fields").and_then(Value::as_str) != Some("fail") {
         let schema_bad = errors.iter().any(|e| {
             e.contains("missing required field")
