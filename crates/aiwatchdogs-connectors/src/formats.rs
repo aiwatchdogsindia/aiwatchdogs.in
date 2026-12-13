@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use aiwatchdogs_core::numbers::parse_decimal;
 use csv::ReaderBuilder;
 use lopdf::{
     content::Content as PdfContent, xref::XrefEntry as PdfXrefEntry,
@@ -142,8 +143,6 @@ fn pdftotext_timeout() -> Duration {
 
 static ALPHA3_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z]{3,}").expect("valid static regex"));
-static NUM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^-?\d+(?:\.\d+)?$").expect("valid static regex"));
 static ACCESS_DENIED_TITLE_H1_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)<(?:title|h1)\b[^>]*>[^<]{0,120}\baccess\s+denied\b[^<]{0,120}</(?:title|h1)>")
         .expect("valid static regex")
@@ -4785,44 +4784,29 @@ pub fn parse_html_bytes(
                 continue;
             }
 
-            let mut num_vals: Vec<f64> = Vec::new();
-            let mut pct_vals: Vec<f64> = Vec::new();
-            for cell in &cells[di + 1..] {
-                let c = cell.trim();
-                if c.is_empty() || c.eq_ignore_ascii_case("(details)") {
-                    continue;
-                }
-                if c.contains('%') {
-                    let cleaned_pct = c.replace(['(', ')', '%', ' '], "");
-                    if let Ok(v) = cleaned_pct.parse::<f64>() {
-                        if v.is_finite() {
-                            pct_vals.push(v);
-                        }
-                    }
-                } else {
-                    let cleaned_num = c.replace([',', ' '], "");
-                    if NUM_RE.is_match(&cleaned_num) {
-                        if let Ok(v) = cleaned_num.parse::<f64>() {
-                            if v.is_finite() {
-                                num_vals.push(v);
-                            }
-                        }
-                    }
-                }
-            }
-            if num_vals.len() < 2 {
+            // BE, actuals, current share and previous-year share have
+            // fixed positions. A missing amount must not shift a later
+            // numeric column into its place. Some pages add a Details link.
+            let mut values = cells[di + 1..]
+                .iter()
+                .map(|cell| cell.trim())
+                .filter(|s| !s.eq_ignore_ascii_case("(details)"));
+            let (Some(be_cr), Some(actual_cr)) = (
+                values.next().and_then(parse_decimal),
+                values.next().and_then(parse_decimal),
+            ) else {
                 continue;
-            }
-            let be_cr = num_vals[0];
-            let actual_cr = num_vals[1];
-            let actual_pct = pct_vals.first().copied().unwrap_or_else(|| {
-                if be_cr != 0.0 {
-                    actual_cr / be_cr * 100.0
-                } else {
-                    0.0
-                }
+            };
+            let actual_pct = (be_cr > 0.0)
+                .then(|| actual_cr / be_cr * 100.0)
+                .filter(|pct| pct.is_finite());
+            let coppy_pct = values.nth(1).and_then(|s| {
+                let value = s
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(s);
+                value.trim().strip_suffix('%').and_then(parse_decimal)
             });
-            let coppy_pct = pct_vals.get(1).copied();
 
             let demand_suffix = if !cells[0].is_empty() && cells[0] != "." {
                 cells[0].clone()
@@ -4856,7 +4840,8 @@ pub fn parse_html_bytes(
             );
             rec.insert(
                 "actual_to_be_pct".into(),
-                Number::from_f64((actual_pct * 100.0).round() / 100.0)
+                actual_pct
+                    .and_then(|pct| Number::from_f64((pct * 100.0).round() / 100.0))
                     .map(Value::Number)
                     .unwrap_or(Value::Null),
             );
@@ -10196,6 +10181,26 @@ mod tests {
         assert_eq!(cga_recs[0].get("fiscal_year"), Some(&json!("FY 2024-25")));
         assert_eq!(cga_recs[0].get("months_elapsed_fy"), Some(&json!(10)));
         assert_eq!(cga_recs[0].get("be_crore"), Some(&json!(3700000.0)));
+    }
+
+    #[test]
+    fn cga_spending_columns_keep_blanks_and_prior_year_shares_in_place() {
+        let page = br#"<table>
+          <tr><th>Budget Estimates 2024-25</th><th>Actuals up to December, 2024</th><th>%</th><th>COPPY**</th></tr>
+          <tr><td>1</td><td>Revenue Expenditure</td><td>10,00,000</td><td>7,50,000</td><td></td><td>23.4%</td></tr>
+          <tr><td>2</td><td>Capital Expenditure</td><td></td><td>500</td><td>900</td><td>12%</td></tr>
+          <tr><td>3</td><td>Grants</td><td>12,3,45</td><td>300</td><td>99%</td></tr>
+          <tr><td>4</td><td>Subsidy</td><td>0</td><td>4</td><td>-</td><td>4%</td></tr>
+          <tr><td>5</td><td>Subsidies</td><td>(Details)</td><td>1,000</td><td>500</td><td>50%</td><td>45%</td></tr>
+        </table>"#;
+        let (rows, _, _) = parse_html_bytes(page, "https://cga.nic.in/monthly.html", 50).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["actual_to_be_pct"], json!(75.0));
+        assert_eq!(rows[0]["coppy_pct"], json!(23.4));
+        assert_eq!(rows[1]["be_crore"], json!(0.0));
+        assert!(rows[1]["actual_to_be_pct"].is_null());
+        assert_eq!(rows[2]["coppy_pct"], json!(45.0));
+        assert_eq!(rows[2]["source_row_index"], 6);
     }
 
     #[test]
