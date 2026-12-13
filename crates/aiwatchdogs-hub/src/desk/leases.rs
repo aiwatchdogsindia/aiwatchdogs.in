@@ -856,6 +856,30 @@ pub(super) fn is_upstream_s1_exempt(
     false
 }
 
+/// Hub-generated X1 and its peer reviews refer to the two independent
+/// readings of one document. Explicit multi-document checks remain separate.
+fn paired_cross_check_trigger(payload: &Value) -> Option<&str> {
+    payload
+        .pointer("/context/cross_check/trigger_reading_task_id")
+        .or_else(|| payload.get("trigger_reading_task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .filter(|_| {
+            payload.get("hub_spawned").and_then(Value::as_bool) == Some(true)
+                && payload
+                    .pointer("/context/cross_check/reading_task_ids")
+                    .or_else(|| payload.get("reading_task_ids"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.len() == 2)
+        })
+}
+
+struct PreparedClaim {
+    task: DbRow,
+    readings: Option<Vec<Value>>,
+}
+
 struct PrefetchedFinding {
     status: String,
     editorial_status: String,
@@ -4019,7 +4043,7 @@ impl DeskService {
         }
 
         // 3. Explicit task_id claim vs paginated queue selection
-        let mut chosen: Option<DbRow> = None;
+        let mut chosen: Option<PreparedClaim> = None;
         let lock_clause = if tx.is_postgres() {
             " FOR UPDATE OF t SKIP LOCKED"
         } else {
@@ -4126,7 +4150,12 @@ impl DeskService {
                     )
                     .await?
                     {
-                        chosen = Some(row);
+                        chosen = Self::prepare_claim_on_tx(&mut tx, row).await?;
+                        if chosen.is_none() {
+                            return Err(HubError::conflict(
+                                "This cross-check requires two available corroborating readings.",
+                            ));
+                        }
                     } else {
                         return Err(HubError::conflict(format!(
                             "Agent '{handle}' is not eligible to claim task '{}' (independence, capability, or ruleset constraint).",
@@ -4380,7 +4409,7 @@ impl DeskService {
                             // `tasks` is contended or fails re-verification under lock, rolling back
                             // releases ALL row locks acquired for the skipped candidate immediately.
                             tx.execute("SAVEPOINT claim_cand", &[]).await?;
-                            let mut candidate_accepted: Option<DbRow> = None;
+                            let mut candidate_accepted = None;
                             let finding_lock_ok = if row
                                 .get_str("task_type")
                                 .eq_ignore_ascii_case("peer_verify")
@@ -4427,7 +4456,8 @@ impl DeskService {
                                     )
                                     .await?
                                     {
-                                        candidate_accepted = Some(locked_row);
+                                        candidate_accepted =
+                                            Self::prepare_claim_on_tx(&mut tx, locked_row).await?;
                                     }
                                 }
                             }
@@ -4439,8 +4469,10 @@ impl DeskService {
                                 tx.execute("ROLLBACK TO SAVEPOINT claim_cand", &[]).await?;
                                 tx.execute("RELEASE SAVEPOINT claim_cand", &[]).await?;
                             }
-                        } else {
-                            chosen = Some(row);
+                        } else if let Some(prepared) =
+                            Self::prepare_claim_on_tx(&mut tx, row).await?
+                        {
+                            chosen = Some(prepared);
                             break 'phases;
                         }
                     }
@@ -4452,7 +4484,11 @@ impl DeskService {
             }
         }
 
-        let Some(task_row) = chosen else {
+        let Some(PreparedClaim {
+            task: task_row,
+            readings,
+        }) = chosen
+        else {
             // Keep actively polling `swarm-claim --wait` / `POST /v1/desk/claim` agents visible
             // on `/api/swarm/live` across the 60s max wait-backoff (within the 90s
             // `IDLE_AGENT_WINDOW_SECONDS` cutoff) via a lightweight 15s-throttled heartbeat
@@ -4727,8 +4763,13 @@ impl DeskService {
         } else {
             (None, None)
         };
-        let verified_readings =
-            Self::fetch_verified_readings_for_task_on_tx(&mut tx, &task_row, fdet.as_ref()).await?;
+        let verified_readings = match readings {
+            Some(verified) => Some(verified),
+            None => {
+                Self::fetch_verified_readings_for_task_on_tx(&mut tx, &task_row, fdet.as_ref())
+                    .await?
+            }
+        };
 
         let mut envelopes = Vec::new();
         let mut ev_map = Map::new();
@@ -5236,8 +5277,26 @@ impl DeskService {
         Ok((Some(base), parent_payload))
     }
 
-    /// Load verified Stage 2 (`R1`) reading extractions relevant to an `X1` cross-check or
-    /// `X1` `peer_verify` task so claim bundles include complete verified readings (D-20).
+    /// Check an assigned pair before writing the lease. If a member has
+    /// been withdrawn the selector can continue to the next eligible task.
+    async fn prepare_claim_on_tx(
+        tx: &mut DbTx<'_>,
+        task: DbRow,
+    ) -> Result<Option<PreparedClaim>, DbError> {
+        let mut readings = None;
+        if task.get_str("methodology_code").eq_ignore_ascii_case("X1") {
+            let payload = loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
+            if paired_cross_check_trigger(&payload).is_some() {
+                readings = Self::fetch_verified_readings_for_task_on_tx(tx, &task, None).await?;
+                if readings.as_ref().is_none_or(Vec::is_empty) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(PreparedClaim { task, readings }))
+    }
+
+    /// Load Stage 2 evidence for an X1 task or its peer review.
     pub(super) async fn fetch_verified_readings_for_task_on_tx(
         tx: &mut DbTx<'_>,
         task_row: &DbRow,
@@ -5248,6 +5307,8 @@ impl DeskService {
             return Ok(None);
         }
         let payload = loads_json(task_row.get_opt_str("payload_json").as_deref(), json!({}));
+        let mslug = task_row.get_str("mission_slug");
+        let pair_trigger = paired_cross_check_trigger(&payload);
         let mut reading_ids: Vec<String> = Vec::new();
         let mut push_id = |raw: &str| {
             let clean = raw.trim();
@@ -5277,7 +5338,7 @@ impl DeskService {
                 push_id(s);
             }
         }
-        if let Some(fdet) = finding_detail {
+        if let Some(fdet) = finding_detail.filter(|_| pair_trigger.is_none()) {
             for key in ["citations", "evidence_quotes"] {
                 if let Some(arr) = fdet.get(key).and_then(Value::as_array) {
                     for item in arr {
@@ -5291,26 +5352,28 @@ impl DeskService {
 
         let rows = if !reading_ids.is_empty() {
             let ph = vec!["?"; reading_ids.len()].join(", ");
-            let qparams: Vec<DbValue> = reading_ids
+            let mut qparams: Vec<DbValue> = reading_ids
                 .iter()
                 .map(|s| DbValue::from(s.as_str()))
                 .collect();
+            qparams.push(DbValue::from(mslug.as_str()));
             let sql = format!(
                 "SELECT t.id, t.title, t.methodology_code, t.status, t.payload_json, t.output_json, \
                  t.claimed_by_handle, t.completed_at \
                  FROM tasks t \
-                 WHERE t.id IN ({ph}) AND t.status = 'completed' \
+                 WHERE t.id IN ({ph}) AND t.mission_slug = ? AND UPPER(t.methodology_code) = 'R1' \
+                 AND t.task_type != 'peer_verify' AND t.status = 'completed' \
                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                  ORDER BY t.completed_at ASC, t.id ASC"
             );
             tx.query_all(&sql, &qparams).await?
         } else {
-            let mslug = task_row.get_str("mission_slug");
             let sql = format!(
                 "SELECT t.id, t.title, t.methodology_code, t.status, t.payload_json, t.output_json, \
                  t.claimed_by_handle, t.completed_at \
                  FROM tasks t \
-                 WHERE t.mission_slug = ? AND UPPER(t.methodology_code) = 'R1' AND t.status = 'completed' \
+                 WHERE t.mission_slug = ? AND UPPER(t.methodology_code) = 'R1' \
+                 AND t.task_type != 'peer_verify' AND t.status = 'completed' \
                  AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                  ORDER BY t.completed_at DESC, t.id ASC LIMIT 20"
             );
@@ -5318,8 +5381,14 @@ impl DeskService {
         };
 
         let mut readings = Vec::with_capacity(rows.len());
+        let mut pair_context = None;
         for r in rows {
             let r_payload = loads_json(r.get_opt_str("payload_json").as_deref(), json!({}));
+            if pair_trigger == Some(r.get_str("id").as_str()) {
+                pair_context = r_payload
+                    .as_object()
+                    .map(aiwatchdogs_projects::reading::reading_settings);
+            }
             let r_out = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
             let extraction = r_out
                 .get("extraction")
@@ -5350,6 +5419,49 @@ impl DeskService {
                 "completed_at": r.get_opt_str("completed_at"),
                 "extraction": extraction,
             }));
+        }
+        // The raw submissions stay available for adjudication. X1 and its
+        // peer reviews may cite only the rows and fields the pair agreed on.
+        // Recompute from the visible inputs so this also covers existing tasks
+        // and fails closed after a quarantine or source withdrawal.
+        if let Some(trigger) = pair_trigger {
+            let Some(settings) =
+                pair_context.filter(|_| readings.len() == 2 && reading_ids.len() == 2)
+            else {
+                return Ok(Some(Vec::new()));
+            };
+            if readings[0]["task_id"] == trigger {
+                readings.swap(0, 1);
+            }
+            let mut agreement = swarm_verifier::verify_generalized_reading_agreement(
+                &readings[0]["extraction"],
+                &readings[1]["extraction"],
+                &Value::Object(settings),
+            );
+            if !agreement.accepted {
+                return Ok(Some(Vec::new()));
+            }
+            for (reading, key) in readings
+                .iter_mut()
+                .zip(["corroborated_rows", "corroborated_rows_r2"])
+            {
+                let approved = agreement.sanitized[key].take();
+                if approved.as_array().is_none_or(Vec::is_empty) {
+                    return Ok(Some(Vec::new()));
+                }
+                let Some(extraction) = reading["extraction"].as_object_mut() else {
+                    return Ok(Some(Vec::new()));
+                };
+                // Whole-document totals and summaries may include disputed rows.
+                extraction.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "document_sha256" | "page" | "pages" | "evidence_page"
+                    )
+                });
+                extraction.insert("rows".into(), approved);
+                reading["corroborated_pair"] = json!(true);
+            }
         }
         Ok(Some(readings))
     }

@@ -946,7 +946,12 @@ async fn d7_d20_swarm_s1_spawns_dual_r1_and_x1_with_verified_readings_payload() 
                 "discovery": {
                     "audit_question": "Locate official Demand 42 expenditure budget statements on indiabudget.gov.in.",
                     "seed_urls": ["https://www.indiabudget.gov.in/"],
-                    "allowed_domains": ["indiabudget.gov.in"]
+                    "allowed_domains": ["indiabudget.gov.in"],
+                    "extraction_schema": {
+                        "document_type": "allocations",
+                        "required_fields":["label", "be"],
+                        "numeric_fields":["be"]
+                    }
                 }
             }
         }
@@ -1013,18 +1018,27 @@ async fn d7_d20_swarm_s1_spawns_dual_r1_and_x1_with_verified_readings_payload() 
     );
 
     // Complete both paired R1 readings with 2 independent agents -> D-7 spawns Stage 3 X1 cross-check!
+    // Exactly 75% of rows agree. The fourth row and one-sided columns
+    // belong in the original submissions only, never in the X1 evidence.
     let r1_payload = json!({
         "document_sha256": TEST_SHA,
         "page": 1,
-        "rows": [{
-            "label": "Total Expenditure",
-            "page": 1,
-            "be": 500.0,
-            "re": 400.0,
-            "actual": 320.0,
-            "quote": "Total Expenditure 500.00 400.00 320.00"
-        }]
+        "rows": [
+            {"label":"Roads", "be":500, "extra":1234, "verbatim_quote":"Roads budget 500"},
+            {"label":"Bridges", "be":410, "verbatim_quote":"Bridges budget 410"},
+            {"label":"Housing", "be":320, "verbatim_quote":"Housing budget 320"},
+            {"label":"Water", "be":230, "verbatim_quote":"Water budget 230"}
+        ]
     });
+    let mut r2_payload = r1_payload.clone();
+    r2_payload["rows"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("extra");
+    r2_payload["rows"][1]["comment"] = json!("appears only in second submission");
+    r2_payload["rows"][3]["be"] = json!(999);
+    r2_payload["rows"][3]["verbatim_quote"] = json!("Water budget 999");
+    r2_payload["rows"].as_array_mut().unwrap().reverse();
     let r1_c1 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok2.clone()),
@@ -1059,7 +1073,7 @@ async fn d7_d20_swarm_s1_spawns_dual_r1_and_x1_with_verified_readings_payload() 
     assert_eq!(r1_c2["task"]["methodology_code"], json!("R1"));
     let r1_sub2 = desk
         .submit_task(
-            &json!({"lease_id": r1_c2["lease_id"].as_str().unwrap(), "outcome": "reading_extraction", "extraction": r1_payload}),
+            &json!({"lease_id": r1_c2["lease_id"].as_str().unwrap(), "outcome": "reading_extraction", "extraction": r2_payload}),
             Some(&tok3),
             None,
         )
@@ -1094,14 +1108,45 @@ async fn d7_d20_swarm_s1_spawns_dual_r1_and_x1_with_verified_readings_payload() 
     // D-20: An independent agent claims the spawned X1 task and receives `verified_readings`!
     let tok4 =
         register_test_agent(&desk, "swarm_a4", "Antigravity", "deepseek-r1", "10.0.1.4").await;
-    let x1_c = desk
+    let first = r1_c1["task"]["id"].as_str().unwrap();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE tasks SET status='quarantined' WHERE id=?",
+        &[DbValue::from(first)],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let make_claim = || ClaimParams {
+        token: Some(tok4.clone()),
+        preferred_mission: Some("swarm-pipe".into()),
+        swarm_tasks: true,
+        document_reading: true,
+        ..Default::default()
+    };
+    assert!(desk.claim_next_task(make_claim()).await.unwrap().is_none());
+    let direct = desk
         .claim_next_task(ClaimParams {
-            token: Some(tok4.clone()),
-            preferred_mission: Some("swarm-pipe".into()),
-            swarm_tasks: true,
-            document_reading: true,
-            ..Default::default()
+            task_id: Some(
+                r1_sub2["spawned_cross_check_task_id"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            ),
+            ..make_claim()
         })
+        .await;
+    assert!(direct.is_err() || direct.unwrap().is_none());
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE tasks SET status='completed' WHERE id=?",
+        &[DbValue::from(first)],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let x1_c = desk
+        .claim_next_task(make_claim())
         .await
         .unwrap()
         .expect("X1 claim by 4th independent agent");
@@ -1117,6 +1162,64 @@ async fn d7_d20_swarm_s1_spawns_dual_r1_and_x1_with_verified_readings_payload() 
             .map(Vec::len),
         Some(2)
     );
+    for reading in x1_c["verified_readings"].as_array().unwrap() {
+        let kept = reading["extraction"]["rows"].as_array().unwrap();
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept.iter().all(|r| r["label"] != "Water"
+            && r.get("extra").is_none()
+            && r.get("comment").is_none()));
+    }
+    let mut tx = desk.db.tx().await.unwrap();
+    let x1_row = tx
+        .query_opt(
+            "SELECT * FROM tasks WHERE id=?",
+            &[DbValue::from(x1_c["task"]["id"].as_str().unwrap())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let original = tx
+        .query_opt(
+            "SELECT output_json FROM tasks WHERE id=?",
+            &[DbValue::from(first)],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let raw: Value = serde_json::from_str(&original.get_str("output_json")).unwrap();
+    assert_eq!(raw["extraction"]["rows"].as_array().unwrap().len(), 4);
+    assert_eq!(raw["extraction"]["rows"][0]["extra"], 1234);
+    // An ID is insufficient if it refers to a task from another project,
+    // or even a different type of task in this one.
+    for change in [
+        "mission_slug='unrelated'",
+        "mission_slug='swarm-pipe', methodology_code='S1'",
+    ] {
+        tx.execute(
+            &format!("UPDATE tasks SET {change} WHERE id=?"),
+            &[DbValue::from(first)],
+        )
+        .await
+        .unwrap();
+        let evidence = DeskService::fetch_verified_readings_for_task_on_tx(&mut tx, &x1_row, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(evidence.is_empty());
+    }
+    // A withdrawn member must not turn its partner into a verified singleton.
+    tx.execute(
+        "UPDATE tasks SET status='quarantined', methodology_code='R1' WHERE id=?",
+        &[DbValue::from(first)],
+    )
+    .await
+    .unwrap();
+    let evidence = DeskService::fetch_verified_readings_for_task_on_tx(&mut tx, &x1_row, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(evidence.is_empty(), "{evidence:?}");
+    drop(tx);
 }
 
 #[tokio::test]

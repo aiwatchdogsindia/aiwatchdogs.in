@@ -2539,6 +2539,7 @@ pub fn verify_generalized_reading_agreement(
     let mut matched_rows = 0usize;
     let mut consistent_rows = 0usize;
     let mut corroborated_rows: Vec<Value> = Vec::new();
+    let mut corroborated_rows_r2: Vec<Value> = Vec::new();
     let mut uncorroborated_rows_r1: Vec<Value> = Vec::new();
     let mut uncorroborated_rows_r2_disputed: Vec<Value> = Vec::new();
     let mut row_field_mismatches: Vec<String> = Vec::new();
@@ -2750,8 +2751,12 @@ pub fn verify_generalized_reading_agreement(
                         // encloses the other, preventing uncorroborated suffix stuffing.
                         let nq1 = &keys_1[i1].1;
                         let nq2 = &keys_2[m_idx].1;
-                        if nq1 != nq2 && !nq2.is_empty() && nq1.contains(nq2.as_str()) {
-                            corroborated_quote_override = Some(q2_raw.to_string());
+                        if nq1 != nq2 {
+                            if nq1.contains(nq2.as_str()) {
+                                corroborated_quote_override = Some(q2_raw.to_string());
+                            } else if nq2.contains(nq1.as_str()) {
+                                corroborated_quote_override = Some(q1_raw.to_string());
+                            }
                         }
                     }
                 } else {
@@ -2763,20 +2768,23 @@ pub fn verify_generalized_reading_agreement(
 
         if row_ok {
             consistent_rows += 1;
-            if uncorroborated_row_keys.is_empty() && corroborated_quote_override.is_none() {
-                corroborated_rows.push(Value::Object(row1.clone()));
-            } else {
-                let mut clean_row = Map::with_capacity(row1.len());
-                for (k, v) in row1 {
-                    if !uncorroborated_row_keys.contains(k) {
-                        clean_row.insert(k.clone(), v.clone());
+            // Keep both original transcriptions in matched order. Accepted
+            // label variants and rounding differences belong to their own
+            // readers, while unilateral columns are unavailable to either.
+            let project_row = |row: &Map<String, Value>| {
+                let mut approved = Map::with_capacity(row.len());
+                for (key, value) in row {
+                    if !uncorroborated_row_keys.contains(key) {
+                        approved.insert(key.clone(), value.clone());
                     }
                 }
-                if let Some(q_override) = corroborated_quote_override {
-                    clean_row.insert("verbatim_quote".to_string(), Value::String(q_override));
+                if let Some(quote) = &corroborated_quote_override {
+                    approved.insert("verbatim_quote".into(), Value::String(quote.clone()));
                 }
-                corroborated_rows.push(Value::Object(clean_row));
-            }
+                Value::Object(approved)
+            };
+            corroborated_rows.push(project_row(row1));
+            corroborated_rows_r2.push(project_row(row2));
         } else {
             uncorroborated_rows_r1.push(Value::Object(row1.clone()));
             uncorroborated_rows_r2_disputed.push(Value::Object(row2.clone()));
@@ -2871,7 +2879,10 @@ pub fn verify_generalized_reading_agreement(
         errors: mismatches,
         warnings: Vec::new(),
         checks,
-        sanitized: json!({"corroborated_rows": corroborated_rows}),
+        sanitized: json!({
+            "corroborated_rows": corroborated_rows,
+            "corroborated_rows_r2": corroborated_rows_r2
+        }),
         meta,
     }
 }
@@ -4828,6 +4839,7 @@ type PageIndexedRows = BTreeMap<i64, Vec<(usize, Map<String, Value>, String)>>;
 
 struct IndexedReading {
     document_sha256: String,
+    paired: bool,
     source_url: String,
     rows_by_page: PageIndexedRows,
 }
@@ -4890,6 +4902,7 @@ fn index_verified_readings(verified_readings: &[Value]) -> BTreeMap<String, Inde
             tid,
             IndexedReading {
                 document_sha256: sha,
+                paired: obj.get("corroborated_pair").and_then(Value::as_bool) == Some(true),
                 source_url: url,
                 rows_by_page,
             },
@@ -5497,6 +5510,8 @@ pub fn verify_cross_check_submission(
             q_idx: usize,
             rtid: String,
             doc_pair: (String, String),
+            page: i64,
+            paired: bool,
             clean_quote: Map<String, Value>,
             hits: Vec<(usize, &'a Map<String, Value>)>,
         }
@@ -5630,6 +5645,8 @@ pub fn verify_cross_check_submission(
                 q_idx,
                 rtid: rtid.to_string(),
                 doc_pair: (r_entry.document_sha256.clone(), r_entry.source_url.clone()),
+                page: q_page,
+                paired: r_entry.paired,
                 clean_quote: cq,
                 hits: quote_hits,
             });
@@ -5688,8 +5705,10 @@ pub fn verify_cross_check_submission(
             .unwrap_or("");
         let mut clean_quotes: Vec<Map<String, Value>> = Vec::new();
         let mut f_doc_pairs: Vec<(String, String)> = Vec::new();
-        let mut matched_rows_by_key: BTreeMap<(String, usize), &Map<String, Value>> =
-            BTreeMap::new();
+        // Independent readers of the same source do not represent additional
+        // expenditure. The hub aligns paired rows. For older bundles, use
+        // the complete printed quote, never the submitted excerpt.
+        let mut matched_rows_by_key = BTreeMap::new();
 
         let rows_carry_entity = quote_records.iter().any(|qr| {
             qr.hits.iter().any(|(_, r)| {
@@ -5732,7 +5751,15 @@ pub fn verify_cross_check_submission(
                 }
                 any_entity_match = true;
                 for (r_idx, r_dict) in kept_hits {
-                    matched_rows_by_key.insert((qr.rtid.clone(), r_idx), r_dict);
+                    let source_row = if qr.paired {
+                        (Some(r_idx), String::new())
+                    } else {
+                        let text =
+                            first_nonempty_str(r_dict, &["verbatim_quote", "label"]).unwrap_or("");
+                        (None, norm_text_for_quote(text))
+                    };
+                    let key = (qr.doc_pair.0.clone(), qr.page, source_row);
+                    matched_rows_by_key.entry(key).or_insert(r_dict);
                 }
                 clean_quotes.push(qr.clean_quote);
                 if !all_cited_ids.iter().any(|x| x == &qr.rtid) {
@@ -6226,6 +6253,62 @@ mod tests {
             good_res.sanitized[0]["monetary_exposure_inr"],
             json!(400_000_000.0)
         );
+    }
+
+    #[test]
+    fn cross_check_counts_a_printed_row_once_across_independent_readers() {
+        let text = "State Power Board recorded 5.0 crore shortfall";
+        let reading = |task: &str, page: i64| {
+            json!({
+                "reading_task_id": task, "document_sha256": SHA_A,
+                "source_url": "https://cag.gov.in/rep.pdf",
+                "extraction":{"rows":[{"page":page, "entity_name":"State Power Board",
+                    "label":"Shortfall", "amount_printed":5, "unit":"crore", "verbatim_quote":text}]}
+            })
+        };
+        let report = |amount: i64, page: i64| {
+            json!({
+                "outcome":"finding", "findings":[{
+                    "title":"Shortfall in recorded funding for the power board",
+                    "summary":"The published report lists a shortfall for the State Power Board.",
+                    "severity":"medium", "entity_name":"State Power Board",
+                    "monetary_exposure_inr":amount*10_000_000, "anomaly_metrics":{"amount_crore":amount},
+                    "benign_explanations":["The report may precede the final settlement.",
+                        "Some allocations may have moved to a later year."],
+                    "evidence_quotes":[
+                        {"reading_task_id":"r1","document_sha256":SHA_A,"page":1,"verbatim_quote":text},
+                        {"reading_task_id":"r2","document_sha256":SHA_A,"page":page,"verbatim_quote":text}
+                    ]
+                }]
+            })
+        };
+        let same = [reading("r1", 1), reading("r2", 1)];
+        let once = verify_cross_check_submission(&report(5, 1), &same, &json!({}));
+        assert!(once.accepted, "{:?}", once.errors);
+        let doubled = verify_cross_check_submission(&report(10, 1), &same, &json!({}));
+        assert!(
+            !doubled.accepted,
+            "duplicate readings must not double the amount"
+        );
+        let mut aligned = same.clone();
+        for original in &mut aligned {
+            original["corroborated_pair"] = json!(true);
+        }
+        aligned[1]["extraction"]["rows"][0]["verbatim_quote"] = json!(format!("The {text}"));
+        assert!(verify_cross_check_submission(&report(5, 1), &aligned, &json!({})).accepted);
+        assert!(!verify_cross_check_submission(&report(10, 1), &aligned, &json!({})).accepted);
+
+        let mut two_docs = same.clone();
+        let mut two_quotes = report(10, 1);
+        let other_sha = "b".repeat(64);
+        two_docs[1]["document_sha256"] = json!(other_sha);
+        two_quotes["findings"][0]["evidence_quotes"][1]["document_sha256"] = json!(other_sha);
+        let distinct = verify_cross_check_submission(&two_quotes, &two_docs, &json!({}));
+        assert!(distinct.accepted, "{:?}", distinct.errors);
+
+        let separate = [reading("r1", 1), reading("r2", 2)];
+        let twice = verify_cross_check_submission(&report(10, 2), &separate, &json!({}));
+        assert!(twice.accepted, "{:?}", twice.errors);
     }
 
     #[test]
