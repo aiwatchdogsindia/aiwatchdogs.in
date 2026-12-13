@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
 use aiwatchdogs_core::numbers::{parse_decimal, to_float_opt_strict as to_float_opt, to_int_opt};
 use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
-use chrono::NaiveDate;
+use chrono::{Datelike, Months, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -131,7 +131,7 @@ static IMPACT_DENIAL_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static EXPLICIT_PENDING_DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:atn|action\s+taken\s+note|reply|response|para(?:graph)?|observation)[^\n.]{0,90}?(?:pending|unresolved|awaited|overdue)\s+(?:for\s+)?(?:over\s+|more\s+than\s+)?(\d+(?:\.\d+)?)\s*(years?|yrs?|months?)\b",
+        r"(?i)\b(?:atn|action\s+taken\s+note|reply|response|para(?:graph)?|observation)\b[^\n.;]{0,90}?\b(?:pending|unresolved|awaited|overdue)\s+(?:for\s+)?(?:over\s+|more\s+than\s+)?(\d+(?:\.\d+)?)\s*(years?|yrs?|months?)\b",
     )
     .expect("valid static regex")
 });
@@ -181,7 +181,7 @@ static ATN_NEGATED_SETTLED_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static ATN_UNRESOLVED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:atn|action\s+taken\s+note|departmental\s+reply|reply|response)\b[^\n.]{0,60}?\b(?:unresolved|awaited|not\s+furnished|not\s+received|pending|still\s+awaited|no\s+reply)\b",
+        r"(?i)\b(?:atn|action\s+taken\s+note|departmental\s+reply|reply|response|para(?:graph)?|observation)\b[^\n.;]{0,90}?\b(?:overdue|unresolved|awaited|not\s+furnished|not\s+received|pending|still\s+awaited|no\s+reply)\b",
     )
     .expect("valid static regex")
 });
@@ -198,16 +198,11 @@ static PAC_ATR_FILED_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 
-static ATN_SENTENCE_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:atn|action\s+taken\s+note|reply|awaited|pending|unresolved)\b")
-        .expect("valid static regex")
+static ATN_NOT_PENDING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:not|never|no\s+longer|no)\b[^.;\n]{0,38}\b(?:pending|unresolved|awaited|overdue)\b").expect("valid static regex")
 });
-
-static ATN_PENDING_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:pending|unresolved|awaited|still\s+awaited|overdue|not\s+furnished|not\s+received|no\s+reply)\b",
-    )
-    .expect("valid static regex")
+static PLANNED_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(?:will|would|could|should|shall|can|might|may|must)\s+(?:still\s+)?(?:be|have\s+been)|(?:proposed|planned|expected|likely|due|requested|scheduled|recommended|yet|remains)\s+to\s+be|(?:if|unless)\s+(?:it\s+is\s+)?)\s*(?:settled|dropped|closed|tabled|filed|submitted)\b").expect("valid static regex")
 });
 
 static REPORT_NO_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -344,24 +339,6 @@ const UNION_TERRITORIES: &[(&str, &[&str])] = &[
     ("Lakshadweep", &["lakshadweep"]),
     ("Puducherry", &["puducherry", "pondicherry"]),
 ];
-
-fn month_prefix_to_num(prefix: &str) -> u32 {
-    match prefix {
-        "JAN" => 1,
-        "FEB" => 2,
-        "MAR" => 3,
-        "APR" => 4,
-        "MAY" => 5,
-        "JUN" => 6,
-        "JUL" => 7,
-        "AUG" => 8,
-        "SEP" => 9,
-        "OCT" => 10,
-        "NOV" => 11,
-        "DEC" => 12,
-        _ => 0,
-    }
-}
 
 fn scheme_display_name(sid: &str) -> String {
     match sid.to_lowercase().as_str() {
@@ -571,11 +548,10 @@ fn parse_date_opt(val: Option<&Value>) -> Option<NaiveDate> {
     if let Some(ist_date) = parse_rfc3339_date_ist(&raw) {
         return Some(ist_date);
     }
-    let head = raw.split('T').next().unwrap_or(&raw).trim();
     for fmt in [
         "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d %b %Y", "%d %B %Y",
     ] {
-        if let Ok(dt) = NaiveDate::parse_from_str(head, fmt) {
+        if let Ok(dt) = NaiveDate::parse_from_str(&raw, fmt) {
             return Some(dt);
         }
     }
@@ -719,7 +695,7 @@ fn fiscal_jurisdiction(rec: &Record, hint: Option<&str>) -> String {
     "Unspecified".to_string()
 }
 
-fn treasury_month(month: &str) -> Option<u32> {
+fn calendar_month(month: &str) -> Option<u32> {
     let name = month.strip_suffix('.').unwrap_or(month);
     let name = if name.eq_ignore_ascii_case("Sept") {
         "Sep"
@@ -820,7 +796,7 @@ fn rollup_monthly_treasury(
     let mut skipped_unevaluable: usize = 0;
     for (idx, rec) in records.iter().enumerate() {
         let month_raw = first_nonempty_str(rec, &["Month", "month"], "");
-        let Some(m_num) = treasury_month(&month_raw) else {
+        let Some(m_num) = calendar_month(&month_raw) else {
             skipped_unevaluable += 1;
             continue;
         };
@@ -2568,6 +2544,69 @@ fn find_sentence_start_before(norm_text: &str, verb_end: usize) -> usize {
     sent_start
 }
 
+// Compute completed calendar anniversaries before the fractional year.
+// Gregorian leap years and display rounding must not advance the trigger.
+fn pending_years(start: NaiveDate, end: NaiveDate) -> Option<f64> {
+    if end <= start {
+        return None;
+    }
+    let mut whole = u32::try_from(end.year() - start.year()).ok()?;
+    let anniversary = |n| start.checked_add_months(Months::new(12 * n));
+    if anniversary(whole)? > end {
+        whole = whole.checked_sub(1)?;
+    }
+    let last = anniversary(whole)?;
+    let next = anniversary(whole + 1)?;
+    let fraction = (end - last).num_days() as f64 / (next - last).num_days() as f64;
+    Some(whole as f64 + round_dp(fraction, 4))
+}
+
+fn pending_milestone(caps: regex::Captures<'_>, start: bool) -> Option<(NaiveDate, String)> {
+    if let Some(iso) = caps.get(6) {
+        let date = NaiveDate::parse_from_str(iso.as_str(), "%Y-%m-%d").ok()?;
+        return Some((date, date.to_string()));
+    }
+    if let Some(day) = caps.get(1) {
+        let date = NaiveDate::from_ymd_opt(
+            caps[3].parse().ok()?,
+            calendar_month(&caps[2])?,
+            day.as_str().parse().ok()?,
+        )?;
+        return Some((date, date.to_string()));
+    }
+    // For month-only evidence take the shortest supported interval,
+    // preserving the original precision in the citation.
+    let month = NaiveDate::from_ymd_opt(caps[5].parse().ok()?, calendar_month(&caps[4])?, 1)?;
+    let bound = if start {
+        month.checked_add_months(Months::new(1))?.pred_opt()?
+    } else {
+        month
+    };
+    Some((bound, month.format("%Y-%m").to_string()))
+}
+
+fn pending_evidence(clause: &str) -> Option<(f64, String)> {
+    if let Some(duration) = EXPLICIT_PENDING_DURATION_RE.captures(clause) {
+        let value = parse_decimal(&duration[1])?;
+        let years = if duration[2].to_ascii_lowercase().starts_with("month") {
+            value / 12.0
+        } else {
+            value
+        };
+        return Some((years, "explicit_duration_in_text".to_string()));
+    }
+    let mut dates = EXPLICIT_DATE_IN_TEXT_RE.captures_iter(clause);
+    let (from, from_label) = pending_milestone(dates.next()?, true)?;
+    let (to, to_label) = pending_milestone(dates.next()?, false)?;
+    if dates.next().is_some() {
+        return None;
+    }
+    Some((
+        pending_years(from, to)?,
+        format!("{from_label}..{to_label}"),
+    ))
+}
+
 fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>, Option<bool>) {
     let norm_text = unwrap_single_line_breaks(text);
 
@@ -2580,104 +2619,44 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
             .unwrap_or_else(|| settled_match.end());
         let sent_start = find_sentence_start_before(&norm_text, verb_end);
         let clause_window = &norm_text[sent_start..verb_end];
-        if !ATN_NEGATED_SETTLED_RE.is_match(clause_window) {
+        if !ATN_NEGATED_SETTLED_RE.is_match(clause_window)
+            && !PLANNED_ACTION_RE.is_match(clause_window)
+        {
             atn_status = "settled".to_string();
             break;
         }
     }
-    if atn_status != "settled" && ATN_UNRESOLVED_RE.is_match(&norm_text) {
-        atn_status = "unresolved".to_string();
+    let mut years_pending = None;
+    let mut evidence_date = None;
+    if atn_status != "settled" {
+        for sentence in split_sentences(&norm_text) {
+            for clause in sentence.split([';', '\n']) {
+                if !ATN_UNRESOLVED_RE.is_match(clause) || ATN_NOT_PENDING_RE.is_match(clause) {
+                    continue;
+                }
+                atn_status = "unresolved".into();
+                if let Some((years, date)) = pending_evidence(clause) {
+                    years_pending = Some(years);
+                    evidence_date = Some(date);
+                    break;
+                }
+            }
+            if years_pending.is_some() {
+                break;
+            }
+        }
     }
 
     let pac_atr_filed = if PAC_ATR_NOT_FILED_RE.is_match(&norm_text) {
         Some(false)
-    } else if PAC_ATR_FILED_RE.is_match(&norm_text) {
+    } else if PAC_ATR_FILED_RE
+        .find_iter(&norm_text)
+        .any(|m| !PLANNED_ACTION_RE.is_match(m.as_str()))
+    {
         Some(true)
     } else {
         None
     };
-
-    let mut years_pending: Option<f64> = None;
-    let mut evidence_date: Option<String> = None;
-
-    if let Some(dur_match) = EXPLICIT_PENDING_DURATION_RE.captures(&norm_text) {
-        if let (Some(num_m), Some(unit_m)) = (dur_match.get(1), dur_match.get(2)) {
-            if let Ok(val) = num_m.as_str().parse::<f64>() {
-                let unit = unit_m.as_str().to_lowercase();
-                years_pending = Some(if unit.starts_with("month") {
-                    round_dp(val / 12.0, 2)
-                } else {
-                    round_dp(val, 2)
-                });
-                evidence_date = Some("explicit_duration_in_text".to_string());
-            }
-        }
-    } else if atn_status != "settled" {
-        for sent in split_sentences(&norm_text) {
-            if !ATN_SENTENCE_HINT_RE.is_match(&sent) {
-                continue;
-            }
-            if atn_status != "unresolved" && !ATN_PENDING_CUE_RE.is_match(&sent) {
-                continue;
-            }
-            let mut found_dates: Vec<NaiveDate> = Vec::new();
-            for caps in EXPLICIT_DATE_IN_TEXT_RE.captures_iter(&sent) {
-                let dt = if let Some(iso_m) = caps.get(6) {
-                    NaiveDate::parse_from_str(iso_m.as_str(), "%Y-%m-%d").ok()
-                } else if let (Some(d_m), Some(mo_m), Some(y_m)) =
-                    (caps.get(1), caps.get(2), caps.get(3))
-                {
-                    let prefix: String = mo_m
-                        .as_str()
-                        .chars()
-                        .take(3)
-                        .collect::<String>()
-                        .to_uppercase();
-                    let mnum = month_prefix_to_num(&prefix).max(1);
-                    let y = y_m.as_str().parse::<i32>().ok();
-                    let d = d_m.as_str().parse::<u32>().ok();
-                    match (y, d) {
-                        (Some(yr), Some(day)) => NaiveDate::from_ymd_opt(yr, mnum, day),
-                        _ => None,
-                    }
-                } else if let (Some(mo_m), Some(y_m)) = (caps.get(4), caps.get(5)) {
-                    let prefix: String = mo_m
-                        .as_str()
-                        .chars()
-                        .take(3)
-                        .collect::<String>()
-                        .to_uppercase();
-                    let mnum = month_prefix_to_num(&prefix).max(1);
-                    y_m.as_str()
-                        .parse::<i32>()
-                        .ok()
-                        .and_then(|yr| NaiveDate::from_ymd_opt(yr, mnum, 1))
-                } else {
-                    None
-                };
-                if let Some(d) = dt {
-                    found_dates.push(d);
-                }
-            }
-            if found_dates.len() >= 2 {
-                if let (Some(&earliest), Some(&latest)) =
-                    (found_dates.iter().min(), found_dates.iter().max())
-                {
-                    if latest > earliest {
-                        years_pending =
-                            Some(round_dp((latest - earliest).num_days() as f64 / 365.25, 2));
-                        evidence_date = Some(format!(
-                            "{}..{}",
-                            earliest.format("%Y-%m-%d"),
-                            latest.format("%Y-%m-%d")
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
     (atn_status, years_pending, evidence_date, pac_atr_filed)
 }
 
@@ -3108,7 +3087,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             );
             if let (Some(rd), Some(fd)) = (ref_dt, follow_dt) {
                 if fd > rd && matches!(status.as_str(), "pending" | "unresolved") {
-                    years_pending_val = Some(round_dp((fd - rd).num_days() as f64 / 365.25, 2));
+                    years_pending_val = pending_years(rd, fd);
                     disposition_date = Some(format!(
                         "{}..{}",
                         rd.format("%Y-%m-%d"),
@@ -4090,6 +4069,89 @@ mod tests {
         assert_eq!(
             extract_linked_cag_amount("", linked).0,
             Some(2. * INR_CRORE)
+        );
+    }
+
+    #[test]
+    fn cag_pending_threshold_uses_the_anniversary_and_exact_duration() {
+        for (start, end, flag) in [
+            ("2021-04-01", "2023-03-31", false),
+            ("2021-04-01", "2023-04-01", true),
+            ("2023-04-01", "2025-03-31", false),
+            ("2023-04-01", "2025-04-01", true),
+            ("2020-02-29", "2022-02-27", false),
+            ("2020-02-29", "2022-02-28", true),
+            ("2020-01-01Tbad", "2025-01-02", false),
+        ] {
+            let row = rec(
+                json!({"para_id":"4.2","atn_status":"pending","audit_date":start,"follow_up_date":end}),
+            );
+            let out = run_m6(&[row], &Context::new()).unwrap();
+            assert_eq!(!out.leads.is_empty(), flag, "{start} {end}");
+        }
+        for (duration, flag) in [
+            ("23.99 months", false),
+            ("1.999 years", false),
+            ("24 months", true),
+        ] {
+            let text = format!(
+                "Para 2.1 Pending response on equipment\nThe ATN remained pending for {duration}."
+            );
+            let out = run_m6(&[rec(json!({"page":1,"raw_text":text}))], &Context::new()).unwrap();
+            assert_eq!(!out.leads.is_empty(), flag, "{duration}");
+        }
+    }
+
+    #[test]
+    fn cag_no_duration_from_negation_an_unrelated_reply_or_reversed_milestones() {
+        for text in [
+            "The ATN was not pending for three years.",
+            "The reply was never pending for 3 years.",
+            "The ATN is no longer pending for 4 years.",
+            "The ATN remained awaited. A reply was issued in January 2020 and received in May 2024.",
+            "The audit observation dated 1 January 2025 was still awaiting a reply, pending as of 1 January 2020.",
+            "The reply was pending in May 2020, June 2021 and July 2024.",
+        ] {
+            let (status,age,evidence,_) = extract_dated_disposition(text);
+            assert_eq!(age,None,"{text}");
+            assert_eq!(evidence,None,"{text}");
+            if text.contains("never") || text.contains("not pending") || text.contains("no longer") {
+                assert_eq!(status,"unrecorded","{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn cag_month_precision_does_not_invent_dates_or_a_second_anniversary() {
+        let (_,age,dates,_) = extract_dated_disposition("Audit issued the observation in January 2021 and the reply remained awaited as of January 2023.");
+        assert!(age.is_some_and(|v| v < 2.0));
+        assert_eq!(dates.as_deref(), Some("2021-01..2023-01"));
+        let (_, age, dates, _) = extract_dated_disposition(
+            "The observation of 1 January 2021 remained pending as of 1 January 2023.",
+        );
+        assert_eq!(age, Some(2.));
+        assert_eq!(dates.as_deref(), Some("2021-01-01..2023-01-01"));
+    }
+
+    #[test]
+    fn cag_planned_settlement_and_pac_filing_are_not_completed_actions() {
+        for text in [
+            "The audit para may be settled after reconciliation.",
+            "The observation will be closed next month.",
+            "The audit objection was proposed to be dropped.",
+        ] {
+            assert_ne!(extract_dated_disposition(text).0, "settled", "{text}");
+        }
+        assert_eq!(
+            extract_dated_disposition("The PAC ATR will be filed next month.").3,
+            None
+        );
+        assert_eq!(
+            extract_dated_disposition(
+                "The ATN was pending for 3 years. The audit para was settled."
+            )
+            .1,
+            None
         );
     }
 
