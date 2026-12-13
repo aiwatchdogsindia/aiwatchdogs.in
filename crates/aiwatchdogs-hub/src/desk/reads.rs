@@ -2140,7 +2140,7 @@ impl DeskService {
         } else if method.eq_ignore_ascii_case("P1") || method.eq_ignore_ascii_case("M5") {
             "budget-chart-v2|"
         } else if method.eq_ignore_ascii_case("UB1") {
-            "ub-statements-v1|"
+            "ub-shortfall-v2|"
         } else {
             ""
         };
@@ -2414,6 +2414,8 @@ impl DeskService {
                 has_summary_data = true;
             }
             "UB1" => {
+                use union_budget::{Comparison, Shortfall};
+
                 #[derive(Default)]
                 struct UbYearAgg {
                     tasks: i64,
@@ -2443,9 +2445,9 @@ impl DeskService {
                 // demo samples, and findings linked to retired tasks.
                 let f_rows = read
                     .query_all(
-                        &format!("SELECT id, title, entity_name, fiscal_year, status, monetary_exposure_inr, anomaly_metrics_json \
-                         FROM findings f WHERE mission_id = ? AND {PROJECT_RESULT_SQL} \
-                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC"),
+                        &format!("SELECT id, title, entity_name, fiscal_year, status, rule_triggered, monetary_exposure_inr, anomaly_metrics_json \
+                         FROM findings f WHERE mission_id = ? AND f.methodology_code = 'UB1' AND {PROJECT_RESULT_SQL} \
+                         ORDER BY f.id ASC"),
                         &[DbValue::from(mid)],
                     )
                     .await?;
@@ -2516,38 +2518,19 @@ impl DeskService {
 
                     let mut verified = 0i64;
                     let mut peer_review = 0i64;
-                    let mut below_estimate_cr = 0.0f64;
-                    let mut active_findings_cnt = 0i64;
+                    let mut actual_shortfall_cr = 0.0;
+                    let mut revised_cut_cr = 0.0;
+                    let mut other_shortfall_cr = 0.0;
                     let mut active_findings_with_actuals = 0i64;
-                    let mut top_leads = Vec::new();
+                    let mut top_leads: Vec<(f64, Value)> = Vec::new();
                     for r in &f_rows {
                         let st = r.get_str("status");
-                        if matches!(st.as_str(), "cleared" | "resolved_explained") {
-                            continue;
-                        }
-                        if matches!(
-                            st.as_str(),
-                            "quarantined"
-                                | "retracted"
-                                | "retracted_false_positive"
-                                | "disputed"
-                                | "under_review"
-                                | "under_editorial_review"
-                                | "editorial_review"
-                        ) {
-                            continue;
-                        }
-                        active_findings_cnt += 1;
-                        if matches!(
-                            st.as_str(),
-                            "verified" | "rti_filed" | "corrected" | "official_response_logged"
-                        ) {
-                            verified += 1;
-                        } else if matches!(
-                            st.as_str(),
-                            "peer_review" | "raw_lead" | "needs_adjudication"
-                        ) {
-                            peer_review += 1;
+                        match st.as_str() {
+                            "verified" | "rti_filed" | "corrected" | "official_response_logged" => {
+                                verified += 1
+                            }
+                            "peer_review" | "raw_lead" | "needs_adjudication" => peer_review += 1,
+                            _ => continue,
                         }
                         let fy = r
                             .get_str("fiscal_year")
@@ -2557,61 +2540,72 @@ impl DeskService {
                             .to_string();
                         let am =
                             loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
-                        let be = am.get("budget_estimate").and_then(Value::as_f64);
-                        let re = am.get("revised_estimate").and_then(Value::as_f64);
-                        let act = am.get("actual").and_then(Value::as_f64);
-                        let short_cr = json_val_f64_finite(&am, "unspent")
-                            .or_else(|| json_val_f64_finite(&am, "revised_cut"))
-                            .unwrap_or_else(|| {
-                                round2(r.get_f64("monetary_exposure_inr").max(0.0) / 10_000_000.0)
-                            });
-                        let rev_cut_pct = json_val_f64_finite(&am, "revised_cut_pct");
-                        let pct = json_val_f64_finite(&am, "unspent_pct").or(rev_cut_pct);
-                        let lead_actuals_reason: Option<String> = if act.is_some() {
-                            None
-                        } else {
-                            am.get("actuals_reason")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ToString::to_string)
-                                .or_else(|| {
-                                    if fy.as_str() >= "2025-26" {
-                                        Some("not_published".to_string())
-                                    } else {
-                                        Some("unmatched".to_string())
-                                    }
-                                })
-                        };
-                        below_estimate_cr += short_cr.max(0.0);
+                        let gap = Shortfall::from_metrics(
+                            &am,
+                            &r.get_str("rule_triggered"),
+                            r.get_f64("monetary_exposure_inr"),
+                        );
                         let y_entry = years_map.entry(fy.clone()).or_default();
                         y_entry.leads += 1;
-                        y_entry.below_estimate_cr += short_cr.max(0.0);
-                        if let Some(be_val) = be.filter(|v| v.is_finite() && *v > 0.0) {
-                            y_entry.finding_budget_estimate_cr += be_val;
-                        }
-                        if act.is_some() {
+                        y_entry.finding_budget_estimate_cr += gap.budget.unwrap_or_default();
+                        if gap.actual.is_some() {
                             y_entry.finding_actuals += 1;
                             active_findings_with_actuals += 1;
                         }
-                        if top_leads.len() < 10 {
-                            top_leads.push(json!({
+                        let Some(short_cr) = gap.amount else { continue };
+                        y_entry.below_estimate_cr += short_cr;
+                        let compare = match gap.basis {
+                            Comparison::Actual => {
+                                actual_shortfall_cr += short_cr;
+                                Some("actual_vs_budget_estimate")
+                            }
+                            Comparison::Revised => {
+                                revised_cut_cr += short_cr;
+                                Some("revised_vs_budget_estimate")
+                            }
+                            Comparison::Unknown => {
+                                other_shortfall_cr += short_cr;
+                                None
+                            }
+                        };
+                        // The stored exposure may predate an editorial correction.
+                        // Keep ten by the displayed amount, preserving ID order on ties.
+                        let pos = top_leads.partition_point(|(n, _)| *n >= short_cr);
+                        if pos < 10 {
+                            let reason = (gap.basis == Comparison::Revised).then(|| {
+                                json_val_str_nonempty(&am, "actuals_reason").unwrap_or_else(|| {
+                                    if fy.as_str() >= "2025-26" {
+                                        "not_published"
+                                    } else {
+                                        "unmatched"
+                                    }
+                                    .to_string()
+                                })
+                            });
+                            top_leads.insert(pos, (short_cr, json!({
                                 "finding_id": r.get_str("id"),
                                 "title": r.get_str("title"),
                                 "entity_name": r.get_str("entity_name"),
                                 "fiscal_year": fy,
                                 "status": st,
-                                "budget_estimate_cr": be,
-                                "revised_estimate_cr": re,
-                                "actual_cr": act,
+                                "budget_estimate_cr": gap.budget,
+                                "revised_estimate_cr": gap.revised,
+                                "actual_cr": gap.actual,
+                                "actual_printed": am.get("actual_printed").and_then(Value::as_bool),
+                                "revised_printed": am.get("revised_printed").and_then(Value::as_bool),
                                 "below_estimate_cr": round2(short_cr),
-                                "below_estimate_pct": pct,
-                                "revised_cut_pct": rev_cut_pct,
-                                "actuals_reason": lead_actuals_reason,
-                                "compare": if act.is_some() { "actual_vs_budget_estimate" } else { "revised_vs_budget_estimate" },
-                            }));
+                                "below_estimate_pct": gap.pct,
+                                "revised_cut_pct": gap.pct.filter(|_| gap.basis == Comparison::Revised),
+                                "actuals_reason": reason,
+                                "compare": compare,
+                            })));
+                            top_leads.truncate(10);
                         }
                     }
+                    let top_leads: Vec<_> = top_leads.into_iter().map(|(_, row)| row).collect();
+                    let below_estimate_cr =
+                        actual_shortfall_cr + revised_cut_cr + other_shortfall_cr;
+                    let active_findings_cnt = verified + peer_review;
 
                     // WV-04, VF-M01, VF-M02: Read optional checked-in `coverage.json` (canonical path check)
                     // for `by_year` budget_estimate & actuals availability plus index metadata.
@@ -2744,6 +2738,9 @@ impl DeskService {
                             "peer_review": peer_review,
                             "cleared_tasks": cleared_tasks_cnt,
                             "below_estimate_cr": round2(below_estimate_cr),
+                            "actual_shortfall_cr": round2(actual_shortfall_cr),
+                            "revised_cut_cr": round2(revised_cut_cr),
+                            "other_shortfall_cr": round2(other_shortfall_cr),
                             "years": years_json,
                             "top_leads": top_leads,
                             "documents_url": format!("/api/missions/{canon_slug}/documents.csv"),

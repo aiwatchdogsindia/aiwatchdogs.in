@@ -169,6 +169,7 @@ mod leases;
 mod reads;
 mod submit;
 mod treasury;
+mod union_budget;
 mod visuals;
 mod website;
 
