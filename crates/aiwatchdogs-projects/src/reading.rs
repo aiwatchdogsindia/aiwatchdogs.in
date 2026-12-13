@@ -1,5 +1,9 @@
 //! Reading fields shared by the catalog, hub protocol, and CLI.
 
+mod bundle;
+pub(crate) use bundle::safe_page_texts_path;
+pub use bundle::{load_pinned_reading_bundle, pinned_page_texts_path};
+
 use serde_json::{json, Map, Value};
 
 pub const MAX_EXTRACTION_ROWS: usize = 5_000;

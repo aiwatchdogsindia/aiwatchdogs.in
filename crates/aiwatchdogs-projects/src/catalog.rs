@@ -217,7 +217,7 @@ fn read_regular_manifest_bytes_and_meta(
     Ok((bytes, entry_meta))
 }
 
-fn read_regular_manifest_bytes_bounded(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_regular_project_bytes_bounded(path: &Path) -> Result<Vec<u8>, String> {
     read_regular_manifest_bytes_and_meta(path).map(|(bytes, _)| bytes)
 }
 
@@ -588,7 +588,7 @@ fn load_projects_from_paths(paths: Vec<PathBuf>) -> CatalogLoadResult {
             .unwrap_or_default();
         all_present_stems.push(stem.clone());
 
-        let raw_bytes = match read_regular_manifest_bytes_bounded(&path) {
+        let raw_bytes = match read_regular_project_bytes_bounded(&path) {
             Ok(b) => b,
             Err(exc) => {
                 files.push(ProjectFile {
@@ -998,7 +998,7 @@ fn is_valid_project_header(h: &ProjectHeader) -> bool {
 }
 
 fn read_header_file(path: &Path) -> Option<ProjectHeader> {
-    let raw_bytes = read_regular_manifest_bytes_bounded(path).ok()?;
+    let raw_bytes = read_regular_project_bytes_bounded(path).ok()?;
     parse_header_from_bytes(path, &raw_bytes)
 }
 
@@ -1224,7 +1224,7 @@ fn try_load_fresh_catalog_index(
     if !is_regular_non_symlink_file(&idx_path) {
         return None;
     }
-    let bytes = read_regular_manifest_bytes_bounded(&idx_path).ok()?;
+    let bytes = read_regular_project_bytes_bounded(&idx_path).ok()?;
     let idx: CatalogIndex = serde_json::from_slice(&bytes).ok()?;
     if idx.version != 1 || !SHA256_RE.is_match(&idx.fingerprint_hex) {
         return None;

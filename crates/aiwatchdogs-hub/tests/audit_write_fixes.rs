@@ -2281,6 +2281,34 @@ async fn vb_l15_vb_l16_vb_l18_vb_m22_vb_m31_quarantine_hygiene_ub1_retire_and_r1
         .await
         .unwrap()
         .unwrap();
+    // A legacy assignment without a file pin cannot receive text verification.
+    // Repair the catalog entry, then exercise the grounded verifier on the same lease.
+    let error = desk
+        .submit_task(
+            &json!({
+                "lease_id": cl_r1["lease_id"],"outcome":"reading_extraction",
+                "extraction":{"document_sha256":TEST_SHA,"rows":[{"page":1,"label":"Missing"}]}
+            }),
+            Some(&tg1),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR, "{error:?}");
+    assert!(error.message.contains("page_texts_sha256"), "{error:?}");
+    let hash = aiwatchdogs_core::safety::compute_sha256(
+        &std::fs::read(pages_dir.join("pages.json")).unwrap(),
+    );
+    let mut fixed = cl_r1["task"]["payload"].clone();
+    fixed["context"]["reading"]["page_texts_sha256"] = json!(hash);
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE tasks SET payload_json=? WHERE id='prj-r1-preloaded'",
+        &[DbValue::from(fixed.to_string())],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
     let r1_err = desk
         .submit_task(
             &json!({
