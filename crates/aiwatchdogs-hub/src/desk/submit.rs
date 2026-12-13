@@ -24,10 +24,6 @@ struct X1SpawnSpec<'a> {
     now: &'a str,
 }
 
-/// Hard per-finding cap on total `peer_verify` tasks spawned (initial quorum + adjudication +
-/// post-correction + replacements) to prevent task flooding loops (VB-H15).
-const MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING: i64 = 15;
-
 /// Scan workload is a task metric. A task can emit many leads with overlapping
 /// exposures, or carry no financial information at all.
 fn reported_audited_inr(metrics: &Value, payload: &Value) -> Result<Option<f64>, HubError> {
@@ -781,17 +777,8 @@ impl DeskService {
         now: &str,
     ) -> Result<(), DbError> {
         // VB-H15: Cap total spawned peer_verify tasks per finding to stop replacement-slot flooding.
-        let existing_total = tx
-            .query_opt(
-                "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'",
-                &[DbValue::from(finding_id)],
-            )
-            .await?
-            .map(|r| r.get_i64("c").max(0))
-            .unwrap_or(0);
-        let remaining_budget =
-            (MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING - existing_total).max(0) as usize;
-        let to_spawn = count.min(remaining_budget);
+        let capacity = PeerReviewCapacity::load(tx, finding_id, "").await?;
+        let to_spawn = count.min(capacity.remaining);
         for slot in 0..to_spawn {
             let pv_tid = format!("tsk-pv-{}-{}", rand_hex(5), slot + 1);
             let mut payload_map = Map::new();
@@ -3035,6 +3022,7 @@ impl DeskService {
 
                 let prev_was_verified = is_verified_finding_status(&prev_status);
                 let mut requires_editorial_resolution = false;
+                let mut review_limit_reached = false;
 
                 if eval.has_pii_or_legal_flag {
                     // HD-10 + VB-L17: Scan ALL finding columns (not only title+summary) on peer PII/legal flag,
@@ -3208,19 +3196,8 @@ impl DeskService {
                         // D-25 & D-61: Unified adjudication & replacement-slot state machine based strictly
                         // on effective quorum votes and live remaining open peer_verify slots (immune to
                         // out-of-order adjudicator completion, dangling unreachable disputes, and excluded votes).
-                        let open_slots = tx
-                            .query_opt(
-                                "SELECT COUNT(*) AS c FROM tasks \
-                                 WHERE target_finding_id = ? AND task_type = 'peer_verify' \
-                                 AND id != ? AND status IN ('queued', 'claimed')",
-                                &[
-                                    DbValue::from(finding_id.as_str()),
-                                    DbValue::from(tid.as_str()),
-                                ],
-                            )
-                            .await?
-                            .map(|r| r.get_i64("c").max(0) as usize)
-                            .unwrap_or(0);
+                        let capacity = PeerReviewCapacity::load(&mut tx, &finding_id, &tid).await?;
+                        let open_slots = capacity.open;
 
                         let is_split = eval.dispute_count > 0 && eval.qualified_confirms > 0;
                         let can_reach_with_tiebreak = eval.dispute_count > 0
@@ -3249,7 +3226,12 @@ impl DeskService {
                             && !keep_open_for_fp
                             && !keep_open_initial_dispute;
 
-                        if substantive_dispute_held {
+                        // Never queue a nonexistent adjudicator or discard reviews
+                        // that are still in flight. Terminal votes take precedence.
+                        review_limit_reached = !substantive_dispute_held
+                            && !unreachable_dispute
+                            && capacity.exhausted();
+                        if substantive_dispute_held || review_limit_reached {
                             requires_editorial_resolution = true;
                             new_status = "needs_adjudication".to_string();
                             tx.execute(
@@ -3290,10 +3272,12 @@ impl DeskService {
                             .await?;
                             tx.execute(
                                 "UPDATE rti_drafts SET status = 'editorial_hold', \
-                                 editorial_notice = 'Placed on hold: substantive peer dispute requires explicit editorial adjudication before verification or RTI drafting.', \
-                                 version = version + 1, updated_at = ? \
+                                 editorial_notice = ?, version = version + 1, updated_at = ? \
                                  WHERE finding_id = ? AND status = 'draft'",
                                 &[
+                                    DbValue::from(if review_limit_reached { REVIEW_LIMIT_NOTICE } else {
+                                        "Placed on hold: substantive peer dispute requires explicit editorial adjudication before verification or RTI drafting."
+                                    }),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(finding_id.as_str()),
                                 ],
@@ -3309,11 +3293,17 @@ impl DeskService {
                                 json!(eval.substantive_dispute_count),
                             );
                             held_ev.insert("requires_editorial_resolution".into(), json!(true));
+                            held_ev
+                                .insert("review_limit_reached".into(), json!(review_limit_reached));
                             let env = self
                                 .broker
                                 .persist_event(
                                     &mut tx,
-                                    "substantive_dispute_held",
+                                    if review_limit_reached {
+                                        "peer_review_limit_reached"
+                                    } else {
+                                        "substantive_dispute_held"
+                                    },
                                     held_ev,
                                     Some(&now),
                                     Some(&finding_id),
@@ -3574,6 +3564,7 @@ impl DeskService {
                     "dispute_count": eval.dispute_count,
                     "substantive_dispute_count": eval.substantive_dispute_count,
                     "requires_editorial_resolution": requires_editorial_resolution,
+                    "review_limit_reached": review_limit_reached,
                     "required_quorum": req_quorum,
                     "rti_draft_id": rti_draft_id,
                     "quarantined": quarantined_now,

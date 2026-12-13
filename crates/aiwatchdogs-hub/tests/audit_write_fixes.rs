@@ -6736,3 +6736,111 @@ async fn settlement_replay_rejects_ambiguous_keys_before_writing() {
     body["idempotency_key"] = json!("x".repeat(128));
     desk.submit_task(&body, Some(&author), None).await.unwrap();
 }
+
+async fn fill_review_history(desk: &DeskService, id: &Value, total: usize, retire_queued: bool) {
+    let mut tx = desk.db.tx().await.unwrap();
+    let fid = id.as_str().unwrap();
+    let current=tx.query_opt("SELECT COUNT(*) AS n FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'",&[DbValue::from(fid)]).await.unwrap().unwrap().get_i64("n");
+    assert_eq!(current, 3);
+    if retire_queued {
+        tx.execute(
+            "UPDATE tasks SET status = 'retired' WHERE target_finding_id = ? AND status = 'queued'",
+            &[DbValue::from(fid)],
+        )
+        .await
+        .unwrap();
+    }
+    for i in current as usize..total {
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, created_at, updated_at) \
+             SELECT ?, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, 'retired', created_at, updated_at \
+             FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' LIMIT 1",
+            &[DbValue::from(format!("prior-review-{i}")),DbValue::from(fid)]
+        ).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn review_limit_holds_only_exhausted_unresolved_findings() {
+    for (total, retire, remaining, expected) in [
+        (15, true, 0, "needs_adjudication"),
+        (15, false, 2, "peer_review"),
+        (14, true, 1, "peer_review"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (desk, reviewer, id, submit) = claim_dual_document_review(&tmp).await;
+        fill_review_history(&desk, &id, total, retire).await;
+        let response = desk
+            .submit_task(&submit, Some(&reviewer), None)
+            .await
+            .unwrap();
+        assert_eq!(response["finding_status"], expected, "{response}");
+        assert_eq!(response["requires_editorial_resolution"], remaining == 0);
+        assert_eq!(response["review_limit_reached"], remaining == 0);
+        let held = desk.db.read().await.query_opt(
+            "SELECT COUNT(*) AS n FROM events WHERE finding_id = ? AND event_type = 'peer_review_limit_reached'",
+            &[DbValue::from(id.as_str().unwrap())],
+        ).await.unwrap().unwrap();
+        assert_eq!(held.get_i64("n"), i64::from(remaining == 0));
+        let row = desk.db.read().await.query_opt(
+            "SELECT COUNT(*) AS total, SUM(CASE WHEN status IN ('queued','claimed') THEN 1 ELSE 0 END) AS active \
+             FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'",
+            &[DbValue::from(id.as_str().unwrap())]).await.unwrap().unwrap();
+        assert_eq!(row.get_i64("active"), remaining);
+        assert_eq!(row.get_i64("total"), 15);
+        let detail = desk.get_finding_detail(id.as_str().unwrap()).await.unwrap();
+        assert_eq!(detail["status"], expected);
+    }
+}
+
+#[tokio::test]
+async fn review_limit_quorum_audit_does_not_reopen_into_an_empty_queue() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _, id, _) = claim_dual_document_review(&tmp).await;
+    fill_review_history(&desk, &id, 15, true).await;
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let fid = id.as_str().unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'retired' WHERE target_finding_id = ?",
+            &[DbValue::from(fid)],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE findings SET status = 'verified', verified_at = created_at WHERE id = ?",
+            &[DbValue::from(fid)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    for apply in [false, true] {
+        let report = desk.audit_verified_findings_quorum(apply).await.unwrap();
+        assert_eq!(
+            report["noncompliant"][0]["requires_editorial_resolution"], true,
+            "{report}"
+        );
+        assert_eq!(report["noncompliant"][0]["review_limit_reached"], true);
+        let row = desk
+            .db
+            .read()
+            .await
+            .query_opt(
+                "SELECT status FROM findings WHERE id = ?",
+                &[DbValue::from(id.as_str().unwrap())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.get_str("status"),
+            if apply {
+                "needs_adjudication"
+            } else {
+                "verified"
+            }
+        );
+    }
+}

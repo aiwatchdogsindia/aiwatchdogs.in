@@ -1588,15 +1588,8 @@ impl DeskService {
             if eval.qualifies_for_auto_verification(req_q) {
                 continue;
             }
-            let open_pv_now = tx
-                .query_opt(
-                    "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? \
-                     AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
-                    &[DbValue::from(fid.as_str())],
-                )
-                .await?
-                .map(|r| r.get_i64("c").max(0) as usize)
-                .unwrap_or(0);
+            let capacity = PeerReviewCapacity::load(&mut tx, &fid, "").await?;
+            let open_pv_now = capacity.open;
             let is_corrected = ed_status.eq_ignore_ascii_case("corrected");
             if is_corrected {
                 if open_pv_now > 0 {
@@ -1609,6 +1602,8 @@ impl DeskService {
             let substantive_dispute_held = eval.has_substantive_dispute
                 && eval.qualified_confirms >= req_q
                 && eval.meets_consensus;
+            let review_limit_reached = !substantive_dispute_held && capacity.exhausted();
+            let requires_editorial_resolution = substantive_dispute_held || review_limit_reached;
             noncompliant.push(json!({
                 "finding_id": fid,
                 "mission_slug": row.get_str("mission_slug"),
@@ -1618,7 +1613,8 @@ impl DeskService {
                 "qualified_confirms": eval.qualified_confirms,
                 "dispute_count": eval.dispute_count,
                 "substantive_dispute_count": eval.substantive_dispute_count,
-                "requires_editorial_resolution": substantive_dispute_held,
+                "requires_editorial_resolution": requires_editorial_resolution,
+                "review_limit_reached": review_limit_reached,
                 "effective_votes": eval.effective_votes,
                 "raw_vote_count": eval.raw_vote_count,
                 "excluded_votes": eval.raw_vote_count.saturating_sub(eval.effective_votes),
@@ -1628,12 +1624,14 @@ impl DeskService {
 
             if reopen_noncompliant {
                 tx.mark_mutated();
-                let next_status = if substantive_dispute_held {
+                let next_status = if requires_editorial_resolution {
                     "needs_adjudication"
                 } else {
                     "peer_review"
                 };
-                let hold_notice = if substantive_dispute_held {
+                let hold_notice = if review_limit_reached {
+                    REVIEW_LIMIT_NOTICE
+                } else if substantive_dispute_held {
                     "Placed on hold: substantive peer dispute requires explicit editorial adjudication before verification or RTI drafting."
                 } else {
                     "Reopened for independent peer review after retroactive quorum independence audit."
@@ -1680,7 +1678,7 @@ impl DeskService {
                     ],
                 )
                 .await?;
-                let deficit = if substantive_dispute_held {
+                let deficit = if requires_editorial_resolution {
                     0
                 } else {
                     let target = req_q.max(eval.dispute_count.saturating_mul(3));

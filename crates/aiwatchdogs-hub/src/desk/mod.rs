@@ -57,6 +57,53 @@ pub const IDLE_AGENT_WINDOW_SECONDS: i64 = 90;
 pub const MAX_TASK_PAGE: usize = 100;
 pub const MAX_PLEDGE_INR: f64 = 1_000_000_000_000.0;
 
+/// Lifetime limit across initial, replacement and post-correction review tasks.
+const MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING: usize = 15;
+pub const REVIEW_LIMIT_NOTICE: &str =
+    "Peer review task limit reached without a decision. Editorial resolution is required.";
+
+pub struct PeerReviewCapacity {
+    pub open: usize,
+    pub remaining: usize,
+}
+
+impl PeerReviewCapacity {
+    /// Bind the completing task ID (or an empty string) and the finding ID.
+    /// A completing review still counts toward the lifetime limit.
+    pub const QUERY: &str = "SELECT COUNT(*) AS total, \
+        COALESCE(SUM(CASE WHEN id != ? AND status IN ('queued','claimed') THEN 1 ELSE 0 END), 0) AS active \
+        FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'";
+
+    pub fn from_row(row: Option<DbRow>) -> Self {
+        let (open, total) = row
+            .map(|r| {
+                (
+                    r.get_i64("active").max(0) as usize,
+                    r.get_i64("total").max(0) as usize,
+                )
+            })
+            .unwrap_or_default();
+        Self {
+            open,
+            remaining: MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING.saturating_sub(total),
+        }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.open == 0 && self.remaining == 0
+    }
+
+    async fn load(tx: &mut DbTx<'_>, finding_id: &str, completing: &str) -> Result<Self, DbError> {
+        Ok(Self::from_row(
+            tx.query_opt(
+                Self::QUERY,
+                &[DbValue::from(completing), DbValue::from(finding_id)],
+            )
+            .await?,
+        ))
+    }
+}
+
 pub const INDEPENDENCE_PLEDGE: &str = "Sponsors fund compute & infrastructure; deterministic evidence and independent peer verification decide every finding. No sponsor can edit, suppress, or expedite any audit lead.";
 
 pub const QUARANTINE_NOTICE: &str = "This record has been quarantined pending human privacy and legal review. Raw narrative, metrics, citations, and traces are withheld.";
