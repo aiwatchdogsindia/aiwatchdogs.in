@@ -14335,3 +14335,13 @@ fn nested_metric_preserves_literal_names_and_structural_identity() {
     assert!(check_reproduced_metrics_consistency(&with_dot, &with_dot).0);
     assert!(!check_reproduced_metrics_consistency(&with_dot, &json!({"FY":{"25":{"part":[3]}}})).0);
 }
+
+#[test]
+fn dataset_coverage_normalizes_separators_without_losing_fiscal_years_or_marks() {
+    let key = budget_exposure_dedup_key;
+    assert_eq!(key(" Finance—२०२५ "), key("finance_२०२५"));
+    assert_ne!(key("वित्त २०२४"), key("वित्त २०२५"));
+    assert_ne!(key("दल-2025"), key("दाल-2025"));
+    assert_eq!(key("café"), key("cafe\u{301}"));
+    assert_ne!(key("---"), key("+++"));
+}

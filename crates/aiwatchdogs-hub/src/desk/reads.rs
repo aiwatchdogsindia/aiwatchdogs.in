@@ -4183,7 +4183,8 @@ impl DeskService {
         // Compute deduplicated coverage by quantity type using SQL-grouped active/non-quarantined primary tasks (VB-L25)
         let cov_sql = format!(
             "SELECT COALESCE(NULLIF(TRIM(t.financial_quantity_type), ''), 'budget_and_treasury_expenditure') AS financial_quantity_type, \
-             CASE WHEN TRIM(COALESCE(t.dataset_key, '')) = '' THEN t.id ELSE TRIM(t.dataset_key) END AS dataset_key, \
+             TRIM(COALESCE(t.dataset_key, '')) AS dataset_key, \
+             CASE WHEN TRIM(COALESCE(t.dataset_key, '')) = '' THEN t.id END AS fallback_task_id, \
              t.mission_slug, \
              MAX(t.monetary_audited_inr) AS max_inr, \
              SUM(t.monetary_audited_inr) AS sum_inr \
@@ -4193,11 +4194,19 @@ impl DeskService {
                AND m.status != 'archived' \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
              GROUP BY COALESCE(NULLIF(TRIM(t.financial_quantity_type), ''), 'budget_and_treasury_expenditure'), \
-                      CASE WHEN TRIM(COALESCE(t.dataset_key, '')) = '' THEN t.id ELSE TRIM(t.dataset_key) END, \
+                      TRIM(COALESCE(t.dataset_key, '')), \
+                      CASE WHEN TRIM(COALESCE(t.dataset_key, '')) = '' THEN t.id END, \
                       t.mission_slug"
         );
         let cov_rows = read.query_all(&cov_sql, &[]).await?;
-        type QtyBucket = (HashMap<String, f64>, f64, HashSet<String>);
+        // A legacy task ID must never shadow an explicit dataset of the
+        // same name. Task IDs are opaque and must not be case folded.
+        #[derive(Eq, PartialEq, Ord, PartialOrd)]
+        enum CoverageKey {
+            Dataset(String),
+            Task(String),
+        }
+        type QtyBucket = (BTreeMap<CoverageKey, f64>, f64, HashSet<String>);
         let mut by_qty: BTreeMap<String, QtyBucket> = BTreeMap::new();
         for cr in cov_rows {
             let qt = {
@@ -4208,7 +4217,10 @@ impl DeskService {
                     s
                 }
             };
-            let dkey = budget_exposure_dedup_key(&cr.get_str("dataset_key"));
+            let dkey = match cr.get_opt_str("fallback_task_id") {
+                Some(id) => CoverageKey::Task(id),
+                None => CoverageKey::Dataset(budget_exposure_dedup_key(&cr.get_str("dataset_key"))),
+            };
             let max_amt = cr.get_f64("max_inr").max(0.0);
             let sum_amt = cr.get_f64("sum_inr").max(0.0);
             let entry = by_qty.entry(qt).or_default();

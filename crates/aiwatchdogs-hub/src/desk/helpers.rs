@@ -536,17 +536,22 @@ pub(super) fn round2(v: f64) -> f64 {
     }
 }
 
-/// Normalize a budget-exposure dedup key while preserving digits so distinct years/demands never collide!
+/// Keep letters, vowel signs, combining marks and digits across scripts.
+/// Continue treating runs of punctuation and whitespace as one separator.
 pub fn budget_exposure_dedup_key(raw: &str) -> String {
-    raw.trim()
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
+    use unicode_normalization::UnicodeNormalization;
+    static SEPARATORS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[^\p{L}\p{M}\p{N}]+").expect("dataset separators")
+    });
+    let canonical: String = raw.trim().to_lowercase().nfc().collect();
+    let joined = SEPARATORS.replace_all(&canonical, "-");
+    let key = joined.trim_matches('-');
+    if key.is_empty() {
+        // Symbol-only keys still distinguish datasets.
+        canonical
+    } else {
+        key.to_owned()
+    }
 }
 
 /// Verify reproduced numeric metrics cover and match `finding_metrics` within 1% tolerance.

@@ -6611,3 +6611,38 @@ async fn visible_coverage_uses_only_publishable_scans_after_editorial_changes() 
         assert_eq!(head["stats"]["unique_coverage_withheld"], amount == 0.0);
     }
 }
+
+#[tokio::test]
+async fn dataset_coverage_distinguishes_native_script_and_missing_keys() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&tmp).await;
+    let names = [
+        ("one", "वित्त २०२४"),
+        ("two", "वित्त २०२५"),
+        ("three", "वित्त-२०२५"),
+        ("four", ""),
+        ("five", "prj-four"),
+        ("six", ""),
+    ];
+    write_manifest(
+        &pdir,
+        "coverage",
+        "M5",
+        names
+            .iter()
+            .map(|(id, _)| sample_task(id, id, "M5", json!({})))
+            .collect(),
+    );
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let mut tx = desk.db.tx().await.unwrap();
+    for (id, key) in names {
+        let tid = aiwatchdogs_projects::project_task_id(id);
+        tx.execute("UPDATE tasks SET dataset_key=?, status='completed', monetary_audited_inr=10000000 WHERE id=?",
+                &[DbValue::from(key),DbValue::from(tid)]).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let stats = desk.get_head().await.unwrap()["stats"].clone();
+    assert_eq!(stats["scan_workload_inr_cr"], 6.0);
+    assert_eq!(stats["coverage_by_quantity_type"][0]["unique_datasets"], 5);
+    assert_eq!(stats["unique_coverage_inr_cr"], 5.0);
+}
