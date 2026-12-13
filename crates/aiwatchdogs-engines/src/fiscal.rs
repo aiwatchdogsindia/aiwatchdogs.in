@@ -1245,6 +1245,25 @@ fn normalize_policystack_schemes(records: &[Record]) -> Vec<Record> {
         .collect()
 }
 
+// The amount is the primary evidence when both figures are available.
+// Exports often round the percentage or include last year's share beside it.
+fn spending_and_share(
+    allocation: f64,
+    amount: Option<f64>,
+    reported_share: Option<f64>,
+) -> Option<(f64, f64)> {
+    if !allocation.is_finite() || allocation <= 0.0 {
+        return None;
+    }
+    let (spend, share) = if let Some(spend) = amount {
+        (spend, spend / allocation * 100.0)
+    } else {
+        let share = reported_share?;
+        (allocation * (share / 100.0), share)
+    };
+    (spend.is_finite() && share.is_finite()).then_some((spend, share))
+}
+
 fn eval_cga_monthly_accounts(
     records: &[Record],
     ctx: &Context,
@@ -1277,38 +1296,15 @@ fn eval_cga_monthly_accounts(
         let be_inr = get_inr(rec, "be_inr", "be_crore");
         let actual_opt = get_inr_opt(rec, "actual_inr", "actual_crore");
 
-        if be_inr <= 0.0 {
-            add_audited_finite(&mut total_audited, actual_opt.unwrap_or(0.0).abs());
-            unevaluable_count += 1;
-            continue;
-        }
-
-        let explicit_actual_pct = to_float_opt(rec.get("actual_to_be_pct"));
-        let actual_pct = if let Some(ep) = explicit_actual_pct {
-            ep
-        } else if let Some(act) = actual_opt {
-            (act / be_inr) * 100.0
-        } else {
-            add_audited_finite(&mut total_audited, be_inr.abs());
+        let Some((effective_actual_inr, actual_pct)) = spending_and_share(
+            be_inr,
+            actual_opt,
+            to_float_opt(rec.get("actual_to_be_pct")),
+        ) else {
             unevaluable_count += 1;
             continue;
         };
-        if !actual_pct.is_finite() {
-            add_audited_finite(&mut total_audited, be_inr.abs());
-            unevaluable_count += 1;
-            continue;
-        }
-
-        let effective_actual_inr = actual_opt.unwrap_or_else(|| be_inr * (actual_pct / 100.0));
-        if !effective_actual_inr.is_finite() {
-            add_audited_finite(&mut total_audited, be_inr.abs());
-            unevaluable_count += 1;
-            continue;
-        }
-        add_audited_finite(
-            &mut total_audited,
-            be_inr.abs().max(effective_actual_inr.abs()),
-        );
+        let audited_amount = be_inr.max(effective_actual_inr.abs());
 
         let pro_rata_pct: Option<f64> = months_elapsed_opt.map(|m| (m as f64 / 12.0) * 100.0);
         let implied_remaining_pct = (100.0 - actual_pct).max(0.0);
@@ -1334,7 +1330,7 @@ fn eval_cga_monthly_accounts(
             && is_expenditure
             && implied_remaining_pct > q4_ceiling_pct
             && be_inr >= 5000.0 * INR_CRORE;
-        let be_exceeded_flag = actual_pct > 100.0 && effective_actual_inr > be_inr;
+        let be_exceeded_flag = effective_actual_inr > be_inr;
         let pro_rata_divergence_flag = pacing_gap_pp
             .is_some_and(|gap| gap.abs() > variance_ceiling_pct)
             && be_inr >= 5000.0 * INR_CRORE;
@@ -1343,26 +1339,33 @@ fn eval_cga_monthly_accounts(
             if months_elapsed_opt.is_none() {
                 unevaluable_count += 1;
             } else {
+                add_audited_finite(&mut total_audited, audited_amount);
                 cleared_count += 1;
             }
             continue;
         }
 
+        // A small positive overrun must not render as "100.0% (>100%)".
+        let display_pct = if be_exceeded_flag && round_dp(actual_pct, 1) == 100.0 {
+            format!("{}", round_dp(actual_pct, 6))
+        } else {
+            format!("{actual_pct:.1}")
+        };
         let mut rules_hit: Vec<String> = Vec::new();
         if q4_backlog_flag {
             rules_hit.push(format!(
-                "implied_Q4_remaining={implied_remaining_pct:.1}% > {q4_ceiling_pct:.0}% GFR Rule 62(3) ceiling (actual={actual_pct:.1}% by {period})"
+                "implied_Q4_remaining={implied_remaining_pct:.1}% > {q4_ceiling_pct:.0}% GFR Rule 62(3) ceiling (actual={display_pct}% by {period})"
             ));
         }
         if be_exceeded_flag {
             rules_hit.push(format!(
-                "mid_year_BE_exceeded={actual_pct:.1}% (>100% by {period})"
+                "mid_year_BE_exceeded={display_pct}% (>100% by {period})"
             ));
         }
         if pro_rata_divergence_flag {
             if let (Some(gap), Some(pr)) = (pacing_gap_pp, pro_rata_pct) {
                 rules_hit.push(format!(
-                    "pro_rata_pacing_gap={gap:+.1}pp (actual={actual_pct:.1}% vs {pr:.1}% linear pace)"
+                    "pro_rata_pacing_gap={gap:+.1}pp (actual={display_pct}% vs {pr:.1}% linear pace)"
                 ));
             }
         }
@@ -1386,6 +1389,7 @@ fn eval_cga_monthly_accounts(
             continue;
         }
 
+        add_audited_finite(&mut total_audited, audited_amount);
         let severity = if exposure_inr >= 50_000.0 * INR_CRORE {
             Severity::Critical
         } else if exposure_inr >= 5_000.0 * INR_CRORE {
@@ -1399,7 +1403,7 @@ fn eval_cga_monthly_accounts(
             None => " (months_elapsed_fy unrecorded)".to_string(),
         };
         let summary = format!(
-            "CGA Union Monthly Accounts pacing signal for '{entity}' ({safe_fy}, up to {period}): actual utilization stands at INR {} Cr ({actual_pct:.1}% of BE INR {} Cr{pro_rata_summary_clause}; remaining implied Q4 balance {implied_remaining_pct:.1}%). Indicators: {}.",
+            "CGA Union Monthly Accounts pacing signal for '{entity}' ({safe_fy}, up to {period}): actual utilization stands at INR {} Cr ({display_pct}% of BE INR {} Cr{pro_rata_summary_clause}; remaining implied Q4 balance {implied_remaining_pct:.1}%). Indicators: {}.",
             format_commas_2(effective_actual_inr / INR_CRORE),
             format_commas_2(be_inr / INR_CRORE),
             rules_hit.join("; ")
@@ -1418,7 +1422,7 @@ fn eval_cga_monthly_accounts(
             "actual_inr".into(),
             json!(round_dp(effective_actual_inr, 2)),
         );
-        metrics.insert("actual_to_be_pct".into(), json!(round_dp(actual_pct, 2)));
+        metrics.insert("actual_to_be_pct".into(), json!(round_dp(actual_pct, 6)));
         metrics.insert(
             "pro_rata_pct".into(),
             pro_rata_pct
@@ -1441,7 +1445,7 @@ fn eval_cga_monthly_accounts(
 
         leads.push(AuditLead {
             title: format!(
-                "CGA Monthly Pacing Lead: {entity} ({actual_pct:.1}% of BE by {period}) — Union of India"
+                "CGA Monthly Pacing Lead: {entity} ({display_pct}% of BE by {period}) — Union of India"
             ),
             summary,
             methodology_code: "M5".to_string(),
@@ -1462,7 +1466,7 @@ fn eval_cga_monthly_accounts(
             citations: vec![Citation {
                 source_url: Some(safe_citation_url(rec.get("source_url"), "https://cga.nic.in")),
                 excerpt: Some(format!(
-                    "CGA {entity} ({period}): BE=INR {} Cr, Actual=INR {} Cr ({actual_pct:.1}%)",
+                    "CGA {entity} ({period}): BE=INR {} Cr, Actual=INR {} Cr ({display_pct}%)",
                     format_commas_2(be_inr / INR_CRORE),
                     format_commas_2(effective_actual_inr / INR_CRORE)
                 )),
@@ -1685,8 +1689,6 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if march_inr_opt.is_none() {
             march_inr_opt = to_float_opt(rec.get("mar_inr"));
         }
-        let mut q4_inr = q4_inr_opt.unwrap_or(0.0);
-        let mut march_inr = march_inr_opt.unwrap_or(0.0);
 
         let annual_denom_opt = get_inr_opt(rec, "annual_budget_inr", "annual_budget_crore")
             .filter(|&v| v > 0.0)
@@ -1715,46 +1717,13 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             continue;
         };
 
-        let explicit_q4_pct = to_float_opt(rec.get("q4_pct"));
-        let explicit_march_pct = to_float_opt(rec.get("march_pct"));
-
-        let q4_pct: Option<f64> = if let Some(ep) = explicit_q4_pct {
-            if q4_inr_opt.is_none() && ep > 0.0 {
-                let derived = alloc_inr * (ep / 100.0);
-                if derived.is_finite() {
-                    q4_inr = derived;
-                    Some(ep)
-                } else {
-                    None
-                }
-            } else {
-                Some(ep)
-            }
-        } else {
-            q4_inr_opt.and_then(|_| {
-                let pct = (q4_inr / alloc_inr) * 100.0;
-                pct.is_finite().then_some(pct)
-            })
-        };
-
-        let march_pct: Option<f64> = if let Some(ep) = explicit_march_pct {
-            if march_inr_opt.is_none() && ep > 0.0 {
-                let derived = alloc_inr * (ep / 100.0);
-                if derived.is_finite() {
-                    march_inr = derived;
-                    Some(ep)
-                } else {
-                    None
-                }
-            } else {
-                Some(ep)
-            }
-        } else {
-            march_inr_opt.and_then(|_| {
-                let pct = (march_inr / alloc_inr) * 100.0;
-                pct.is_finite().then_some(pct)
-            })
-        };
+        let q4 = spending_and_share(alloc_inr, q4_inr_opt, to_float_opt(rec.get("q4_pct")));
+        let march =
+            spending_and_share(alloc_inr, march_inr_opt, to_float_opt(rec.get("march_pct")));
+        let q4_inr = q4.map_or(0.0, |(amount, _)| amount);
+        let march_inr = march.map_or(0.0, |(amount, _)| amount);
+        let q4_pct = q4.map(|(_, pct)| pct);
+        let march_pct = march.map(|(_, pct)| pct);
 
         // Never compare partial-year actuals against full-year BE/RE as a shortfall;
         // only an already-realized overrun (actual > annual BE/RE) is evaluable mid-year.
@@ -1810,11 +1779,6 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
             continue;
         }
-        add_audited_finite(
-            &mut total_audited,
-            actual_inr.unwrap_or(0.0).max(0.0).max(alloc_inr),
-        );
-
         let mut rules_hit: Vec<String> = Vec::new();
         if q4_breach {
             if let Some(p) = q4_pct {
@@ -1905,6 +1869,11 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             unevaluable_count += 1;
             continue;
         }
+
+        add_audited_finite(
+            &mut total_audited,
+            actual_inr.unwrap_or(0.0).max(0.0).max(alloc_inr),
+        );
 
         let severity = if (march_breach && march_pct.is_some_and(|p| p >= 25.0))
             || (q4_breach && q4_pct.is_some_and(|p| p >= 45.0))
@@ -3305,6 +3274,69 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("2023-24"));
+    }
+
+    #[test]
+    fn m5_share_and_exposure_use_the_same_spending_amounts() {
+        let rows = [
+            rec(
+                json!({"ministry_name":"Low", "be_inr":1000, "q4_spend_inr":100, "q4_pct":90, "march_spend_inr":50, "march_pct":70}),
+            ),
+            rec(
+                json!({"ministry_name":"High", "be_inr":1000, "q4_spend_inr":500, "q4_pct":10, "march_spend_inr":300, "march_pct":0}),
+            ),
+            rec(json!({"ministry_name":"Actual", "be_inr":1000, "q4_pct":36.0, "march_pct":16.0})),
+        ];
+        let out = run_m5(&rows, &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 2);
+        assert_eq!(out.cleared_count, 1);
+        let high = out
+            .leads
+            .iter()
+            .find(|l| l.entity_name == "High")
+            .expect("recorded amounts exceed the ceilings");
+        assert_eq!(high.anomaly_metrics["q4_share_pct"], json!(50.0));
+        assert_eq!(high.anomaly_metrics["march_share_pct"], json!(30.0));
+        assert_eq!(high.monetary_exposure_inr, 170.0);
+        let percentages = out
+            .leads
+            .iter()
+            .find(|l| l.entity_name == "Actual")
+            .unwrap();
+        assert_eq!(percentages.anomaly_metrics["q4_spend_inr"], json!(360.0));
+        assert_eq!(percentages.anomaly_metrics["march_spend_inr"], json!(160.0));
+    }
+
+    #[test]
+    fn cga_uses_observed_actuals_even_when_exported_percent_is_rounded() {
+        let out = run_m5(&[
+            rec(json!({"record_type":"cga_monthly_account", "ministry_name":"Capital Expenditure",
+                "months_elapsed_fy":9, "be_crore":10000, "actual_crore":7500, "actual_to_be_pct":1})),
+            rec(json!({"record_type":"cga_monthly_account", "ministry_name":"Grants",
+                "months_elapsed_fy":9, "be_crore":10, "actual_crore":10.0001, "actual_to_be_pct":100})),
+        ], &Context::new()).unwrap();
+        assert_eq!(out.cleared_count, 1);
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].entity_name, "Grants");
+        assert_eq!(
+            out.leads[0].anomaly_metrics["actual_to_be_pct"],
+            json!(100.001)
+        );
+        assert!(out.leads[0].title.contains("100.001%"));
+        assert_eq!(out.leads[0].monetary_exposure_inr, 1000.0);
+    }
+
+    #[test]
+    fn cga_unevaluable_records_contribute_no_audited_amount() {
+        let out = run_m5(&[
+            rec(json!({"record_type":"cga_monthly_account", "be_inr":2000})),
+            rec(json!({"record_type":"cga_monthly_account", "be_inr":0, "actual_inr":500})),
+            rec(json!({"record_type":"cga_monthly_account", "be_inr":1000, "actual_inr":500})),
+            rec(json!({"record_type":"cga_monthly_account", "be_inr":3000, "months_elapsed_fy":6, "actual_inr":1500})),
+        ], &Context::new()).unwrap();
+        assert_eq!(out.unevaluable_count, 3);
+        assert_eq!(out.cleared_count, 1);
+        assert_eq!(out.monetary_audited_inr, 3000.0);
     }
 
     #[test]
