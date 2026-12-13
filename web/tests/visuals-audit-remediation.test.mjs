@@ -878,7 +878,7 @@ test('WV-09: ProjectVisuals routes both P1 and M5 to BudgetAuditVisualizer', () 
   assert.match(src, /code === 'P1' \|\| code === 'M5'/);
 });
 
-test('WV-09: BudgetAuditVisualizer never labels unverified exposure or audited volume as verified, filters inactive fallback findings, deduplicates FY prefix, and avoids mixing null-pct bars under 20% threshold', () => {
+test('WV-09: BudgetAuditVisualizer never labels unverified exposure or audited volume as verified, filters inactive fallback findings, deduplicates FY prefix, and avoids mixing null-pct bars with percentage bars', () => {
   // Case 1: legacy combined total_exposure_inr_cr with both verified & peer_review
   const htmlLegacy = renderHtml(
     wrapProviders(
@@ -897,6 +897,7 @@ test('WV-09: BudgetAuditVisualizer never labels unverified exposure or audited v
                 entity_name: 'Maharashtra Police',
                 title: 'Variance item',
                 pct_difference: 45,
+                threshold_pct: 15,
                 monetary_exposure_inr_cr: 120,
                 status: 'verified',
                 severity: 'high',
@@ -925,9 +926,9 @@ test('WV-09: BudgetAuditVisualizer never labels unverified exposure or audited v
   assert.doesNotMatch(htmlLegacy, /₹500 Cr verified/);
   assert.match(htmlLegacy, /FY 2024-27/);
   assert.doesNotMatch(htmlLegacy, /FY FY2024-27/);
-  // Only the row with pct_difference renders the 20% threshold line
+  // Only the row with pct_difference renders the supplied threshold line
   const thresholdMatches = htmlLegacy.match(/pv-div-threshold/g) || [];
-  assert.equal(thresholdMatches.length, 1, 'Null-pct row must not render under 20% pct threshold');
+  assert.equal(thresholdMatches.length, 1, 'Null-pct row must not render a threshold');
 
   // Case 2: Wave 3 separated verified_exposure_inr_cr
   const htmlSplit = renderHtml(
@@ -978,6 +979,68 @@ test('WV-09: BudgetAuditVisualizer never labels unverified exposure or audited v
   assert.doesNotMatch(htmlFallback, /₹800 Cr verified/);
   assert.match(htmlFallback, /Active Force/);
   assert.doesNotMatch(htmlFallback, /Cleared Force|Retracted Force|Hold Force|Disputed Force/);
+});
+
+function renderBudget(budget, findings = [], method = 'P1') {
+  return renderHtml(wrapProviders(React.createElement(BudgetAuditVisualizer, {
+    mission: { methodology_code: method, verified_findings_count: 9, unique_coverage_inr_cr: 85 },
+    visualSummary: budget ? { budget_audit: budget } : undefined,
+    onSelectFinding: () => {},
+    findings,
+  })));
+}
+
+test('Budget bars show row thresholds, exact small amounts and equality without inventing variance', () => {
+  const html = renderBudget({
+    total_exposure_inr: 50000.25, verified_exposure_inr: 25000,
+    total_exposure_inr_cr: 0.01, verified_exposure_inr_cr: 0,
+    verified_count: 1, peer_review_count: 3,
+    top_divergences: [
+      { entity_name: 'A', status: 'verified', pct_difference: 10.01, threshold_pct: 10,
+        compare: 're_vs_be', monetary_exposure_inr: 25000, monetary_exposure_inr_cr: 0 },
+      { entity_name: 'B', status: 'raw_lead', pct_difference: -40, threshold_pct: 15,
+        monetary_exposure_inr: 25000.25, monetary_exposure_inr_cr: 0 },
+      { entity_name: 'C', status: 'needs_adjudication', rule_triggered: 'P1-RE-EQUALS-BE',
+        monetary_exposure_inr: 0, pct_difference: null },
+      { entity_name: 'D', status: 'peer_review', pct_difference: 0, threshold_pct: -1 },
+      { entity_name: 'E', status: 'peer_review', pct_difference: false, threshold_pct: true },
+    ],
+  });
+  assert.match(html, /₹25,000 verified/);
+  assert.match(html, /₹50,000\.25 reported exposure total/);
+  assert.match(html, /₹25,000\.25/);
+  assert.match(html, /RE vs BE/);
+  assert.match(html, /\+10\.01%/);
+  assert.match(html, /RE = BE/);
+  assert.match(html, /left:25%.*10% variance threshold/);
+  assert.match(html, /left:37\.5%.*15% variance threshold/);
+  assert.match(html, /aria-label="[^"]*10% variance threshold/);
+  assert.equal((html.match(/pv-div-threshold/g) || []).length, 2);
+  assert.equal((html.match(/pv-div-bar pv-div-bar--/g) || []).length, 2);
+  assert.doesNotMatch(html, /₹0 Cr|20% review threshold|25% BE/);
+});
+
+test('Budget bars respect explicit empty results, filter both inputs and omit unknown thresholds', () => {
+  const active = { id: 'a', entity_name: 'Active', status: 'corrected', anomaly_metrics: { pct_difference: 16, threshold_pct: 12.5 } };
+  const hidden = [
+    { status: 'quarantined' }, { editorial_status: 'under_review' }, { is_demo_sample: true },
+    { status: 'disputed' }, { status: 'future_status' }, { editorial_status: 'retracted' },
+    { status: 'cleared' }, { quarantined: true },
+  ].map((overrides, i) => ({ ...active, id: String(i), entity_name: 'Hidden row', ...overrides }));
+  const empty = renderBudget({ top_divergences: [] }, [active]);
+  assert.doesNotMatch(empty, /Active|9 verified|₹85 Cr/i);
+  assert.match(empty, /No budget divergences/);
+  const html = renderBudget(undefined, [...hidden, active, {
+    id: 'z', entity_name: 'No percentage', status: 'rti_filed',
+    anomaly_metrics: { unspent_pct: 99, threshold_pct: 30 }, monetary_exposure_inr: 12500,
+  }]);
+  assert.match(html, /12\.5% variance threshold/);
+  assert.match(html, /₹12,500/);
+  assert.doesNotMatch(html, /Hidden row|99%|30% variance/);
+  assert.equal((html.match(/pv-div-bar pv-div-bar--/g) || []).length, 1);
+  const listed = renderBudget({ top_divergences: [...hidden, { ...active, pct_difference: 5 }] });
+  assert.match(listed, /Active/);
+  assert.doesNotMatch(listed, /Hidden row|pv-div-threshold|20% review threshold/);
 });
 
 /* ============================================================================

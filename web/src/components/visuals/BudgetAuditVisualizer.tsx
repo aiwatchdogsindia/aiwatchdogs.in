@@ -6,7 +6,7 @@ import {
   getFindingTag,
   getWorkTypeTag,
 } from '../../lib/tags';
-import type { FindingItem, MissionItem, ProjectVisualSummary } from '../../types';
+import type { FindingItem, MissionItem, ProjectVisualSummary, VisualBudgetDivergence } from '../../types';
 import { formatInrCr } from '../../utils';
 import {
   calcPct,
@@ -14,17 +14,51 @@ import {
   fmtPct,
   safeNum,
   formatSignedPct,
-  extractNumericMetric,
+  formatChartInr,
   plainFiscalYear,
-  isExcludedEditorialFinding,
 } from './shared';
 
-const EXCLUDED_BUDGET_VARIANCE_STATUSES = new Set([
-  'cleared',
-  'resolved_explained',
-  'disputed',
-  'under_review',
-]);
+const VERIFIED = new Set(['verified', 'corrected', 'rti_filed', 'official_response_logged']);
+const IN_REVIEW = new Set(['raw_lead', 'peer_review', 'needs_adjudication']);
+
+function activeRow(row: Pick<FindingItem, 'editorial_status' | 'is_demo_sample' | 'quarantined'> & {
+  status: string;
+}) {
+  if (!row || row.is_demo_sample || row.quarantined) return false;
+  const status = String(row.status || '').trim().toLowerCase();
+  const editorial = String(row.editorial_status || '').trim().toLowerCase();
+  return (VERIFIED.has(status) || IN_REVIEW.has(status))
+    && !['under_review', 'quarantined', 'retracted'].includes(editorial);
+}
+
+function finite(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+// Older summaries only carry crore amounts rounded to two decimal places.
+function amountInr(rupees: unknown, crores: unknown): number | null {
+  const legacy = finite(crores);
+  const amount = finite(rupees) ?? (legacy == null ? null : finite(legacy * 1e7));
+  return amount != null && amount >= 0 ? amount : null;
+}
+
+function varianceRow(row: VisualBudgetDivergence) {
+  const equal = row.rule_triggered === 'P1-RE-EQUALS-BE';
+  const pct = equal ? null : finite(row.pct_difference);
+  const threshold = pct == null ? null : finite(row.threshold_pct);
+  const comparison = typeof row.compare === 'string' && /^[a-z0-9_]+_vs_[a-z0-9_]+$/i.test(row.compare)
+    ? row.compare.toUpperCase().replace('_VS_', ' vs ').replaceAll('_', ' ')
+    : '';
+  return {
+    ...row,
+    status: String(row.status).trim().toLowerCase(),
+    pct,
+    threshold: threshold != null && threshold >= 0 ? threshold : null,
+    exposure: amountInr(row.monetary_exposure_inr, row.monetary_exposure_inr_cr),
+    comparison,
+    equal,
+  };
+}
 
 /* ---------- 3A. P1 / Budget Audit Divergence & Force Coverage ---------- */
 
@@ -48,73 +82,51 @@ export function BudgetAuditVisualizer({
     .trim()
     .toUpperCase();
   const isM5 = methodCode === 'M5';
-  const thresholdPct = isM5 ? 25 : 20;
   const workTag = getWorkTypeTag(undefined, mission.methodology_code);
 
   const divergences = useMemo(() => {
-    if (budget?.top_divergences && budget.top_divergences.length > 0) {
-      return budget.top_divergences;
+    if (budget) {
+      const rows = Array.isArray(budget.top_divergences) ? budget.top_divergences : [];
+      return rows.filter(activeRow).slice(0, 12).map(varianceRow);
     }
-    return findings
-      .filter(
-        (f) =>
-          !isExcludedEditorialFinding(f) &&
-          !EXCLUDED_BUDGET_VARIANCE_STATUSES.has(String(f.status || '').trim().toLowerCase()),
-      )
-      .slice(0, 12)
-      .map((f) => ({
-        finding_id: String(f.id),
-        entity_name: f.entity_name || f.jurisdiction || 'Public authority',
-        title: f.title,
-        pct_difference: extractNumericMetric(f.anomaly_metrics),
-        monetary_exposure_inr_cr: f.monetary_exposure_inr ? f.monetary_exposure_inr / 1e7 : 0,
-        status: String(f.status || 'peer_review'),
-        severity: String(f.severity || 'medium'),
-        fiscal_year: f.fiscal_year || '',
-        rule_triggered: f.rule_triggered || '',
-      }));
-  }, [budget, findings]);
+    return (Array.isArray(findings) ? findings : [])
+      .filter(activeRow)
+      .map((f) => {
+        const metrics = f.anomaly_metrics;
+        const pct = finite(metrics?.pct_difference) ?? (isM5 ? finite(metrics?.unspent_pct) : null);
+        return varianceRow({
+          finding_id: String(f.id),
+          entity_name: f.entity_name || f.jurisdiction || 'Public authority',
+          title: f.title,
+          pct_difference: pct,
+          compare: typeof metrics?.compare === 'string' ? metrics.compare : null,
+          threshold_pct: finite(metrics?.threshold_pct),
+          monetary_exposure_inr: f.monetary_exposure_inr,
+          status: f.status,
+          severity: f.severity,
+          fiscal_year: f.fiscal_year,
+          rule_triggered: f.rule_triggered,
+        });
+      })
+      .sort((a, b) => (b.exposure ?? 0) - (a.exposure ?? 0) || a.finding_id.localeCompare(b.finding_id))
+      .slice(0, 12);
+  }, [budget, findings, isM5]);
 
-  const groups = budget?.groups ?? [];
-  const verifiedCount = Math.max(0, safeNum(budget?.verified_count ?? mission.verified_findings_count, 0));
-  const peerReviewCount = Math.max(0, safeNum(budget?.peer_review_count ?? mission.peer_review_count, 0));
-  const clearedCount = Math.max(0, safeNum(budget?.cleared_count ?? mission.cleared_count, 0));
-  const disputedCount = Math.max(0, safeNum(budget?.disputed_count, 0));
-  const verifiedExposureCr =
-    budget?.verified_exposure_inr_cr != null &&
-    Number.isFinite(Number(budget.verified_exposure_inr_cr))
-      ? Math.max(0, Number(budget.verified_exposure_inr_cr))
-      : null;
-  const reportedExposureCr =
-    budget?.total_exposure_inr_cr != null && Number.isFinite(Number(budget.total_exposure_inr_cr))
-      ? Math.max(0, Number(budget.total_exposure_inr_cr))
-      : null;
-  const auditedVolumeCr =
-    reportedExposureCr == null
-      ? Math.max(0, safeNum(mission.unique_coverage_inr_cr ?? mission.monetary_audited_inr_cr, 0))
-      : 0;
+  const groups = Array.isArray(budget?.groups) ? budget.groups : [];
+  const verifiedCount = Math.max(0, safeNum(budget ? budget.verified_count : mission.verified_findings_count));
+  const peerReviewCount = Math.max(0, safeNum(budget ? budget.peer_review_count : mission.peer_review_count));
+  const clearedCount = Math.max(0, safeNum(budget ? budget.cleared_count : mission.cleared_count));
+  const disputedCount = Math.max(0, safeNum(budget?.disputed_count));
+  const verifiedExposure = amountInr(budget?.verified_exposure_inr, budget?.verified_exposure_inr_cr);
+  const reportedExposure = amountInr(budget?.total_exposure_inr, budget?.total_exposure_inr_cr);
+  const auditedVolumeCr = budget ? 0 : safeNum(mission.unique_coverage_inr_cr ?? mission.monetary_audited_inr_cr);
 
-  const hasPctValues = divergences.some(
-    (d) => d.pct_difference !== null && d.pct_difference !== undefined && Number.isFinite(Number(d.pct_difference)),
-  );
-  const maxAbsPct = useMemo(() => {
-    const vals = divergences
-      .map((d) => (d.pct_difference !== null ? Math.abs(Number(d.pct_difference)) : 0))
-      .filter((v) => Number.isFinite(v));
-    return Math.max(thresholdPct + 5, ...vals);
-  }, [divergences, thresholdPct]);
-
-  const maxExposure = useMemo(() => {
-    const vals = divergences
-      .map((d) => safeNum(d.monetary_exposure_inr_cr, 0))
-      .filter((v) => Number.isFinite(v) && v > 0);
-    return Math.max(1, ...vals);
-  }, [divergences]);
-
-  const thresholdPosPct = Math.min(92, (thresholdPct / maxAbsPct) * 100);
+  const hasPctValues = divergences.some((row) => row.pct != null);
+  const maxAbsPct = Math.max(1, ...divergences.map((row) => Math.max(Math.abs(row.pct ?? 0), row.threshold ?? 0)));
+  const maxExposure = Math.max(1, ...divergences.map((row) => row.exposure ?? 0));
 
   return (
-    <section className="card card-pad pv-results" aria-label="Budget audit visual results">
+    <section className="card card-pad pv-results pv-budget-results" aria-label="Budget audit visual results">
       <div className="pv-results-head">
         <div className="pv-results-title-wrap">
           <span className="kicker">
@@ -141,25 +153,25 @@ export function BudgetAuditVisualizer({
               {disputedCount.toLocaleString('en-IN')} {FINDING_TAGS.disputed.label}
             </span>
           ) : null}
-          {verifiedExposureCr != null ? (
+          {verifiedExposure != null ? (
             <>
-              {verifiedExposureCr > 0 ? (
-                <span className="tag-mono">{formatInrCr(verifiedExposureCr)} verified</span>
+              {verifiedExposure > 0 ? (
+                <span className="tag-mono">{formatChartInr(verifiedExposure)} verified</span>
               ) : null}
-              {reportedExposureCr != null && reportedExposureCr > verifiedExposureCr ? (
+              {reportedExposure != null && reportedExposure > verifiedExposure ? (
                 <span className="tag-mono">
-                  {formatInrCr(reportedExposureCr)} reported exposure
+                  {formatChartInr(reportedExposure)} reported exposure
                   {verifiedCount === 0 ? ' (0 verified)' : ' total'}
                 </span>
               ) : null}
             </>
-          ) : reportedExposureCr != null && reportedExposureCr > 0 ? (
+          ) : reportedExposure != null && reportedExposure > 0 ? (
             <span className="tag-mono">
               {verifiedCount === 0
-                ? `${formatInrCr(reportedExposureCr)} reported exposure (0 verified)`
+                ? `${formatChartInr(reportedExposure)} reported exposure (0 verified)`
                 : peerReviewCount > 0
-                  ? `${formatInrCr(reportedExposureCr)} reported exposure (${verifiedCount.toLocaleString('en-IN')} verified)`
-                  : `${formatInrCr(reportedExposureCr)} verified`}
+                  ? `${formatChartInr(reportedExposure)} reported exposure (${verifiedCount.toLocaleString('en-IN')} verified)`
+                  : `${formatChartInr(reportedExposure)} verified`}
             </span>
           ) : auditedVolumeCr > 0 ? (
             <span className="tag-mono">{formatInrCr(auditedVolumeCr)} audited</span>
@@ -179,9 +191,6 @@ export function BudgetAuditVisualizer({
               <span>
                 <i className="pv-dot pv-dot--review" /> {FINDING_TAGS.in_review.label}
               </span>
-              <span>
-                <i className="pv-dot pv-dot--disputed" /> {FINDING_TAGS.disputed.label}
-              </span>
             </div>
           </div>
 
@@ -189,30 +198,19 @@ export function BudgetAuditVisualizer({
             <div className="pv-div-list" onMouseLeave={() => setHoveredDivIdx(null)}>
               {divergences.map((item, idx) => {
                 const findingTag = getFindingTag(item.status);
-                const barKind =
-                  findingTag.tone === 'verified' || findingTag.tone === 'rti'
-                    ? 'verified'
-                    : findingTag.tone === 'disputed'
-                      ? 'disputed'
-                      : findingTag.tone === 'cleared' || findingTag.tone === 'neutral'
-                        ? 'cleared'
-                        : 'review';
-                const rowHasPct =
-                  item.pct_difference !== null &&
-                  item.pct_difference !== undefined &&
-                  Number.isFinite(Number(item.pct_difference));
-                const safeExp = Math.max(0, safeNum(item.monetary_exposure_inr_cr, 0));
-                const showPctBar = rowHasPct;
-                const showExposureBar = !rowHasPct && safeExp > 0;
-                const widthPct = showPctBar
-                  ? Math.max(
-                      4,
-                      Math.min(100, (Math.abs(Number(item.pct_difference)) / maxAbsPct) * 100),
-                    )
-                  : showExposureBar
-                    ? Math.max(4, Math.min(100, (safeExp / maxExposure) * 100))
-                    : 0;
-                const displayFy = item.fiscal_year ? plainFiscalYear(item.fiscal_year) : '';
+                const barKind = VERIFIED.has(item.status) ? 'verified' : 'review';
+                const exposure = item.exposure ?? 0;
+                const widthPct = item.pct != null
+                  ? (Math.abs(item.pct) / maxAbsPct) * 100
+                  : hasPctValues ? 0 : (exposure / maxExposure) * 100;
+                const thresholdLabel = item.threshold == null ? '' : `${item.threshold}% variance threshold`;
+                const value = item.equal ? 'RE = BE' : item.pct != null
+                  ? formatSignedPct(item.pct, 2)
+                  : exposure > 0 ? formatChartInr(exposure) : '—';
+                const secondary = item.pct != null && exposure > 0 ? formatChartInr(exposure) : '';
+                const displayFy = item.fiscal_year ? `FY ${plainFiscalYear(item.fiscal_year)}` : '';
+                const meta = [displayFy, item.equal ? 'Identical estimates' : item.comparison].filter(Boolean).join(' · ');
+                const accessible = [item.entity_name, value, secondary, meta, thresholdLabel, findingTag.label].filter(Boolean).join(', ');
                 const isHovered = hoveredDivIdx === idx;
                 const divTooltipId = `${tooltipBaseId}-div-${idx}`;
 
@@ -221,16 +219,17 @@ export function BudgetAuditVisualizer({
                     <span className="pv-div-label">
                       <span className="pv-div-entity">{item.entity_name}</span>
                       <span className="pv-div-meta">
-                        {displayFy ? `FY ${displayFy}` : item.rule_triggered || findingTag.label}
+                        {meta || (!thresholdLabel && (item.rule_triggered || findingTag.label))}
+                        {thresholdLabel ? <span className="pv-budget-threshold">{thresholdLabel}</span> : null}
                       </span>
                     </span>
 
-                    <span className="pv-div-track" aria-hidden="true">
-                      {showPctBar ? (
+                    <span className="pv-div-track" aria-hidden="true" hidden={item.pct == null && widthPct === 0}>
+                      {item.threshold != null ? (
                         <span
                           className="pv-div-threshold"
-                          style={{ left: `${thresholdPosPct}%` }}
-                          title={`${thresholdPct}% variance threshold`}
+                          style={{ left: `${(item.threshold / maxAbsPct) * 100}%` }}
+                          title={thresholdLabel}
                         />
                       ) : null}
                       {widthPct > 0 ? (
@@ -242,16 +241,8 @@ export function BudgetAuditVisualizer({
                     </span>
 
                     <span className="pv-div-val tabular">
-                      <strong>
-                        {rowHasPct
-                          ? formatSignedPct(item.pct_difference)
-                          : formatInrCr(safeExp)}
-                      </strong>
-                      {rowHasPct && safeExp > 0 ? (
-                        <span className="pv-div-exposure">
-                          {formatInrCr(safeExp)}
-                        </span>
-                      ) : null}
+                      <strong>{value}</strong>
+                      {secondary ? <span className="pv-div-exposure">{secondary}</span> : null}
                     </span>
                   </>
                 );
@@ -263,15 +254,12 @@ export function BudgetAuditVisualizer({
                         <div className="pv-tooltip-title">{item.title}</div>
                         <div className="pv-tooltip-row tabular">
                           <span>{item.entity_name}</span>
-                          {displayFy ? <span>· FY {displayFy}</span> : null}
+                          {displayFy ? <span>· {displayFy}</span> : null}
                         </div>
                         <div className="pv-tooltip-row tabular">
-                          {rowHasPct ? (
-                            <strong>Variance {formatSignedPct(item.pct_difference)}</strong>
-                          ) : null}
-                          {safeExp > 0 ? (
-                            <span>{formatInrCr(safeExp)}</span>
-                          ) : null}
+                          <strong>{item.pct != null ? 'Variance ' : ''}{value}</strong>
+                          {secondary ? <span>{secondary}</span> : null}
+                          {thresholdLabel ? <span>{thresholdLabel}</span> : null}
                           <span>{findingTag.label}</span>
                           {item.rule_triggered ? <span>· {item.rule_triggered}</span> : null}
                         </div>
@@ -293,7 +281,7 @@ export function BudgetAuditVisualizer({
                           if (e.key === 'Escape') setHoveredDivIdx(null);
                         }}
                         onClick={() => onSelectFinding(item.finding_id)}
-                        aria-label={`${item.entity_name}: ${rowHasPct ? formatSignedPct(item.pct_difference) : formatInrCr(safeExp)}, ${findingTag.label}`}
+                        aria-label={accessible}
                       >
                         {rowInner}
                       </button>
@@ -309,21 +297,18 @@ export function BudgetAuditVisualizer({
                   </div>
                 );
               })}
-              {hasPctValues ? (
-                <div className="pv-axis-note">
-                  {isM5
-                    ? `Dashed vertical line marks the ${thresholdPct}% BE/RE variance review threshold (GFR 2017 Rule 62(3) also checks Q4 >33% and March >15% pacing). `
-                    : `Dashed vertical line marks the ${thresholdPct}% review threshold. `}
-                  Dashed bars are {FINDING_TAGS.in_review.label}; solid green bars are{' '}
-                  {FINDING_TAGS.verified.label}.
-                </div>
-              ) : null}
+              <div className="pv-axis-note">
+                {hasPctValues ? 'Bars show absolute percentage changes. ' : 'Bars show reported amounts. '}
+                {divergences.some((row) => row.threshold != null)
+                  ? 'Each vertical line marks the review threshold for that comparison.'
+                  : null}
+              </div>
             </div>
           ) : (
             <div className="pv-empty-box">
               {isM5
-                ? 'No fiscal-pacing variances reported yet. As contributor agents check BE/RE/Actuals variances (>25%) and GFR 2017 Rule 62(3) Q4/March pacing norms, flagged variances appear here as clickable bars.'
-                : 'No budget divergences reported yet. As contributor agents check police budget lines under MH 2055 & 4055, flagged variances appear here as clickable bars.'}
+                ? 'No fiscal-pacing variances reported yet. This chart covers budget changes and the timing of spending.'
+                : 'No budget divergences reported yet. This chart covers police spending under MH 2055 & 4055.'}
             </div>
           )}
         </div>
@@ -381,7 +366,7 @@ export function BudgetAuditVisualizer({
                     <div className="pv-hbar-track">
                       <span
                         className="pv-hbar-fill"
-                        style={{ width: `${exactPct > 0 ? Math.max(exactPct, 2) : 0}%` }}
+                        style={{ width: `${exactPct}%` }}
                       />
                     </div>
                   </div>

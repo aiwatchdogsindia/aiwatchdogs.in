@@ -212,7 +212,10 @@ export interface VisualBudgetDivergence {
   entity_name: string;
   title: string;
   pct_difference: number | null;
-  monetary_exposure_inr_cr: number;
+  threshold_pct?: number | null;
+  compare?: string | null;
+  monetary_exposure_inr?: number | null;
+  monetary_exposure_inr_cr?: number;
   status: string;
   severity: string;
   fiscal_year: string;
@@ -224,6 +227,8 @@ export interface VisualBudgetAudit {
   peer_review_count: number;
   cleared_count: number;
   disputed_count: number;
+  total_exposure_inr?: number | null;
+  verified_exposure_inr?: number | null;
   total_exposure_inr_cr: number;
   verified_exposure_inr_cr?: number;
   top_divergences: VisualBudgetDivergence[];

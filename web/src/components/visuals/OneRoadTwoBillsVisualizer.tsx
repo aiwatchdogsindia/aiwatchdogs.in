@@ -6,8 +6,8 @@ import {
   getWorkTypeTag,
 } from '../../lib/tags';
 import type { MissionItem, ProjectVisualSummary } from '../../types';
-import { formatInr, safeInternalPath } from '../../utils';
-import { fmtCount, calcPct, fmtPct, plainFiscalYear, resolveMissionDataUrl, safeNum } from './shared';
+import { safeInternalPath } from '../../utils';
+import { formatChartInr, fmtCount, calcPct, fmtPct, plainFiscalYear, resolveMissionDataUrl, safeNum } from './shared';
 
 /* ---------- 3D. OR1 One Road, Two Bills: Union duplicate billing & dual-agency claims ---------- */
 
@@ -17,11 +17,6 @@ const OR1_METHOD_URL =
 function citedInr(row?: { flagged_inr?: number; flagged_inr_cr: number }) {
   const value = row?.flagged_inr ?? safeNum(row?.flagged_inr_cr, 0) * 1e7;
   return Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-function displayAmount(inr: number) {
-  if (inr < 100_000) return '₹' + inr.toLocaleString('en-IN', { maximumFractionDigits: 2 });
-  return formatInr(inr);
 }
 
 function signalLabel(signal: string): string {
@@ -85,7 +80,7 @@ export function OneRoadTwoBillsVisualizer({
           <span className="tag-mono">{fmtCount(or1?.blocks)} section blocks</span>
           <span className="tag-mono">
             {fmtCount(leads)} {leads === 1 ? 'lead' : 'leads'}
-            {flagged > 0 ? ` · ${displayAmount(flagged)} cited` : ''}
+            {flagged > 0 ? ` · ${formatChartInr(flagged)} cited` : ''}
           </span>
           {verified > 0 ? (
             <span className={FINDING_TAGS.verified.badgeClass}>
@@ -196,7 +191,7 @@ export function OneRoadTwoBillsVisualizer({
                         </td>
                         <td className="num pv-ub-years-below" data-label="Cited amount">
                           <span className="pv-ub-cell-val">
-                            {cited > 0 ? displayAmount(cited) : '—'}
+                            {cited > 0 ? formatChartInr(cited) : '—'}
                           </span>
                           <span className="pv-ub-sub">
                             {fmtCount(y.leads)} {y.leads === 1 ? 'lead' : 'leads'}
@@ -317,7 +312,7 @@ export function OneRoadTwoBillsVisualizer({
                       <td data-label="Signal">{signalLabel(lead.signal_category)}</td>
                       <td className="num pv-ub-lead-below" data-label="Cited amount">
                         <strong>
-                          {amount > 0 ? displayAmount(amount) : 'Not quantified'}
+                          {amount > 0 ? formatChartInr(amount) : 'Not quantified'}
                         </strong>
                       </td>
                       <td className="pv-ub-lead-status">

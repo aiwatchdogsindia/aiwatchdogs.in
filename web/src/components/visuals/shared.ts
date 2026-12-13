@@ -5,7 +5,7 @@ import type {
   MissionTask,
   ProjectVisualSummary,
 } from '../../types';
-import { safeInternalPath } from '../../utils';
+import { formatInr, safeInternalPath } from '../../utils';
 
 export interface CompactProgressBarProps {
   completed: number;
@@ -178,16 +178,16 @@ export function buildDashedArcArray(
   return parts.join(' ');
 }
 
-export function formatSignedPct(val: unknown): string {
+export function formatSignedPct(val: unknown, decimals: 1 | 2 = 1): string {
   if (val === null || val === undefined || (typeof val === 'string' && val.trim() === '')) {
     return '—';
   }
   const n = Number(val);
   if (!Number.isFinite(n)) return '—';
-  const rounded = Number(n.toFixed(1));
+  const rounded = Number(n.toFixed(decimals));
   const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
   const sign = normalized > 0 ? '+' : '';
-  return `${sign}${normalized.toFixed(1)}%`;
+  return `${sign}${normalized.toFixed(decimals)}%`;
 }
 
 /**
@@ -246,26 +246,9 @@ export function classifyTaskStatus(task: MissionTask): TaskStatusBucket {
   return 'waiting';
 }
 
-export function extractNumericMetric(metrics: Record<string, unknown> | undefined): number | null {
-  if (!metrics) return null;
-  const candidates = [
-    metrics.pct_difference,
-    metrics.variance_pct,
-    metrics.be_variance_pct,
-    metrics.re_variance_pct,
-    metrics.unspent_pct,
-    metrics.re_vs_be_pct,
-    metrics.actual_vs_be_pct,
-    metrics.yoy_pct,
-  ];
-  for (const val of candidates) {
-    if (typeof val === 'number' && Number.isFinite(val)) return val;
-    if (typeof val === 'string' && val.trim() !== '') {
-      const parsed = Number(val);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-  }
-  return null;
+export function formatChartInr(inr: number) {
+  if (inr < 100_000) return '₹' + inr.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  return formatInr(inr);
 }
 
 /** "FY2019-20" -> "2019-20". */
