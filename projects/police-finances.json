@@ -3277,15 +3277,13 @@
               "parts": [
                 {
                   "page": 30,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3321,7 +3319,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3355,15 +3353,13 @@
               "parts": [
                 {
                   "page": 200,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -3399,7 +3395,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3433,15 +3429,13 @@
               "parts": [
                 {
                   "page": 314,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3477,7 +3471,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3511,15 +3505,13 @@
               "parts": [
                 {
                   "page": 425,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -3555,7 +3547,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3589,15 +3581,13 @@
               "parts": [
                 {
                   "page": 21,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3633,7 +3623,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3667,15 +3657,13 @@
               "parts": [
                 {
                   "page": 97,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -3711,7 +3699,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3745,15 +3733,13 @@
               "parts": [
                 {
                   "page": 168,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3789,7 +3775,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3823,15 +3809,13 @@
               "parts": [
                 {
                   "page": 278,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -3867,7 +3851,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3901,15 +3885,13 @@
               "parts": [
                 {
                   "page": 339,
-                  "pattern": "^Total - Police \\(Major Head\\)",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Police \\(Major Head\\) [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 1
+                  }
                 }
               ],
               "years": {
@@ -3945,7 +3927,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
@@ -3979,15 +3961,13 @@
               "parts": [
                 {
                   "page": 405,
-                  "pattern": "^Total - Capital Outlay on Police",
+                  "pattern": "^\\s*[0-9,]+ [0-9,]+ [0-9,]+ [^0-9-]*Total - Capital Outlay on Police [0-9,]+\\s*$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 4,
-                  "lines_after": 2
+                  }
                 }
               ],
               "years": {
@@ -4023,7 +4003,7 @@
           ]
         },
         "known_caveats": [
-          "This volume prints each table cell on its own line in the extracted text, so the row is read as the matched label line together with its neighbouring lines (lines_before / lines_after). The dash in the label counts as a nil token."
+          "Read the four figures from the same printed major-head total. The first three appear before the bilingual label and the next budget follows it. The standalone dash in the label occupies a token position."
         ]
       }
     },
