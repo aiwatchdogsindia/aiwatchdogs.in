@@ -1451,23 +1451,40 @@ struct WindowLead {
     excerpt: String,
 }
 
+// Inputs arriving directly through protocol-exec can bypass the project schema.
+// Only complete spans reserve a key and a range on the page.
+#[derive(Default)]
+struct ReadWindows {
+    keys: HashSet<String>,
+    lines: BTreeMap<i64, Vec<std::ops::Range<usize>>>,
+}
+
 fn evaluate_window(
     pages: &BTreeMap<i64, String>,
-    win: &Map<String, Value>,
+    win: &Value,
     min_amount_inr: f64,
+    read: &mut ReadWindows,
 ) -> WindowOutcome {
     let key = win
         .get("key")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("window")
+        .map(str::trim)
+        .unwrap_or_default()
         .to_string();
+    if key.is_empty() {
+        return WindowOutcome::Unevaluable {
+            key,
+            reason: "invalid window or missing key".into(),
+        };
+    }
     let page_opt = parse_strict_i64(win.get("page"));
-    let line_start_opt = parse_strict_i64(win.get("line_start"));
-    let line_end_opt = parse_strict_i64(win.get("line_end"));
+    let line_start_opt =
+        parse_strict_i64(win.get("line_start")).and_then(|v| usize::try_from(v).ok());
+    let line_end_opt = parse_strict_i64(win.get("line_end")).and_then(|v| usize::try_from(v).ok());
     let block_index = parse_strict_i64(win.get("block_index")).unwrap_or(0).max(0);
 
-    let (Some(page), Some(ls_i64), Some(le_i64)) = (page_opt, line_start_opt, line_end_opt) else {
+    let (Some(page), Some(line_start), Some(line_end)) = (page_opt, line_start_opt, line_end_opt)
+    else {
         return WindowOutcome::Unevaluable {
             key,
             reason: "invalid window coordinates".into(),
@@ -1486,17 +1503,33 @@ fn evaluate_window(
         };
     };
     let page_lines: Vec<&str> = page_raw.lines().collect();
-    if ls_i64 < 0 || le_i64 <= ls_i64 || (ls_i64 as usize) >= page_lines.len() {
+    if line_start >= line_end || line_end > page_lines.len() {
         return WindowOutcome::Unevaluable {
             key,
-            reason: format!("lines {ls_i64}..{le_i64} are out of range on page {page}"),
+            reason: format!("lines {line_start}..{line_end} are out of range on page {page}"),
         };
     }
-    let line_start = ls_i64 as usize;
-    let line_end = (le_i64 as usize).min(page_lines.len());
     let core_lines = &page_lines[line_start..line_end];
     let core_text = core_lines.join("\n");
-    if core_text.trim().is_empty() || is_boilerplate_block(&core_text) {
+    if core_text.trim().is_empty() {
+        return WindowOutcome::Unevaluable {
+            key,
+            reason: "no extracted text in the requested lines".into(),
+        };
+    }
+    let spans = read.lines.entry(page).or_default();
+    if spans
+        .iter()
+        .any(|r| r.start < line_end && line_start < r.end)
+        || !read.keys.insert(key.clone())
+    {
+        return WindowOutcome::Unevaluable {
+            key,
+            reason: "duplicate key or overlapping window".into(),
+        };
+    }
+    spans.push(line_start..line_end);
+    if is_boilerplate_block(&core_text) {
         return WindowOutcome::Cleared {
             key,
             excluded_cofunding: false,
@@ -1823,14 +1856,13 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let raw_windows: Vec<&Map<String, Value>> = spec
+    let raw_windows = spec
         .get("windows")
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let truncated_windows = raw_windows.len().saturating_sub(MAX_WINDOWS_PER_TASK);
-    let windows: Vec<&Map<String, Value>> =
-        raw_windows.into_iter().take(MAX_WINDOWS_PER_TASK).collect();
+    let windows = &raw_windows[..raw_windows.len().min(MAX_WINDOWS_PER_TASK)];
     let min_amount_inr = spec
         .get("thresholds")
         .and_then(Value::as_object)
@@ -1895,7 +1927,7 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let observed_sha256 = non_empty_sha_lower(ctx.get("observed_sha256")).unwrap_or_default();
 
     if let Some(reason) = digest_gate_failure_reason(records, ctx) {
-        let uneval = windows.len().max(1);
+        let uneval = raw_windows.len().max(1);
         let mut meta = Map::new();
         meta.insert("verdict".into(), json!("unevaluable"));
         meta.insert("reason".into(), json!(reason));
@@ -1936,7 +1968,7 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     );
 
     if windows.is_empty() || !YEAR_RE.is_match(&report_year) {
-        let uneval = windows.len().max(1);
+        let uneval = raw_windows.len().max(1);
         let win_list: Vec<Value> = windows
             .iter()
             .map(|w| {
@@ -2008,8 +2040,9 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }));
     }
 
-    for win in &windows {
-        match evaluate_window(&pages, win, min_amount_inr) {
+    let mut read = ReadWindows::default();
+    for win in windows {
+        match evaluate_window(&pages, win, min_amount_inr, &mut read) {
             WindowOutcome::Unevaluable { key, reason } => {
                 unevaluable += 1;
                 window_results.push(json!({"key": key, "status": "unevaluable", "reason": reason}));
@@ -2425,21 +2458,84 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_or_blank_windows_are_never_cleared_or_billed() {
+        for text in [
+            "4.1 Rural roads\nAudit reviewed the construction works.",
+            "4.1 Rural roads\nAudit found double payment of Rs. 5 crore on this work.",
+            "4.1 Rural roads\n     \n   ",
+        ] {
+            let mut ctx = base_ctx(5, 3);
+            ctx["one_road_two_bills"]["windows"][0]["line_start"] = json!(1);
+            let rec = serde_json::from_value(json!({"page": 5, "text": text})).unwrap();
+            let out = run_or1(&[rec], &ctx).unwrap();
+            assert_eq!((out.cleared_count, out.unevaluable_count), (0, 1), "{text}");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+    }
+
+    #[test]
+    fn each_road_window_has_one_identity_and_one_disjoint_span() {
+        let mut ctx = base_ctx(5, 2);
+        ctx["one_road_two_bills"]["windows"] = json!([
+            {"key":"a", "page":5, "line_start":0, "line_end":2},
+            {"key":"b", "page":5, "line_start":1, "line_end":2},
+            {"key":"a", "page":5, "line_start":2, "line_end":3},
+            {"key":"c", "page":5, "line_start":2, "line_end":3},
+            null
+        ]);
+        let rec = serde_json::from_value(json!({"page":5,
+            "text":"4.1 Rural roads\nAudit observed double payment of Rs. 2.00 crore for the same road.\nConstruction was completed on time."
+        })).unwrap();
+        let out = run_or1(&[rec], &ctx).unwrap();
+        assert_eq!(
+            (out.leads.len(), out.cleared_count, out.unevaluable_count),
+            (1, 1, 3)
+        );
+        assert_eq!(out.monetary_audited_inr, 20_000_000.0);
+        assert_eq!(out.engine_meta["windows"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn road_limits_count_every_entry_even_at_the_digest_gate() {
+        let mut ctx = base_ctx(5, 2);
+        let mut windows = vec![Value::Null; MAX_WINDOWS_PER_TASK];
+        windows.push(ctx["one_road_two_bills"]["windows"][0].clone());
+        ctx["one_road_two_bills"]["windows"] = json!(windows);
+        let rec = serde_json::from_value(json!({"page":5,
+            "text":"4.1 Rural roads\nAudit observed double payment of Rs. 2.00 crore for the same road."
+        })).unwrap();
+        for verified in [false, true] {
+            ctx.insert("digest_verified".into(), json!(verified));
+            let out = run_or1(std::slice::from_ref(&rec), &ctx).unwrap();
+            assert!(out.leads.is_empty());
+            assert_eq!(out.unevaluable_count, MAX_WINDOWS_PER_TASK + 1);
+        }
+    }
+
+    #[test]
     fn ei27_reports_truncated_windows_and_accepts_text_fallback_key() {
         let rec: Record = serde_json::from_value(json!({
             "page": 5,
             "text": "2.1 Road work\nAudit observed double payment of Rs. 2.00 crore for the same road."
         }))
         .expect("rec");
-        let windows: Vec<Value> = (0..22)
-            .map(|i| json!({"key": format!("w{i}"), "page": 5, "block_index": i, "line_start": 0, "line_end": 2}))
+        let records: Vec<Record> = (5..27)
+            .map(|page| {
+                let mut page_record = rec.clone();
+                page_record.insert("page".into(), json!(page));
+                page_record
+            })
+            .collect();
+        let windows: Vec<Value> = (5..27)
+            .map(|page| json!({"key": format!("w{page}"), "page": page, "block_index": 0, "line_start": 0, "line_end": 2}))
             .collect();
         let mut ctx = base_ctx(5, 2);
         ctx.get_mut("one_road_two_bills")
             .and_then(Value::as_object_mut)
             .unwrap()
             .insert("windows".into(), Value::Array(windows));
-        let out = run_or1(&[rec], &ctx).expect("or1 ei27");
+        let out = run_or1(&records, &ctx).expect("or1 ei27");
         assert_eq!(out.leads.len(), 20);
         assert_eq!(out.unevaluable_count, 2);
         assert_eq!(out.engine_meta.get("truncated_windows"), Some(&json!(2)));
@@ -2608,8 +2704,8 @@ mod tests {
             .insert(
                 "windows".into(),
                 json!([
-                    {"key": "w-sum", "page": 2, "block_index": 0, "line_start": 1, "line_end": 4},
-                    {"key": "w-det", "page": 20, "block_index": 0, "line_start": 0, "line_end": 3}
+                    {"key": "w-sum", "page": 2, "block_index": 0, "line_start": 1, "line_end": 3},
+                    {"key": "w-det", "page": 20, "block_index": 0, "line_start": 0, "line_end": 2}
                 ]),
             );
         let out = run_or1(&recs, &ctx).expect("or1 aw012 + concat + linear summary_ref");
@@ -2671,7 +2767,7 @@ mod tests {
                     "title": "Performance Audit of Highway Works",
                     "sector": "Roads"
                 },
-                "windows": [{"key": "w1", "page": 5, "block_index": 0, "line_start": 0, "line_end": 5}]
+                "windows": [{"key": "w1", "page": 5, "block_index": 0, "line_start": 0, "line_end": 2}]
             }
         }))
         .unwrap();
