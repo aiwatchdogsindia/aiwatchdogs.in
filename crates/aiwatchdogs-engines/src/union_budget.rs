@@ -798,6 +798,24 @@ fn row_from_segment(
     }
 }
 
+fn printed_year(caps: &regex::Captures<'_>, first: usize) -> Option<i32> {
+    let start = caps.get(first)?.as_str().parse::<i32>().ok()?;
+    let end = caps.get(first + 1)?.as_str().parse::<i32>().ok()?;
+    (end == start + 1).then_some(start)
+}
+
+fn printed_periods(caps: &regex::Captures<'_>) -> Option<[String; 4]> {
+    let actual = printed_year(caps, 1)?;
+    let periods = [
+        actual,
+        printed_year(caps, 3)?,
+        printed_year(caps, 5)?,
+        printed_year(caps, 7)?,
+    ];
+    // The shared estimate joins adjacent statements only if both have this layout.
+    (periods == [actual, actual + 1, actual + 1, actual + 2]).then(|| periods.map(financial_year))
+}
+
 pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
     let mut doc = SbeDocument {
         pages: pages.len(),
@@ -806,6 +824,7 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
     let mut order = 0usize;
     let mut previous_text_line = String::new();
     let mut await_department = false;
+    let mut inconsistent_years = false;
 
     for (&page, raw_page) in pages {
         let mut saw_blank = false;
@@ -818,11 +837,10 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
             let indent = raw_line.chars().take_while(|c| *c == ' ').count();
             let after_blank = saw_blank;
             saw_blank = false;
-            if doc.budget.is_empty() {
-                if let Some(caps) = BUDGET_TITLE_RE.captures(line) {
-                    if let Some(y) = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok()) {
-                        doc.budget = financial_year(y);
-                    }
+            if let Some(caps) = BUDGET_TITLE_RE.captures(line) {
+                match printed_year(&caps, 1).map(financial_year) {
+                    Some(year) if doc.budget.is_empty() || doc.budget == year => doc.budget = year,
+                    _ => inconsistent_years = true,
                 }
             }
             if doc.demand_no.is_none() {
@@ -856,20 +874,12 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
                 }
                 await_department = false;
             }
-            if doc.periods.is_none() {
-                if let Some(caps) = PERIOD_RE.captures(line) {
-                    let y0 = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok());
-                    let y1 = caps.get(3).and_then(|m| m.as_str().parse::<i32>().ok());
-                    let y2 = caps.get(5).and_then(|m| m.as_str().parse::<i32>().ok());
-                    let y3 = caps.get(7).and_then(|m| m.as_str().parse::<i32>().ok());
-                    if let (Some(a), Some(b), Some(c), Some(d)) = (y0, y1, y2, y3) {
-                        doc.periods = Some([
-                            financial_year(a),
-                            financial_year(b),
-                            financial_year(c),
-                            financial_year(d),
-                        ]);
+            if let Some(caps) = PERIOD_RE.captures(line) {
+                match printed_periods(&caps) {
+                    Some(periods) if doc.periods.as_ref().is_none_or(|p| p == &periods) => {
+                        doc.periods = Some(periods)
                     }
+                    _ => inconsistent_years = true,
                 }
             }
             if doc.subcolumns.is_none() {
@@ -906,6 +916,15 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
             }
             previous_text_line = line.to_string();
         }
+    }
+    if inconsistent_years
+        || doc
+            .periods
+            .as_ref()
+            .is_some_and(|p| !doc.budget.is_empty() && doc.budget != p[3])
+    {
+        doc.periods = None;
+        doc.table_end = None;
     }
     doc
 }
@@ -2365,6 +2384,61 @@ mod tests {
             "Grand Total 66.50 ... 66.50 133.00 ... 133.00 122.00 ... 122.00 144.00 ... 144.00",
         ]
         .join("\n")
+    }
+
+    fn sample_comparison(pages: &[Record]) -> EngineOutput {
+        let ctx: Context = serde_json::from_value(json!({"union_budget": {
+            "financial_year":"2019-20",
+            "estimates_document":{"budget":"2020-21","demand_no":42},
+            "actuals_document":{"budget":"2021-22","demand_no":44},
+            "lines":[
+                {"key":"1","estimates":[{"number":"1"}]},
+                {"key":"2","estimates":[{"number":"2"}],"actuals":[{"number":"2"}]}
+            ]
+        }}))
+        .unwrap();
+        run_ub1(pages, &ctx).unwrap()
+    }
+
+    fn sample_page(text: &str, document: &str) -> Record {
+        serde_json::from_value(json!({"page":1,"raw_text":text,"document":document})).unwrap()
+    }
+
+    #[test]
+    fn budget_periods_require_complete_spans_and_the_same_intervening_year() {
+        let est = sample_est_page();
+        let act = sample_act_page();
+        let run = |a: &str, b: &str| {
+            sample_comparison(&[sample_page(a, "primary"), sample_page(b, "secondary")])
+        };
+        let good = run(&est, &act);
+        assert_eq!(
+            (good.cleared_count, good.leads.len(), good.unevaluable_count),
+            (1, 1, 0)
+        );
+
+        for wrong in [
+            est.replace("Revised 2019-2020", "Revised 2019-2021"),
+            est.replace("Budget 2020-2021", "Budget 2021-2022"),
+            est.replace("Grants, 2020-2021", "Grants, 2020-2022"),
+            format!("{est}\nActual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022"),
+        ] {
+            let out = run(&wrong, &act);
+            assert_eq!(out.unevaluable_count, 2, "{wrong}");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+        for wrong in [
+            act.replace("Actual 2019-2020", "Actual 2019-2029"),
+            act.replace("Budget 2020-2021", "Budget 2019-2020"),
+            act.replace("Grants, 2021-2022", "Grants, 2021-2023"),
+            format!("{act}\nNotes on Demands for Grants, 2022-2023 62"),
+        ] {
+            let out = run(&est, &wrong);
+            assert_eq!(out.unevaluable_count, 1, "{wrong}");
+            assert_eq!(out.cleared_count, 1);
+            assert!(out.leads.is_empty());
+        }
     }
 
     #[test]
