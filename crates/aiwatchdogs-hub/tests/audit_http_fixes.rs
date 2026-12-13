@@ -1128,6 +1128,49 @@ async fn vb_h26_m42_m50_m52_l28_l31_l32_l34_protocol_hardening_and_readonly() {
     .await;
     assert_eq!(st_sub1, StatusCode::OK, "first submit: {sub1}");
 
+    let exact_retry = json!({
+        "artifact": {"notes":"All checks passed cleanly.", "metrics":{"records_audited":1}},
+        "outcome":"cleared"
+    });
+    let replay_headers = [
+        ("Authorization", auth.as_str()),
+        ("Idempotency-Key", "idem-conflict-key-1"),
+    ];
+    let submit_path = format!("/v1/desk/leases/{m1_lease}/submit");
+    let (status, _, replay) =
+        post_json(&app, &submit_path, exact_retry.clone(), &replay_headers).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sub1, replay);
+    assert!(replay.get("_settlement_request_sha256").is_none());
+
+    // The unversioned endpoint must not accept changed evidence under a /v1 key.
+    let (status, _, _) = post_json(
+        &app,
+        "/api/desk/submit",
+        json!({
+            "lease_id":m1_lease, "outcome":"cleared", "metrics":{"records_audited":999},
+            "submission_sha256":sub1["submission_sha256"], "protocol_outcome":"cleared"
+        }),
+        &replay_headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A cached response predating the private request digest still has
+    // the original /v1 artifact digest and outcome in output_json.
+    {
+        let mut tx = state.db.tx().await.unwrap();
+        let updated=tx.execute(
+            r#"UPDATE tasks SET settlement_response_json = '{"status":"cleared"}' WHERE id = 't-m1-idem'"#,
+            &[],
+        ).await.unwrap();
+        assert_eq!(updated, 1);
+        tx.commit().await.unwrap();
+    }
+    let (status, _, legacy) = post_json(&app, &submit_path, exact_retry, &replay_headers).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["submission_sha256"], sub1["submission_sha256"]);
+
     let (st_sub2_conflict, _, sub2) = post_json(
         &app,
         &format!("/v1/desk/leases/{m1_lease}/submit"),
@@ -1149,6 +1192,8 @@ async fn vb_h26_m42_m50_m52_l28_l31_l32_l34_protocol_hardening_and_readonly() {
         StatusCode::CONFLICT,
         "VB-L28: divergent payload on same Idempotency-Key must return 409 Conflict: {sub2}"
     );
+
+    assert_eq!(sub2["error"], "idempotency_conflict");
 
     // VB-I10 (T-6): `POST /v1/agents/revoke` invalidates token immediately!
     let (st_rev, _, rev_body) = post_json(

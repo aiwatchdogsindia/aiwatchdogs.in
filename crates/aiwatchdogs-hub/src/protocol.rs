@@ -2747,7 +2747,13 @@ fn build_protocol_submit_payload(
             for (k, v) in art {
                 if !matches!(
                     k.as_str(),
-                    "lease_id" | "outcome" | "submission_sha256" | "usage" | "whisper" | "metrics"
+                    "lease_id"
+                        | "outcome"
+                        | "submission_sha256"
+                        | "usage"
+                        | "whisper"
+                        | "metrics"
+                        | "idempotency_key"
                 ) {
                     submit_payload.entry(k.clone()).or_insert_with(|| v.clone());
                 }
@@ -2879,70 +2885,15 @@ async fn v1_submit(
         Err(e) => return protocol_error_response(e),
     };
 
-    let idem_owned = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().chars().take(128).collect::<String>())
-        .filter(|s| !s.is_empty());
+    let idem = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+    // Desk verifies replays while the task is locked, including the canonical
+    // artifact hash and original protocol outcome in submit_payload.
     match state
         .desk
-        .submit_task(
-            &Value::Object(submit_payload),
-            tok.as_deref(),
-            idem_owned.as_deref(),
-        )
+        .submit_task(&Value::Object(submit_payload), tok.as_deref(), idem)
         .await
     {
         Ok(mut res) => {
-            // VB-L28: On idempotent replay, verify payload/outcome digest parity against stored
-            // `tasks.output_json` (rejecting divergent payloads with 409 Conflict) and preserve
-            // the original recorded `outcome`/`submission_sha256` instead of overwriting them.
-            let mut effective_outcome = raw_outcome.clone();
-            let mut effective_sha = canonical_body_sha.clone();
-            if idem_owned.is_some() {
-                let stored_out_opt = {
-                    let read = state.desk.db.read().await;
-                    read.query_opt(
-                        "SELECT output_json FROM tasks WHERE lease_id = ?",
-                        &[DbValue::from(lease_id.as_str())],
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|r| r.get_opt_str("output_json"))
-                };
-                if let Some(raw_out) = stored_out_opt {
-                    let stored_out = crate::db::loads_json(Some(&raw_out), json!({}));
-                    if let Some(orig_sha) = stored_out
-                        .get("submission_sha256")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !orig_sha.eq_ignore_ascii_case(&canonical_body_sha) {
-                            return protocol_error_response(HubError::with_code(
-                                StatusCode::CONFLICT,
-                                "idempotency_conflict",
-                                "Idempotency-Key was already used with a different submission artifact.",
-                            ));
-                        }
-                        effective_sha = orig_sha.to_string();
-                    }
-                    if let Some(orig_out) = stored_out
-                        .get("protocol_outcome")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !orig_out.eq_ignore_ascii_case(&raw_outcome) {
-                            return protocol_error_response(HubError::with_code(
-                                StatusCode::CONFLICT,
-                                "idempotency_conflict",
-                                "Idempotency-Key was already used with a different outcome.",
-                            ));
-                        }
-                        effective_outcome = orig_out.to_string();
-                    }
-                }
-            }
             let st = res
                 .get("finding_status")
                 .or_else(|| res.get("verification_status"))
@@ -2971,9 +2922,9 @@ async fn v1_submit(
                 m.entry("verdict".to_string())
                     .or_insert_with(|| json!(verdict));
                 m.entry("outcome".to_string())
-                    .or_insert_with(|| json!(effective_outcome));
+                    .or_insert_with(|| json!(raw_outcome));
                 m.entry("submission_sha256".to_string())
-                    .or_insert_with(|| json!(effective_sha));
+                    .or_insert_with(|| json!(canonical_body_sha));
             }
             protocol_json(StatusCode::OK, res, Some("no-store"))
         }

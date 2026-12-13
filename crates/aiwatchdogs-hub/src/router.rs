@@ -3552,15 +3552,19 @@ async fn api_desk_submit(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<Response, HubError> {
     require_current_cli(&headers)?;
     let tok = extract_agent_token(&headers);
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "submit", tok, 240, 600).await?;
-    let idem = header_str(&headers, "idempotency-key")
-        .or_else(|| body.get("idempotency_key").and_then(Value::as_str));
+    // Only the /v1 adapter computes and validates protocol metadata.
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("submission_sha256");
+        fields.remove("protocol_outcome");
+    }
+    let idem = header_str(&headers, "idempotency-key");
     let res = state.desk.submit_task(&body, tok, idem).await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }

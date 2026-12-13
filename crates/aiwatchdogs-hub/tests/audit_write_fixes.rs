@@ -6646,3 +6646,93 @@ async fn dataset_coverage_distinguishes_native_script_and_missing_keys() {
     assert_eq!(stats["coverage_by_quantity_type"][0]["unique_datasets"], 5);
     assert_eq!(stats["unique_coverage_inr_cr"], 5.0);
 }
+
+#[tokio::test]
+async fn settlement_replay_matches_evidence_and_returns_only_original_result() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let key = "read-retry";
+    let payload = json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj()});
+    let settled = desk
+        .submit_task(&payload, Some(&author), Some(key))
+        .await
+        .unwrap();
+    let mut retry = payload.clone();
+    retry["idempotency_key"] = json!(key);
+    retry["usage"] = json!({"source":"engine","input_tokens":222});
+    // Request transport and fresh timing/usage estimates must not change the evidence.
+    assert_eq!(
+        desk.submit_task(&retry, Some(&author), None).await.unwrap(),
+        settled
+    );
+    for (key_path, new_value) in [
+        ("/outcome", json!("cleared")),
+        ("/finding/title", json!("A revised finding")),
+    ] {
+        let mut different = retry.clone();
+        *different.pointer_mut(key_path).unwrap() = new_value;
+        let err = desk
+            .submit_task(&different, Some(&author), None)
+            .await
+            .expect_err("changed evidence needs a conflict");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.error_code.as_deref(), Some("idempotency_conflict"));
+    }
+    assert_eq!(
+        desk.submit_task(&payload, Some(&author), Some(key))
+            .await
+            .unwrap(),
+        settled
+    );
+}
+
+#[tokio::test]
+async fn settlement_replay_conflicting_concurrent_requests_only_acknowledge_one() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let key = Some("competing-clearances");
+    let a = json!({"lease_id":lease,"outcome":"cleared","summary":"Both statements matched.","metrics":{"cleared_count":2}});
+    let mut b = a.clone();
+    b["metrics"]["cleared_count"] = json!(7);
+    let (first, second) = tokio::join!(
+        desk.submit_task(&a, Some(&author), key),
+        desk.submit_task(&b, Some(&author), key)
+    );
+    let (winner, other, amount) = match (first, second) {
+        (Ok(v), Err(e)) => (v, e, 2),
+        (Err(e), Ok(v)) => (v, e, 7),
+        other => panic!("expected one settlement and one conflict, got {other:?}"),
+    };
+    assert_eq!(other.status, StatusCode::CONFLICT);
+    assert_eq!(winner["status"], "cleared");
+    let row=desk.db.read().await.query_opt(
+        "SELECT output_json, (SELECT COUNT(*) FROM findings WHERE task_id = 'prj-dual') AS n FROM tasks WHERE id = 'prj-dual'",&[]
+    ).await.unwrap().unwrap();
+    assert_eq!(row.get_i64("n"), 1);
+    let output: Value = serde_json::from_str(&row.get_str("output_json")).unwrap();
+    assert_eq!(output["metrics"]["cleared_count"], amount);
+}
+
+#[tokio::test]
+async fn settlement_replay_rejects_ambiguous_keys_before_writing() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut body = json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj()});
+    assert_eq!(
+        desk.submit_task(&body, Some(&author), Some(&"x".repeat(129)))
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    body["idempotency_key"] = json!("body-key");
+    assert_eq!(
+        desk.submit_task(&body, Some(&author), Some("header-key"))
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    body["idempotency_key"] = json!("x".repeat(128));
+    desk.submit_task(&body, Some(&author), None).await.unwrap();
+}

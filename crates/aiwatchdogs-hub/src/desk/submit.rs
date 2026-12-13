@@ -158,6 +158,82 @@ fn normalize_clearance_metrics(
     ))
 }
 
+fn settlement_key(header: Option<&str>, payload: &Value) -> Result<Option<String>, HubError> {
+    let header = header.map(str::trim).filter(|s| !s.is_empty());
+    let body = match payload.get("idempotency_key") {
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        None | Some(Value::Null) => None,
+        _ => return Err(HubError::unprocessable("idempotency_key must be a string.")),
+    };
+    if header.is_some() && body.is_some() && header != body {
+        return Err(HubError::unprocessable(
+            "Idempotency-Key and idempotency_key disagree.",
+        ));
+    }
+    let Some(key) = header.or(body) else {
+        return Ok(None);
+    };
+    if key.chars().count() > 128 || key.chars().any(char::is_control) {
+        return Err(HubError::unprocessable(
+            "Idempotency-Key must be at most 128 characters without control characters.",
+        ));
+    }
+    Ok(Some(key.to_owned()))
+}
+
+/// Hash the submitted evidence before taking write locks. Lease and key are
+/// checked separately. Timing and token totals may change on a genuine retry.
+fn settlement_digest(payload: &Value, outcome: &str) -> String {
+    let mut evidence = payload.clone();
+    if let Some(fields) = evidence.as_object_mut() {
+        fields.remove("idempotency_key");
+        fields.remove("lease_id");
+        fields.remove("usage");
+        fields.insert("outcome".into(), json!(outcome));
+    }
+    evidence.sort_all_objects();
+    compute_sha256(dumps_json(&evidence).as_bytes())
+}
+
+// Stored only in tasks.settlement_response_json. Never send the private
+// digest to clients or include it in the published evidence.
+const REQUEST_DIGEST: &str = "_settlement_request_sha256";
+
+fn replay_settlement(
+    task: &DbRow,
+    payload: &Value,
+    outcome: &str,
+    digest: &str,
+) -> Result<Value, HubError> {
+    let mut cached = loads_json(
+        task.get_opt_str("settlement_response_json").as_deref(),
+        json!({"status":"completed","idempotent_replay":true}),
+    );
+    let matches = match cached
+        .as_object_mut()
+        .and_then(|m| m.remove(REQUEST_DIGEST))
+    {
+        Some(expected) => expected == digest,
+        None => {
+            // Existing rows have only the normalized outcome and, for /v1,
+            // the original artifact hash and protocol outcome.
+            let old = loads_json(task.get_opt_str("output_json").as_deref(), json!({}));
+            old.get("outcome").is_none_or(|v| v == outcome)
+                && ["submission_sha256", "protocol_outcome"]
+                    .iter()
+                    .all(|k| old.get(*k) == payload.get(*k))
+        }
+    };
+    if !matches {
+        return Err(HubError::with_code(
+            axum::http::StatusCode::CONFLICT,
+            "idempotency_conflict",
+            "Idempotency-Key was already used with a different outcome or submission artifact.",
+        ));
+    }
+    Ok(cached)
+}
+
 /// Preserve validated `/v1/desk/leases/{id}/submit` idempotency metadata (`submission_sha256` and
 /// `protocol_outcome`) inside the whitelisted `tasks.output_json` payload without persisting any
 /// arbitrary untrusted top-level keys (VB-M24 + VB-L28).
@@ -988,11 +1064,8 @@ impl DeskService {
             Some(raw_u) => parse_and_validate_submit_usage(raw_u)?,
             None => None,
         };
-        let idem = idempotency_key
-            .or_else(|| payload.get("idempotency_key").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(128).collect::<String>());
+        let idem = settlement_key(idempotency_key, payload)?;
+        let request_digest = idem.as_ref().map(|_| settlement_digest(payload, &outcome));
         let now_dt = Utc::now();
         let now = iso_utc(now_dt);
 
@@ -1343,12 +1416,9 @@ impl DeskService {
         }
         let task_status = task.get_str("status");
         if task_status == "completed" {
-            if let Some(ref ik) = idem {
-                if task.get_opt_str("settlement_idempotency_key").as_deref() == Some(ik.as_str()) {
-                    let cached = loads_json(
-                        task.get_opt_str("settlement_response_json").as_deref(),
-                        json!({"status": "completed", "idempotent_replay": true}),
-                    );
+            if let (Some(ik), Some(digest)) = (idem.as_deref(), request_digest.as_deref()) {
+                if task.get_opt_str("settlement_idempotency_key").as_deref() == Some(ik) {
+                    let cached = replay_settlement(&task, payload, &outcome, digest)?;
                     tx.commit().await?;
                     return Ok(cached);
                 }
@@ -3521,13 +3591,20 @@ impl DeskService {
 
         // Mark task completed, preserve immutable completion attribution (C-M1), and persist
         // settlement_response_json (guarded against concurrent settlement).
+        let cached_response = if let Some(digest) = request_digest {
+            let mut cached = response.clone();
+            cached[REQUEST_DIGEST] = json!(digest);
+            dumps_json(&cached)
+        } else {
+            dumps_json(&response)
+        };
         if task_pre_settled {
             tx.execute(
                 "UPDATE tasks SET settlement_idempotency_key = ?, settlement_response_json = ? \
                  WHERE id = ? AND lease_id = ?",
                 &[
                     DbValue::from(idem.as_deref()),
-                    DbValue::from(dumps_json(&response)),
+                    DbValue::from(cached_response.as_str()),
                     DbValue::from(tid.as_str()),
                     DbValue::from(lease_id),
                 ],
@@ -3548,7 +3625,7 @@ impl DeskService {
                     &[
                         DbValue::from(dumps_json(&stored_output)),
                         DbValue::from(idem.as_deref()),
-                        DbValue::from(dumps_json(&response)),
+                        DbValue::from(cached_response.as_str()),
                         DbValue::from(usage_json_str.as_str()),
                         DbValue::from(usage_json_str.as_str()),
                         DbValue::from(spent_tokens.map(|v| i64::try_from(v).unwrap_or(i64::MAX))),
