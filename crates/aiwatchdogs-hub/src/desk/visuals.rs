@@ -3853,6 +3853,105 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
     })
 }
 
+/// The corpus includes tasks without findings and legacy findings with sparse
+/// metrics. Only an absent field can inherit a task value. An explicit null,
+/// negative verification or out-of-domain number must stay unavailable.
+struct CustodyEvidence {
+    stages: [bool; 4],
+    release: bool,
+    days: Option<i64>,
+    compensation: Option<f64>,
+}
+
+impl CustodyEvidence {
+    fn read(spec: &Value, metrics: &Value) -> Self {
+        let value = |key: &str| metrics.get(key).or_else(|| spec.get(key));
+        let flag = |key: &str| value(key).map(|v| v.as_bool().unwrap_or(false));
+        // Some legacy records supplied only one of these two flags. Read
+        // both from the same assessment before using one as an alias.
+        let outcome_source = if metrics.get("stage_4_release_verified").is_some()
+            || metrics.get("release_verified").is_some()
+        {
+            metrics
+        } else {
+            spec
+        };
+        let outcome = outcome_source
+            .get("stage_4_release_verified")
+            .map(|v| v == true);
+        let release = outcome_source.get("release_verified").map(|v| v == true);
+        let assessed = |key, verification| {
+            if metrics.get(verification).is_some() {
+                metrics.get(key)
+            } else {
+                value(key)
+            }
+        };
+        let detention = flag("stage_2_continued_detention_verified");
+        let stages = [
+            flag("stage_1_acquittal_verified").unwrap_or(false),
+            detention.unwrap_or(false),
+            flag("stage_3_contempt_verified").unwrap_or(false),
+            outcome.or(release).unwrap_or(false),
+        ];
+        let days = assessed("overrun_days", "overrun_days_verified")
+            .and_then(Value::as_i64)
+            .filter(|d| (0..=MAX_OVERRUN_DAYS).contains(d))
+            .filter(|d| *d == 0 || detention != Some(false))
+            .filter(|_| flag("overrun_days_verified") != Some(false));
+        let compensation = assessed("compensation_inr", "compensation_inr_verified")
+            .and_then(Value::as_f64)
+            .filter(|n| (0.0..=MAX_MONETARY_INR).contains(n))
+            .filter(|_| flag("compensation_inr_verified") != Some(false));
+        Self {
+            stages,
+            release: release.or(outcome).unwrap_or(false),
+            days,
+            compensation,
+        }
+    }
+
+    fn chain(&self, mechanism: &str) -> &'static str {
+        let [s1, s2, s3, s4] = self.stages;
+        derive_p10_chain_status(mechanism, s1, s2, s3, s4)
+    }
+
+    // Keep prose and dates from the same source as the assessment. Falling
+    // back to the manifest for a missing quote can reintroduce rejected claims.
+    fn add_details(&self, row: &mut Value, details: &Value) {
+        let [s1, s2, s3, s4] = self.stages;
+        let date = |key, verification| {
+            jopt_str(details, key).filter(|_| details.get(verification).is_none_or(|v| v == true))
+        };
+        row["stages_verified_count"] = json!(self.stages.iter().filter(|&&v| v).count());
+        row["stage_1_acquittal_verified"] = json!(s1);
+        row["stage_2_continued_detention_verified"] = json!(s2);
+        row["stage_3_contempt_verified"] = json!(s3);
+        row["stage_4_release_verified"] = json!(s4);
+        row["release_verified"] = json!(self.release);
+        row["overrun_days"] = json!(self.days);
+        row["compensation_inr"] = json!(self.compensation);
+        row["acquittal_order_date"] =
+            json!(date("acquittal_order_date", "acquittal_order_date_verified").filter(|_| s1));
+        row["release_date"] =
+            json!(date("release_date", "release_date_verified").filter(|_| self.release));
+        row["overrun_window"] =
+            json!(jopt_str(details, "overrun_window").filter(|_| self.days.is_some()));
+        for (key, show) in [
+            ("acquittal_quote", s1),
+            ("non_release_reason", s2),
+            ("contempt_case_number", s3),
+            ("contempt_court", s3),
+            ("contempt_filing_date", s3),
+            ("contempt_order_date", s3),
+            ("contempt_quote", s3),
+            ("judicial_direction_summary", true),
+        ] {
+            row[key] = json!(jopt_str(details, key).filter(|_| show));
+        }
+    }
+}
+
 fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
     #[derive(Default)]
     struct Agg {
@@ -3892,6 +3991,14 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
     let mut min_yr: Option<i64> = None;
     let mut max_yr: Option<i64> = None;
 
+    // A pending submission can have a higher exposure than the verified finding.
+    // Do not let sort order put it in charge of the task or its curated anchor.
+    let mut reviewed = HashMap::new();
+    for f in &c.active_findings {
+        if !f.task_id.is_empty() && is_verified_finding_status(&f.status) {
+            reviewed.entry(f.task_id.as_str()).or_insert(f);
+        }
+    }
     for t in &c.tasks {
         let spec = extract_task_ctx(&t.payload, "innocent_but_locked_up");
         let pcat = jopt_str(spec, "portal_category").unwrap_or_else(|| "court_portal".to_string());
@@ -3936,50 +4043,41 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
         if mech == "timely_release_or_compliant" {
             cleared_controls += 1;
         }
-        let s1 = jbool(spec, "stage_1_acquittal_verified");
-        let s2 = jbool(spec, "stage_2_continued_detention_verified");
-        let s3 = jbool(spec, "stage_3_contempt_verified");
-        let s4 = jbool(spec, "stage_4_release_verified") || jbool(spec, "release_verified");
-        let stages_cnt = i64::from(s1) + i64::from(s2) + i64::from(s3) + i64::from(s4);
-        if s3 {
+        let cleared = c
+            .cleared_by_task_id
+            .get(&t.id)
+            .and_then(|&idx| c.cleared_findings.get(idx));
+        let is_cleared_task = cleared.is_some();
+        let active_f = reviewed.get(t.id.as_str()).copied();
+        let metrics = cleared.or(active_f).map(|f| &f.metrics);
+        let evidence = CustodyEvidence::read(spec, metrics.unwrap_or(&Value::Null));
+        if evidence.stages[2] {
             contempt_tasks += 1;
         }
-        if s4 {
+        if evidence.release {
             verified_release_tasks += 1;
         }
-        let odays = jopt_i64(spec, "overrun_days")
-            .unwrap_or(0)
-            .clamp(0, MAX_OVERRUN_DAYS);
+        let odays = evidence.days.unwrap_or(0);
         if odays > 0 {
             overrun_days_samples.push(odays);
             total_overrun_days = total_overrun_days.saturating_add(odays);
             max_overrun_days = Some(max_overrun_days.map_or(odays, |m| m.max(odays)));
         }
-        let comp = clamp_f64_nonneg(
-            jopt_f64(spec, "compensation_inr").unwrap_or(0.0),
-            MAX_MONETARY_INR,
-        );
+        let comp = evidence.compensation.unwrap_or(0.0);
         total_comp_inr += comp;
 
         let is_done = t.status == "completed";
         let is_claimed = t.status == "claimed";
-        let is_cleared_task = c.cleared_by_task_id.contains_key(&t.id);
-        let active_f = c
-            .by_task_id
-            .get(&t.id)
-            .and_then(|&idx| c.active_findings.get(idx));
-        // W3-AWD-M13: Derive `full_4_stage_tasks` and `by_chain_status` from the exact same
-        // canonical manifest stage structure so headline counts and filter pills never contradict.
         let task_chain = if is_cleared_task {
-            "compliant_control".to_string()
+            "compliant_control"
         } else {
-            derive_p10_chain_status(&mech, s1, s2, s3, s4).to_string()
+            evidence.chain(&mech)
         };
         let is_full4 = task_chain == "full_4_stage_chain";
         if is_full4 {
             full_4_tasks += 1;
         }
-        *by_chain.entry(task_chain.clone()).or_insert(0) += 1;
+        *by_chain.entry(task_chain.to_string()).or_insert(0) += 1;
 
         let bump = |a: &mut Agg| {
             a.tasks += 1;
@@ -4029,9 +4127,10 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
         }
 
         if anchor_case.is_none() && jbool(spec, "is_anchor_case") {
-            anchor_case = Some(json!({
+            let mut anchor = json!({
                 "task_id": t.id,
                 "finding_id": active_f.map(|f| f.id.as_str()),
+                "status": cleared.or(active_f).map(|f| f.status.as_str()),
                 "case_title": jstr(spec, "case_title"),
                 "portal_category": pcat,
                 "court_tier": ctier,
@@ -4040,36 +4139,19 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "year": yr_num,
                 "document_ref": doc_ref,
                 "overrun_mechanism": mech,
-                "stages_verified_count": stages_cnt,
                 "chain_status": task_chain,
-                "stage_1_acquittal_verified": s1,
-                "stage_2_continued_detention_verified": s2,
-                "stage_3_contempt_verified": s3,
-                "stage_4_release_verified": s4,
-                "acquittal_order_date": jopt_str(spec, "acquittal_order_date"),
                 "acquittal_court": jopt_str(spec, "acquittal_court"),
                 "acquittal_case_number": jopt_str(spec, "acquittal_case_number"),
                 "acquittal_order_type": jopt_str(spec, "acquittal_order_type"),
-                "acquittal_quote": jopt_str(spec, "acquittal_quote"),
-                "prison_name": prison.clone().or_else(|| jopt_str(spec, "prison_name")),
+                "prison_name": prison,
                 "custody_authority": jopt_str(spec, "custody_authority"),
-                "non_release_reason": jopt_str(spec, "non_release_reason"),
-                "overrun_days": jopt_i64(spec, "overrun_days").map(|d| d.clamp(0, MAX_OVERRUN_DAYS)),
-                "overrun_window": jopt_str(spec, "overrun_window"),
-                "contempt_case_number": jopt_str(spec, "contempt_case_number"),
-                "contempt_court": jopt_str(spec, "contempt_court"),
-                "contempt_filing_date": jopt_str(spec, "contempt_filing_date"),
-                "contempt_order_date": jopt_str(spec, "contempt_order_date"),
-                "contempt_quote": jopt_str(spec, "contempt_quote"),
-                "release_date": jopt_str(spec, "release_date"),
-                "release_verified": s4,
-                "compensation_inr": jopt_f64(spec, "compensation_inr").map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR)),
-                "judicial_direction_summary": jopt_str(spec, "judicial_direction_summary"),
-                "source_url": jopt_str(&t.payload, "retrieval_url"),
-                "secondary_url": jopt_str(&t.payload, "secondary_url"),
-                "portal_url": jopt_str(&t.payload, "source_landing_page"),
+                "source_url": sanitize_visual_url(jopt_str(&t.payload, "retrieval_url")),
+                "secondary_url": sanitize_visual_url(jopt_str(&t.payload, "secondary_url")),
+                "portal_url": sanitize_visual_url(jopt_str(&t.payload, "source_landing_page")),
                 "source_sha256": jopt_str(&t.payload, "expected_sha256"),
-            }));
+            });
+            evidence.add_details(&mut anchor, metrics.unwrap_or(spec));
+            anchor_case = Some(anchor);
         }
     }
 
@@ -4156,11 +4238,16 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
             *by_chain.entry(cstat.clone()).or_insert(0) += 1;
         }
         // WV-16 & VB-M23: Accumulate flagged compensation strictly over active findings with domain cap.
-        let finding_comp = clamp_f64_nonneg(
-            jopt_f64(&f.metrics, "compensation_inr").unwrap_or(f.exposure_inr),
-            MAX_MONETARY_INR,
-        );
-        flagged_comp_inr += finding_comp;
+        let evidence = CustodyEvidence::read(t_spec, &f.metrics);
+        // Older reports only recorded exposure. Never restore it over an
+        // explicit rejection, null or invalid amount.
+        flagged_comp_inr += if f.metrics.get("compensation_inr").is_none()
+            && f.metrics.get("compensation_inr_verified").is_none()
+        {
+            clamp_f64_nonneg(f.exposure_inr, MAX_MONETARY_INR)
+        } else {
+            evidence.compensation.unwrap_or(0.0)
+        };
 
         if let Some(a) = by_portal.get_mut(&pcat) {
             a.leads += 1;
@@ -4200,98 +4287,22 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
             }
         }
 
-        let s1 = if t_opt.is_some() {
-            jbool(t_spec, "stage_1_acquittal_verified")
-        } else {
-            f.metrics
-                .get("stage_1_acquittal_verified")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        };
-        let s2 = if t_opt.is_some() {
-            jbool(t_spec, "stage_2_continued_detention_verified")
-        } else {
-            f.metrics
-                .get("stage_2_continued_detention_verified")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        };
-        let s3 = if t_opt.is_some() {
-            jbool(t_spec, "stage_3_contempt_verified")
-        } else {
-            f.metrics
-                .get("stage_3_contempt_verified")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        };
-        let s4 = if t_opt.is_some() {
-            jbool(t_spec, "stage_4_release_verified") || jbool(t_spec, "release_verified")
-        } else {
-            f.metrics
-                .get("stage_4_release_verified")
-                .and_then(Value::as_bool)
-                .or_else(|| f.metrics.get("release_verified").and_then(Value::as_bool))
-                .unwrap_or(false)
-        };
-        let lead_chain_status = if t_opt.is_some() {
-            derive_p10_chain_status(&mech, s1, s2, s3, s4).to_string()
-        } else if !cstat.is_empty() {
-            cstat.clone()
-        } else {
-            derive_p10_chain_status(&mech, s1, s2, s3, s4).to_string()
-        };
-        let lead_stages_cnt = i64::from(s1) + i64::from(s2) + i64::from(s3) + i64::from(s4);
-        let (src_url, sec_url) = finding_source_urls(c, f);
-
-        if is_trusted_anchor_case(t_spec, f, "is_anchor_case") {
-            merge_anchor_case(
-                &mut anchor_case,
-                t_opt,
-                is_verified_finding_status(&f.status),
-                json!({
-                    "task_id": f.task_id,
-                    "finding_id": f.id,
-                    "case_title": jopt_str(&f.metrics, "case_title").or_else(|| jopt_str(t_spec, "case_title")).unwrap_or_else(|| f.title.clone()),
-                    "portal_category": pcat,
-                    "court_tier": ctier,
-                    "state_ut": st,
-                    "jurisdiction": f.jurisdiction,
-                    "year": yr_val.clone().unwrap_or(Value::Null),
-                    "document_ref": jopt_str(&f.metrics, "document_ref").or_else(|| jopt_str(t_spec, "document_ref")),
-                    "overrun_mechanism": mech,
-                    "stages_verified_count": lead_stages_cnt,
-                    "chain_status": lead_chain_status.clone(),
-                    "stage_1_acquittal_verified": s1,
-                    "stage_2_continued_detention_verified": s2,
-                    "stage_3_contempt_verified": s3,
-                    "stage_4_release_verified": s4,
-                    "acquittal_order_date": jopt_str(&f.metrics, "acquittal_order_date").or_else(|| jopt_str(t_spec, "acquittal_order_date")),
-                    "acquittal_court": jopt_str(&f.metrics, "acquittal_court").or_else(|| jopt_str(t_spec, "acquittal_court")),
-                    "acquittal_case_number": jopt_str(&f.metrics, "acquittal_case_number").or_else(|| jopt_str(t_spec, "acquittal_case_number")),
-                    "acquittal_order_type": jopt_str(&f.metrics, "acquittal_order_type").or_else(|| jopt_str(t_spec, "acquittal_order_type")),
-                    "acquittal_quote": jopt_str(&f.metrics, "acquittal_quote").or_else(|| jopt_str(t_spec, "acquittal_quote")),
-                    "prison_name": lead_prison.clone().or_else(|| jopt_str(t_spec, "prison_name")).or_else(|| jopt_str(&f.metrics, "prison_name")),
-                    "custody_authority": jopt_str(&f.metrics, "custody_authority").or_else(|| jopt_str(t_spec, "custody_authority")),
-                    "non_release_reason": jopt_str(&f.metrics, "non_release_reason").or_else(|| jopt_str(t_spec, "non_release_reason")),
-                    "overrun_days": jopt_i64(&f.metrics, "overrun_days").filter(|&d| (0..=MAX_OVERRUN_DAYS).contains(&d)).or_else(|| jopt_i64(t_spec, "overrun_days")).or_else(|| jopt_i64(&f.metrics, "overrun_days")).map(|d| d.clamp(0, MAX_OVERRUN_DAYS)),
-                    "overrun_window": jopt_str(&f.metrics, "overrun_window").or_else(|| jopt_str(t_spec, "overrun_window")),
-                    "contempt_case_number": jopt_str(&f.metrics, "contempt_case_number").or_else(|| jopt_str(t_spec, "contempt_case_number")),
-                    "contempt_court": jopt_str(&f.metrics, "contempt_court").or_else(|| jopt_str(t_spec, "contempt_court")),
-                    "contempt_filing_date": jopt_str(&f.metrics, "contempt_filing_date").or_else(|| jopt_str(t_spec, "contempt_filing_date")),
-                    "contempt_order_date": jopt_str(&f.metrics, "contempt_order_date").or_else(|| jopt_str(t_spec, "contempt_order_date")),
-                    "contempt_quote": jopt_str(&f.metrics, "contempt_quote").or_else(|| jopt_str(t_spec, "contempt_quote")),
-                    "release_date": jopt_str(&f.metrics, "release_date").or_else(|| jopt_str(t_spec, "release_date")),
-                    "release_verified": s4,
-                    "compensation_inr": jopt_f64(&f.metrics, "compensation_inr").filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_MONETARY_INR).or_else(|| jopt_f64(t_spec, "compensation_inr")).or_else(|| jopt_f64(&f.metrics, "compensation_inr")).map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR)),
-                    "judicial_direction_summary": jopt_str(&f.metrics, "judicial_direction_summary").or_else(|| jopt_str(t_spec, "judicial_direction_summary")),
-                    "source_url": src_url,
-                    "secondary_url": sec_url,
-                }),
-            );
-        }
-
-        if top_leads.len() < 25 {
-            top_leads.push(json!({
+        let is_anchor = is_trusted_anchor_case(t_spec, f, "is_anchor_case");
+        let update_anchor = is_anchor
+            && is_verified_finding_status(&f.status)
+            && !c.cleared_by_task_id.contains_key(&f.task_id)
+            && reviewed
+                .get(f.task_id.as_str())
+                .is_none_or(|r| r.id == f.id);
+        if top_leads.len() < 25 || update_anchor {
+            let lead_chain_status = if t_opt.is_none() && !cstat.is_empty() {
+                cstat.as_str()
+            } else {
+                evidence.chain(&mech)
+            };
+            let (src_url, sec_url) = finding_source_urls(c, f);
+            let mut row = json!({
+                "task_id": f.task_id,
                 "finding_id": f.id,
                 "title": f.title,
                 "case_key": jopt_str(&f.metrics, "case_key").or_else(|| jopt_str(t_spec, "case_key")),
@@ -4305,37 +4316,25 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "document_ref": jopt_str(&f.metrics, "document_ref").or_else(|| jopt_str(t_spec, "document_ref")),
                 "overrun_mechanism": mech,
                 "signal_category": jstr(&f.metrics, "signal_category"),
-                "stages_verified_count": lead_stages_cnt,
                 "chain_status": lead_chain_status,
-                "stage_1_acquittal_verified": s1,
-                "stage_2_continued_detention_verified": s2,
-                "stage_3_contempt_verified": s3,
-                "stage_4_release_verified": s4,
-                "acquittal_order_date": jopt_str(&f.metrics, "acquittal_order_date").or_else(|| jopt_str(t_spec, "acquittal_order_date")),
                 "acquittal_court": jopt_str(&f.metrics, "acquittal_court").or_else(|| jopt_str(t_spec, "acquittal_court")),
                 "acquittal_case_number": jopt_str(&f.metrics, "acquittal_case_number").or_else(|| jopt_str(t_spec, "acquittal_case_number")),
                 "acquittal_order_type": jopt_str(&f.metrics, "acquittal_order_type").or_else(|| jopt_str(t_spec, "acquittal_order_type")),
-                "acquittal_quote": jopt_str(&f.metrics, "acquittal_quote").or_else(|| jopt_str(t_spec, "acquittal_quote")),
-                "prison_name": lead_prison.or_else(|| jopt_str(t_spec, "prison_name")).or_else(|| jopt_str(&f.metrics, "prison_name")),
+                "prison_name": lead_prison,
                 "custody_authority": jopt_str(&f.metrics, "custody_authority").or_else(|| jopt_str(t_spec, "custody_authority")),
-                "non_release_reason": jopt_str(&f.metrics, "non_release_reason").or_else(|| jopt_str(t_spec, "non_release_reason")),
-                "overrun_days": jopt_i64(&f.metrics, "overrun_days").filter(|&d| (0..=MAX_OVERRUN_DAYS).contains(&d)).or_else(|| jopt_i64(t_spec, "overrun_days")).or_else(|| jopt_i64(&f.metrics, "overrun_days")).map(|d| d.clamp(0, MAX_OVERRUN_DAYS)),
-                "overrun_window": jopt_str(&f.metrics, "overrun_window").or_else(|| jopt_str(t_spec, "overrun_window")),
-                "contempt_case_number": jopt_str(&f.metrics, "contempt_case_number").or_else(|| jopt_str(t_spec, "contempt_case_number")),
-                "contempt_court": jopt_str(&f.metrics, "contempt_court").or_else(|| jopt_str(t_spec, "contempt_court")),
-                "contempt_filing_date": jopt_str(&f.metrics, "contempt_filing_date").or_else(|| jopt_str(t_spec, "contempt_filing_date")),
-                "contempt_order_date": jopt_str(&f.metrics, "contempt_order_date").or_else(|| jopt_str(t_spec, "contempt_order_date")),
-                "contempt_quote": jopt_str(&f.metrics, "contempt_quote").or_else(|| jopt_str(t_spec, "contempt_quote")),
-                "release_date": jopt_str(&f.metrics, "release_date").or_else(|| jopt_str(t_spec, "release_date")),
-                "release_verified": s4,
-                "compensation_inr": jopt_f64(&f.metrics, "compensation_inr").filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_MONETARY_INR).or_else(|| jopt_f64(t_spec, "compensation_inr")).or_else(|| jopt_f64(&f.metrics, "compensation_inr")).map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR)),
-                "judicial_direction_summary": jopt_str(&f.metrics, "judicial_direction_summary").or_else(|| jopt_str(t_spec, "judicial_direction_summary")),
                 "source_url": src_url,
                 "secondary_url": sec_url,
-                "is_anchor_case": is_trusted_anchor_case(t_spec, f, "is_anchor_case"),
+                "is_anchor_case": is_anchor,
                 "severity": f.severity,
                 "status": f.status,
-            }));
+            });
+            evidence.add_details(&mut row, &f.metrics);
+            if update_anchor {
+                merge_anchor_case(&mut anchor_case, t_opt, true, row.clone());
+            }
+            if top_leads.len() < 25 {
+                top_leads.push(row);
+            }
         }
     }
 

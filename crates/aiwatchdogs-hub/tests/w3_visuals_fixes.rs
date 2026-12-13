@@ -535,6 +535,204 @@ async fn w3_awd_h21_p8_sgb_count_and_multistate_schemes() {
     );
 }
 
+async fn custody_summary(metrics: Value, status: &str) -> Value {
+    custody_reports(&[("f1", status, 500000, metrics)]).await
+}
+
+async fn custody_reports(reports: &[(&str, &str, i64, Value)]) -> Value {
+    let tmp = TempDir::new().unwrap();
+    let (app, state) = make_hub(&tmp, None).await;
+    let now = "2026-12-08T00:00:00Z";
+    let mut tx = state.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('mis-p10', 'innocent-but-locked-up', 'Custody', 'd', 'justice', 'P10', 'Union of India', 'Courts', 'active', ?)",
+        &[DbValue::from(now)],
+    )
+    .await
+    .unwrap();
+    let task = json!({
+        "retrieval_url": "https://hc.sikkim.gov.in/official.pdf",
+        "expected_sha256": "e".repeat(64),
+        "context": {"innocent_but_locked_up": {
+            "case_title": "Case A", "is_anchor_case": true, "year": 2024,
+            "stage_1_acquittal_verified": true, "stage_2_continued_detention_verified": true,
+            "stage_3_contempt_verified": true, "stage_4_release_verified": true,
+            "release_verified": true, "release_date": "2024-01-21",
+            "acquittal_order_date": "2024-01-01", "acquittal_quote": "Unconfirmed order",
+            "overrun_days": 20, "overrun_window": "20 days", "compensation_inr": 500_000,
+            "contempt_quote": "Unconfirmed action", "non_release_reason": "Unconfirmed reason",
+            "judicial_direction_summary": "Unconfirmed direction"
+        }}
+    });
+    tx.execute(
+        "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
+         VALUES ('t1', 'mis-p10', 'innocent-but-locked-up', 'P10', 'audit', 'Task', 'inst', 'completed', ?, ?, ?)",
+        &[DbValue::from(task.to_string()), DbValue::from(now), DbValue::from(now)],
+    )
+    .await
+    .unwrap();
+    for (id, status, exposure, metrics) in reports {
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+             VALUES (?, 'mis-p10', 'innocent-but-locked-up', 't1', 'P10', 'justice', 'State:Sikkim', '2024', 'high', 'P10', 'https://hc.sikkim.gov.in/other.pdf', 'Lead', 's', 'HC', ?, 0, ?, ?, 'bot1', ?)",
+            &[DbValue::from(*id), DbValue::from(*status), DbValue::from(metrics.to_string()), DbValue::from(*exposure), DbValue::from(now)],
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (st, body) = get_json(&app, "/api/projects/innocent-but-locked-up/summary").await;
+    assert_eq!(st, StatusCode::OK);
+    body["innocent_but_locked_up"].clone()
+}
+
+#[tokio::test]
+async fn p10_peer_review_cannot_replace_curated_evidence() {
+    let p10 = custody_reports(&[
+        (
+            "pending",
+            "peer_review",
+            900000,
+            json!({"overrun_days": 70, "case_title": "Pending"}),
+        ),
+        (
+            "checked",
+            "verified",
+            10000,
+            json!({"overrun_days": 2, "case_title": "Checked"}),
+        ),
+    ])
+    .await;
+    assert_eq!(p10["top_leads"][0]["finding_id"], "pending");
+    assert_eq!(p10["anchor_case"]["finding_id"], "checked");
+    assert_eq!(p10["anchor_case"]["case_title"], "Checked");
+    assert_eq!(p10["total_overrun_days_documented"], 2);
+    let pending = custody_summary(
+        json!({"overrun_days": 70, "case_title": "Pending"}),
+        "peer_review",
+    )
+    .await;
+    assert!(pending["anchor_case"]["finding_id"].is_null());
+    assert_eq!(pending["anchor_case"]["case_title"], "Case A");
+    assert_eq!(pending["total_overrun_days_documented"], 20);
+}
+
+#[tokio::test]
+async fn p10_partial_or_malformed_metrics_never_turn_into_positive_evidence() {
+    let p10 = custody_summary(
+        json!({
+            "compensation_inr_verified": true, "overrun_days": 3.7,
+            "stage_4_release_verified": false,
+        }),
+        "verified",
+    )
+    .await;
+    assert_eq!(p10["verified_release_tasks"], 0);
+    assert_eq!(p10["total_compensation_ordered_inr"], 0.0);
+    assert_eq!(p10["total_overrun_days_documented"], 0);
+    assert!(p10["top_leads"][0]["compensation_inr"].is_null());
+}
+
+#[tokio::test]
+async fn p10_null_evidence_does_not_reappear_in_lead_anchor_or_totals() {
+    let p10 = custody_summary(
+        json!({
+            "stage_1_acquittal_verified": true, "stage_2_continued_detention_verified": false,
+            "stage_3_contempt_verified": false, "stage_4_release_verified": true,
+            "release_verified": false, "release_date": null, "acquittal_order_date": null,
+            "compensation_inr": null, "overrun_days": null, "overrun_window": null,
+            "judicial_direction_summary": null, "chain_status": "full_4_stage_chain",
+        }),
+        "verified",
+    )
+    .await;
+    for row in [&p10["top_leads"][0], &p10["anchor_case"]] {
+        assert_eq!(row["finding_id"], "f1");
+        assert_eq!(row["chain_status"], "institutional_record");
+        assert_eq!(row["stages_verified_count"], 2);
+        assert_eq!(row["release_verified"], false);
+        assert_eq!(row["source_url"], "https://hc.sikkim.gov.in/official.pdf");
+        for key in [
+            "overrun_days",
+            "overrun_window",
+            "acquittal_order_date",
+            "release_date",
+            "compensation_inr",
+            "judicial_direction_summary",
+            "contempt_quote",
+            "acquittal_quote",
+            "non_release_reason",
+        ] {
+            assert!(row[key].is_null(), "{key} leaked from the task");
+        }
+    }
+    assert_eq!(p10["anchor_case"]["source_sha256"], "e".repeat(64));
+    for key in [
+        "total_overrun_days_documented",
+        "full_4_stage_tasks",
+        "contempt_tasks",
+        "verified_release_tasks",
+        "total_compensation_ordered_inr",
+        "flagged_compensation_inr_cr",
+    ] {
+        assert_eq!(p10[key].as_f64(), Some(0.0), "{key}");
+    }
+    assert_eq!(p10["by_chain_status"]["institutional_record"], 1);
+    assert_eq!(p10["by_year"][0]["overrun_days"], 0);
+    assert_eq!(p10["states"][0]["compensation_inr"], 0.0);
+    assert!(p10["median_overrun_days"].is_null());
+}
+
+#[tokio::test]
+async fn p10_negative_verification_flags_override_stale_values() {
+    let p10 = custody_summary(
+        json!({
+            "compensation_inr": 500000, "compensation_inr_verified": false,
+            "overrun_days": 20, "overrun_days_verified": false,
+            "release_date": "2024-01-21", "release_date_verified": false,
+            "acquittal_order_date": "2024-01-01", "acquittal_order_date_verified": false
+        }),
+        "verified",
+    )
+    .await;
+    for row in [&p10["top_leads"][0], &p10["anchor_case"]] {
+        for key in [
+            "compensation_inr",
+            "overrun_days",
+            "release_date",
+            "acquittal_order_date",
+        ] {
+            assert!(row[key].is_null(), "{key} leaked despite rejection");
+        }
+    }
+    assert_eq!(p10["flagged_compensation_inr_cr"], 0.0);
+    assert!(p10["max_overrun_days"].is_null());
+}
+
+#[tokio::test]
+async fn p10_corrected_evidence_changes_the_same_task_in_every_view() {
+    let p10 = custody_summary(
+        json!({
+            "compensation_inr": 250000, "compensation_inr_verified": true,
+            "overrun_days": 3, "overrun_days_verified": true,
+            "release_date": "2024-01-04", "release_date_verified": true,
+            "stage_3_contempt_verified": false
+        }),
+        "corrected",
+    )
+    .await;
+    assert_eq!(p10["total_overrun_days_documented"], 3);
+    assert_eq!(p10["total_compensation_ordered_inr"], 250000.0);
+    assert_eq!(p10["by_chain_status"]["partial_3_stage"], 1);
+    for row in [&p10["top_leads"][0], &p10["anchor_case"]] {
+        assert_eq!(row["overrun_days"], 3);
+        assert_eq!(row["release_date"], "2024-01-04");
+        assert_eq!(row["compensation_inr"], 250000.0);
+        assert_eq!(row["chain_status"], "partial_3_stage");
+    }
+}
+
 #[tokio::test]
 async fn w3_awd_m13_m15_p10_chain_consistency_prison_cleaning_and_secondary_docs() {
     let tmp = TempDir::new().expect("tmp");
