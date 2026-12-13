@@ -205,6 +205,10 @@ static PLANNED_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:(?:will|would|could|should|shall|can|might|may|must)\s+(?:still\s+)?(?:be|have\s+been)|(?:proposed|planned|expected|likely|due|requested|scheduled|recommended|yet|remains)\s+to\s+be|(?:if|unless)\s+(?:it\s+is\s+)?)\s*(?:settled|dropped|closed|tabled|filed|submitted)\b").expect("valid static regex")
 });
 
+static REPEATED_OBSERVATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(?:repeat(?:ed)?|recurring)\s+(?:audit\s+)?(?:finding|observation|objection|para(?:graph)?|irregularity)s?|(?:same|similar)\s+(?:audit\s+)?(?:finding|observation|objection|issue|irregularity)s?\s+(?:was\s+|were\s+|had\s+been\s+)?(?:also\s+)?(?:raised|reported|noted|observed|flagged|pointed\s+out)\s+(?:in|during)\s+(?:(?:the|a|an)\s+)?(?:earlier|previous|prior)\s+audit)\b").expect("valid static regex")
+});
+
 static REPORT_NO_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)Report\s+No\.?\s*(\d+\s+of\s+20\d{2})").expect("valid static regex")
 });
@@ -2607,6 +2611,23 @@ fn pending_evidence(clause: &str) -> Option<(f64, String)> {
     ))
 }
 
+fn pending_clause(clause: &str) -> bool {
+    ATN_UNRESOLVED_RE.is_match(clause) && !ATN_NOT_PENDING_RE.is_match(clause)
+}
+
+fn pending_quote(text: &str, years: f64) -> Option<String> {
+    for sentence in split_sentences(&unwrap_single_line_breaks(text)) {
+        for clause in sentence.split([';', '\n']) {
+            if pending_clause(clause)
+                && pending_evidence(clause).is_some_and(|(duration, _)| duration == years)
+            {
+                return Some(truncate_scrubbed_then_neutralize(clause, 240, false));
+            }
+        }
+    }
+    None
+}
+
 fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>, Option<bool>) {
     let norm_text = unwrap_single_line_breaks(text);
 
@@ -2631,7 +2652,7 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
     if atn_status != "settled" {
         for sentence in split_sentences(&norm_text) {
             for clause in sentence.split([';', '\n']) {
-                if !ATN_UNRESOLVED_RE.is_match(clause) || ATN_NOT_PENDING_RE.is_match(clause) {
+                if !pending_clause(clause) {
                     continue;
                 }
                 atn_status = "unresolved".into();
@@ -2743,6 +2764,18 @@ fn detect_report_metadata(full_text: &str, source_ref: &str) -> (String, String,
     }
 
     (report_no, jurisdiction, fiscal_year)
+}
+
+fn repeated_observation(text: &str) -> Option<usize> {
+    REPEATED_OBSERVATION_RE.find_iter(text).find_map(|hit| {
+        let clause = text[..hit.start()]
+            .rsplit(['.', ';', '!', '?'])
+            .next()
+            .unwrap_or_default();
+        (!NEGATED_IMPACT_RE.is_match(clause)
+            && !IMPACT_DENIAL_AFTER_RE.is_match(&text[hit.end()..]))
+        .then_some(hit.start())
+    })
 }
 
 #[derive(Clone)]
@@ -2925,21 +2958,50 @@ fn extract_paras_from_pages(
                 }
             }
         }
-        let (amount_inr, amount_linkage, linked_sentence) = linked;
-        if hm.numbered && amount_inr.is_none_or(|a| a <= 0.0) {
+        let (amount_inr, amount_linkage, mut linked_sentence) = linked;
+        let (atn_status, years_pending, disposition_date, pac_atr_filed) =
+            extract_dated_disposition(snippet);
+        let repeat_offset = repeated_observation(&full_text[start..end]);
+        let repeat_count = if repeat_offset.is_some() { 2 } else { 1 };
+        let overdue = years_pending.is_some_and(|years| years >= 2.0);
+        if hm.numbered && amount_inr.is_none() && !overdue && repeat_offset.is_none() {
             continue;
         }
 
-        let (atn_status, years_pending, disposition_date, pac_atr_filed) =
-            extract_dated_disposition(snippet);
-        let repeat_count = if ["repeat", "recurring", "earlier audit", "previous audit"]
-            .iter()
-            .any(|w| lower_snip.contains(w))
-        {
-            2
-        } else {
-            1
-        };
+        // A follow-up lead need not carry money. Point to the supporting
+        // passage, even if the paragraph title is on the previous page.
+        if amount_inr.is_none() {
+            if let Some(offset) = repeat_offset {
+                let at = start + offset;
+                evidence_page = page_offsets
+                    .partition_point(|(pos, _, _)| *pos <= at)
+                    .saturating_sub(1);
+                let excerpt_start = full_text[start..at]
+                    .rfind(['.', '\n', ';'])
+                    .map_or(start, |i| start + i + 1);
+                linked_sentence = Some(truncate_scrubbed_then_neutralize(
+                    &collapse_ws(&full_text[excerpt_start..end]),
+                    240,
+                    false,
+                ));
+            } else if let Some(age) = years_pending.filter(|age| *age >= 2.0) {
+                for (page, (offset, _, _)) in page_offsets.iter().enumerate().skip(heading_page) {
+                    if *offset >= end {
+                        break;
+                    }
+                    let page_end = page_offsets
+                        .get(page + 1)
+                        .map_or(end, |next| next.0.min(end));
+                    if let Some(quote) =
+                        pending_quote(&full_text[start.max(*offset)..page_end], age)
+                    {
+                        evidence_page = page;
+                        linked_sentence = Some(quote);
+                        break;
+                    }
+                }
+            }
+        }
         let (_, page_num, page_source_url) = &page_offsets[evidence_page];
 
         let para_id = format!("Para {}", hm.sec_num);
@@ -3063,7 +3125,12 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     for (idx, rec) in normalized_records.iter().enumerate() {
         let raw_impact_inr = get_inr_opt(rec, "quantified_impact_inr", "impact_crore");
         let negative_impact = raw_impact_inr.is_some_and(|v| v < 0.0);
-        let impact_inr = raw_impact_inr.filter(|&v| v >= 0.0);
+        let linkage = norm_str(rec.get("amount_linkage"), "").to_ascii_lowercase();
+        let unlinked = matches!(
+            linkage.as_str(),
+            "unrecorded" | "unlinked" | "not_linked" | "none" | "unknown"
+        );
+        let impact_inr = raw_impact_inr.filter(|&v| v >= 0.0 && !unlinked);
         if let Some(imp) = impact_inr {
             if imp > 0.0 {
                 add_audited_finite(&mut total_audited, imp);
@@ -3075,7 +3142,11 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let safe_status = neutralize_text(&status);
         let raw_years_pending = to_float_opt(rec.get("years_pending"));
         let negative_years_pending = raw_years_pending.is_some_and(|v| v < 0.0);
-        let mut years_pending_val = raw_years_pending.filter(|&v| v >= 0.0);
+        let pending = matches!(
+            status.as_str(),
+            "pending" | "unresolved" | "awaited" | "overdue"
+        );
+        let mut years_pending_val = raw_years_pending.filter(|&v| v >= 0.0 && pending);
         let mut disposition_date = {
             let s = norm_str(rec.get("disposition_evidence_date"), "");
             if s.is_empty() {
@@ -3093,7 +3164,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     .or_else(|| first_non_blank_value(ctx, &["as_of_date"])),
             );
             if let (Some(rd), Some(fd)) = (ref_dt, follow_dt) {
-                if fd > rd && matches!(status.as_str(), "pending" | "unresolved") {
+                if fd > rd && pending {
                     years_pending_val = pending_years(rd, fd);
                     disposition_date = Some(format!(
                         "{}..{}",
@@ -3112,7 +3183,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             raw_repeat_cycles
         };
         let pac_atr_filed = to_bool_opt(rec.get("pac_atr_filed"));
-        let default_linkage = if impact_inr.is_some_and(|v| v > 0.0) {
+        let default_linkage = if impact_inr.is_some() {
             "structured_record"
         } else {
             "unrecorded"
@@ -3208,7 +3279,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 Severity::Medium
             };
 
-        let impact_text = if impact_inr.is_some_and(|v| v > 0.0) {
+        let impact_text = if impact_inr.is_some() {
             format!(
                 "INR {:.2} Cr (linkage: {amount_linkage})",
                 exposure_val / INR_CRORE
@@ -3228,7 +3299,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             Some(false) => "not filed (recorded)",
             None => "unrecorded",
         };
-        let lead_prefix = if matches!(status.as_str(), "pending" | "unresolved") {
+        let lead_prefix = if pending {
             "CAG Unresolved Para Lead"
         } else {
             "CAG Audit Observation Lead"
@@ -4251,6 +4322,95 @@ mod tests {
                 assert!(out.leads.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn cag_repeat_claims_require_an_affirmative_observation() {
+        for body in [
+            "This is not a repeat audit observation.",
+            "There was no recurring audit finding.",
+            "A previous audit examined a separate district.",
+            "The agency repeated the tender process.",
+            "The schedule records recurring expenditure.",
+        ] {
+            let page = rec(
+                json!({"page":3,"raw_text":format!("Para 4.5 Departmental grant review\n{body}")}),
+            );
+            let out = run_m6(&[page], &Context::new()).unwrap();
+            assert!(out.leads.is_empty(), "{body}");
+            assert_eq!(out.unevaluable_count, 1);
+        }
+        for body in [
+            "The same observation was raised in the previous audit.",
+            "This is a recurring audit finding.",
+        ] {
+            let page = rec(
+                json!({"page":3,"raw_text":format!("Para 4.5 Departmental grant review\n{body}")}),
+            );
+            let out = run_m6(&[page], &Context::new()).unwrap();
+            assert_eq!(out.leads.len(), 1, "{body}");
+            assert_eq!(out.leads[0].anomaly_metrics["repeat_cycle_count"], 2);
+        }
+    }
+
+    #[test]
+    fn cag_numbered_follow_up_can_be_actionable_without_any_impact_amount() {
+        for body in [
+            "The ATN remained pending for 3 years.",
+            "The same observation was raised in the previous audit.",
+        ] {
+            let pages = [
+                rec(json!({"page":4,"raw_text":"3.2 Observations on departmental records"})),
+                rec(json!({"page":5,"raw_text":body})),
+            ];
+            let out = run_m6(&pages, &Context::new()).unwrap();
+            assert_eq!(out.leads.len(), 1, "{body}");
+            assert_eq!(out.monetary_audited_inr, 0.);
+            assert!(out.leads[0].anomaly_metrics["quantified_impact_inr"].is_null());
+            assert_eq!(out.leads[0].citations[0].page, Some(5));
+            assert!(out.leads[0].citations[0]
+                .excerpt
+                .as_deref()
+                .unwrap()
+                .contains(body));
+        }
+    }
+
+    #[test]
+    fn cag_unsupported_status_or_unlinked_figure_cannot_trigger_a_structured_lead() {
+        for status in ["unrecorded", "not pending", "withdrawn"] {
+            let row = rec(json!({"para_id":"4.1","years_pending":4,"atn_status":status}));
+            let out = run_m6(&[row], &Context::new()).unwrap();
+            assert!(out.leads.is_empty(), "{status}");
+            assert_eq!(out.unevaluable_count, 1);
+        }
+        let row = rec(
+            json!({"para_id":"4.1","quantified_impact_inr":4.*INR_CRORE,"amount_linkage":"unrecorded"}),
+        );
+        let out = run_m6(&[row], &Context::new()).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.monetary_audited_inr, 0.);
+        assert_eq!(out.unevaluable_count, 1);
+        let row = rec(
+            json!({"para_id":"4.1","atn_status":"pending","years_pending":2,"quantified_impact_inr":0}),
+        );
+        let out = run_m6(&[row], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].anomaly_metrics["quantified_impact_inr"], 0.);
+        assert!(out.leads[0].summary.contains("INR 0.00 Cr"));
+    }
+
+    #[test]
+    fn cag_follow_up_quote_points_to_the_duration_across_wrapped_lines() {
+        let pages = [
+            rec(json!({"page":3,"raw_text":"Para 4.1 Access to records\nThe reply was pending."})),
+            rec(json!({"page":4,"raw_text":"The ATN remained\npending for 36 months."})),
+        ];
+        let out = run_m6(&pages, &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        let citation = &out.leads[0].citations[0];
+        assert_eq!(citation.page, Some(4));
+        assert!(citation.excerpt.as_deref().unwrap().contains("36 months"));
     }
 
     #[test]
