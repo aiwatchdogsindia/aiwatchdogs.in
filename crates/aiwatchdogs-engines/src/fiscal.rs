@@ -128,8 +128,10 @@ static EXPLICIT_DATE_IN_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static regex")
 });
 
-static FY_SHIFT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(20\d{2})\s*[-–]\s*(?:20)?(\d{2})").expect("valid static regex"));
+static OBDS_BOOK_FY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:f\.?\s*y\.?\s*)?(20[0-9]{2})\s*[-–/]\s*([0-9]{2}|[0-9]{4})$")
+        .expect("valid static regex")
+});
 
 static WORD_LOWER_3_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[a-z]{3,}").expect("valid static regex"));
@@ -581,17 +583,21 @@ fn get_inr(rec: &Record, inr_key: &str, crore_key: &str) -> f64 {
     get_inr_opt(rec, inr_key, crore_key).unwrap_or(0.0)
 }
 
-fn shift_fy_label(fy_raw: &str, delta_years: i32) -> String {
-    if let Some(caps) = FY_SHIFT_RE.captures(fy_raw) {
-        if let Some(start_m) = caps.get(1) {
-            if let Ok(base_y) = start_m.as_str().parse::<i32>() {
-                let start_y = base_y + delta_years;
-                let end_2 = (start_y + 1).rem_euclid(100);
-                return format!("FY {start_y}-{end_2:02}");
-            }
-        }
-    }
-    format!("{fy_raw} (offset {delta_years:+})")
+fn obds_book_year(rec: &Record) -> Option<u32> {
+    let raw = rec.get("budget_financial_year")?.as_str()?.trim();
+    let year = OBDS_BOOK_FY_RE.captures(raw)?;
+    let start = year[1].parse::<u32>().ok()?;
+    let end = year[2].parse::<u32>().ok()?;
+    let expected = if year[2].len() == 2 {
+        (start + 1) % 100
+    } else {
+        start + 1
+    };
+    (end == expected).then_some(start)
+}
+
+fn fiscal_label(start: u32) -> String {
+    format!("FY {start}-{:02}", (start + 1) % 100)
 }
 
 fn cap_leads_deterministically(
@@ -623,52 +629,20 @@ fn cap_leads_deterministically(
     (leads, total_detected)
 }
 
-fn has_unit_token(unit_str: &str, tokens: &[&str]) -> bool {
-    let bytes = unit_str.as_bytes();
-    for tok in tokens {
-        let tlen = tok.len();
-        if tlen == 0 || tlen > bytes.len() {
-            continue;
-        }
-        let mut start = 0;
-        while let Some(pos) = unit_str[start..].find(tok) {
-            let abs_pos = start + pos;
-            let prev_ok = abs_pos == 0 || !bytes[abs_pos - 1].is_ascii_lowercase();
-            let after_idx = abs_pos + tlen;
-            let next_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
-            if prev_ok && next_ok {
-                return true;
-            }
-            start = abs_pos + 1;
-        }
-    }
-    false
-}
-
 fn obds_unit_scale(unit_raw: &str) -> (Option<f64>, String) {
-    let unit_str = unit_raw.trim().to_lowercase();
-    if unit_str.is_empty() {
-        return (None, "unrecorded".to_string());
-    }
-    if has_unit_token(&unit_str, &["billions", "billion", "bn"]) {
-        return (Some(1_000_000_000.0), "billion".to_string());
-    }
-    if has_unit_token(&unit_str, &["crores", "crore", "crs", "cr"]) {
-        return (Some(INR_CRORE), "crore".to_string());
-    }
-    if has_unit_token(&unit_str, &["millions", "million", "mn"]) {
-        return (Some(1_000_000.0), "million".to_string());
-    }
-    if has_unit_token(&unit_str, &["lakhs", "lakh", "lacs", "lac"]) {
-        return (Some(INR_LAKH), "lakh".to_string());
-    }
-    if has_unit_token(&unit_str, &["thousands", "thousand"]) {
-        return (Some(1_000.0), "thousand".to_string());
-    }
-    if has_unit_token(&unit_str, &["rupees", "rupee", "inr", "rs"]) || unit_str.contains('₹') {
-        return (Some(1.0), "inr".to_string());
-    }
-    (None, format!("unrecognized:{unit_str}"))
+    let scale = aiwatchdogs_verifiers::reading_verifier::try_amount_unit_cell(unit_raw);
+    let label = match scale {
+        Some(1.0) => "inr",
+        Some(1e3) => "thousand",
+        Some(INR_LAKH) => "lakh",
+        Some(1e6) => "million",
+        Some(INR_CRORE) => "crore",
+        Some(1e9) => "billion",
+        Some(1e10) => "thousand crore",
+        Some(1e12) => "lakh crore",
+        _ => return (None, "unrecorded".to_string()),
+    };
+    (scale, label.to_string())
 }
 
 fn domain_tokens(text: &str) -> HashSet<String> {
@@ -987,7 +961,10 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
             continue;
         }
         let state = norm_str(rec.get("state_ut_name_eng"), "Assam");
-        let fy = norm_str(rec.get("budget_financial_year"), "");
+        let Some(year) = obds_book_year(rec) else {
+            continue;
+        };
+        let fy = fiscal_label(year);
         let agency = first_nonempty_str(
             rec,
             &[
@@ -1042,11 +1019,11 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
         let default_desc = format!("Demand {demand_no}");
         let demand_desc = norm_str(rec.get("demand_grant_desc_en"), &default_desc);
         let state = norm_str(rec.get("state_ut_name_eng"), "Assam");
-        let book_fy = norm_str(rec.get("budget_financial_year"), "");
-        if book_fy.is_empty() {
+        let Some(year) = obds_book_year(rec) else {
             unevaluable_rows += 1;
             continue;
-        }
+        };
+        let book_fy = fiscal_label(year);
 
         let (scale_opt, unit_label) = obds_unit_scale(&norm_str(rec.get("budget_amount_unit"), ""));
         let Some(scale) = scale_opt else {
@@ -1097,8 +1074,8 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
             continue;
         }
 
-        let prev_fy_label = shift_fy_label(&book_fy, -1);
-        let prior_audited_fy_label = shift_fy_label(&book_fy, -2);
+        let prev_fy_label = fiscal_label(year - 1);
+        let prior_audited_fy_label = fiscal_label(year - 2);
         let head_key = if !major_head_code.is_empty() {
             major_head_code.clone()
         } else {
@@ -1126,11 +1103,6 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
             } else {
                 major_head_desc.clone()
             };
-            let budget_book_fy = if book_fy.to_uppercase().starts_with("FY") {
-                book_fy.clone()
-            } else {
-                format!("FY {book_fy}")
-            };
             ObdsEntry {
                 demand_no: format!("Demand-{demand_no}/{head_key}"),
                 ministry_name: format!(
@@ -1138,7 +1110,7 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
                 ),
                 jurisdiction: format!("State:{state}"),
                 fiscal_year: prev_fy_label,
-                budget_book_fy,
+                budget_book_fy: book_fy,
                 prior_audited_fy: prior_audited_fy_label,
                 obds_unit: unit_label,
                 obds_agency: agency,
@@ -3838,6 +3810,78 @@ mod tests {
             assert!(out.leads.is_empty());
             assert_eq!(out.cleared_count, 0);
             assert_eq!(out.unevaluable_count, 2);
+        }
+    }
+
+    fn obds_row(year: &str, unit: &str) -> Record {
+        rec(json!({
+            "demand_grant_no_en":"10","state_ut_name_eng":"Punjab","budget_financial_year":year,
+            "budget_amount_unit":unit,"dept_name_en":"Health Department","major_head_code":"2210",
+            "budget_estimates_previous_financial_year":100,"revised_estimates_previous_financial_year":150
+        }))
+    }
+
+    #[test]
+    fn obds_requires_one_valid_book_year_before_shifting_the_period() {
+        for invalid in [
+            "2024-26",
+            "2024-2023",
+            "2024-25 / 2025-26",
+            "no date",
+            "2024-251",
+            "20241-25",
+        ] {
+            let out = run_m5(&[obds_row(invalid, "INR")], &Context::new()).unwrap();
+            assert_eq!(out.unevaluable_count, 1, "{invalid}");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.monetary_audited_inr, 0.);
+        }
+        for valid in ["FY2024-2025", "F.Y. 2024–25", "2024-25"] {
+            let out = run_m5(&[obds_row(valid, "INR")], &Context::new()).unwrap();
+            assert_eq!(out.leads[0].fiscal_year, "FY 2023-24");
+            assert_eq!(
+                out.leads[0].anomaly_metrics["prior_audited_fy"],
+                "FY 2022-23"
+            );
+        }
+    }
+
+    #[test]
+    fn obds_uses_explicit_scales_including_compounds() {
+        for (unit, multiplier) in [
+            ("Rs. in lakh crore", 1e12),
+            ("₹ thousand crore", 1e10),
+            ("INR hundred crore", 1e9),
+            ("Rs. '000", 1e3),
+            ("INR in Crores", 1e7),
+            ("₹ लाख", 1e5),
+        ] {
+            let out = run_m5(&[obds_row("2024-25", unit)], &Context::new()).unwrap();
+            assert_eq!(out.leads.len(), 1, "{unit}");
+            assert_eq!(
+                out.leads[0].anomaly_metrics["be_inr"],
+                100. * multiplier,
+                "{unit}"
+            );
+            assert_eq!(out.leads[0].monetary_exposure_inr, 50. * multiplier);
+        }
+    }
+
+    #[test]
+    fn obds_never_resolves_an_ambiguous_scale_by_priority() {
+        for unit in [
+            "crore / lakh",
+            "lakh/crore",
+            "US Dollars in millions",
+            "INR percent",
+            "Rs in unknown",
+            "USD billion",
+            "millions or billions",
+            "INR per person",
+        ] {
+            let out = run_m5(&[obds_row("2024-25", unit)], &Context::new()).unwrap();
+            assert_eq!(out.unevaluable_count, 1, "{unit}");
+            assert!(out.leads.is_empty());
         }
     }
 

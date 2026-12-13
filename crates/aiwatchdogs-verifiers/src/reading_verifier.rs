@@ -1549,23 +1549,21 @@ pub(crate) fn within_tol(observed: f64, expected: f64, abs_tol: f64, rel_tol: f6
 
 fn scale_token_to_multiplier(tok: &str) -> Option<f64> {
     let raw = tok.trim().trim_end_matches('.');
-    match raw {
-        "अरब" | "अरबों" => return Some(1_000_000_000.0),
-        "करोड़" | "करोड" | "करोड़ों" | "करोडों" => {
-            return Some(10_000_000.0)
-        }
-        "लाख" | "लाखों" => return Some(100_000.0),
-        "हजार" | "हज़ार" | "हजारों" | "हज़ारों" => {
-            return Some(1_000.0)
-        }
-        _ => {}
-    }
-    match raw.to_ascii_lowercase().as_str() {
-        "billion" | "billions" | "bn" => Some(1_000_000_000.0),
-        "crore" | "crores" | "cr" | "crs" => Some(10_000_000.0),
-        "million" | "millions" | "mn" => Some(1_000_000.0),
-        "lakh" | "lakhs" | "lac" | "lacs" => Some(100_000.0),
-        "thousand" | "thousands" => Some(1_000.0),
+    UNIT_SCALE_MULTIPLIERS
+        .iter()
+        .find_map(|&(word, multiplier)| raw.eq_ignore_ascii_case(word).then_some(multiplier))
+}
+
+fn compound_scale(first: &str, second: &str) -> Option<f64> {
+    match (
+        scale_token_to_multiplier(first),
+        is_hundred_token(first),
+        scale_token_to_multiplier(second),
+    ) {
+        (Some(1e5), _, Some(1e7)) => Some(1e12), // lakh crore
+        (Some(1e3), _, Some(1e7)) => Some(1e10), // thousand crore
+        (_, true, Some(1e7)) => Some(1e9),       // hundred crore
+        (_, true, Some(1e5)) => Some(1e7),       // hundred lakh
         _ => None,
     }
 }
@@ -1855,15 +1853,6 @@ pub fn try_unit_to_inr_multiplier(unit: &str) -> Option<f64> {
         .filter(|t| !t.is_empty())
         .collect();
 
-    let exact_scale = |tok: &str| -> Option<f64> {
-        for &(exact, mult) in UNIT_SCALE_MULTIPLIERS {
-            if tok == exact {
-                return Some(mult);
-            }
-        }
-        None
-    };
-
     // Scan tokens left-to-right, combining recognized compound Indian scale pairs and rejecting
     // conflicting or unrecognized multi-scale phrases (`VB-H34`).
     let mut matched_scales: Vec<f64> = Vec::new();
@@ -1871,29 +1860,13 @@ pub fn try_unit_to_inr_multiplier(unit: &str) -> Option<f64> {
     while idx < tokens.len() {
         let tok = tokens[idx];
         if idx + 1 < tokens.len() {
-            let next_tok = tokens[idx + 1];
-            let compound = match (
-                exact_scale(tok),
-                is_hundred_token(tok),
-                exact_scale(next_tok),
-            ) {
-                (Some(100_000.0), _, Some(10_000_000.0)) => {
-                    Some(1_000_000_000_000.0) // lakh crore = 1e12
-                }
-                (Some(1_000.0), _, Some(10_000_000.0)) => {
-                    Some(10_000_000_000.0) // thousand crore = 1e10
-                }
-                (_, true, Some(10_000_000.0)) => Some(1_000_000_000.0), // hundred crore = 1e9
-                (_, true, Some(100_000.0)) => Some(10_000_000.0),       // hundred lakh = 1e7
-                _ => None,
-            };
-            if let Some(cmult) = compound {
+            if let Some(cmult) = compound_scale(tok, tokens[idx + 1]) {
                 matched_scales.push(cmult);
                 idx += 2;
                 continue;
             }
         }
-        if let Some(m) = exact_scale(tok) {
+        if let Some(m) = scale_token_to_multiplier(tok) {
             matched_scales.push(m);
         }
         idx += 1;
@@ -1925,6 +1898,44 @@ pub fn try_unit_to_inr_multiplier(unit: &str) -> Option<f64> {
         return Some(1.0);
     }
     None
+}
+
+/// Parse a dedicated amount-unit cell. A prose header may have other
+/// text, but a unit cell such as "USD millions" or "INR per person"
+/// cannot establish an INR amount. Keep the reading and import scales in sync.
+pub fn try_amount_unit_cell(unit: &str) -> Option<f64> {
+    let unit = unit.trim();
+    if unit.is_empty() || unit.len() > 256 {
+        return None;
+    }
+    let normalized = unit.to_lowercase().replace('₹', " inr ");
+    let mut currency = false;
+    let mut scales = Vec::new();
+    for token in
+        normalized.split(|c: char| c.is_whitespace() || matches!(c, '.' | '(' | ')' | '[' | ']'))
+    {
+        if matches!(token, "" | "in" | "amount" | "amounts" | "figures") {
+            continue;
+        }
+        if UNIT_BASE_CURRENCY_MARKERS.contains(&token) {
+            currency = true;
+        } else if scale_token_to_multiplier(token).is_some() || is_hundred_token(token) {
+            scales.push(token);
+        } else if token.contains("000")
+            && UNIT_THOUSAND_MARKER_RE.is_match(unit)
+            && token.trim_matches(['’', '‘', '′', '\'', 's']).eq("000")
+        {
+            scales.push("thousand");
+        } else {
+            return None;
+        }
+    }
+    match scales.as_slice() {
+        [] => currency.then_some(1.0),
+        [scale] => scale_token_to_multiplier(scale),
+        [first, second] => compound_scale(first, second),
+        _ => None,
+    }
 }
 
 /// Map an Indian currency unit string (`rupee`/`thousand`/`lakh`/`million`/`crore`/`billion`) to
@@ -5177,6 +5188,32 @@ mod tests {
         assert!(!verify_document_extraction(&sub, &BTreeMap::new(), &ctx).accepted);
         sub["rows"][0]["count"] = json!(0);
         assert!(verify_document_extraction(&sub, &BTreeMap::new(), &ctx).accepted);
+    }
+
+    #[test]
+    fn unit_cells_reject_rates_and_conflicting_currencies() {
+        for unit in [
+            "USD in millions",
+            "INR per day",
+            "crore / lakh",
+            "Rs. 50,000",
+            "Rs. million billion",
+            "hundred million",
+            "INR hundred",
+            "Rs. 0.000",
+        ] {
+            assert_eq!(try_amount_unit_cell(unit), None, "{unit}");
+        }
+        for (unit, scale) in [
+            ("Rs. (in 000)", 1e3),
+            ("Rupees", 1.),
+            ("₹ लाख", 1e5),
+            ("Rs in lakh crore", 1e12),
+            ("hundred lakh", 1e7),
+            ("INR bn", 1e9),
+        ] {
+            assert_eq!(try_amount_unit_cell(unit), Some(scale), "{unit}");
+        }
     }
 
     #[test]
