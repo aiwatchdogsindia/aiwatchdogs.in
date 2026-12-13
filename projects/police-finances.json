@@ -1090,11 +1090,17 @@
                   "page": 2,
                   "pattern": "^2055 Police\\s+\\d",
                   "values": {
-                    "be_next": 1,
-                    "re": 2,
-                    "be": 3,
-                    "actual": 4
-                  }
+                    "actual": 1,
+                    "be": 2,
+                    "re": 3,
+                    "be_next": 4
+                  },
+                  "year_header": [
+                    "2024 - 2025",
+                    "2025 - 2026",
+                    "2025 - 2026",
+                    "2026 - 2027"
+                  ]
                 }
               ],
               "years": {
@@ -1130,7 +1136,7 @@
           ]
         },
         "known_caveats": [
-          "pypdf returns this table's columns in reverse order (BE 2026-27 first, Actuals 2024-25 last) while the page prints Actuals, BE, RE, BE left to right; the head code (2055 / 4055) is itself the first numeric token on the line."
+          "Read the printed columns from left to right as Actuals, Budget Estimate, Revised Estimate and next-year Budget Estimate. The first number in the row is the head code. Some PDF readers reverse the order, so require the printed year header above the row."
         ]
       }
     },
@@ -1166,11 +1172,17 @@
                   "page": 12,
                   "pattern": "^4055 Capital Outlay on Police\\s+\\d",
                   "values": {
-                    "be_next": 1,
-                    "re": 2,
-                    "be": 3,
-                    "actual": 4
-                  }
+                    "actual": 1,
+                    "be": 2,
+                    "re": 3,
+                    "be_next": 4
+                  },
+                  "year_header": [
+                    "2024 - 2025",
+                    "2025 - 2026",
+                    "2025 - 2026",
+                    "2026 - 2027"
+                  ]
                 }
               ],
               "years": {
@@ -1206,7 +1218,7 @@
           ]
         },
         "known_caveats": [
-          "pypdf returns this table's columns in reverse order (BE 2026-27 first, Actuals 2024-25 last) while the page prints Actuals, BE, RE, BE left to right; the head code (2055 / 4055) is itself the first numeric token on the line."
+          "Read the printed columns from left to right as Actuals, Budget Estimate, Revised Estimate and next-year Budget Estimate. The first number in the row is the head code. Some PDF readers reverse the order, so require the printed year header above the row."
         ]
       }
     },
@@ -3095,11 +3107,17 @@
                   "page": 67,
                   "pattern": "^\\S+ 2055\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s*$",
                   "values": {
-                    "be_next": 1,
-                    "re": 2,
-                    "be": 3,
-                    "actual": 4
-                  }
+                    "actual": 1,
+                    "be": 2,
+                    "re": 3,
+                    "be_next": 4
+                  },
+                  "year_header": [
+                    "2023-24",
+                    "2024-25",
+                    "2024-25",
+                    "2025-26"
+                  ]
                 }
               ],
               "years": {
@@ -3136,7 +3154,7 @@
         },
         "known_caveats": [
           "This is the 2025-26 book, not 2026-27. The 2026-27 Annual Financial Statement is online (budget.uk.gov.in/budget-2026-27/, Volume 2 Part 1, PDF pages 65 and 86) and prints the same rows, but in its extracted text the four figures of each row run together as one token with no spaces (for example '2055 30921777279287122781488224448825'), so the engine cannot separate them; the 2026-27 Volume 5 Part 1 (Grant No. 10) splits each row over several lines in both the extracted text and the visual layout.",
-          "pypdf returns this table's columns in reverse order (BE 2025-26 first, Actuals 2023-24 last) while the page prints Actuals 2023-24, BE 2024-25, RE 2024-25, BE 2025-26 left to right; the head code (2055 / 4055) is itself the first numeric token on the line.",
+          "Read the printed columns from left to right as Actuals, Budget Estimate, Revised Estimate and next-year Budget Estimate. The first number in the row is the head code. Some PDF readers reverse the order, so require the printed year header above the row.",
           "The Hindi label of the total row ('Yog', total) comes out as substitute glyphs in the extracted text, so the pattern matches any single leading word followed by the head code and four whole numbers; exactly one line on each page matches.",
           "Figures are in Rs thousand. In this statement Major Head 2055 and 4055 appear only under Grant No. 10 'Police and Jail', so the grant row and the 'Yog' (total) row carry the same figures.",
           "BE 2025-26 here (2055: 27814882; 4055: 750001) equals the BE 2025-26 column printed in the 2026-27 Annual Financial Statement."
@@ -3175,11 +3193,17 @@
                   "page": 89,
                   "pattern": "^\\S+ 4055\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s*$",
                   "values": {
-                    "be_next": 1,
-                    "re": 2,
-                    "be": 3,
-                    "actual": 4
-                  }
+                    "actual": 1,
+                    "be": 2,
+                    "re": 3,
+                    "be_next": 4
+                  },
+                  "year_header": [
+                    "2023-24",
+                    "2024-25",
+                    "2024-25",
+                    "2025-26"
+                  ]
                 }
               ],
               "years": {
@@ -3216,7 +3240,7 @@
         },
         "known_caveats": [
           "This is the 2025-26 book, not 2026-27. The 2026-27 Annual Financial Statement is online (budget.uk.gov.in/budget-2026-27/, Volume 2 Part 1, PDF pages 65 and 86) and prints the same rows, but in its extracted text the four figures of each row run together as one token with no spaces (for example '2055 30921777279287122781488224448825'), so the engine cannot separate them; the 2026-27 Volume 5 Part 1 (Grant No. 10) splits each row over several lines in both the extracted text and the visual layout.",
-          "pypdf returns this table's columns in reverse order (BE 2025-26 first, Actuals 2023-24 last) while the page prints Actuals 2023-24, BE 2024-25, RE 2024-25, BE 2025-26 left to right; the head code (2055 / 4055) is itself the first numeric token on the line.",
+          "Read the printed columns from left to right as Actuals, Budget Estimate, Revised Estimate and next-year Budget Estimate. The first number in the row is the head code. Some PDF readers reverse the order, so require the printed year header above the row.",
           "The Hindi label of the total row ('Yog', total) comes out as substitute glyphs in the extracted text, so the pattern matches any single leading word followed by the head code and four whole numbers; exactly one line on each page matches.",
           "Figures are in Rs thousand. In this statement Major Head 2055 and 4055 appear only under Grant No. 10 'Police and Jail', so the grant row and the 'Yog' (total) row carry the same figures.",
           "BE 2025-26 here (2055: 27814882; 4055: 750001) equals the BE 2025-26 column printed in the 2026-27 Annual Financial Statement."

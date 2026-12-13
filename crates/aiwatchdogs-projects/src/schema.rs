@@ -1567,6 +1567,22 @@ fn validate_p1_part(part: &Map<String, Value>, pwhere: &str, errors: &mut Vec<St
             }
         }
     }
+    if let Some(header) = part.get("year_header") {
+        static PRINTED_YEAR: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\A[0-9]{4} *- *[0-9]{2}(?:[0-9]{2})?\z").expect("valid printed year")
+        });
+        if !header.as_array().is_some_and(|years| {
+            (1..=12).contains(&years.len())
+                && years.iter().all(|year| {
+                    year.as_str()
+                        .is_some_and(|s| s.len() <= 16 && PRINTED_YEAR.is_match(s))
+                })
+        }) {
+            errors.push(format!(
+                "{pwhere}.year_header must be a list of 1 to 12 printed fiscal years."
+            ));
+        }
+    }
     if let Some(idx_val) = part.get("index") {
         let valid_idx = idx_val.as_i64().is_some_and(|v| (0..=50).contains(&v));
         if !valid_idx {

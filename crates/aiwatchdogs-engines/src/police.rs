@@ -168,6 +168,7 @@ fn find_line(
     doc_role: &str,
     page: i64,
     pattern: &str,
+    year_header: Option<&Value>,
     before: usize,
     after: usize,
 ) -> Option<String> {
@@ -180,23 +181,43 @@ fn find_line(
         .build()
         .ok()?;
     let lines: Vec<&str> = text.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        if rx.is_match(line) {
-            if before > 0 || after > 0 {
-                let start = i.saturating_sub(before);
-                let end = (i + after + 1).min(lines.len());
-                let joined = lines[start..end]
-                    .iter()
-                    .map(|p| p.trim())
-                    .filter(|p| !p.is_empty())
+    // Specifications may use single spaces where pdftotext pads columns.
+    // Match within one physical row and take the evidence from the original.
+    // A second match, even with different padding, makes the head ambiguous.
+    let mut matches = lines.iter().enumerate().filter(|(_, line)| {
+        rx.is_match(line) || rx.is_match(&line.split_whitespace().collect::<Vec<_>>().join(" "))
+    });
+    let (i, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    // Some readers reverse the financial years. Only accept the printed
+    // column mapping when its year sequence precedes the selected row.
+    if let Some(header) = year_header {
+        let mut expected = Vec::new();
+        for year in header.as_array()? {
+            expected.extend(year.as_str()?.split_whitespace());
+        }
+        if expected.is_empty()
+            || !lines[..i].iter().any(|l| {
+                l.split_whitespace()
                     .collect::<Vec<_>>()
-                    .join(" ");
-                return Some(joined);
-            }
-            return Some(line.trim().to_string());
+                    .ends_with(&expected)
+            })
+        {
+            return None;
         }
     }
-    None
+    let start = i.saturating_sub(before);
+    let end = i.saturating_add(after).saturating_add(1).min(lines.len());
+    Some(
+        lines[start..end]
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn figure_label(name: &str, years: &Map<String, Value>) -> String {
@@ -523,6 +544,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 &part_doc_role,
                 page,
                 pattern,
+                part.get("year_header"),
                 parse_window(part.get("lines_before")),
                 parse_window(part.get("lines_after")),
             );
@@ -1016,6 +1038,43 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn layout_spacing_can_match_but_citations_keep_the_printed_line() {
+        let printed =
+            "13592452       29388908       15350148    2055  Police.  19819718   19819718";
+        let records = vec![serde_json::from_value(json!({"page":11, "raw_text":printed})).unwrap()];
+        let ctx = serde_json::from_value(json!({"budget_lines":[{
+            "key":"ap","unit":"thousand","parts":[{"page":11,
+                "pattern":r"^\d+ \d+ \d+ 2055 Police\.\s+\d", "values":{"be":1,"re":2}}]
+        }]}))
+        .unwrap();
+        let out = run_p1(&records, &ctx).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].citations[0].extra["printed_line"], printed);
+        assert_eq!(out.engine_meta["readings"][0]["values"]["re"], 15350148.0);
+    }
+
+    #[test]
+    fn two_matching_lines_cannot_silently_choose_the_first_budget() {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            ("primary".to_string(), 1),
+            "2055 Police 100 180\n 2055   Police    500  600".to_string(),
+        );
+        assert_eq!(
+            find_line(&pages, "primary", 1, r"^2055 Police ", None, 0, 0),
+            None
+        );
+        assert_eq!(
+            find_line(&pages, "primary", 1, r"^2055 Police 500", None, 0, 0),
+            Some("2055   Police    500  600".to_string())
+        );
+        assert_eq!(
+            find_line(&pages, "primary", 1, r"180 2055", None, 0, 0),
+            None
+        );
+    }
 
     #[test]
     fn unicode_digit_figures_keep_their_position() {
