@@ -1731,44 +1731,21 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
             ));
         }
     }
-    const MAX_R1_PAGE_COUNT: i64 = 50_000;
-    let mut valid_page_count: Option<i64> = None;
-    if let Some(pc) = reading.get("page_count") {
-        if !pc.is_null() {
-            match pc.as_i64() {
-                Some(v) if (1..=MAX_R1_PAGE_COUNT).contains(&v) => valid_page_count = Some(v),
-                _ => errors.push(format!(
-                    "{where_}.payload.context.reading.page_count must be an integer between 1 and {MAX_R1_PAGE_COUNT}."
-                )),
-            }
+    let page_count = match crate::reading::reading_page_count(reading.get("page_count")) {
+        Ok(limit) => limit,
+        Err(error) => {
+            errors.push(format!("{where_}.payload.context.reading.{error}"));
+            None
         }
-    }
-    if let Some(tp) = reading.get("table_pages") {
-        if !tp.is_null() {
-            let mut end_page: Option<i64> = None;
-            let valid = tp.as_array().is_some_and(|arr| {
-                if arr.len() != 2 {
-                    return false;
-                }
-                match (arr[0].as_i64(), arr[1].as_i64()) {
-                    (Some(a), Some(b)) if a >= 1 && b >= 1 && a <= b && b <= MAX_R1_PAGE_COUNT => {
-                        end_page = Some(b);
-                        true
-                    }
-                    _ => false,
-                }
-            });
-            if !valid {
-                errors.push(format!(
-                    "{where_}.payload.context.reading.table_pages must be [start_page, end_page]."
-                ));
-            } else if let (Some(b), Some(pc)) = (end_page, valid_page_count) {
-                if b > pc {
-                    errors.push(format!(
-                        "{where_}.payload.context.reading.table_pages end_page ({b}) exceeds page_count ({pc})."
-                    ));
-                }
-            }
+    };
+    // A checked-in table range must also be valid when explicit targets
+    // currently override it. Removing the targets should remain safe.
+    for (table, target) in [
+        (reading.get("table_pages"), None),
+        (None, reading.get("target_pages")),
+    ] {
+        if let Err(error) = crate::reading::ReadingPageSelection::parse(table, target, page_count) {
+            errors.push(format!("{where_}.payload.context.reading.{error}"));
         }
     }
     let exp_gt = reading.get("expected_grand_total");

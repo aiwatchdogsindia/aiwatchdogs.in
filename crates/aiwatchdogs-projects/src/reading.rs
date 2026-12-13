@@ -4,6 +4,95 @@ use serde_json::{json, Map, Value};
 
 pub const MAX_EXTRACTION_ROWS: usize = 5_000;
 
+pub const MAX_READING_PAGES: usize = 50_000;
+
+pub fn reading_page_count(raw: Option<&Value>) -> Result<Option<usize>, String> {
+    raw.filter(|v| !v.is_null())
+        .map(|v| {
+            page_number(v, MAX_READING_PAGES).ok_or_else(|| {
+                format!("page_count must be an integer between 1 and {MAX_READING_PAGES}.")
+            })
+        })
+        .transpose()
+}
+
+fn page_number(value: &Value, max: usize) -> Option<usize> {
+    usize::try_from(value.as_u64()?)
+        .ok()
+        .filter(|p| (1..=max).contains(p))
+}
+
+/// A nonempty target list takes precedence over the inclusive table range.
+/// Validate the whole selected list before using any of its pages.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum ReadingPageSelection {
+    #[default]
+    All,
+    Table([usize; 2]),
+    Targets(Vec<usize>),
+}
+
+impl ReadingPageSelection {
+    pub fn parse(
+        table: Option<&Value>,
+        target: Option<&Value>,
+        page_count: Option<usize>,
+    ) -> Result<Self, String> {
+        let limit = page_count
+            .unwrap_or(MAX_READING_PAGES)
+            .min(MAX_READING_PAGES);
+        if let Some(raw) = target.filter(|v| !v.is_null()) {
+            let list = raw
+                .as_array()
+                .ok_or("target_pages must be a list of page numbers.")?;
+            if list.len() > MAX_READING_PAGES {
+                return Err(format!(
+                    "target_pages cannot exceed {MAX_READING_PAGES} entries."
+                ));
+            }
+            if !list.is_empty() {
+                let mut pages = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        page_number(v, limit).ok_or_else(|| {
+                            format!("target_pages[{i}] must be an integer between 1 and {limit}.")
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                pages.sort_unstable();
+                pages.dedup();
+                return Ok(Self::Targets(pages));
+            }
+        }
+        let Some(raw) = table.filter(|v| !v.is_null()) else {
+            return Ok(Self::All);
+        };
+        let error = "table_pages must be [start_page, end_page].";
+        let Some([start, end]) = raw.as_array().map(Vec::as_slice) else {
+            return Err(error.into());
+        };
+        let start = page_number(start, MAX_READING_PAGES).ok_or(error)?;
+        let end = page_number(end, MAX_READING_PAGES)
+            .filter(|p| *p >= start)
+            .ok_or(error)?;
+        if end > limit {
+            return Err(format!(
+                "table_pages end_page ({end}) exceeds page_count ({limit})."
+            ));
+        }
+        Ok(Self::Table([start, end]))
+    }
+
+    pub fn hints(&self) -> (Option<&[usize]>, Option<&[usize]>) {
+        match self {
+            Self::All => (None, None),
+            Self::Table(range) => (Some(range), None),
+            Self::Targets(pages) => (None, Some(pages)),
+        }
+    }
+}
+
 pub const ECI_SEGMENT_REPORT: &str = "eci_assembly_segment_electors";
 
 /// A short printed region name in the pinned election table. This field

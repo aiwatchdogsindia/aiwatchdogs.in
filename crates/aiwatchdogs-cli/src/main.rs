@@ -44,7 +44,7 @@ use aiwatchdogs_cli::providers::{
 };
 use aiwatchdogs_cli::reading::{
     build_coding_agent_reading_bundle_with_meta, build_coding_agent_swarm_bundle_with_meta,
-    extract_records_to_reading_pages, render_pdf_pages_to_pngs_with_options_cancelable_async,
+    prepare_reading_pages, render_pdf_pages_to_pngs_with_options_cancelable_async,
     resolve_writable_bundle_target, safe_child_path, sanitize_task_id_filename_component,
     write_bundle_safely, ReadingPagesOutput, MAX_SCAN_RENDER_PAGES,
 };
@@ -4006,29 +4006,6 @@ fn select_pages_to_render_scans_with_mode(
     ((1..=MAX_SCAN_RENDER_PAGES).collect(), true)
 }
 
-fn extract_reading_page_hints(
-    payload: &Map<String, Value>,
-) -> (Option<Vec<usize>>, Option<Vec<usize>>) {
-    let reading_ctx = payload
-        .get("context")
-        .and_then(|c| c.get("reading"))
-        .and_then(Value::as_object);
-    let extract_pages_vec = |k: &str| -> Option<Vec<usize>> {
-        reading_ctx
-            .and_then(|rc| rc.get(k))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
-                    .collect()
-            })
-    };
-    (
-        extract_pages_vec("table_pages"),
-        extract_pages_vec("target_pages"),
-    )
-}
-
 async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     cmd_read_claim_with_cancel(args, spawn_signal_cancel()).await
 }
@@ -4209,14 +4186,7 @@ async fn cmd_read_claim_with_cancel(
         }
     };
 
-    let (table_pages, target_pages) = extract_reading_page_hints(&payload);
-    let reading_pages: ReadingPagesOutput = match extract_records_to_reading_pages(
-        &dataset.records,
-        table_pages.as_deref(),
-        target_pages.as_deref(),
-        200,
-        25,
-    ) {
+    let (selection, reading_pages) = match prepare_reading_pages(&payload, &dataset.records) {
         Ok(out) => out,
         Err(msg) => {
             let _ = release_claimed_lease_and_disconnect(
@@ -4230,6 +4200,7 @@ async fn cmd_read_claim_with_cancel(
             return ExitCode::from(1);
         }
     };
+    let (table_pages, target_pages) = selection.hints();
     let page_texts = reading_pages.pages.clone();
 
     // CL-01: Sanitize untrusted remote task.id strictly to ^[A-Za-z0-9_-]{1,128}$ before building
@@ -4301,11 +4272,8 @@ async fn cmd_read_claim_with_cancel(
                     return ExitCode::from(1);
                 }
             };
-            let (pages, is_fallback_probe) = select_pages_to_render_scans_with_mode(
-                &page_texts,
-                table_pages.as_deref(),
-                target_pages.as_deref(),
-            );
+            let (pages, is_fallback_probe) =
+                select_pages_to_render_scans_with_mode(&page_texts, table_pages, target_pages);
             let Some(render_res) = run_scan_render_cancellable(
                 pdf_bytes,
                 pages,
@@ -5250,15 +5218,9 @@ async fn cmd_swarm_claim_with_cancel(
                     }
                     Some(Ok(ds)) => {
                         doc_sha = Some(ds.sha256.clone());
-                        let (table_pages, target_pages) = extract_reading_page_hints(&payload);
-                        match extract_records_to_reading_pages(
-                            &ds.records,
-                            table_pages.as_deref(),
-                            target_pages.as_deref(),
-                            200,
-                            25,
-                        ) {
-                            Ok(pages_out) => {
+                        match prepare_reading_pages(&payload, &ds.records) {
+                            Ok((selection, pages_out)) => {
+                                let (table_pages, target_pages) = selection.hints();
                                 if args.render_scans && ds.format.eq_ignore_ascii_case("pdf") {
                                     match run_cancellable(
                                         load_pdf_bytes_for_scan_render(
@@ -5295,8 +5257,8 @@ async fn cmd_swarm_claim_with_cancel(
                                                         let (pnums, is_fallback_probe) =
                                                             select_pages_to_render_scans_with_mode(
                                                                 &pages_out.pages,
-                                                                table_pages.as_deref(),
-                                                                target_pages.as_deref(),
+                                                                table_pages,
+                                                                target_pages,
                                                             );
                                                         match run_scan_render_cancellable(
                                                             pdf_bytes,

@@ -5835,28 +5835,8 @@ impl AgentRunner {
                         .to_string(),
                 ));
             }
-            let reading_ctx = payload
-                .get("context")
-                .and_then(|c| c.get("reading"))
-                .and_then(Value::as_object);
-            let extract_usize_vec = |key: &str| -> Option<Vec<usize>> {
-                reading_ctx
-                    .and_then(|rc| rc.get(key))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
-                            .collect()
-                    })
-            };
-            let table_pages = extract_usize_vec("table_pages");
-            let target_pages = extract_usize_vec("target_pages");
-            let page_texts = automatic_reading_pages(
-                &dataset.records,
-                table_pages.as_deref(),
-                target_pages.as_deref(),
-            )
-            .map_err(TaskExecError::ReadingVerificationFailed)?;
+            let page_texts = automatic_reading_pages(&payload, &dataset.records)
+                .map_err(TaskExecError::ReadingVerificationFailed)?;
             if page_texts.is_empty() {
                 return Err(TaskExecError::ReadingVerificationFailed(
                     "No readable PDF pages or structured records were extracted for R1 document reading."

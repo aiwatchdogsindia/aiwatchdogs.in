@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use aiwatchdogs_core::safety::{scrub_pii, truncate_preserving_redaction_tokens};
 use aiwatchdogs_engines::{verify_document_extraction, VerificationOutcome};
-use aiwatchdogs_projects::reading::{eci_state_label, reading_settings, ECI_SEGMENT_REPORT};
+use aiwatchdogs_projects::reading::{
+    eci_state_label, reading_page_count, reading_settings, ReadingPageSelection, ECI_SEGMENT_REPORT,
+};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -477,15 +479,30 @@ fn has_page_selection(table: Option<&[usize]>, target: Option<&[usize]>) -> bool
     table.is_some_and(|pages| !pages.is_empty()) || target.is_some_and(|pages| !pages.is_empty())
 }
 
+/// Use one page selection for manual claims, scan rendering and workers.
+pub fn prepare_reading_pages(
+    payload: &Map<String, Value>,
+    records: &[Map<String, Value>],
+) -> Result<(ReadingPageSelection, ReadingPagesOutput), String> {
+    let ctx = reading_settings(payload);
+    let selection = ReadingPageSelection::parse(
+        ctx.get("table_pages"),
+        ctx.get("target_pages"),
+        reading_page_count(ctx.get("page_count"))?,
+    )?;
+    let (table, target) = selection.hints();
+    let output = extract_records_to_reading_pages(records, table, target, 200, 25)?;
+    Ok((selection, output))
+}
+
 /// Manual bundles expose their omission counts for inspection. An automatic
 /// reader may only submit when it receives the entire requested scope.
 pub(crate) fn automatic_reading_pages(
+    payload: &Map<String, Value>,
     records: &[Map<String, Value>],
-    table_pages: Option<&[usize]>,
-    target_pages: Option<&[usize]>,
 ) -> Result<BTreeMap<usize, String>, String> {
-    let reading = extract_records_to_reading_pages(records, table_pages, target_pages, 200, 25)?;
-    if reading.truncated && !has_page_selection(table_pages, target_pages) {
+    let (selection, reading) = prepare_reading_pages(payload, records)?;
+    if reading.truncated && selection == ReadingPageSelection::All {
         return Err(format!("Only {} of {} rows fit in an automatic reading. Select a smaller page range or inspect the source manually.",reading.included_records,reading.total_records));
     }
     Ok(reading.pages)
@@ -3182,21 +3199,72 @@ mod tests {
         assert!(check_reading_prompt_size(&pages).is_err());
     }
 
+    fn payload_for_pages(ctx: Value) -> Map<String, Value> {
+        Map::from_iter([("context".into(), json!({"reading":ctx}))])
+    }
+
+    #[test]
+    fn page_hints_do_not_drop_invalid_entries_or_fall_back_to_the_document() {
+        let records: Vec<_> = (1..=3)
+            .map(|p| {
+                Map::from_iter([
+                    ("page".to_string(), json!(p)),
+                    ("raw_text".to_string(), json!(format!("Page {p}"))),
+                ])
+            })
+            .collect();
+        for ctx in [
+            json!({"target_pages":[2,"oops"]}),
+            json!({"target_pages":"bad","table_pages":[2,3]}),
+            json!({"target_pages":[2,4],"page_count":3}),
+            json!({"table_pages":[2,null,3]}),
+            json!({"table_pages":[2,3],"page_count":2}),
+            json!({"table_pages":[3,1]}),
+            json!({"page_count":0}),
+            json!({"target_pages":[1,0]}),
+        ] {
+            let payload = payload_for_pages(ctx.clone());
+            assert!(prepare_reading_pages(&payload, &records).is_err(), "{ctx}");
+            assert!(
+                automatic_reading_pages(&payload, &records).is_err(),
+                "{ctx}"
+            );
+        }
+        for (ctx, expected) in [
+            (
+                json!({"target_pages":[3,1,1],"table_pages":[1,3]}),
+                vec![1, 3],
+            ),
+            (json!({"target_pages":[2],"table_pages":[2]}), vec![2]),
+            (json!({"target_pages":[],"table_pages":[2,3]}), vec![2, 3]),
+            (json!({"target_pages":null}), vec![1, 2, 3]),
+        ] {
+            let payload = payload_for_pages(ctx);
+            let (_, manual) = prepare_reading_pages(&payload, &records).unwrap();
+            let automatic = automatic_reading_pages(&payload, &records).unwrap();
+            assert_eq!(automatic.keys().copied().collect::<Vec<_>>(), expected);
+            assert_eq!(manual.pages, automatic);
+        }
+    }
+
     #[test]
     fn scoped_structured_reading_selects_pages_before_limiting_rows() {
         let records: Vec<_> = (1..=226)
             .map(|i| Map::from_iter([("value".to_owned(), json!(i))]))
             .collect();
-        assert!(automatic_reading_pages(&records, None, None).is_err());
-        assert!(automatic_reading_pages(&records, None, Some(&[])).is_err());
+        assert!(automatic_reading_pages(&Map::new(), &records).is_err());
+        assert!(
+            automatic_reading_pages(&payload_for_pages(json!({"target_pages":[]})), &records)
+                .is_err()
+        );
         assert_eq!(
-            automatic_reading_pages(&records, None, Some(&[9, 10]))
+            automatic_reading_pages(&payload_for_pages(json!({"target_pages":[9,10]})), &records)
                 .unwrap()
                 .len(),
             2
         );
         assert_eq!(
-            automatic_reading_pages(&records[..200], None, None)
+            automatic_reading_pages(&Map::new(), &records[..200])
                 .unwrap()
                 .len(),
             8
