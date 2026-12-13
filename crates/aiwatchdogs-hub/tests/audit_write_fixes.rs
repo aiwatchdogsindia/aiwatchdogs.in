@@ -4761,6 +4761,268 @@ async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_part
 // 13. Wave 3 — W3-AWD-H05: submit_task Honors Deferred pending_sync_json
 // =========================================================================
 
+async fn claim_before_catalog_update(
+    dir: &TempDir,
+    updated: Value,
+    move_project: bool,
+) -> (DeskService, String, Value) {
+    let (desk, pdir) = make_desk(dir).await;
+    let task = sample_task("leased", "Original", "M5", json!({}));
+    write_manifest(&pdir, "initial", "M5", vec![task]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let (_, token) = register_agent(
+        &desk,
+        "lease_worker",
+        "Claude Code",
+        "claude-opus-4-6",
+        "203.0.113.26",
+        Some("gh-lease-worker"),
+    )
+    .await;
+    let claim = desk
+        .claim_next_task(ClaimParams {
+            token: Some(token.clone()),
+            task_id: Some(aiwatchdogs_projects::project_task_id("leased")),
+            request_id: Some("lease-input-replay".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    if move_project {
+        write_manifest(
+            &pdir,
+            "initial",
+            "M5",
+            vec![sample_task("other", "Other", "M5", json!({}))],
+        );
+        write_manifest(&pdir, "replacement", "M5", vec![updated]);
+    } else {
+        write_manifest(&pdir, "initial", "M5", vec![updated]);
+    }
+    desk.sync_projects_from_dir(&pdir)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{e:?} {:?}",
+                aiwatchdogs_projects::try_load_projects(&pdir)
+                    .unwrap()
+                    .invalid
+            )
+        });
+    (desk, token, claim)
+}
+
+#[tokio::test]
+async fn lease_input_claim_replay_keeps_original_instructions_and_estimate() {
+    let dir = TempDir::new().unwrap();
+    let mut task = sample_task("leased", "Replacement", "M5", json!({"cohort":"A"}));
+    task["instructions"] = json!("Review page four only.");
+    task["estimated_tokens"] = json!(20000);
+    let (desk, token, original) = claim_before_catalog_update(&dir, task, false).await;
+    let replay = desk
+        .claim_next_task(ClaimParams {
+            token: Some(token),
+            request_id: Some("lease-input-replay".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original["lease_id"], replay["lease_id"]);
+    assert_eq!(original["task"], replay["task"]);
+}
+
+async fn expect_revised_task_to_requeue(task: Value, moved: bool) {
+    let dir = TempDir::new().unwrap();
+    let (desk, token, original) = claim_before_catalog_update(&dir, task.clone(), moved).await;
+    let lease = original["lease_id"].as_str().unwrap();
+    let result = desk.submit_task(&json!({
+        "lease_id": lease,
+        "outcome": "cleared",
+        "entity_name": "Ministry of Finance",
+        "summary": "Cleared using the original instructions.",
+        "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf",
+        "metrics": {"records_scanned": 5, "cleared_count": 5, "monetary_audited_inr": 1000.0}
+    }), Some(&token), None).await;
+    assert_eq!(
+        result
+            .expect_err("superseded work cannot settle the new definition")
+            .status,
+        StatusCode::CONFLICT
+    );
+
+    let read = desk.db.read().await;
+    let row = read.query_opt(
+        "SELECT status, mission_slug, instructions, payload_json, pending_sync_json, lease_id, claim_request_id FROM tasks WHERE id = ?",
+        &[DbValue::from(original["task"]["id"].as_str().unwrap())],
+    ).await.unwrap().unwrap();
+    assert_eq!(row.get_str("status"), "queued");
+    assert_eq!(
+        row.get_str("mission_slug"),
+        if moved { "replacement" } else { "initial" }
+    );
+    assert_eq!(row.get_str("instructions"), task["instructions"]);
+    let actual: Value = serde_json::from_str(&row.get_str("payload_json")).unwrap();
+    assert_eq!(actual, task["payload"]);
+    for key in ["pending_sync_json", "lease_id", "claim_request_id"] {
+        assert!(row.get_opt_str(key).is_none(), "{key}");
+    }
+    let remaining = read
+        .query_opt(
+            "SELECT COUNT(*) AS n FROM lease_attributions WHERE lease_id = ?",
+            &[DbValue::from(lease)],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining.get_i64("n"), 0);
+    if moved {
+        for slug in ["initial", "replacement"] {
+            let mission = read
+                .query_opt(
+                    "SELECT total_tasks FROM missions WHERE slug = ?",
+                    &[DbValue::from(slug)],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(mission.get_i64("total_tasks"), 1, "{slug}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn lease_input_deferred_retirement_updates_counts_across_lease_endings() {
+    for path in ["release", "expiry", "disconnect", "revoke"] {
+        let dir = TempDir::new().unwrap();
+        let (desk, token, original) = claim_before_catalog_update(
+            &dir,
+            sample_task("other", "Other", "M5", json!({})),
+            false,
+        )
+        .await;
+        match path {
+            "release" => {
+                desk.release_task(
+                    original["lease_id"].as_str().unwrap(),
+                    "interrupted",
+                    None,
+                    Some(&token),
+                )
+                .await
+                .unwrap();
+            }
+            "expiry" => {
+                let mut tx = desk.db.tx().await.unwrap();
+                tx.execute("UPDATE tasks SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE status = 'claimed'", &[]).await.unwrap();
+                tx.commit().await.unwrap();
+                assert_eq!(desk.reclaim_expired_leases().await.unwrap(), 1);
+            }
+            "disconnect" => {
+                desk.disconnect_agent_instance(Some(&token), None, None, None, true)
+                    .await
+                    .unwrap();
+            }
+            "revoke" => {
+                desk.revoke_agent_token(Some(&token)).await.unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let read = desk.db.read().await;
+        let mission = read
+            .query_opt(
+                "SELECT total_tasks FROM missions WHERE slug = 'initial'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mission.get_i64("total_tasks"), 1, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn lease_input_simultaneous_transfers_refresh_the_same_two_totals() {
+    let dir = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&dir).await;
+    let manifest = |slug, ids: &[&str]| {
+        write_manifest(
+            &pdir,
+            slug,
+            "M5",
+            ids.iter()
+                .map(|id| sample_task(id, id, "M5", json!({})))
+                .collect(),
+        );
+    };
+    manifest("initial", &["stay", "moving-one", "moving-two"]);
+    manifest("replacement", &["target"]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let mut claims = Vec::new();
+    for (id, handle, ip) in [
+        ("moving-one", "transfer_one", "203.0.113.11"),
+        ("moving-two", "transfer_two", "203.0.113.12"),
+    ] {
+        let (_, token) = register_agent(&desk, handle, "Codex", "gpt-5.4", ip, Some(handle)).await;
+        let claim = desk
+            .claim_next_task(ClaimParams {
+                token: Some(token.clone()),
+                task_id: Some(aiwatchdogs_projects::project_task_id(id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        claims.push((claim["lease_id"].as_str().unwrap().to_owned(), token));
+    }
+    manifest("initial", &["stay"]);
+    manifest("replacement", &["target", "moving-one", "moving-two"]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let release =
+        |i: usize| desk.release_task(&claims[i].0, "interrupted", None, Some(&claims[i].1));
+    let (first, second) = tokio::join!(release(0), release(1));
+    first.unwrap();
+    second.unwrap();
+    let read = desk.db.read().await;
+    for (slug, count) in [("initial", 1), ("replacement", 3)] {
+        let mission = read
+            .query_opt(
+                "SELECT total_tasks FROM missions WHERE slug = ?",
+                &[DbValue::from(slug)],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mission.get_i64("total_tasks"), count, "{slug}");
+    }
+}
+
+#[tokio::test]
+async fn lease_input_changes_in_context_and_source_selection_requeue() {
+    for extra in [
+        json!({"context": {"field_mapping": {"price": "amount_inr"}}}),
+        json!({"context": {"as_of_date": "2026-10-31"}}),
+        json!({"archive_member": "district-02.csv"}),
+        json!({"fallback_urls": ["https://www.indiabudget.gov.in/doc/eb/sbe2.pdf"]}),
+        json!({"records": [{"amount": 45}]}),
+    ] {
+        expect_revised_task_to_requeue(sample_task("leased", "Original", "M5", extra), false).await;
+    }
+}
+
+#[tokio::test]
+async fn lease_input_changed_instructions_requeue_even_if_url_is_identical() {
+    let mut task = sample_task("leased", "Original", "M5", json!({}));
+    task["instructions"] = json!("Review the second table only.");
+    expect_revised_task_to_requeue(task, false).await;
+}
+
+#[tokio::test]
+async fn lease_input_moving_a_task_does_not_credit_the_new_mission() {
+    expect_revised_task_to_requeue(sample_task("leased", "Original", "M5", json!({})), true).await;
+}
+
 #[tokio::test]
 async fn w3_awd_h05_submit_honors_pending_sync_retire_and_update() {
     let tmp = TempDir::new().expect("tempdir");

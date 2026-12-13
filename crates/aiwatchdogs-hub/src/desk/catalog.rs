@@ -879,6 +879,7 @@ impl DeskService {
                         }
                     } else if ex_status == "claimed" {
                         let full_unchanged = ex_mid == actual_mid
+                            && ex.get_str("mission_slug") == slug
                             && ex.get_str("methodology_code") == t_method
                             && ex.get_str("task_type") == t_type
                             && ex.get_str("title") == t_title
@@ -1147,6 +1148,8 @@ impl DeskService {
                     // so release/expiry/revoke/submit reconciles cleanly without dropping updates.
                     let pending_sync = json!({
                         "action": "update",
+                        "mission_id": actual_mid,
+                        "mission_slug": slug,
                         "title": title,
                         "instructions": instructions,
                         "payload_json": payload_str,
@@ -1160,17 +1163,9 @@ impl DeskService {
                     });
                     let updated_claimed = tx
                         .execute(
-                            "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, instructions = ?, \
-                             estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, \
-                             pending_sync_json = ?, updated_at = ? \
+                            "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
                              WHERE id = ? AND status = 'claimed'",
                             &[
-                                DbValue::from(actual_mid.as_str()),
-                                DbValue::from(slug.as_str()),
-                                DbValue::from(title.as_str()),
-                                DbValue::from(instructions.as_str()),
-                                DbValue::from(est_tokens),
-                                DbValue::from(est_basis.as_str()),
                                 DbValue::from(dumps_json(&pending_sync)),
                                 DbValue::from(now.as_str()),
                                 DbValue::from(tid.as_str()),
@@ -1291,6 +1286,8 @@ impl DeskService {
                     if updated_idle == 0 {
                         let pending_sync = json!({
                             "action": "update",
+                            "mission_id": actual_mid,
+                            "mission_slug": slug,
                             "title": title,
                             "instructions": instructions,
                             "payload_json": payload_str,
@@ -1304,17 +1301,9 @@ impl DeskService {
                         });
                         let deferred = tx
                             .execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, instructions = ?, \
-                                 estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, \
-                                 pending_sync_json = ?, updated_at = ? \
+                                "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
                                  WHERE id = ? AND status = 'claimed'",
                                 &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(title.as_str()),
-                                    DbValue::from(instructions.as_str()),
-                                    DbValue::from(est_tokens),
-                                    DbValue::from(est_basis.as_str()),
                                     DbValue::from(dumps_json(&pending_sync)),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(tid.as_str()),

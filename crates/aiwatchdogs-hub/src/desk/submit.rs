@@ -34,116 +34,6 @@ fn non_null_field<'a>(primary: &'a Value, fallback: &'a Value, key: &str) -> Opt
         .or_else(|| fallback.get(key).filter(|v| !v.is_null()))
 }
 
-/// Returns `true` when a deferred catalog `"update"` (`pending_sync_json`) modifies material
-/// execution inputs — methodology, task type, pinned SHA-256 digests, source/dataset URLs,
-/// reading pages, discovery seeds/domains, or UB1 budget line keys — invalidating work computed
-/// against the old leased payload (`W3-AWD-H05`).
-fn pending_sync_update_changes_execution_inputs(old_task: &DbRow, pending: &Value) -> bool {
-    if let Some(new_method) = pending
-        .get("methodology_code")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !new_method.eq_ignore_ascii_case(old_task.get_str("methodology_code").trim()) {
-            return true;
-        }
-    }
-    if let Some(new_type) = pending
-        .get("task_type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !new_type.eq_ignore_ascii_case(old_task.get_str("task_type").trim()) {
-            return true;
-        }
-    }
-    let Some(new_pj_raw) = pending.get("payload_json").and_then(Value::as_str) else {
-        return false;
-    };
-    let old_pj = loads_json(old_task.get_opt_str("payload_json").as_deref(), json!({}));
-    let new_pj = loads_json(Some(new_pj_raw), json!({}));
-
-    fn norm_ptr_val(v: &Value, ptr: &str, lowercase: bool) -> Option<Value> {
-        let raw = v.pointer(ptr)?;
-        match raw {
-            Value::Null => None,
-            Value::String(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    None
-                } else if lowercase {
-                    Some(Value::String(t.to_ascii_lowercase()))
-                } else {
-                    Some(Value::String(t.to_string()))
-                }
-            }
-            Value::Array(arr) => {
-                let norm: Vec<Value> = arr
-                    .iter()
-                    .filter_map(|item| match item {
-                        Value::Null => None,
-                        Value::String(s) => {
-                            let t = s.trim();
-                            if t.is_empty() {
-                                None
-                            } else if lowercase {
-                                Some(Value::String(t.to_ascii_lowercase()))
-                            } else {
-                                Some(Value::String(t.to_string()))
-                            }
-                        }
-                        other => Some(other.clone()),
-                    })
-                    .collect();
-                if norm.is_empty() {
-                    None
-                } else {
-                    Some(Value::Array(norm))
-                }
-            }
-            other => Some(other.clone()),
-        }
-    }
-
-    for (ptr, lowercase) in [
-        ("/expected_sha256", true),
-        ("/sha256", true),
-        ("/secondary_expected_sha256", true),
-        ("/secondary_sha256", true),
-        ("/context/reading/expected_sha256", true),
-        ("/retrieval_url", false),
-        ("/source_url", false),
-        ("/dataset_url", false),
-        ("/secondary_url", false),
-        ("/secondary_retrieval_url", false),
-        ("/release_url", false),
-        ("/portal_url", false),
-        ("/record_url", false),
-        ("/seed_urls", false),
-        ("/url", false),
-        ("/urls", false),
-        ("/context/reading/source_url", false),
-        ("/context/reading/retrieval_url", false),
-        ("/context/reading/page", false),
-        ("/context/reading/pages", false),
-        ("/context/source_discovery/seed_urls", false),
-        ("/context/discovery/seed_urls", false),
-        ("/context/source_discovery/allowed_domains", true),
-    ] {
-        if norm_ptr_val(&old_pj, ptr, lowercase) != norm_ptr_val(&new_pj, ptr, lowercase) {
-            return true;
-        }
-    }
-
-    old_task
-        .get_str("methodology_code")
-        .trim()
-        .eq_ignore_ascii_case("UB1")
-        && ub_line_keys(&old_pj) != ub_line_keys(&new_pj)
-}
-
 /// Preserve validated `/v1/desk/leases/{id}/submit` idempotency metadata (`submission_sha256` and
 /// `protocol_outcome`) inside the whitelisted `tasks.output_json` payload without persisting any
 /// arbitrary untrusted top-level keys (VB-M24 + VB-L28).
@@ -1433,7 +1323,8 @@ impl DeskService {
                         )
                         .await?;
                     if requeued_rows == 1 {
-                        Self::apply_pending_sync_on_tx(&mut tx, &p_tid, &now).await?;
+                        let mut totals = leases::MissionTaskTotals::default();
+                        Self::apply_pending_sync_on_tx(&mut tx, &p_tid, &now, &mut totals).await?;
                         tx.execute(
                             "DELETE FROM lease_attributions WHERE lease_id = ?",
                             &[DbValue::from(lease_id)],
@@ -1451,6 +1342,7 @@ impl DeskService {
                         )
                         .await?;
                         Self::repoint_agent_current_task(&mut tx, &aid, &p_tid).await?;
+                        totals.refresh(&mut tx).await?;
                         tx.commit().await?;
                     }
                     return Err(HubError::conflict(format!(

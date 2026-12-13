@@ -1000,6 +1000,36 @@ fn push_pv_row_into_participants(
     });
 }
 
+/// Deferred task changes can move a primary task between missions or retire
+/// it. Collect touched missions across a batch so mission locks always follow
+/// task/instance locks and are acquired in the same order as catalog sync.
+#[derive(Default)]
+pub(super) struct MissionTaskTotals(std::collections::BTreeSet<String>);
+
+impl MissionTaskTotals {
+    pub(super) async fn refresh(self, tx: &mut DbTx<'_>) -> Result<(), DbError> {
+        for id in self.0 {
+            if tx.is_postgres() {
+                // Take the lock before counting, so a concurrent change that
+                // just committed is visible to the count under READ COMMITTED.
+                tx.query_opt(
+                    "SELECT id FROM missions WHERE id = ? FOR UPDATE",
+                    &[DbValue::from(id.as_str())],
+                )
+                .await?;
+            }
+            tx.execute(
+                "UPDATE missions SET total_tasks = (SELECT COUNT(*) FROM tasks \
+                 WHERE mission_id = ? AND task_type != 'peer_verify' \
+                 AND status NOT IN ('retired', 'quarantined')) WHERE id = ?",
+                &[DbValue::from(id.as_str()), DbValue::from(id.as_str())],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 impl DeskService {
     // -----------------------------------------------------------------------
     // Atomic Lease Desk
@@ -1014,7 +1044,9 @@ impl DeskService {
         let now = utc_now_iso();
         for _ in 0..5 {
             let mut tx = self.db.tx_no_bump().await?;
-            let reclaimed = Self::reclaim_expired_on_tx(&mut tx, &now, 100).await?;
+            let mut totals = MissionTaskTotals::default();
+            let reclaimed = Self::reclaim_expired_on_tx(&mut tx, &now, 100, &mut totals).await?;
+            totals.refresh(&mut tx).await?;
             if reclaimed > 0 {
                 tx.mark_mutated();
             }
@@ -1032,10 +1064,11 @@ impl DeskService {
         tx: &mut DbTx<'_>,
         task_id: &str,
         now: &str,
+        totals: &mut MissionTaskTotals,
     ) -> Result<(), DbError> {
         let Some(row) = tx
             .query_opt(
-                "SELECT status, pending_sync_json FROM tasks WHERE id = ? LIMIT 1",
+                "SELECT status, pending_sync_json, mission_id, task_type FROM tasks WHERE id = ? LIMIT 1",
                 &[DbValue::from(task_id)],
             )
             .await?
@@ -1054,6 +1087,9 @@ impl DeskService {
         let pending = loads_json(Some(&raw), Value::Null);
         let action = pending.get("action").and_then(Value::as_str).unwrap_or("");
         if action == "retire" {
+            if row.get_str("task_type") != "peer_verify" {
+                totals.0.insert(row.get_str("mission_id"));
+            }
             tx.execute(
                 "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
                  WHERE id = ? AND status = 'queued'",
@@ -1078,6 +1114,17 @@ impl DeskService {
                 .get("task_type")
                 .and_then(Value::as_str)
                 .unwrap_or("anomaly_scan");
+            let old_mid = row.get_str("mission_id");
+            let new_mid = pending
+                .get("mission_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&old_mid);
+            if old_mid != new_mid
+                || (row.get_str("task_type") == "peer_verify") != (task_type == "peer_verify")
+            {
+                totals.0.insert(old_mid.clone());
+                totals.0.insert(new_mid.to_string());
+            }
             let dataset_key = pending
                 .get("dataset_key")
                 .and_then(Value::as_str)
@@ -1096,7 +1143,8 @@ impl DeskService {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             tx.execute(
-                "UPDATE tasks SET title = ?, instructions = ?, payload_json = ?, methodology_code = ?, \
+                "UPDATE tasks SET mission_id = COALESCE(?, mission_id), mission_slug = COALESCE(?, mission_slug), \
+                 title = ?, instructions = ?, payload_json = ?, methodology_code = ?, \
                  task_type = ?, dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
                  estimated_tokens = ?, estimate_basis = ?, \
                  permanent_fail_handles_json = '[]', handle_cooldowns_json = '{}', \
@@ -1104,6 +1152,8 @@ impl DeskService {
                  pending_sync_json = NULL, updated_at = ? \
                  WHERE id = ? AND status = 'queued'",
                 &[
+                    DbValue::from(pending.get("mission_id").and_then(Value::as_str)),
+                    DbValue::from(pending.get("mission_slug").and_then(Value::as_str)),
                     DbValue::from(title),
                     DbValue::from(instructions),
                     DbValue::from(payload_json),
@@ -1133,6 +1183,7 @@ impl DeskService {
         tx: &mut DbTx<'_>,
         now: &str,
         batch_limit: i64,
+        totals: &mut MissionTaskTotals,
     ) -> Result<usize, DbError> {
         let now_dt = parse_iso_utc(now).unwrap_or_else(Utc::now);
         let lock_clause = if tx.is_postgres() {
@@ -1250,7 +1301,7 @@ impl DeskService {
                 true,
             )
             .await?;
-            Self::apply_pending_sync_on_tx(tx, &tid, now).await?;
+            Self::apply_pending_sync_on_tx(tx, &tid, now, totals).await?;
             if let Some(ref a) = aid {
                 Self::repoint_agent_current_task_nonblocking(tx, a, &tid).await?;
             }
@@ -1265,6 +1316,7 @@ impl DeskService {
         tx: &mut DbTx<'_>,
         agent_id: &str,
         now: &str,
+        totals: &mut MissionTaskTotals,
     ) -> Result<usize, DbError> {
         let now_dt = parse_iso_utc(now).unwrap_or_else(Utc::now);
         let lock_clause = if tx.is_postgres() {
@@ -1381,7 +1433,7 @@ impl DeskService {
                 true,
             )
             .await?;
-            Self::apply_pending_sync_on_tx(tx, &tid, now).await?;
+            Self::apply_pending_sync_on_tx(tx, &tid, now, totals).await?;
             // W3-AWD-H03: Non-blocking repoint avoids PG 40P01 AB-BA deadlock when holding
             // tasks(tid) before agents(agent_id) is locked in claim_next_task_with_options.
             Self::repoint_agent_current_task_nonblocking(tx, agent_id, &tid).await?;
@@ -3792,8 +3844,11 @@ impl DeskService {
         // `agents -> findings -> tasks` (eliminating PG AB-BA deadlocks `40P01` and preventing
         // claim errors from rolling back expired-lease reclaims).
         let mut tx = self.db.tx_no_bump().await?;
-        let reclaimed_global = Self::reclaim_expired_on_tx(&mut tx, &now, 100).await?;
-        let reclaimed_self = Self::reclaim_expired_for_agent_on_tx(&mut tx, &aid, &now).await?;
+        let mut totals = MissionTaskTotals::default();
+        let reclaimed_global = Self::reclaim_expired_on_tx(&mut tx, &now, 100, &mut totals).await?;
+        let reclaimed_self =
+            Self::reclaim_expired_for_agent_on_tx(&mut tx, &aid, &now, &mut totals).await?;
+        totals.refresh(&mut tx).await?;
         if reclaimed_global > 0 || reclaimed_self > 0 {
             tx.mark_mutated();
             tx.commit().await?;
@@ -6301,10 +6356,12 @@ impl DeskService {
             is_disconnect,
         )
         .await?;
+        let mut totals = MissionTaskTotals::default();
         if !auto_quarantined {
-            Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
+            Self::apply_pending_sync_on_tx(&mut tx, &tid, &now, &mut totals).await?;
         }
         Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;
+        totals.refresh(&mut tx).await?;
 
         let mut envelopes = Vec::new();
         let mut ev_map = Map::new();

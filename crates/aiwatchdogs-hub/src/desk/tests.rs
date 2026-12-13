@@ -100,6 +100,32 @@ fn sample_task(id: &str, title: &str, est: i64, extra_payload: Value) -> Value {
 }
 
 #[test]
+fn lease_input_reading_schema_and_nested_context_are_material() {
+    let original = json!({
+        "cohort": "before",
+        "context": {"reading": {"min_rows": 2, "extraction_schema": {"fields": ["place", "amount"]}}}
+    });
+    let mut revised = original.clone();
+    revised["cohort"] = json!("after");
+    assert!(!payload_inputs_changed(
+        &original.to_string(),
+        &serde_json::to_string_pretty(&revised).unwrap()
+    ));
+    for (path, replacement) in [
+        ("/context/reading/min_rows", json!(3)),
+        ("/context/reading/extraction_schema/fields/1", json!("year")),
+    ] {
+        let mut changed = revised.clone();
+        *changed.pointer_mut(path).unwrap() = replacement;
+        assert!(payload_inputs_changed(
+            &original.to_string(),
+            &changed.to_string()
+        ));
+    }
+    assert!(payload_inputs_changed("{}", "not JSON"));
+}
+
+#[test]
 fn reproduced_metrics_checks_tolerance_unwrapping_and_spoofing() {
     let finding = json!({"variance_pct": 42.5, "numerator": 100.0, "denominator": 200.0});
     let (ok, errs) = check_reproduced_metrics_consistency(

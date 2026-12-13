@@ -1,5 +1,53 @@
 use super::*;
 
+/// Compare the original assignment with a deferred catalog revision. Engines,
+/// loaders and reading agents consume different (and evolving) payload fields.
+/// Only known display metadata may change under a completed computation.
+pub(super) fn pending_sync_update_changes_execution_inputs(
+    old_task: &DbRow,
+    pending: &Value,
+) -> bool {
+    for key in [
+        "methodology_code",
+        "task_type",
+        "mission_id",
+        "mission_slug",
+        "instructions",
+        "financial_quantity_type",
+        "work_type",
+    ] {
+        if pending
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|new| new != old_task.get_str(key))
+        {
+            return true;
+        }
+    }
+    let Some(revised) = pending.get("payload_json").and_then(Value::as_str) else {
+        return false;
+    };
+    payload_inputs_changed(&old_task.get_str("payload_json"), revised)
+}
+
+pub(super) fn payload_inputs_changed(original: &str, revised: &str) -> bool {
+    if original == revised {
+        return false;
+    }
+    let (Ok(mut before), Ok(mut after)) = (
+        serde_json::from_str::<Value>(original),
+        serde_json::from_str::<Value>(revised),
+    ) else {
+        return true;
+    };
+    for payload in [&mut before, &mut after] {
+        if let Some(fields) = payload.as_object_mut() {
+            fields.remove("cohort");
+        }
+    }
+    before != after
+}
+
 /// Effective per-agent concurrent lease ceiling (defaults to 20; overrideable via
 /// `AIWATCHDOGS_MAX_CONCURRENT_LEASES_PER_AGENT` up to the hard ceiling of 100).
 pub fn effective_max_concurrent_leases() -> usize {
