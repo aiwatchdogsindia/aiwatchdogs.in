@@ -1020,30 +1020,30 @@ impl ExamScopeAnchors {
     }
 }
 
-fn scope_outcome_text_for_exam(
-    outcome_segments: &[TextSegment],
-    outcome_page_hint: Option<u32>,
-    outcome_tokens: &[String],
+fn scope_text_for_exam(
+    segments: &[TextSegment],
+    page_hint: Option<u32>,
+    tokens: &[String],
     exam_name: &str,
     exam_slug: &str,
     cycle_or_stage: &str,
     authority: &str,
 ) -> String {
-    if outcome_segments.is_empty() {
+    if segments.is_empty() {
         return String::new();
     }
 
-    let norm_outcome_tokens: Vec<String> = outcome_tokens
+    let norm_tokens: Vec<String> = tokens
         .iter()
         .map(|t| norm_search(t))
         .filter(|t| !t.is_empty())
         .collect();
 
     // Step 1: Segment/page-level scoping.
-    let selected_segments: Vec<&TextSegment> = if outcome_segments.len() > 1 {
-        let page_only: Vec<&TextSegment> = outcome_page_hint
+    let selected_segments: Vec<&TextSegment> = if segments.len() > 1 {
+        let page_only: Vec<&TextSegment> = page_hint
             .map(|pg| {
-                outcome_segments
+                segments
                     .iter()
                     .filter(|s| s.page == Some(pg))
                     .collect::<Vec<_>>()
@@ -1055,40 +1055,34 @@ fn scope_outcome_text_for_exam(
                 .map(|s| s.norm_text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            norm_outcome_tokens
+            norm_tokens
                 .iter()
                 .all(|t| match_token_in_norm(t, &page_combined).is_some())
         };
         if page_covers_all_tokens {
             page_only
         } else {
-            let hit_segs: Vec<&TextSegment> = outcome_segments
+            let hit_segs: Vec<&TextSegment> = segments
                 .iter()
                 .filter(|s| {
-                    norm_outcome_tokens
+                    norm_tokens
                         .iter()
                         .any(|t| match_token_in_norm(t, &s.norm_text).is_some())
                 })
                 .collect();
             if hit_segs.is_empty() {
-                outcome_segments.iter().collect()
+                segments.iter().collect()
             } else {
                 hit_segs
             }
         }
     } else {
-        outcome_segments.iter().collect()
+        segments.iter().collect()
     };
 
     // Step 2: Within-segment clause/unit scoping so another exam's cancellation in a shared
     // notice never leaks into the target exam's cross-check.
-    let anchors = ExamScopeAnchors::build(
-        exam_name,
-        exam_slug,
-        cycle_or_stage,
-        authority,
-        outcome_tokens,
-    );
+    let anchors = ExamScopeAnchors::build(exam_name, exam_slug, cycle_or_stage, authority, tokens);
 
     let mut all_units: Vec<String> = Vec::new();
     for seg in &selected_segments {
@@ -1434,133 +1428,123 @@ fn printed_count(number: &str, unit: Option<&str>) -> Option<i64> {
     to_int_opt(Some(&Value::String(format!("{number}e{exponent}"))))
 }
 
-fn verify_delay_days_in_segments<'a, I>(delay_days: i64, segments: I) -> bool
-where
-    I: IntoIterator<Item = &'a TextSegment>,
-{
+fn verify_delay_days(delay_days: i64, text: &str) -> bool {
     if delay_days <= 0 {
         return false;
     }
-    for seg in segments {
-        let folded = nfkc_compat_fold(&seg.raw_text);
-        let s0 = P9_REF_ORDINAL_RE.replace_all(&folded, "$1");
-        let s1 = P9_REF_ISO_RE.replace_all(&s0, " ");
-        let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " ");
-        let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " ");
-        let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " ");
-        let masked = TIME_SPAN_RE.replace_all(&s4, " ");
+    let folded = nfkc_compat_fold(text);
+    let s0 = P9_REF_ORDINAL_RE.replace_all(&folded, "$1");
+    let s1 = P9_REF_ISO_RE.replace_all(&s0, " ");
+    let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " ");
+    let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " ");
+    let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " ");
+    let masked = TIME_SPAN_RE.replace_all(&s4, " ");
 
-        for caps in DELAY_DURATION_RE.captures_iter(&masked) {
-            let Some(num_m) = caps.get(1) else { continue };
-            let Some(unit_m) = caps.get(2) else { continue };
-            let start = num_m.start();
-            let end = unit_m.end();
-            // Reject decimal fractions ("1.5 years"), slash/date fragments ("3/5 days"),
-            // hyphen-attached numbers ("ID-5 days" / "-5 days"), and ratio/clock fragments ("1:5 days").
-            let prev_char = masked[..start].chars().next_back();
-            let prev_prev_char = masked[..start].chars().rev().nth(1);
-            let bad_prefix = match prev_char {
-                Some('.' | '/' | '-') => true,
-                Some(':') => prev_prev_char.is_some_and(|c| c.is_ascii_digit()),
-                _ => false,
-            };
-            if bad_prefix {
-                continue;
-            }
-            let Ok(n) = num_m.as_str().parse::<i64>() else {
-                continue;
-            };
-            let unit = unit_m.as_str().to_ascii_lowercase();
-            let matched = if unit.starts_with("day") {
-                (n - delay_days).abs() <= 1
-            } else if unit.starts_with("week") {
-                (n.saturating_mul(7) - delay_days).abs() <= 3
-            } else if unit.starts_with("month") {
-                (n.saturating_mul(30) - delay_days).abs() <= 15
-            } else if unit.starts_with("year") {
-                (n.saturating_mul(365) - delay_days).abs() <= 30
-            } else {
-                false
-            };
-            if !matched {
-                continue;
-            }
-            // Enforce sentence-scoped delay context and reject boilerplate durations
-            // (age, experience, admit card validity, objection/within/prior windows).
-            let mut ctx_start = start.saturating_sub(140);
-            while ctx_start < start && !masked.is_char_boundary(ctx_start) {
-                ctx_start += 1;
-            }
-            if let Some(rel_sep) = masked[ctx_start..start].rfind(['.', ';', '\n']) {
-                ctx_start += rel_sep + 1;
-            }
-            let mut ctx_end = (end + 140).min(masked.len());
-            while ctx_end > end && !masked.is_char_boundary(ctx_end) {
-                ctx_end -= 1;
-            }
-            if let Some(rel_sep) = masked[end..ctx_end].find(['.', ';', '\n']) {
-                ctx_end = end + rel_sep;
-            }
-            let local_before = &masked[ctx_start..start];
-            let local_after = &masked[end..ctx_end];
-            if NON_DELAY_BOILERPLATE_PREFIX_RE.is_match(local_before)
-                || NON_DELAY_BOILERPLATE_SUFFIX_RE.is_match(local_after)
-            {
-                continue;
-            }
-            if !DELAY_CONTEXT_CUE_RE.is_match(&masked[ctx_start..ctx_end]) {
-                continue;
-            }
-            return true;
+    for caps in DELAY_DURATION_RE.captures_iter(&masked) {
+        let Some(num_m) = caps.get(1) else { continue };
+        let Some(unit_m) = caps.get(2) else { continue };
+        let start = num_m.start();
+        let end = unit_m.end();
+        // Reject decimal fractions ("1.5 years"), slash/date fragments ("3/5 days"),
+        // hyphen-attached numbers ("ID-5 days" / "-5 days"), and ratio/clock fragments ("1:5 days").
+        let prev_char = masked[..start].chars().next_back();
+        let prev_prev_char = masked[..start].chars().rev().nth(1);
+        let bad_prefix = match prev_char {
+            Some('.' | '/' | '-') => true,
+            Some(':') => prev_prev_char.is_some_and(|c| c.is_ascii_digit()),
+            _ => false,
+        };
+        if bad_prefix {
+            continue;
         }
+        let Ok(n) = num_m.as_str().parse::<i64>() else {
+            continue;
+        };
+        let unit = unit_m.as_str().to_ascii_lowercase();
+        let matched = if unit.starts_with("day") {
+            (n - delay_days).abs() <= 1
+        } else if unit.starts_with("week") {
+            (n.saturating_mul(7) - delay_days).abs() <= 3
+        } else if unit.starts_with("month") {
+            (n.saturating_mul(30) - delay_days).abs() <= 15
+        } else if unit.starts_with("year") {
+            (n.saturating_mul(365) - delay_days).abs() <= 30
+        } else {
+            false
+        };
+        if !matched {
+            continue;
+        }
+        // Enforce sentence-scoped delay context and reject boilerplate durations
+        // (age, experience, admit card validity, objection/within/prior windows).
+        let mut ctx_start = start.saturating_sub(140);
+        while ctx_start < start && !masked.is_char_boundary(ctx_start) {
+            ctx_start += 1;
+        }
+        if let Some(rel_sep) = masked[ctx_start..start].rfind(['.', ';', '\n']) {
+            ctx_start += rel_sep + 1;
+        }
+        let mut ctx_end = (end + 140).min(masked.len());
+        while ctx_end > end && !masked.is_char_boundary(ctx_end) {
+            ctx_end -= 1;
+        }
+        if let Some(rel_sep) = masked[end..ctx_end].find(['.', ';', '\n']) {
+            ctx_end = end + rel_sep;
+        }
+        let local_before = &masked[ctx_start..start];
+        let local_after = &masked[end..ctx_end];
+        if NON_DELAY_BOILERPLATE_PREFIX_RE.is_match(local_before)
+            || NON_DELAY_BOILERPLATE_SUFFIX_RE.is_match(local_after)
+        {
+            continue;
+        }
+        if !DELAY_CONTEXT_CUE_RE.is_match(&masked[ctx_start..ctx_end]) {
+            continue;
+        }
+        return true;
     }
     false
 }
 
-fn verify_affected_candidates_in_segments<'a, I>(count: i64, segments: I) -> bool
-where
-    I: IntoIterator<Item = &'a TextSegment>,
-{
+fn verify_affected_candidates(count: i64, text: &str) -> bool {
     if count <= 0 {
         return false;
     }
-    for seg in segments {
-        let folded = nfkc_compat_fold(&seg.raw_text);
-        let normalized = DASH_VARIANTS_RE.replace_all(&folded, "-");
-        // Leave a separator when masking a date. Removing it completely could
-        // attach an adjacent number to a label on the other side of the date.
-        let s0 = P9_REF_ORDINAL_RE.replace_all(&normalized, " | ");
-        let s1 = P9_REF_ISO_RE.replace_all(&s0, " | ");
-        let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " | ");
-        let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " | ");
-        let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " | ");
-        let masked = TIME_SPAN_RE.replace_all(&s4, " | ");
-        for caps in CANDIDATE_NUM_SCALE_RE.captures_iter(&masked) {
-            if printed_count(&caps[1], caps.get(2).map(|u| u.as_str())) != Some(count) {
-                continue;
-            }
-            let found = caps.get(0).unwrap();
-            let before = &masked[..found.start()];
-            let after = &masked[found.end()..];
-            let prefix = &before[before.ceil_char_boundary(before.len().saturating_sub(160))..];
-            let suffix = &after[..after.floor_char_boundary(140)];
-            if prefix.ends_with(['.', '-', ','])
-                || suffix.starts_with('-')
-                || suffix
-                    .strip_prefix(['.', ':'])
-                    .is_some_and(|s| s.starts_with(char::is_alphanumeric))
-                || NON_CANDIDATE_PREFIX_RE.is_match(prefix)
-                || NON_CANDIDATE_SUFFIX_RE.is_match(suffix)
-            {
-                continue;
-            }
-            if let Some(phrase) = CANDIDATE_PHRASE_RE.find(suffix) {
-                if !NON_CANDIDATE_SUFFIX_RE.is_match(&suffix[phrase.end()..]) {
-                    return true;
-                }
-            } else if CANDIDATE_LABEL_RE.is_match(prefix) {
+    let folded = nfkc_compat_fold(text);
+    let normalized = DASH_VARIANTS_RE.replace_all(&folded, "-");
+    // Leave a separator when masking a date. Removing it completely could
+    // attach an adjacent number to a label on the other side of the date.
+    let s0 = P9_REF_ORDINAL_RE.replace_all(&normalized, " | ");
+    let s1 = P9_REF_ISO_RE.replace_all(&s0, " | ");
+    let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " | ");
+    let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " | ");
+    let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " | ");
+    let masked = TIME_SPAN_RE.replace_all(&s4, " | ");
+    for caps in CANDIDATE_NUM_SCALE_RE.captures_iter(&masked) {
+        if printed_count(&caps[1], caps.get(2).map(|u| u.as_str())) != Some(count) {
+            continue;
+        }
+        let found = caps.get(0).unwrap();
+        let before = &masked[..found.start()];
+        let after = &masked[found.end()..];
+        let prefix = &before[before.ceil_char_boundary(before.len().saturating_sub(160))..];
+        let suffix = &after[..after.floor_char_boundary(140)];
+        if prefix.ends_with(['.', '-', ','])
+            || suffix.starts_with('-')
+            || suffix
+                .strip_prefix(['.', ':'])
+                .is_some_and(|s| s.starts_with(char::is_alphanumeric))
+            || NON_CANDIDATE_PREFIX_RE.is_match(prefix)
+            || NON_CANDIDATE_SUFFIX_RE.is_match(suffix)
+        {
+            continue;
+        }
+        if let Some(phrase) = CANDIDATE_PHRASE_RE.find(suffix) {
+            if !NON_CANDIDATE_SUFFIX_RE.is_match(&suffix[phrase.end()..]) {
                 return true;
             }
+        } else if CANDIDATE_LABEL_RE.is_match(prefix) {
+            return true;
         }
     }
     false
@@ -3192,6 +3176,22 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     }
 
+    // A shared circular can give a different date, duration and headcount
+    // for each examination. Use the same page and clause boundaries as the
+    // disruption check, independently for the schedule and the outcome.
+    let scoped_text = |segments: &[TextSegment], page, tokens: &[String]| {
+        scope_text_for_exam(
+            segments,
+            page,
+            tokens,
+            &exam_name,
+            &exam_slug,
+            &cycle_or_stage,
+            &authority,
+        )
+    };
+    let verified_outcome_text = scoped_text(outcome_segments, outcome_page_hint, &outcome_tokens);
+
     // Verify explicit positive delay_days across ALL non-flawless disruption types:
     // - When event_dt >= sched_dt, require |delay_days - (event_dt - sched_dt)| <= 1 day, or
     //   an explicit context-verified delay duration in outcome_segments (never schedule boilerplate).
@@ -3201,7 +3201,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if let Some(d) = delay_days.filter(|&d| d > 0) {
             let derived_delay = (event_dt - sched_dt).num_days();
             let date_verified = event_dt >= sched_dt && (d - derived_delay).abs() <= 1;
-            if !date_verified && !verify_delay_days_in_segments(d, outcome_segments) {
+            if !date_verified && !verify_delay_days(d, &verified_outcome_text) {
                 meta.insert("claimed_delay_days".into(), json!(d));
                 meta.insert("derived_delay_days".into(), json!(derived_delay));
                 return Ok(make_unevaluable(
@@ -3225,10 +3225,11 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     ) = match explicit_candidates_count {
         Some(c) => {
             if c > 0
-                && verify_affected_candidates_in_segments(
-                    c,
-                    schedule_segments.iter().chain(outcome_segments.iter()),
-                )
+                && (verify_affected_candidates(c, &verified_outcome_text)
+                    || verify_affected_candidates(
+                        c,
+                        &scoped_text(schedule_segments, schedule_page_hint, &schedule_tokens),
+                    ))
             {
                 (Some(c), true, None)
             } else {
@@ -3247,17 +3248,6 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let is_anchor_case = spec.get("is_anchor_case") == Some(&Value::Bool(true));
 
-    // Cross-check declared disruption_type against exam-scoped verified outcome evidence text
-    // so cancellation/disruption language about a different exam in a shared notice never leaks.
-    let verified_outcome_text = scope_outcome_text_for_exam(
-        outcome_segments,
-        outcome_page_hint,
-        &outcome_tokens,
-        &exam_name,
-        &exam_slug,
-        &cycle_or_stage,
-        &authority,
-    );
     let declared_disruption_type = disruption_type.clone();
     let (resolved_disruption_type, label_conflict, label_conflict_reason) =
         crosscheck_disruption_against_evidence(
@@ -4128,6 +4118,73 @@ mod tests {
         assert_eq!(out_postponed.unevaluable_count, 0);
     }
 
+    fn shared_exam_notice(text: &str, delay: i64, schedule: Option<&str>) -> EngineOutput {
+        let mut spec = base_spec("delayed", "administrative_or_logistical", false);
+        spec.insert("delay_days".into(), json!(delay));
+        spec.insert("is_anchor_case".into(), json!(false));
+        let mut records = vec![];
+        if let Some(s) = schedule {
+            spec.insert("secondary_role".into(), json!("outcome_document"));
+            records.push(page_rec("primary", s, None));
+        }
+        records.push(page_rec(
+            if schedule.is_some() {
+                "secondary"
+            } else {
+                "primary"
+            },
+            text,
+            None,
+        ));
+        let mut ctx = Map::new();
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        run_p9(&records, &ctx).unwrap()
+    }
+
+    #[test]
+    fn shared_notice_does_not_transfer_candidate_count_between_exams() {
+        let notice = "UGC-NET scheduled on 18.06.2024 was delayed to 19.06.2024 due to heavy rain.";
+        let other = "CSIR-NET was postponed by 14 days for 9,08,580 registered candidates.";
+        for source in [
+            format!("1. {other}\n2. {notice}"),
+            format!("1. {notice}\n2. {other}"),
+        ] {
+            let out = shared_exam_notice(&source, 1, None);
+            assert_eq!(out.leads[0].severity, Severity::Medium, "{source}");
+            assert_eq!(
+                out.leads[0].anomaly_metrics["affected_candidates_count"],
+                Value::Null
+            );
+        }
+        let schedule = format!("1. {other}\n2. UGC-NET is scheduled for 18.06.2024.");
+        let out = shared_exam_notice(notice, 1, Some(&schedule));
+        assert_eq!(out.leads[0].severity, Severity::Medium);
+        let own = "1. UGC-NET is scheduled for 18.06.2024 for 9,08,580 candidates.\n2. CSIR-NET is scheduled separately.";
+        let out = shared_exam_notice(notice, 1, Some(own));
+        assert_eq!(out.leads[0].severity, Severity::Critical);
+        assert_eq!(
+            out.leads[0].anomaly_metrics["affected_candidates_count_verified"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn shared_notice_does_not_transfer_delay_between_exams() {
+        let out = shared_exam_notice(
+            "1. CSIR-NET was postponed by 14 days.\n2. UGC-NET scheduled on 18.06.2024 was delayed to 19.06.2024 due to heavy rain.",
+            14, None,
+        );
+        assert_eq!(
+            out.engine_meta.get("reason"),
+            Some(&json!("delay_days_date_mismatch"))
+        );
+        let out = shared_exam_notice(
+            "1. CSIR-NET was conducted as planned.\n2. UGC-NET scheduled on 18.06.2024 was postponed by 14 days as per notice dated 19.06.2024.",
+            14, None,
+        );
+        assert_eq!(out.leads.len(), 1, "{:?}", out.engine_meta);
+    }
+
     #[test]
     fn shared_notice_cancellation_of_other_exam_does_not_leak_into_target_exam() {
         // D-34 Case 1: Single-page numbered shared notice where Exam A is cancelled and Exam B
@@ -4535,11 +4592,6 @@ mod tests {
         assert_eq!(out_null.unevaluable_count, 0);
     }
 
-    fn printed_candidate_count(count: i64, text: &str) -> bool {
-        let segments = build_segments(&[&page_rec("primary", text, None)], "primary");
-        verify_affected_candidates_in_segments(count, &segments)
-    }
-
     #[test]
     fn candidate_count_is_exact_and_keeps_the_printed_units() {
         for (count, text) in [
@@ -4570,7 +4622,7 @@ mod tests {
             (50, "The fee is ₹50 per candidate."),
             (50, "A total of 50,000 candidates were affected."),
         ] {
-            assert!(!printed_candidate_count(count, text), "{text}");
+            assert!(!verify_affected_candidates(count, text), "{text}");
         }
         for (count, text) in [
             (500_000, "5 lakh registered candidates attended."),
@@ -4585,7 +4637,7 @@ mod tests {
             (50, "50 appeared for the examination."),
             (50, "Candidates who appeared in the June 2024 exam: 50."),
         ] {
-            assert!(printed_candidate_count(count, text), "{text}");
+            assert!(verify_affected_candidates(count, text), "{text}");
         }
         assert_eq!(
             parse_optional_nonneg_int(Some(&json!("1,00,00,0")), MAX_CANDIDATES_COUNT),
@@ -4622,49 +4674,18 @@ mod tests {
 
     #[test]
     fn ei06_sentence_ending_candidate_counts_verify_and_non_candidate_numbers_reject() {
-        let seg_period = TextSegment {
-            doc_role: "primary",
-            locator: "p.1".into(),
-            page: Some(1),
-            raw_text: "Total number of candidates who appeared in UGC-NET June 2024 was 9,08,580."
-                .into(),
-            norm_text: String::new(),
-        };
-        assert!(verify_affected_candidates_in_segments(
+        assert!(verify_affected_candidates(
             908_580,
-            [&seg_period]
+            "Total number of candidates who appeared in UGC-NET June 2024 was 9,08,580."
         ));
-
-        let seg_lakh_colon = TextSegment {
-            doc_role: "primary",
-            locator: "p.1".into(),
-            page: Some(1),
-            raw_text: "Total affected candidates:24 lakh.".into(),
-            norm_text: String::new(),
-        };
-        assert!(verify_affected_candidates_in_segments(
+        assert!(verify_affected_candidates(
             2_400_000,
-            [&seg_lakh_colon]
+            "Total affected candidates:24 lakh."
         ));
-
-        // Unrelated notice/fee/vacancy numbers without candidate context must NOT verify!
-        let seg_non_cand = TextSegment {
-            doc_role: "primary",
-            locator: "p.1".into(),
-            page: Some(1),
-            raw_text:
-                "Notice No. 50000: examination fee is Rs. 500 for 50000 posts across 200 centres."
-                    .into(),
-            norm_text: String::new(),
-        };
-        assert!(!verify_affected_candidates_in_segments(
-            50_000,
-            [&seg_non_cand]
-        ));
-        assert!(!verify_affected_candidates_in_segments(
-            500,
-            [&seg_non_cand]
-        ));
+        let notice =
+            "Notice No. 50000: examination fee is Rs. 500 for 50000 posts across 200 centres.";
+        assert!(!verify_affected_candidates(50_000, notice));
+        assert!(!verify_affected_candidates(500, notice));
     }
 
     #[test]
@@ -5280,15 +5301,9 @@ mod tests {
 
         // Boilerplate ("Admit card validity: 3 months") & decimal ("1.5 years") must NOT verify delay_days,
         // and schedule_segments must NOT validate outcome delay_days.
-        let bp_segs = vec![TextSegment {
-            doc_role: "secondary",
-            locator: "page=1".to_string(),
-            page: Some(1),
-            raw_text: "Admit card validity: 3 months. Minimum experience: 1.5 years. File objections within 90 days.".to_string(),
-            norm_text: String::new(),
-        }];
-        assert!(!verify_delay_days_in_segments(90, &bp_segs));
-        assert!(!verify_delay_days_in_segments(1825, &bp_segs));
+        let boilerplate = "Admit card validity: 3 months. Minimum experience: 1.5 years. File objections within 90 days.";
+        assert!(!verify_delay_days(90, boilerplate));
+        assert!(!verify_delay_days(1825, boilerplate));
 
         // 5. VB2-AWD-H36: cancelled_after_conduct & cancelled_before_conduct without notice_date
         //    cannot bypass as_of_date when actual_or_event_date > as_of_date.
