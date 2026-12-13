@@ -3234,6 +3234,38 @@ fn ocds_package_metadata(
     )
 }
 
+/// Only reject recognizable CKAN failures. An ordinary record can have a
+/// false `success` field. Do not echo error text from the publisher.
+fn check_ckan_response(obj: &Map<String, Value>) -> Result<(), ConnectorError> {
+    if obj.get("success") == Some(&Value::Bool(false))
+        && obj
+            .get("error")
+            .and_then(Value::as_object)
+            .is_some_and(|error| {
+                error.contains_key("__type") || obj.get("help").is_some_and(Value::is_string)
+            })
+    {
+        return Err(ConnectorError::Parse(
+            "CKAN reported a failed request instead of dataset rows.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Keep the one-based position in the published array, even when a null
+/// placeholder between two records is skipped.
+fn tabular_json_rows(rows: &[Value]) -> Vec<Map<String, Value>> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(i, raw)| {
+            let mut row = raw.as_object()?.clone();
+            row.entry("source_row_index".to_owned())
+                .or_insert_with(|| Value::from(i + 1));
+            Some(row)
+        })
+        .collect()
+}
+
 /// Parse newline-delimited JSON (`.jsonl` / `.ndjson`), flattening OCDS releases automatically.
 pub fn parse_jsonl_bytes(
     raw_bytes: &[u8],
@@ -3277,6 +3309,7 @@ pub(crate) fn parse_jsonl_bytes_with_opts(
             continue;
         };
 
+        check_ckan_response(obj)?;
         if let Some(snapshot) = record_snapshot(obj, false) {
             if records.len() >= max_parse_rows {
                 return Err(ConnectorError::RowLimitExceeded(format!(
@@ -3418,17 +3451,7 @@ pub(crate) fn parse_json_bytes_with_opts(
                 format: "ocds_json".to_string(),
             });
         }
-        let records: Vec<Map<String, Value>> = arr
-            .iter()
-            .enumerate()
-            .filter_map(|(i, raw)| {
-                let item = raw.as_object()?;
-                let mut row = item.clone();
-                row.entry("source_row_index".to_string())
-                    .or_insert_with(|| Value::Number(((i + 1) as u64).into()));
-                Some(row)
-            })
-            .collect();
+        let records = tabular_json_rows(arr);
         return Ok(ParsedJson {
             records,
             preview,
@@ -3441,6 +3464,7 @@ pub(crate) fn parse_json_bytes_with_opts(
         let obj_assume_inr =
             assume_currency_inr || obj.get("assume_currency_inr") == Some(&Value::Bool(true));
 
+        check_ckan_response(obj)?;
         if let Some(snapshot) = record_snapshot(obj, false) {
             if max_parse_rows == 0 {
                 return Err(ConnectorError::RowLimitExceeded(
@@ -3512,7 +3536,7 @@ pub(crate) fn parse_json_bytes_with_opts(
                                 "CKAN dataset exceeds maximum allowed row cap ({max_parse_rows})."
                             )));
                         }
-                        let records = rows.iter().filter_map(Value::as_object).cloned().collect();
+                        let records = tabular_json_rows(rows);
                         return Ok(ParsedJson {
                             records,
                             preview,
@@ -3548,7 +3572,7 @@ pub(crate) fn parse_json_bytes_with_opts(
                         "JSON dataset '{key}' exceeds maximum allowed row cap ({max_parse_rows})."
                     )));
                 }
-                let records = rows.iter().filter_map(Value::as_object).cloned().collect();
+                let records = tabular_json_rows(rows);
                 return Ok(ParsedJson {
                     records,
                     preview,
@@ -3556,6 +3580,12 @@ pub(crate) fn parse_json_bytes_with_opts(
                     format: "json".to_string(),
                 });
             }
+        }
+
+        if max_parse_rows == 0 {
+            return Err(ConnectorError::RowLimitExceeded(
+                "JSON object exceeds maximum allowed row cap (0).".into(),
+            ));
         }
 
         // Single OCDS release
@@ -10060,6 +10090,66 @@ mod tests {
         assert_eq!(r["bid_count"], 4);
         assert_eq!(r["jurisdiction"], "Kerala");
         assert_eq!(r["fiscal_year"], "FY 2025-26");
+    }
+
+    #[test]
+    fn json_source_rows_keep_original_positions_across_wrappers() {
+        let data = json!([null,{"id":"second"},{"id":"custom","source_row_index":99}]);
+        for wrapped in [
+            data.clone(),
+            json!({"records":data}),
+            json!({"data":data}),
+            json!({"success":true,"result":{"records":data}}),
+            json!({"success":true,"result":{"results":data}}),
+        ] {
+            let raw = serde_json::to_vec(&wrapped).unwrap();
+            let parsed = parse_json_bytes(&raw, "test.json", 3).unwrap();
+            assert_eq!(parsed.records.len(), 2);
+            assert_eq!(parsed.records[0].get("source_row_index"), Some(&json!(2)));
+            assert_eq!(parsed.records[1]["source_row_index"], 99);
+            assert_eq!(parsed.payload, Some(wrapped));
+        }
+    }
+
+    #[test]
+    fn json_source_rows_reject_ckan_failures_but_keep_ordinary_false_fields() {
+        let failure = json!({"help":"https://example.gov.in/api","success":false,"error":{"message":"missing resource","__type":"Not Found Error"}});
+        let raw = serde_json::to_vec(&failure).unwrap();
+        assert!(matches!(
+            parse_json_bytes(&raw, "query", 3),
+            Err(ConnectorError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_jsonl_bytes(&raw, "query", 3),
+            Err(ConnectorError::Parse(_))
+        ));
+        let ordinary = br#"{"success":false,"quantity":0}"#;
+        assert_eq!(
+            parse_json_bytes(ordinary, "a.json", 1).unwrap().records[0]["quantity"],
+            0
+        );
+    }
+
+    #[test]
+    fn json_source_rows_single_objects_obey_the_same_row_limit_as_arrays() {
+        for doc in [
+            json!({"year":"2025"}),
+            json!({"ocid":"one","tender":{"id":"T1"}}),
+        ] {
+            let raw = serde_json::to_vec(&doc).unwrap();
+            assert!(matches!(
+                parse_json_bytes(&raw, "raw.json", 0),
+                Err(ConnectorError::RowLimitExceeded(_))
+            ));
+            assert!(matches!(
+                parse_jsonl_bytes(&raw, "raw.jsonl", 0),
+                Err(ConnectorError::RowLimitExceeded(_))
+            ));
+        }
+        assert!(parse_json_bytes(b"[]", "empty.json", 0)
+            .unwrap()
+            .records
+            .is_empty());
     }
 
     #[test]
