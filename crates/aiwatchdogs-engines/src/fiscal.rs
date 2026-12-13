@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
-use aiwatchdogs_core::numbers::{to_float_opt_strict as to_float_opt, to_int_opt};
+use aiwatchdogs_core::numbers::{parse_decimal, to_float_opt_strict as to_float_opt, to_int_opt};
 use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
 use chrono::NaiveDate;
 use regex::Regex;
@@ -64,10 +64,10 @@ static NUMBERED_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 
-// Rupee amount regex (trailing non-word boundary checked manually in Rust)
+// Prefer compound units before their shorter prefixes.
 static RUPEE_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?)",
+        r"(?i)(?:₹|\bINR|\bRs\.?)\s*([0-9,]+(?:\.[0-9]+)?)\s*((?:(?:lakhs?|lacs?|thousands?|hundreds?)\s+)?(?:crores?|crs?)|(?:hundreds?\s+)?(?:lakhs?|lacs?)|thousands?|millions?|billions?)\b",
     )
     .expect("valid static regex")
 });
@@ -109,9 +109,24 @@ static MACRO_AGGREGATE_EXCLUSION_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static AUDIT_IMPACT_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:infructuous|unfruitful|avoidable|excess\s+payment|excess\s+expenditure|extra\s+expenditure|extra\s+cost|idle\s+(?:outlay|investment|expenditure|funds?|machinery|equipment|asset)|irregular(?:ly)?|diversion|non[\s-]?recovery|short\s+recovery|non[\s-]?levy|short\s+levy|undue\s+benefit|cost\s+overrun|loss\s+of|wasteful|overpayment|unauthorised|unauthorized|unrecovered|unutilised|unutilized|remained\s+unspent|blocking\s+of\s+funds|under[\s-]?assessment|short\s+collection|non[\s-]?realisation|non[\s-]?realization|non[\s-]?release|depletion|audit\s+observed|financial\s+impact|quantified\s+impact|audit\s+impact|reconciled\s+and\s+settled|settled\s+by\s+the\s+department|incurred\s+(?:an?\s+)?(?:avoidable|infructuous|unfruitful|extra|irregular|wasteful)|resulted\s+in\s+(?:a\s+)?(?:loss|excess|avoidable|extra|unfruitful|infructuous))\b",
+        r"(?i)\b(?:infructuous|unfruitful|avoidable|excess\s+payment|excess\s+expenditure|extra\s+expenditure|extra\s+cost|idle\s+(?:outlay|investment|expenditure|funds?|machinery|equipment|asset)|irregular(?:ly)?|diversion|non[\s-]?recovery|short\s+recovery|non[\s-]?levy|short\s+levy|undue\s+benefit|cost\s+overrun|loss\s+of|wasteful|overpayment|unauthorised|unauthorized|unrecovered|unutilised|unutilized|remained\s+unspent|blocking\s+of\s+funds|under[\s-]?assessment|short\s+collection|non[\s-]?realisation|non[\s-]?realization|non[\s-]?release|depletion|financial\s+impact|quantified\s+impact|audit\s+impact|incurred\s+(?:an?\s+)?(?:avoidable|infructuous|unfruitful|extra|irregular|wasteful)|resulted\s+in\s+(?:a\s+)?(?:loss|excess|avoidable|extra|unfruitful|infructuous))\b",
     )
     .expect("valid static regex")
+});
+
+// Require a local connection to the amount. A sanction, allocation or
+// second figure in the same sentence does not quantify an observation.
+static IMPACT_TO_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:(?:of|for|to|an?|the|in|on|at|by|expenditure|payment|amount|cost|investment|funds?|revenue|tax|interest|loss|outlay|benefit|totalling|totaling|amounting|valued|estimated|aggregating|was|is|were|worth|involving|incurred)\b[\s,:()=-]*){0,9}[\s:|()=–—-]*$").expect("valid static regex")
+});
+static AMOUNT_TO_IMPACT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:(?:of|the|in|was|were|is|had|has|been|remained|rendered|found|as|an?|payment|expenditure|investment|treated|reported|became|towards|constituted|resulted)\b\s*){0,7}$").expect("valid static regex")
+});
+static NEGATED_IMPACT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:no|not|never|without|nil|denied|refuted|disputed|alleged|allegation|unsubstantiated)\b").expect("valid static regex")
+});
+static IMPACT_DENIAL_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:(?:has|was|is|were|could|had|been|be|found|later)\s+){0,5}(?:not|never|refuted|denied|disputed|unsubstantiated|ruled\s+out)\b").expect("valid static regex")
 });
 
 static EXPLICIT_PENDING_DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -2278,40 +2293,60 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     })
 }
 
-fn extract_amounts_inr(text: &str) -> Vec<f64> {
-    let mut amounts: Vec<f64> = Vec::new();
-    let bytes = text.as_bytes();
+fn linked_cag_figure(text: &str) -> Option<(f64, String)> {
+    if !AUDIT_IMPACT_LINK_RE.is_match(text) {
+        return None;
+    }
+    let mut best = None;
     for caps in RUPEE_AMOUNT_RE.captures_iter(text) {
-        let Some(full) = caps.get(0) else {
+        let Some(full) = caps.get(0) else { continue };
+        let Some(num) = parse_decimal(&caps[1]) else {
             continue;
         };
-        if full.end() < bytes.len() {
-            let next_b = bytes[full.end()];
-            if next_b.is_ascii_alphanumeric() || next_b == b'_' {
-                continue;
-            }
+        let Some(mult) = aiwatchdogs_verifiers::reading_verifier::try_amount_unit_cell(&caps[2])
+        else {
+            continue;
+        };
+        let amount = num * mult;
+        if !amount.is_finite() || amount <= 0.0 {
+            continue;
         }
-        let num_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-        let unit = caps
-            .get(2)
-            .map(|m| m.as_str().to_lowercase())
-            .unwrap_or_default();
-        let num = num_str.replace(',', "").parse::<f64>().unwrap_or(0.0);
-        let mult = if unit.starts_with("cr") {
-            INR_CRORE
-        } else if unit.starts_with("lakh") || unit.starts_with("lac") {
-            INR_LAKH
-        } else if unit.starts_with("thousand") {
-            1_000.0
-        } else {
+        let prefix = &text[..full.start()];
+        let suffix = &text[full.end()..];
+        let start = prefix.char_indices().rev().nth(149).map_or(0, |(i, _)| i);
+        let end = suffix
+            .char_indices()
+            .nth(100)
+            .map_or(suffix.len(), |(i, _)| i);
+        let before = &prefix[start..];
+        let after = &suffix[..end];
+        let before = before.rsplit([';', '!', '?']).next().unwrap_or_default();
+        let after = after.split([';', '!', '?']).next().unwrap_or_default();
+        let linked_before = AUDIT_IMPACT_LINK_RE.find_iter(before).any(|m| {
+            let lead_in = before[..m.start()]
+                .rsplit([',', '|'])
+                .next()
+                .unwrap_or_default();
+            IMPACT_TO_AMOUNT_RE.is_match(&before[m.end()..]) && !NEGATED_IMPACT_RE.is_match(lead_in)
+        });
+        let linked_after = AUDIT_IMPACT_LINK_RE.find(after).is_some_and(|m| {
+            AMOUNT_TO_IMPACT_RE.is_match(&after[..m.start()])
+                && !NEGATED_IMPACT_RE.is_match(before.rsplit([',', '|']).next().unwrap_or_default())
+        });
+        if (!linked_before && !linked_after) || IMPACT_DENIAL_AFTER_RE.is_match(after) {
             continue;
-        };
-        let cand = num * mult;
-        if cand.is_finite() && cand > 0.0 {
-            amounts.push(cand);
+        }
+        if best.is_none_or(|(prev, _, _)| amount > prev) {
+            best = Some((amount, start, full.end() + end));
         }
     }
-    amounts
+    // Keep the selected amount visible even in a long sentence.
+    best.map(|(amount, start, end)| {
+        (
+            amount,
+            truncate_scrubbed_then_neutralize(&collapse_ws(&text[start..end]), 260, false),
+        )
+    })
 }
 
 fn strip_figure_blocks(text: &str) -> Vec<&str> {
@@ -2320,6 +2355,7 @@ fn strip_figure_blocks(text: &str) -> Vec<&str> {
     for line in text.lines() {
         let stripped = line.trim();
         if FIGURE_OR_CHART_LINE_RE.is_match(stripped) {
+            kept.push(""); // Keep the figure as a paragraph boundary.
             in_figure_block = true;
             continue;
         }
@@ -2395,17 +2431,10 @@ fn extract_linked_cag_amount(
     heading: &str,
     body_text: &str,
 ) -> (Option<f64>, &'static str, Option<String>) {
-    if AUDIT_IMPACT_LINK_RE.is_match(heading)
-        && !MACRO_AGGREGATE_EXCLUSION_RE.is_match(heading)
-        && !NON_FINDING_HEADING_RE.is_match(heading)
+    if !MACRO_AGGREGATE_EXCLUSION_RE.is_match(heading) && !NON_FINDING_HEADING_RE.is_match(heading)
     {
-        let heading_amounts = extract_amounts_inr(heading);
-        if let Some(mx) = heading_amounts.into_iter().reduce(f64::max) {
-            return (
-                Some(mx),
-                "heading_explicit",
-                Some(heading.trim().to_string()),
-            );
+        if let Some((amount, evidence)) = linked_cag_figure(heading) {
+            return (Some(amount), "heading_explicit", Some(evidence));
         }
     }
 
@@ -2417,27 +2446,20 @@ fn extract_linked_cag_amount(
     let mut prose_lines: Vec<&str> = Vec::new();
     for line in clean_lines {
         let stripped = line.trim();
-        if stripped.is_empty() {
-            continue;
-        }
-        if FIGURE_OR_CHART_LINE_RE.is_match(stripped)
-            || MACRO_AGGREGATE_EXCLUSION_RE.is_match(stripped)
-        {
+        if stripped.is_empty() || MACRO_AGGREGATE_EXCLUSION_RE.is_match(stripped) {
+            prose_lines.push("");
             continue;
         }
         let is_table_row = stripped.contains('|')
             || line.contains('\t')
             || TABLE_MULTI_SPACE_RE.is_match(stripped);
-        if is_table_row && AUDIT_IMPACT_LINK_RE.is_match(stripped) {
-            if let Some(cand) = extract_amounts_inr(stripped).into_iter().reduce(f64::max) {
+        if is_table_row {
+            prose_lines.push("");
+            if let Some((cand, evidence)) = linked_cag_figure(stripped) {
                 if best_amount.is_none_or(|b| cand > b) {
                     best_amount = Some(cand);
                     best_kind = "table_cell_explicit";
-                    best_sentence = Some(truncate_scrubbed_then_neutralize(
-                        &collapse_ws(stripped),
-                        260,
-                        false,
-                    ));
+                    best_sentence = Some(evidence);
                 }
             }
         } else {
@@ -2445,23 +2467,24 @@ fn extract_linked_cag_amount(
         }
     }
 
-    let prose = prose_lines.join(" ");
-    for s in split_sentences(&prose) {
-        if FIGURE_OR_CHART_LINE_RE.is_match(&s) || MACRO_AGGREGATE_EXCLUSION_RE.is_match(&s) {
-            continue;
-        }
-        if !AUDIT_IMPACT_LINK_RE.is_match(&s) {
-            continue;
-        }
-        if let Some(cand) = extract_amounts_inr(&s).into_iter().reduce(f64::max) {
-            if best_amount.is_none_or(|b| cand > b) {
-                best_amount = Some(cand);
-                best_kind = "sentence_explicit";
-                best_sentence = Some(truncate_scrubbed_then_neutralize(&s, 260, false));
+    // Join ordinary line wraps but never bridge an omitted table, chart or paragraph.
+    for paragraph in prose_lines
+        .split(|line| line.is_empty())
+        .filter(|p| !p.is_empty())
+    {
+        for s in split_sentences(&paragraph.join(" ")) {
+            if FIGURE_OR_CHART_LINE_RE.is_match(&s) || MACRO_AGGREGATE_EXCLUSION_RE.is_match(&s) {
+                continue;
+            }
+            if let Some((cand, evidence)) = linked_cag_figure(&s) {
+                if best_amount.is_none_or(|b| cand > b) {
+                    best_amount = Some(cand);
+                    best_kind = "sentence_explicit";
+                    best_sentence = Some(evidence);
+                }
             }
         }
     }
-
     (best_amount, best_kind, best_sentence)
 }
 
@@ -3990,6 +4013,83 @@ mod tests {
         assert_eq!(
             out.leads[0].anomaly_metrics.get("re_inr"),
             Some(&json!(150_000_000.0))
+        );
+    }
+
+    #[test]
+    fn cag_an_approved_budget_is_not_the_quantified_loss() {
+        for (heading,body,kind) in [
+            ("Avoidable expenditure of ₹2 crore in a ₹500 crore project","","heading_explicit"),
+            ("","Against a budget of ₹500 crore the department incurred avoidable expenditure of ₹2 crore.","sentence_explicit"),
+            ("","Excess payment of ₹2 crore out of ₹500 crore sanctioned.","sentence_explicit"),
+            ("","Total cost | ₹500 crore | Excess payment | ₹2 crore","table_cell_explicit"),
+            ("","₹2 crore remained unspent out of a ₹500 crore allocation.","sentence_explicit"),
+        ] {
+            let (amount,link,evidence) = extract_linked_cag_amount(heading,body);
+            assert_eq!(amount,Some(2.*INR_CRORE),"{heading} {body}");
+            assert_eq!(link,kind);
+            assert!(evidence.unwrap().contains("₹2 crore"));
+        }
+    }
+
+    #[test]
+    fn cag_generic_observations_and_negated_impacts_do_not_create_money() {
+        for text in [
+            "Audit observed that the department received a budget of ₹500 crore.",
+            "Audit observed no avoidable expenditure of ₹9 crore.",
+            "Audit did not establish any loss of ₹7 crore.",
+            "An alleged excess payment of ₹10 crore was not substantiated.",
+            "No evidence of diversion of Rs. 10 crore was found.",
+            "Avoidable expenditure could not be established. The approved budget was ₹500 crore.",
+            "Extra cost | Unquantified | Budget | ₹500 crore",
+        ] {
+            assert_eq!(extract_linked_cag_amount("", text).0, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn cag_impact_units_and_digit_groups_are_checked_before_scaling() {
+        for (text, expected) in [
+            ("Excess payment of Rs. 12,3,45 crore.", None),
+            ("Avoidable expenditure of ₹1.25 lakh crore.", Some(1.25e12)),
+            ("Financial impact of INR 2 thousand crore.", Some(2e10)),
+            ("Loss of ₹1,25,000.5 lakh.", Some(125000.5 * INR_LAKH)),
+            (
+                "An expenditure of Rs. 42.75 crore remained unfruitful.",
+                Some(42.75 * INR_CRORE),
+            ),
+        ] {
+            assert_eq!(extract_linked_cag_amount("", text).0, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn cag_evidence_excerpt_includes_the_amount_even_after_a_long_preamble() {
+        let text = format!(
+            "{} the department incurred avoidable expenditure of ₹5 crore.",
+            "Recorded in the public account ".repeat(16)
+        );
+        let (amount, _, excerpt) = extract_linked_cag_amount("", &text);
+        assert_eq!(amount, Some(5. * INR_CRORE));
+        let excerpt = excerpt.unwrap();
+        assert!(excerpt.contains("avoidable expenditure of ₹5 crore"));
+        assert!(excerpt.chars().count() <= 260);
+    }
+
+    #[test]
+    fn cag_hard_boundaries_cannot_connect_unrelated_amounts() {
+        for gap in [
+            "\n\n",
+            "\nFigure 3.1\nAllocation\n\n",
+            "\nYear | Budget | Actual\n",
+        ] {
+            let text = format!("Excess payment of{gap}₹500 crore was sanctioned.");
+            assert_eq!(extract_linked_cag_amount("", &text).0, None, "{gap:?}");
+        }
+        let linked = "Excess payment of\n₹2 crore to a contractor.";
+        assert_eq!(
+            extract_linked_cag_amount("", linked).0,
+            Some(2. * INR_CRORE)
         );
     }
 
