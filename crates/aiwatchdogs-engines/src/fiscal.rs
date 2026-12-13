@@ -1521,25 +1521,99 @@ fn eval_cga_monthly_accounts(
     })
 }
 
-fn is_treasury_schema_row(rec: &Record) -> bool {
-    (rec.contains_key("Month") || rec.contains_key("month"))
-        && (rec.contains_key("Amount") || rec.contains_key("amount"))
-        && (rec.contains_key("District")
-            || rec.contains_key("district")
-            || rec.contains_key("Major Head Description")
-            || rec.contains_key("major_head_description"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BudgetSchema {
+    Cga,
+    Treasury,
+    Obds,
+    Scheme,
+    Annual,
 }
 
-fn is_obds_schema_row(rec: &Record) -> bool {
-    rec.contains_key("demand_grant_no_en")
-        && rec.contains_key("budget_estimates_previous_financial_year")
+// Each provider has a different aggregation key or amount basis. One
+// M5 result has a single basis, so don't let one row select the parser
+// for a different export. A preamble or all-blank column is not evidence.
+fn budget_schema(records: &[Record]) -> Result<BudgetSchema, EngineError> {
+    use BudgetSchema::*;
+    let mut selected = None;
+    for (idx, row) in records.iter().enumerate() {
+        let observed = |keys: &[&str]| first_non_blank_value(row, keys).is_some();
+        let mut schema = None;
+        let conflict = || {
+            EngineError::InvalidContext(format!(
+                "M5 has incompatible budget schemas at row {}. Run each export separately.",
+                idx + 1
+            ))
+        };
+        for (candidate, active) in [
+            (
+                Cga,
+                row.get("record_type").and_then(Value::as_str) == Some("cga_monthly_account"),
+            ),
+            (
+                Treasury,
+                (row.contains_key("Month") || row.contains_key("month"))
+                    && (row.contains_key("Amount") || row.contains_key("amount"))
+                    && observed(&["Month", "month", "Amount", "amount"])
+                    && (row.contains_key("District")
+                        || row.contains_key("district")
+                        || row.contains_key("Major Head Description")
+                        || row.contains_key("major_head_description")),
+            ),
+            (
+                Obds,
+                row.contains_key("demand_grant_no_en")
+                    && row.contains_key("budget_estimates_previous_financial_year")
+                    && observed(&[
+                        "demand_grant_no_en",
+                        "budget_estimates_previous_financial_year",
+                        "revised_estimates_previous_financial_year",
+                    ]),
+            ),
+            (
+                Scheme,
+                row.contains_key("scheme_id")
+                    && row.contains_key("budget_allocated_cr")
+                    && observed(&[
+                        "scheme_id",
+                        "budget_allocated_cr",
+                        "budget_revised_cr",
+                        "budget_spent_cr",
+                    ]),
+            ),
+        ] {
+            if active && schema.replace(candidate).is_some() {
+                return Err(conflict());
+            }
+        }
+        if schema.is_none()
+            && observed(&[
+                "be_inr",
+                "be_crore",
+                "re_inr",
+                "re_crore",
+                "actual_inr",
+                "actual_crore",
+                "annual_budget_inr",
+                "annual_budget_crore",
+                "annual_actual_inr",
+                "annual_actual_crore",
+                "annual_total_inr",
+                "annual_total_crore",
+            ])
+        {
+            schema = Some(Annual);
+        }
+        if let Some(source) = schema {
+            if selected.is_some_and(|prior| prior != source) {
+                return Err(conflict());
+            }
+            selected = Some(source);
+        }
+    }
+    Ok(selected.unwrap_or(Annual))
 }
 
-fn is_policystack_schema_row(rec: &Record) -> bool {
-    rec.contains_key("scheme_id") && rec.contains_key("budget_allocated_cr")
-}
-
-/// M5: March Rush (Q4 > 33% or March > 15% per GFR Rule 62(3)) & >25% same-year BE/RE vs Actuals variance.
 // No coverage metadata is common for annual estimates. Using actuals
 // as the annual denominator requires positive evidence of coverage,
 // with every supplied period field in agreement.
@@ -1582,6 +1656,8 @@ fn full_year_coverage(rec: &Record) -> Option<bool> {
     }
 }
 
+/// M5 evaluates one budget schema per run. Separate exports use distinct
+/// aggregation keys and, for CGA, a distinct amount type.
 pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
     if let Some(fail) = digest_gate_failure_engine_output("M5", records, ctx, "budget_expenditure")
     {
@@ -1608,29 +1684,19 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
-    if records
-        .iter()
-        .any(|r| r.get("record_type").and_then(Value::as_str) == Some("cga_monthly_account"))
-    {
-        return eval_cga_monthly_accounts(records, ctx);
-    }
-
-    let mut unevaluable_count: usize = 0;
-    let has_treasury_schema = records.iter().any(is_treasury_schema_row);
-    let rolled_owned: Option<Vec<Record>> = if has_treasury_schema {
-        let (rows, treas_uneval) = rollup_monthly_treasury(records);
-        unevaluable_count += treas_uneval;
-        Some(rows)
-    } else if records.iter().any(is_obds_schema_row) {
-        let (rows, obds_uneval) = rollup_obds_demands(records);
-        unevaluable_count += obds_uneval;
-        Some(rows)
-    } else if records.iter().any(is_policystack_schema_row) {
-        Some(normalize_policystack_schemes(records))
-    } else {
-        None
+    let (rolled_owned, mut unevaluable_count) = match budget_schema(records)? {
+        BudgetSchema::Cga => return eval_cga_monthly_accounts(records, ctx),
+        BudgetSchema::Treasury => {
+            let (rows, skipped) = rollup_monthly_treasury(records);
+            (Some(rows), skipped)
+        }
+        BudgetSchema::Obds => {
+            let (rows, skipped) = rollup_obds_demands(records);
+            (Some(rows), skipped)
+        }
+        BudgetSchema::Scheme => (Some(normalize_policystack_schemes(records)), 0),
+        BudgetSchema::Annual => (None, 0),
     };
-
     let working_records: &[Record] = rolled_owned.as_deref().unwrap_or(records);
 
     let q4_ceiling_pct = positive_finite_ctx(ctx, "q4_ceiling_pct", 33.0, Some(100.0));
@@ -3454,6 +3520,57 @@ mod tests {
             "title should accurately state RE unrecorded: {}",
             lead.title
         );
+    }
+
+    #[test]
+    fn m5_distinct_account_schemas_cannot_silently_replace_each_other() {
+        let cases = [
+            rec(json!({"record_type":"cga_monthly_account","be_inr":100,"actual_inr":150})),
+            rec(json!({"District":"Guntur","Month":"Mar","Year":2025,"Amount":50,"be_inr":100})),
+            rec(json!({"scheme_id":"food","budget_allocated_cr":200,"budget_spent_cr":40})),
+            rec(
+                json!({"demand_grant_no_en":"44","budget_estimates_previous_financial_year":20,"budget_amount_unit":"INR"}),
+            ),
+            rec(json!({"be_inr":100,"actual_inr":160})),
+        ];
+        for (i, first) in cases.iter().enumerate() {
+            for (j, second) in cases.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let result = run_m5(&[first.clone(), second.clone()], &Context::new());
+                assert!(
+                    matches!(result,Err(EngineError::InvalidContext(message)) if message.contains("schema")),
+                    "mixed rows {i},{j}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m5_metadata_and_empty_export_columns_do_not_choose_an_accounts_schema() {
+        let rows = [
+            rec(json!({"header_note":"export header"})),
+            rec(
+                json!({"Month":null,"Amount":"","District":"","demand_grant_no_en":null,
+                "budget_estimates_previous_financial_year":null,"scheme_id":"","budget_allocated_cr":null,
+                "be_inr":100,"actual_inr":200}),
+            ),
+        ];
+        let result = run_m5(&rows, &Context::new()).unwrap();
+        assert_eq!(result.leads.len(), 1);
+        assert_eq!(result.unevaluable_count, 1);
+        assert_eq!(result.monetary_audited_inr, 200.0);
+    }
+
+    #[test]
+    fn m5_conflicting_specialized_columns_on_one_row_are_ambiguous() {
+        let row = rec(json!({"scheme_id":"health","budget_allocated_cr":200,
+            "District":"Guntur","Month":"Mar","Year":2025,"Amount":75,"be_inr":100}));
+        assert!(matches!(
+            run_m5(&[row], &Context::new()),
+            Err(EngineError::InvalidContext(_))
+        ));
     }
 
     #[test]
