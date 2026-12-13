@@ -316,6 +316,63 @@ fn parse_page_val(raw: Option<&Value>) -> Option<i64> {
     }
 }
 
+struct ComparisonEvidence {
+    citations: Vec<Citation>,
+    url: Option<String>,
+    sha: Option<String>,
+    locator: Option<String>,
+}
+
+fn comparison_evidence(
+    citations: &[Citation],
+    figure_sources: &BTreeMap<String, usize>,
+    figures: [&str; 2],
+) -> ComparisonEvidence {
+    // Keep facing pages from the same document. One of them may be the
+    // only place where the budget head is printed. Static references,
+    // however, support only the particular figure named in the reference.
+    let selected: Vec<_> = figures
+        .iter()
+        .filter_map(|name| figure_sources.get(*name).copied())
+        .collect();
+    let citations: Vec<_> = citations
+        .iter()
+        .enumerate()
+        .filter(|(index, citation)| {
+            selected.iter().any(|i| {
+                i == index
+                    || (citation.extra["verification_basis"] == "pdf_parsed"
+                        && citations[*i].role == citation.role)
+            })
+        })
+        .map(|(_, c)| c.clone())
+        .collect();
+
+    // PDF citations are collected before static references.
+    let source = citations.iter().find(|c| c.source_url.is_some());
+    let url = source.and_then(|c| c.source_url.clone());
+    let sha = source.and_then(|c| c.source_sha256.clone());
+    let mut pages = Vec::new();
+    for c in &citations {
+        let Some(page) = c.page.filter(|&p| p > 0) else {
+            continue;
+        };
+        let locator = match c.role.as_deref() {
+            Some(role) if role != "primary" => format!("{role} p.{page}"),
+            _ => format!("p.{page}"),
+        };
+        if !pages.contains(&locator) {
+            pages.push(locator);
+        }
+    }
+    ComparisonEvidence {
+        citations,
+        url,
+        sha,
+        locator: (!pages.is_empty()).then(|| pages.join(", ")),
+    }
+}
+
 /// Run the P1 deterministic police budget-head variance engine.
 pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
     if let Some(fail) =
@@ -524,6 +581,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         let mut values: BTreeMap<String, f64> = BTreeMap::new();
         let mut cites: Vec<Citation> = Vec::new();
+        let mut figure_sources = BTreeMap::new();
         let mut static_ref_figures: BTreeSet<String> = BTreeSet::new();
         let mut ok = true;
 
@@ -565,6 +623,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 let idx_opt = idx_val.as_i64().and_then(|v| usize::try_from(v).ok());
                 match idx_opt {
                     Some(idx) if idx < nums.len() => {
+                        figure_sources.insert(name.clone(), cites.len());
                         values.insert(name.clone(), nums[idx]);
                     }
                     _ => {
@@ -690,6 +749,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 );
                 values.insert(name.clone(), fval);
                 static_ref_figures.insert(name.clone());
+                figure_sources.insert(name.clone(), cites.len());
                 cites.push(Citation {
                     source_url: ref_source_url,
                     source_sha256: ref_source_sha,
@@ -716,26 +776,6 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "unit": unit,
             "static_reference_figures": safe_static_ref_figures,
         }));
-
-        let (lead_source_url, lead_artifact_sha) = cites
-            .iter()
-            .find(|c| {
-                c.extra.get("verification_basis").and_then(Value::as_str) == Some("pdf_parsed")
-                    && c.source_url.is_some()
-            })
-            .or_else(|| cites.iter().find(|c| c.source_url.is_some()))
-            .map(|c| {
-                let url = c.source_url.clone();
-                let sha_opt = url.as_ref().and_then(|_| c.source_sha256.clone());
-                (url, sha_opt)
-            })
-            .unwrap_or((None, None));
-
-        let locator = cites
-            .iter()
-            .filter_map(|c| c.page.filter(|&p| p > 0).map(|p| format!("p.{p}")))
-            .collect::<Vec<_>>()
-            .join(", ");
 
         for comp in &comparisons {
             let a_name = comp.get("a").and_then(Value::as_str).unwrap_or("");
@@ -883,6 +923,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 )
             };
 
+            let evidence = comparison_evidence(&cites, &figure_sources, [a_name, b_name]);
             leads.push(AuditLead {
                 title: format!(
                     "{entity}: {comp_label} is {:.1}% {direction} ({label})",
@@ -901,12 +942,12 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     b_name.to_uppercase()
                 )),
                 anomaly_metrics: metrics,
-                citations: cites.clone(),
+                citations: evidence.citations,
                 benign_explanations: benign_for(kind),
                 suggested_authority: authority.clone(),
-                source_url: lead_source_url.clone(),
-                artifact_sha256: lead_artifact_sha.clone(),
-                source_locator: (!locator.is_empty()).then(|| locator.clone()),
+                source_url: evidence.url,
+                artifact_sha256: evidence.sha,
+                source_locator: evidence.locator,
                 amount_type: Some("budget_and_treasury_expenditure".into()),
                 ..Default::default()
             });
@@ -952,6 +993,14 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                             .into(),
                         ),
                     );
+                    metrics.insert("pdf_verified_all_figures".into(), json!(!eq_static));
+                    if eq_static {
+                        let names: Vec<_> = ["re", "be"]
+                            .into_iter()
+                            .filter(|k| static_ref_figures.contains(*k))
+                            .collect();
+                        metrics.insert("static_reference_figures".into(), json!(names));
+                    }
                     let eq_summary = if eq_static {
                         format!(
                             "Compares identical BE and RE figures ({}){re_years} on {label} using an unverified static context reference (PDF not parsed for all figures). Statistical observation for public review.",
@@ -963,6 +1012,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                             fmt_val(be_val, &unit)
                         )
                     };
+                    let evidence = comparison_evidence(&cites, &figure_sources, ["re", "be"]);
                     leads.push(AuditLead {
                         title: format!(
                             "{entity}: revised estimate repeats the budget estimate exactly ({label})"
@@ -976,12 +1026,12 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         severity: Severity::Low,
                         rule_triggered: "P1-RE-EQUALS-BE".into(),
                         anomaly_metrics: metrics,
-                        citations: cites,
+                        citations: evidence.citations,
                         benign_explanations: benign_for("re_equals_be"),
                         suggested_authority: authority.clone(),
-                        source_url: lead_source_url,
-                        artifact_sha256: lead_artifact_sha,
-                        source_locator: (!locator.is_empty()).then_some(locator),
+                        source_url: evidence.url,
+                        artifact_sha256: evidence.sha,
+                        source_locator: evidence.locator,
                         amount_type: Some("budget_and_treasury_expenditure".into()),
                         ..Default::default()
                     });
@@ -1038,6 +1088,83 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn comparisons_cite_only_used_editions_and_identify_the_reference_page() {
+        let records = serde_json::from_value::<Vec<Record>>(json!([
+            {"page":1,"raw_text":"Police 90 90 150 80"}
+        ]))
+        .unwrap();
+        let ctx = serde_json::from_value(json!({
+            "retrieval_url":"https://police.gov.in/new.pdf",
+            "expected_sha256":"a".repeat(64), "flag_re_equals_be":true,
+            "budget_lines":[{
+                "key":"police", "unit":"crore",
+                "parts":[{"page":1,"pattern":"Police", "values":{"be":0,"re":1,"be_next":2,"actual":3}}],
+                "references":{"be_of_actual_year":{"value":100,"page":1,"printed_line":"Police 100",
+                    "source_url":"https://police.gov.in/old.pdf","sha256":"b".repeat(64)}}
+            }],
+            "comparisons":[{"a":"be_next","b":"re"},{"a":"actual","b":"be_of_actual_year"}]
+        })).unwrap();
+        let out = run_p1(&records, &ctx).unwrap();
+        assert_eq!(out.leads.len(), 3);
+        for lead in out.leads {
+            let prior = lead.anomaly_metrics["verification_basis"] == "static_context_reference";
+            assert_eq!(
+                lead.citations.len(),
+                if prior { 2 } else { 1 },
+                "{}",
+                lead.rule_triggered
+            );
+            assert_eq!(
+                lead.source_locator.as_deref(),
+                Some(if prior {
+                    "p.1, reference:be_of_actual_year p.1"
+                } else {
+                    "p.1"
+                })
+            );
+            assert_eq!(
+                lead.source_url.as_deref(),
+                Some("https://police.gov.in/new.pdf")
+            );
+            if prior {
+                assert_eq!(
+                    lead.citations[1].source_url.as_deref(),
+                    Some("https://police.gov.in/old.pdf")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_secondary_comparison_does_not_point_to_an_unrelated_primary_page() {
+        let records = serde_json::from_value::<Vec<Record>>(json!([
+            {"page":1,"raw_text":"Police 100"},
+            {"page":2,"document":"secondary","raw_text":"Police 200 280"}
+        ]))
+        .unwrap();
+        let ctx = serde_json::from_value(json!({
+            "retrieval_url":"https://police.gov.in/new.pdf",
+            "secondary_url":"https://police.gov.in/old.pdf",
+            "budget_lines":[{"key":"police","unit":"crore","parts":[
+                {"page":1,"pattern":"Police","values":{"be_next":0}},
+                {"page":2,"document":"secondary","pattern":"Police","values":{"be":0,"re":1}}
+            ]}]
+        }))
+        .unwrap();
+        let out = run_p1(&records, &ctx).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].citations.len(), 1);
+        assert_eq!(
+            out.leads[0].source_url.as_deref(),
+            Some("https://police.gov.in/old.pdf")
+        );
+        assert_eq!(
+            out.leads[0].source_locator.as_deref(),
+            Some("secondary p.2")
+        );
+    }
 
     #[test]
     fn layout_spacing_can_match_but_citations_keep_the_printed_line() {
@@ -1680,8 +1807,12 @@ mod tests {
             Some(&json!(100.0))
         );
         assert_eq!(lead.anomaly_metrics.get("re"), Some(&json!(130.0)));
-        // Reference SHA normalized to lowercase trimmed
-        let ref_cit = lead
+        assert_eq!(lead.citations.len(), 1);
+        // Verify reference normalization when the comparison actually uses it.
+        let mut with_reference = ctx.clone();
+        with_reference.insert("comparisons".into(), json!([{"a":"re","b":"extra_ref"}]));
+        let compared = crate::run_engine("P1", &records, &with_reference).unwrap();
+        let ref_cit = compared.leads[0]
             .citations
             .iter()
             .find(|c| c.role.as_deref() == Some("reference:extra_ref"))
