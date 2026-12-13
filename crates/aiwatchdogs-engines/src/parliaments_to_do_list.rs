@@ -907,8 +907,7 @@ fn evaluate_assurance(
     }
 
     if recorded_status == "dropped" {
-        let closed_elapsed = fulfillment_days.or(days_elapsed);
-        let severity = if closed_elapsed.is_some_and(|de| de > HIGH_PENDING_DAYS) {
+        let severity = if fulfillment_days.is_some_and(|de| de > HIGH_PENDING_DAYS) {
             Severity::Medium
         } else {
             Severity::Low
@@ -1411,9 +1410,9 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             raw_status.as_str()
         };
         (
-            "no_implementation_statement",
+            "pending_in_register",
             format!(
-                "No Implementation Statement has been laid on the Table of the {house}{as_of_clause}; Digital Sansad still lists {assurance_ref} as {status_lbl} ({elapsed_clause}{ext_clause})."
+                "Digital Sansad lists {house} assurance {assurance_ref} as {status_lbl}{as_of_clause} ({elapsed_clause}{ext_clause})."
             ),
         )
     } else if recorded_status == "partly_implemented" {
@@ -1497,9 +1496,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
         (
             "dropped_by_committee",
-            format!(
-                "Assurance was closed as {status_lbl} without a laid Implementation Statement{remark_clause}."
-            ),
+            format!("Digital Sansad records the assurance as {status_lbl}{remark_clause}."),
         )
     } else if recorded_status == "fully_implemented" {
         let mut explicit_rs_date: Option<NaiveDate> = None;
@@ -1734,16 +1731,24 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     );
     let safe_source_locator = neutral_text(&source_locator);
 
+    // Only pending assurances use the reporting cutoff as their action clock.
+    let elapsed_clause = if recorded_status == "pending" {
+        match (days_elapsed, as_of_iso.as_deref()) {
+            (Some(de), Some(a)) => format!("{de} days pending as of {a}"),
+            _ => "duration unrecorded".to_string(),
+        }
+    } else {
+        match (fulfillment_days, followup_date_iso.as_deref()) {
+            (Some(days), Some(date)) => format!("action on {date}, {days} days after the promise"),
+            (_, Some(date)) => format!("action on {date}"),
+            _ => "action date unrecorded".to_string(),
+        }
+    };
     if !flagged {
-        let elapsed_part = match (days_elapsed, as_of_iso.as_deref()) {
-            (Some(de), Some(a)) => format!(" ({de} days elapsed as of {a})"),
-            (Some(de), None) => format!(" ({de} days elapsed)"),
-            _ => String::new(),
-        };
         let orig_short = truncate_scrubbed_then_neutralize(&original_promise, 220, false);
         let cleared_summary = clean_parliament_text(
             &format!(
-                "P6 cleared {safe_house_code} {safe_assurance_ref} ({ministry}): Original promise ({safe_promise_date_iso}): \"{orig_short}\". Recorded status: {raw_status_display}{elapsed_part}. Follow-up: {followup_answer_clean}"
+                "P6 cleared {safe_house_code} {safe_assurance_ref} ({ministry}): Original promise ({safe_promise_date_iso}): \"{orig_short}\". Recorded status: {raw_status_display} ({elapsed_clause}). Follow-up: {followup_answer_clean}"
             ),
             Some(1200),
         );
@@ -1766,11 +1771,11 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             days_elapsed.unwrap_or(0)
         )
     } else if signal_category == "partly_implemented_assurance" {
-        let elapsed_txt = days_elapsed
-            .map(|d| format!("{d} days"))
-            .unwrap_or_else(|| "open".to_string());
+        let elapsed_txt = fulfillment_days
+            .map(|d| format!(" after {d} days"))
+            .unwrap_or_default();
         format!(
-            "{ministry} ({safe_house_code} {safe_assurance_ref}): partly implemented ({elapsed_txt}) — {subject_short}"
+            "{ministry} ({safe_house_code} {safe_assurance_ref}): partly implemented{elapsed_txt} — {subject_short}"
         )
     } else if signal_category == "dropped_without_fulfillment" {
         format!(
@@ -1802,12 +1807,6 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         )
     } else {
         String::new()
-    };
-    let elapsed_clause = match (days_elapsed, as_of_iso.as_deref()) {
-        (Some(de), Some(a)) => format!("{de} days elapsed as of {a}"),
-        (Some(de), None) => format!("{de} days elapsed"),
-        (None, Some(a)) => format!("checked as of {a}"),
-        (None, None) => "as-of date unrecorded".to_string(),
     };
     let ext_clause = if extensions_count > 0 || extension_upto.is_some() {
         let upto = extension_upto
@@ -1932,9 +1931,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             ),
             format!("As Of={}", as_of_iso.as_deref().unwrap_or("unrecorded")),
         ];
-        if let Some(de) = days_elapsed {
-            status_parts.push(format!("Elapsed={de} days (90-day norm)"));
-        }
+        status_parts.push(elapsed_clause.clone());
         if extensions_count > 0 {
             status_parts.push(format!("Extensions={extensions_count}"));
         }
@@ -2916,6 +2913,47 @@ mod tests {
         let out_cross = run_p6(&ls_only, &ctx_cross).expect("p6 no cross-house");
         assert!(out_cross.leads.is_empty());
         assert_eq!(out_cross.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn a_cutoff_does_not_date_an_action_or_prove_a_statement_is_absent() {
+        let mut ctx = Context::new();
+        ctx.insert("as_of_date".into(), json!("2026-01-01"));
+        ctx.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref":"LS-12","house_code":"LS","ministry":"Railways"
+            }),
+        );
+        for status in ["DROPPED", "PARTLY IMPLEMENTED", "PENDING"] {
+            let out = run_p6(
+                &[rec(json!({"assuNo":"LS-12", "date":"2024-01-01",
+                "status":status,"impRecordNo":"712 dated 15/01/2024"}))],
+                &ctx,
+            )
+            .unwrap();
+            let lead = &out.leads[0];
+            assert!(
+                !lead.summary.contains("without a laid")
+                    && !lead.summary.contains("No Implementation Statement"),
+                "{}",
+                lead.summary
+            );
+            if status == "DROPPED" {
+                assert_eq!(lead.severity, Severity::Low);
+                assert_eq!(lead.anomaly_metrics["fulfillment_days"], Value::Null);
+            }
+            if status == "PARTLY IMPLEMENTED" {
+                assert!(!lead.title.contains("731 days"), "{}", lead.title);
+            }
+            if status != "PENDING" {
+                assert!(
+                    !lead.summary.contains("731 days elapsed"),
+                    "{}",
+                    lead.summary
+                );
+            }
+        }
     }
 
     #[test]
