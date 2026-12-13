@@ -14065,6 +14065,50 @@ async fn author_bonus_is_restored_when_a_retracted_finding_is_reverified() {
 }
 
 #[tokio::test]
+async fn catalog_revision_refreshes_groups_without_task_or_time_changes() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, dir) = make_test_desk(&tmp).await;
+    for (category, broken) in [
+        ("Original", false),
+        ("Revised", false),
+        ("Interim", true),
+        ("Later", true),
+    ] {
+        write_manifest(
+            &dir,
+            "cache-labels",
+            "M5",
+            vec![sample_task(
+                "cache-task",
+                "Public record check",
+                5000,
+                json!({"context":{"category":category}}),
+            )],
+        );
+        if broken {
+            std::fs::write(dir.join("broken.json"), "{").unwrap();
+        }
+        let sync = desk.sync_projects_from_dir(&dir).await.unwrap();
+        assert_eq!(sync["invalid"], i64::from(broken));
+        // Simulate imports sharing a timestamp without racing the test clock.
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET updated_at = '2026-01-01T12:00:00Z' WHERE id = 'prj-cache-task'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let summary = desk
+            .get_project_summary("cache-labels", "budget_audit")
+            .await
+            .unwrap();
+        assert_eq!(summary["budget_audit"]["groups"][0]["label"], category);
+        assert_eq!(summary["total_tasks"], 1);
+    }
+}
+
+#[tokio::test]
 async fn catalog_regression_reverting_a_partial_sync_restores_original_tasks() {
     let tmp = TempDir::new().unwrap();
     let (desk, dir) = make_test_desk(&tmp).await;

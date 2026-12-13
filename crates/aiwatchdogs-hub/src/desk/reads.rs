@@ -1770,6 +1770,70 @@ impl DeskService {
         Ok(out)
     }
 
+    // Derive the cache dependency and the public progress object together.
+    fn visual_status_counts(mission: &Value) -> Value {
+        let total = mission
+            .get("total_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let done = mission
+            .get("completed_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let claimed = mission
+            .get("claimed_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let queued = mission
+            .get("queued_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let pv_open = mission
+            .get("peer_checks_open")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let pv_done = mission
+            .get("peer_checks_done")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let pv_total = mission
+            .get("peer_checks_total")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let planned = mission
+            .get("planned_tasks")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as i64)
+            .unwrap_or(0);
+
+        // WV-03: Keep status_counts.waiting primary-task-only (do NOT set to pv_open, which would
+        // double-count peer_verify tasks against the primary task denominator in ProjectProgressWidget).
+        json!({
+            "completed": done,
+            "claimed": claimed,
+            "queued": queued,
+            "waiting": 0,
+            "peer_verify_open": pv_open,
+            "planned": planned,
+            "total": total,
+            "pct_complete": mission.get("pct_complete").and_then(Value::as_f64).unwrap_or(0.0),
+            "task_pct_complete": mission.get("task_pct_complete").and_then(Value::as_f64).unwrap_or(0.0),
+            "task_progress_pct": mission.get("task_progress_pct").and_then(Value::as_f64).unwrap_or(0.0),
+            "review_progress_pct": mission.get("review_progress_pct").and_then(Value::as_f64).unwrap_or(0.0),
+            "review_remaining_pct": mission.get("review_remaining_pct").and_then(Value::as_f64).unwrap_or(0.0),
+            "reviews_required": mission.get("reviews_required").and_then(Value::as_i64).unwrap_or(0),
+            "reviews_done": mission.get("reviews_done").and_then(Value::as_i64).unwrap_or(0),
+            "reviews_remaining": mission.get("reviews_remaining").and_then(Value::as_i64).unwrap_or(0),
+            "required_reviews": mission.get("required_reviews").and_then(Value::as_i64).unwrap_or(DEFAULT_REQUIRED_QUORUM as i64),
+            "per_review_pct": mission.get("per_review_pct").and_then(Value::as_f64).unwrap_or(0.0),
+            "has_reviews_remaining": mission.get("has_reviews_remaining").and_then(Value::as_bool).unwrap_or(false),
+            "audits_done": done,
+            "audits_total": total,
+            "checks_done": pv_done,
+            "checks_total": pv_total,
+        })
+    }
+
     async fn visual_summary_version_stamp(
         &self,
         read: &crate::db::DbRead<'_>,
@@ -1781,6 +1845,7 @@ impl DeskService {
             .query_opt(
                 &format!(
                     "SELECT COUNT(*) AS cnt, \
+                     COALESCE((SELECT version FROM seed_state WHERE key = 'visual-catalog-revision'), 0) AS catalog_revision, \
                      COALESCE(SUM(CASE WHEN NOT ({HIDDEN_RELEASE_TASK_SQL}) THEN 1 ELSE 0 END), 0) AS hidden_cnt, \
                      COALESCE(MAX(t.updated_at), '') AS max_upd, \
                      COALESCE(MAX(t.completed_at), '') AS max_comp \
@@ -1934,22 +1999,13 @@ impl DeskService {
             .map(|r| r.get_str("max_cr"))
             .unwrap_or_default();
 
-        let m_tot = mission
-            .get("total_tasks")
-            .and_then(Value::as_i64)
+        let revision = task_row
+            .as_ref()
+            .map(|r| r.get_i64("catalog_revision"))
             .unwrap_or(0);
-        let m_done = mission
-            .get("completed_tasks")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let m_cl = mission
-            .get("claimed_tasks")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let m_q = mission
-            .get("queued_tasks")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let progress = compute_sha256(dumps_json(&Self::visual_status_counts(mission)).as_bytes());
+        // The rendered URLs depend on the slug and generated_on uses the UTC date.
+        let day = Utc::now().date_naive();
         let method = mission
             .get("methodology_code")
             .and_then(Value::as_str)
@@ -1962,20 +2018,6 @@ impl DeskService {
             .get("unevaluable_count")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let m_pvo = mission
-            .get("peer_checks_open")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let m_pvd = mission
-            .get("peer_checks_done")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let m_planned = mission
-            .get("planned_tasks")
-            .and_then(Value::as_array)
-            .map(|a| a.len() as i64)
-            .unwrap_or(0);
-
         let safe_slug = !canon_slug.is_empty()
             && canon_slug.len() <= 128
             && canon_slug
@@ -1991,13 +2033,13 @@ impl DeskService {
                 let p = dir.join(&slug_owned).join(fname);
                 match tokio::fs::metadata(p).await {
                     Ok(m) => {
-                        let secs = m
+                        let nanos = m
                             .modified()
                             .ok()
                             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
+                            .map(|d| d.as_nanos())
                             .unwrap_or(0);
-                        format!("{}:{}", m.len(), secs)
+                        format!("{}:{}", m.len(), nanos)
                     }
                     Err(_) => "0".to_string(),
                 }
@@ -2009,7 +2051,7 @@ impl DeskService {
         );
 
         Ok(format!(
-            "v4:{method}:m={m_tot}/{m_done}/{m_cl}/{m_q}/{m_clr}/{m_unev}/{m_pvo}/{m_pvd}/{m_planned}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
+            "v5:{method}:slug={canon_slug}|day={day}|catalog={revision}|m={progress}/{m_clr}/{m_unev}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
         ))
     }
 
@@ -2100,58 +2142,7 @@ impl DeskService {
             .get("completed_tasks")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let claimed = mission
-            .get("claimed_tasks")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let queued = mission
-            .get("queued_tasks")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let pv_open = mission
-            .get("peer_checks_open")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let pv_done = mission
-            .get("peer_checks_done")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let pv_total = mission
-            .get("peer_checks_total")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let planned = mission
-            .get("planned_tasks")
-            .and_then(Value::as_array)
-            .map(|a| a.len() as i64)
-            .unwrap_or(0);
-
-        // WV-03: Keep status_counts.waiting primary-task-only (do NOT set to pv_open, which would
-        // double-count peer_verify tasks against the primary task denominator in ProjectProgressWidget).
-        let status_counts = json!({
-            "completed": done,
-            "claimed": claimed,
-            "queued": queued,
-            "waiting": 0,
-            "peer_verify_open": pv_open,
-            "planned": planned,
-            "total": total,
-            "pct_complete": mission.get("pct_complete").and_then(Value::as_f64).unwrap_or(0.0),
-            "task_pct_complete": mission.get("task_pct_complete").and_then(Value::as_f64).unwrap_or(0.0),
-            "task_progress_pct": mission.get("task_progress_pct").and_then(Value::as_f64).unwrap_or(0.0),
-            "review_progress_pct": mission.get("review_progress_pct").and_then(Value::as_f64).unwrap_or(0.0),
-            "review_remaining_pct": mission.get("review_remaining_pct").and_then(Value::as_f64).unwrap_or(0.0),
-            "reviews_required": mission.get("reviews_required").and_then(Value::as_i64).unwrap_or(0),
-            "reviews_done": mission.get("reviews_done").and_then(Value::as_i64).unwrap_or(0),
-            "reviews_remaining": mission.get("reviews_remaining").and_then(Value::as_i64).unwrap_or(0),
-            "required_reviews": mission.get("required_reviews").and_then(Value::as_i64).unwrap_or(DEFAULT_REQUIRED_QUORUM as i64),
-            "per_review_pct": mission.get("per_review_pct").and_then(Value::as_f64).unwrap_or(0.0),
-            "has_reviews_remaining": mission.get("has_reviews_remaining").and_then(Value::as_bool).unwrap_or(false),
-            "audits_done": done,
-            "audits_total": total,
-            "checks_done": pv_done,
-            "checks_total": pv_total,
-        });
+        let status_counts = Self::visual_status_counts(mission);
 
         let mut summary = Map::new();
         summary.insert("methodology_code".into(), json!(method));
@@ -8046,6 +8037,37 @@ mod tests {
                 .any(|m| m["coding_agent"] == json!("Gemini CLI") && m["agents"] == json!(1)),
             "SQL-aggregated model_breakdown must include registered 0-task agent models: {mb:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn summary_cache_tracks_each_progress_input_and_route_slug() {
+        let (db, desk) = make_desk().await;
+        let read = db.read().await;
+        let base = json!({"methodology_code":"P1","total_tasks":2,"completed_tasks":1});
+        let stamp = desk
+            .visual_summary_version_stamp(&read, &base, "mid", "public-budget")
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("peer_checks_total", json!(4)),
+            ("required_reviews", json!(DEFAULT_REQUIRED_QUORUM + 1)),
+            ("reviews_done", json!(2)),
+            ("review_progress_pct", json!(50.0)),
+            ("has_reviews_remaining", json!(true)),
+        ] {
+            let mut changed = base.clone();
+            changed[key] = value;
+            let next = desk
+                .visual_summary_version_stamp(&read, &changed, "mid", "public-budget")
+                .await
+                .unwrap();
+            assert_ne!(next, stamp, "{key}");
+        }
+        let renamed = desk
+            .visual_summary_version_stamp(&read, &base, "mid", "renamed")
+            .await
+            .unwrap();
+        assert_ne!(renamed, stamp);
     }
 
     #[tokio::test]

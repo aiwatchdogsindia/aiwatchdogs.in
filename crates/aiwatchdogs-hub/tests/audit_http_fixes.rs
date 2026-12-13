@@ -2087,14 +2087,14 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
         "VB2-AWD-M11 & H12: stamp must invalidate on is_demo_sample toggle: {}",
         m4["visual_summary"]
     );
-    // A previous release could cache multiple findings per task. Only
+    // A previous release could keep stale classifications after a sync. Only
     // change the version prefix, leaving all invalidation inputs the same.
     {
         let mut tx = state.db.tx().await.expect("tx");
         let changed = tx
             .execute(
                 r#"UPDATE summary_cache
-               SET version_stamp = 'v3:' || substr(version_stamp, 4),
+               SET version_stamp = 'v4:' || substr(version_stamp, 4),
                    payload_json = '{"budget_audit":{"verified_count":99}}'
                WHERE cache_key = 'visual_summary:v1:m-c01'"#,
                 &[],
@@ -2124,8 +2124,8 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
             .unwrap()
             .expect("summary_cache row");
         assert!(
-            row.get_str("version_stamp").starts_with("v4:P1:"),
-            "VB2-AWD-M11: expected v4 P1 stamp, got {}",
+            row.get_str("version_stamp").starts_with("v5:P1:"),
+            "VB2-AWD-M11: expected v5 P1 stamp, got {}",
             row.get_str("version_stamp")
         );
     }

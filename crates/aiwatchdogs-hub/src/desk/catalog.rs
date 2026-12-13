@@ -1560,6 +1560,16 @@ impl DeskService {
             }
         }
 
+        // A task payload can change without advancing MAX(updated_at).
+        // Advance only on the write path, including a partially valid import.
+        // A generation also protects against a concurrent old cache writeback.
+        tx.execute(
+            "INSERT INTO seed_state (key, version, updated_at) VALUES ('visual-catalog-revision', 1, ?) \
+             ON CONFLICT (key) DO UPDATE SET version = seed_state.version + 1, updated_at = excluded.updated_at",
+            &[DbValue::from(now.as_str())],
+        )
+        .await?;
+
         // A partial sync can change some tasks, so the old catalog no longer
         // describes the database even when the next deploy restores its files.
         tx.execute(
