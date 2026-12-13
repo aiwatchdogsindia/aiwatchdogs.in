@@ -12,7 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use aiwatchdogs_connectors::normalize_company_name;
+use aiwatchdogs_connectors::{
+    loader::{build_csr_lookup, CsrLookup},
+    normalize_company_name,
+};
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
 use aiwatchdogs_core::numbers::{to_float_opt_strict as to_float_opt, to_int_opt};
 use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
@@ -701,20 +704,6 @@ fn bidder_checks(records: &[Record], eligible: impl Iterator<Item = usize>) -> V
     checks
 }
 
-#[derive(Clone)]
-struct CsrRecord {
-    cin: String,
-    company_name: String,
-    csr_total_inr: f64,
-    csr_rank: Option<i64>,
-}
-
-type CsrLookup = (
-    HashMap<String, Vec<CsrRecord>>,
-    HashMap<String, Vec<CsrRecord>>,
-    HashMap<String, CsrRecord>,
-);
-
 type SampleBondTuple = (
     i64,
     String,
@@ -724,90 +713,6 @@ type SampleBondTuple = (
     String,
     Option<String>,
 );
-
-struct CsrAccumulator {
-    cin: String,
-    company_name: String,
-    csr_total_crore_inr: Option<f64>,
-    line_item_sum_inr: f64,
-    csr_rank: Option<i64>,
-}
-
-fn build_csr_lookup(secondary_records: &[Record]) -> CsrLookup {
-    let mut by_cin: BTreeMap<String, CsrAccumulator> = BTreeMap::new();
-    for row in secondary_records {
-        let cname = first_nonempty_str(row, &["company_name", "Company Name"], "");
-        let cin = first_nonempty_str(row, &["cin", "CIN"], "").to_uppercase();
-        if cname.is_empty() && cin.is_empty() {
-            continue;
-        }
-        let key = if !cin.is_empty() {
-            cin.clone()
-        } else {
-            cname.to_uppercase()
-        };
-        let rank_opt = to_int_opt(row.get("csr_total_rank")).filter(|&r| r > 0);
-        let entry = by_cin.entry(key).or_insert_with(|| CsrAccumulator {
-            cin: cin.clone(),
-            company_name: cname.clone(),
-            csr_total_crore_inr: None,
-            line_item_sum_inr: 0.0,
-            csr_rank: rank_opt,
-        });
-        // Canonicalize metadata independent of row order
-        if !cname.is_empty() && (entry.company_name.is_empty() || cname < entry.company_name) {
-            entry.company_name = cname;
-        }
-        if let Some(r) = rank_opt {
-            entry.csr_rank = Some(entry.csr_rank.map_or(r, |prev| prev.min(r)));
-        }
-        // Strictly separate Crore-scaled company totals (`csr_total`) from Rupee line-item
-        // `spent`/`outlay` sums, and allow fallback when `csr_total` is `"NA"` or non-numeric.
-        if let Some(cr_val) = to_float_opt(row.get("csr_total")).filter(|&v| v >= 0.0) {
-            let scaled = cr_val * INR_CRORE;
-            if scaled.is_finite() {
-                entry.csr_total_crore_inr = Some(
-                    entry
-                        .csr_total_crore_inr
-                        .map_or(scaled, |prev| prev.max(scaled)),
-                );
-            }
-        } else {
-            let amt = to_float_opt(row.get("spent"))
-                .filter(|&v| v > 0.0)
-                .or_else(|| to_float_opt(row.get("outlay")).filter(|&v| v > 0.0))
-                .unwrap_or(0.0);
-            if amt > 0.0 && (entry.line_item_sum_inr + amt).is_finite() {
-                entry.line_item_sum_inr += amt;
-            }
-        }
-    }
-
-    let mut strict_map: HashMap<String, Vec<CsrRecord>> = HashMap::new();
-    let mut core_map: HashMap<String, Vec<CsrRecord>> = HashMap::new();
-    let mut cin_map: HashMap<String, CsrRecord> = HashMap::new();
-
-    for acc in by_cin.into_values() {
-        let entry = CsrRecord {
-            cin: acc.cin,
-            company_name: acc.company_name,
-            csr_total_inr: acc.csr_total_crore_inr.unwrap_or(acc.line_item_sum_inr),
-            csr_rank: acc.csr_rank,
-        };
-        if !entry.cin.is_empty() {
-            cin_map.insert(entry.cin.clone(), entry.clone());
-        }
-        let (strict, core) = normalize_company_name(&entry.company_name);
-        if !strict.is_empty() {
-            strict_map.entry(strict).or_default().push(entry.clone());
-        }
-        if !core.is_empty() {
-            core_map.entry(core).or_default().push(entry);
-        }
-    }
-
-    (strict_map, core_map, cin_map)
-}
 
 const EB_KEYS: &[&str] = &[
     "purchaser_name",
@@ -856,13 +761,17 @@ fn run_electoral_bond_csr_disclosure(
         }
     }
 
-    let (strict_csr, core_csr, cin_csr) = if !inline_csr_rows.is_empty() {
+    let CsrLookup {
+        strict_map: strict_csr,
+        core_map: core_csr,
+        cin_map: cin_csr,
+    } = if !inline_csr_rows.is_empty() {
         build_csr_lookup(&inline_csr_rows)
     } else if let Some(Value::Array(arr)) = ctx.get("secondary_records") {
         let sec_recs: Vec<Record> = arr.iter().filter_map(|v| v.as_object().cloned()).collect();
         build_csr_lookup(&sec_recs)
     } else {
-        (HashMap::new(), HashMap::new(), HashMap::new())
+        CsrLookup::default()
     };
 
     let has_csr_mode = already_joined || !strict_csr.is_empty() || !cin_csr.is_empty();
@@ -2790,7 +2699,7 @@ mod tests {
                 json!({"cin": "L2", "company_name": "NA Fallback Co", "csr_total": "NA", "spent": 20_000_000.0}),
             ),
         ];
-        let (_, _, cin_map) = build_csr_lookup(&csr_recs);
+        let cin_map = build_csr_lookup(&csr_recs).cin_map;
         assert!(
             (cin_map["L1"].csr_total_inr - 10.0 * INR_CRORE).abs() < 1.0,
             "must NOT add Rupee line-item spent on top of Crore csr_total"
