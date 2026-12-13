@@ -5027,7 +5027,13 @@ impl DeskService {
                 (Some(p_dt), Some(e_dt)) => (e_dt - p_dt).num_seconds().max(0),
                 _ => 0,
             };
-            let exp_cr = round2(r.get_f64("monetary_exposure_inr").max(0.0) / 10_000_000.0);
+            let metrics = loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
+            let exposure = public_exposure_inr(
+                &r.get_str("methodology_code"),
+                r.get_f64("monetary_exposure_inr"),
+                &metrics,
+            );
+            let exp_cr = round2(exposure / 10_000_000.0);
             let rti_on_hold = matches!(
                 r.get_opt_str("rti_status").as_deref(),
                 Some("editorial_hold") | Some("quarantined")

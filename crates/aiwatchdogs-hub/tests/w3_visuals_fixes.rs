@@ -2069,3 +2069,75 @@ async fn union_budget_keeps_printed_nil_distinct_from_estimated_zero_and_legacy_
     assert!(rows[2]["compare"].is_null());
     assert_eq!(s["other_shortfall_cr"], 1.0);
 }
+
+async fn exposure_archive(tmp: &TempDir) -> Router {
+    let (app, state) = make_hub(tmp, None).await;
+    let now = "2026-12-08T00:00:00Z";
+    let mut tx = state.db.tx().await.unwrap();
+    for code in ["P8", "OR1"] {
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+             VALUES (?, ?, 'Project', 'd', 'services', ?, 'Union of India', 'Board', 'active', ?)",
+            &[DbValue::from(code),DbValue::from(code),DbValue::from(code),DbValue::from(now)],
+        ).await.unwrap();
+    }
+    for (id, code, cr, metrics) in [
+        (
+            "a-undisclosed",
+            "OR1",
+            100,
+            json!({"amount_disclosed":false}),
+        ),
+        (
+            "b-rejected",
+            "P8",
+            99,
+            json!({"estimated_exposure_inr_verified":false}),
+        ),
+        (
+            "c-claim",
+            "P8",
+            98,
+            json!({"unverified_estimated_exposure_claimed":980000000}),
+        ),
+        ("d-null", "P8", 97, json!({"estimated_exposure_inr":null})),
+        ("e-legacy", "P8", 4, json!({})),
+        (
+            "f-verified",
+            "P8",
+            5,
+            json!({"estimated_exposure_inr_verified":true, "estimated_exposure_inr":50000000}),
+        ),
+        ("g-legacy", "OR1", 6, json!({})),
+        ("h-disclosed", "OR1", 7, json!({"amount_disclosed":true})),
+    ] {
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+             VALUES (?, ?, ?, ?, 'services', 'Union of India', '2024-25', 'high', 'sample', 'https://example.org/test.pdf', 'Lead', 's', 'HC', 'disputed', 0, ?, ?, 'bot1', ?)",
+            &[DbValue::from(id),DbValue::from(code),DbValue::from(code),DbValue::from(code),DbValue::from(metrics.to_string()), DbValue::from(cr * 10_000_000i64), DbValue::from(now)],
+        ).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    app
+}
+
+#[tokio::test]
+async fn public_exposure_in_the_graveyard_matches_the_finding_detail() {
+    let tmp = TempDir::new().unwrap();
+    let app = exposure_archive(&tmp).await;
+    let (status, body) = get_json(&app, "/api/graveyard").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 8);
+    let mut sum = 0.0;
+    for entry in body["entries"].as_array().unwrap() {
+        let id = entry["id"].as_str().unwrap();
+        let (status, detail) = get_json(&app, &format!("/api/findings/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            entry["monetary_exposure_inr_cr"], detail["monetary_exposure_inr_cr"],
+            "{id}"
+        );
+        sum += entry["monetary_exposure_inr_cr"].as_f64().unwrap();
+    }
+    assert_eq!(sum, 22.0);
+}
