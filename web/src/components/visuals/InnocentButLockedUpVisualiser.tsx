@@ -15,6 +15,7 @@ import type {
 } from '../../types';
 import {
   formatChainStatus,
+  normalizeCustodyEvidence,
   formatCourtTier,
   formatCustodyOverrunMechanism,
   formatInr,
@@ -135,8 +136,15 @@ export function InnocentButLockedUpVisualiser({
     selectedState === 'all'
       ? prisonsNamed > visiblePrisons.length && visiblePrisons.length > 0
       : filteredPrisons.length > visiblePrisons.length;
-  const topLeads = safeArr<VisualInnocentButLockedUpLead>(p10?.top_leads);
-  const anchorCase = p10?.anchor_case ?? null;
+  const topLeads = useMemo(
+    () => safeArr<VisualInnocentButLockedUpLead>(p10?.top_leads)
+      .map((lead) => normalizeCustodyEvidence({ ...lead })),
+    [p10?.top_leads],
+  );
+  const anchorCase = useMemo(
+    () => p10?.anchor_case ? normalizeCustodyEvidence({ ...p10.anchor_case }) : null,
+    [p10?.anchor_case],
+  );
   const documentsUrl = resolveMissionDataUrl(
     safeInternalPath(p10?.documents_url),
     `/api/missions/${slugPath}/documents.csv`,
@@ -273,12 +281,15 @@ export function InnocentButLockedUpVisualiser({
         <div className="pv-results-title-wrap">
           <span className="kicker">
             <BarChart3 size={12} aria-hidden="true" />
-            Live results · {workTag.label}
+            Project overview · {workTag.label}
           </span>
           <h2 className="pv-results-title">
             Innocent But Locked Up: Post-Acquittal Custody &amp; Contempt Ledger
           </h2>
           <p className="pv-p6-hook">{hook}</p>
+          <p className="pv-ub-sub">
+            Case totals include tasks awaiting review. Verified findings and leads under review are counted separately.
+          </p>
         </div>
 
         <div className="pv-summary-pills tabular">
@@ -292,12 +303,12 @@ export function InnocentButLockedUpVisualiser({
           ) : null}
           {contemptTasks > 0 ? (
             <span className="tag-mono">
-              {fmtCount(contemptTasks)} contempt {contemptTasks === 1 ? 'record' : 'records'}
+              {fmtCount(contemptTasks)} court action {contemptTasks === 1 ? 'record' : 'records'}
             </span>
           ) : null}
           {verifiedReleaseTasks > 0 ? (
             <span className="tag-mono">
-              {fmtCount(verifiedReleaseTasks)} verified {verifiedReleaseTasks === 1 ? 'release' : 'releases'}
+              {fmtCount(verifiedReleaseTasks)} recorded {verifiedReleaseTasks === 1 ? 'release' : 'releases'}
             </span>
           ) : null}
           {courtsCovered > 0 ? (
@@ -335,7 +346,7 @@ export function InnocentButLockedUpVisualiser({
       <div className="pv-p10-overview">
         <div className="pv-p10-kpi-grid">
           <div className="pv-overview-tile pv-p10-kpi--tasks">
-            <span className="pv-overview-kicker">Audited tasks ({yearRangeLabel})</span>
+            <span className="pv-overview-kicker">Tasks in scope ({yearRangeLabel})</span>
             <span className="pv-overview-num tabular">{fmtCount(totalTasks)}</span>
             <span className="pv-overview-sub tabular">
               {uniqueDocs > 0 ? `${fmtCount(uniqueDocs)} official ${uniqueDocs === 1 ? 'doc' : 'docs'} · ` : ''}
@@ -347,10 +358,10 @@ export function InnocentButLockedUpVisualiser({
           </div>
 
           <div className="pv-overview-tile pv-p10-kpi--chain">
-            <span className="pv-overview-kicker">4-stage chains &amp; contempt</span>
+            <span className="pv-overview-kicker">4-stage chains and court actions</span>
             <span className="pv-overview-num tabular">{fmtCount(full4StageTasks)}</span>
             <span className="pv-overview-sub tabular">
-              {fmtCount(contemptTasks)} contempt filed · {fmtCount(verifiedReleaseTasks)} verified{' '}
+              {fmtCount(contemptTasks)} court {contemptTasks === 1 ? 'action' : 'actions'} · {fmtCount(verifiedReleaseTasks)} recorded{' '}
               {verifiedReleaseTasks === 1 ? 'release' : 'releases'}
               {prisonsNamed > 0
                 ? ` · ${fmtCount(prisonsNamed)} ${prisonsNamed === 1 ? 'prison' : 'prisons'} named`
@@ -359,14 +370,14 @@ export function InnocentButLockedUpVisualiser({
           </div>
 
           <div className="pv-overview-tile pv-p10-kpi--overrun">
-            <span className="pv-overview-kicker">Documented overrun days</span>
+            <span className="pv-overview-kicker">Overrun days in case records</span>
             <span className="pv-overview-num tabular">
-              {totalOverrunDays > 0 ? fmtCount(totalOverrunDays) : 'Documentary'}
+              {totalOverrunDays > 0 ? fmtCount(totalOverrunDays) : '—'}
             </span>
             <span className="pv-overview-sub tabular">
               {medianOverrunDays != null && medianOverrunDays > 0
                 ? `Median ${medianOverrunDays.toLocaleString('en-IN', { maximumFractionDigits: 1 })}d`
-                : 'Verified dates across court orders'}
+                : 'No positive duration recorded'}
               {maxOverrunDays != null && maxOverrunDays > 0
                 ? ` · Max ${fmtCount(maxOverrunDays)}d`
                 : ''}
@@ -426,7 +437,7 @@ export function InnocentButLockedUpVisualiser({
             {/* 4-Stage Visual Custody Timeline */}
             <ol
               className="p10-timeline"
-              aria-label="4-stage custody overrun timeline from acquittal to release"
+              aria-label="Four-stage custody timeline"
             >
               {anchorStages.map((step) => (
                 <li
@@ -1309,14 +1320,14 @@ export function InnocentButLockedUpVisualiser({
                         </div>
                         <span className="pv-ub-sub tabular">
                           {[
-                            lead.acquittal_order_date ? `Acq ${lead.acquittal_order_date}` : null,
+                            lead.acquittal_order_date ? `Order ${lead.acquittal_order_date}` : null,
                             overrunText && lead.overrun_days != null && lead.overrun_days > 0
                               ? `+${overrunText}`
                               : null,
                             lead.release_date ? `Rel ${lead.release_date}` : null,
                           ]
                             .filter(Boolean)
-                            .join(' · ') || 'Documented in official record'}
+                            .join(' · ') || 'Dates unconfirmed'}
                         </span>
                       </td>
                       <td data-label="Mechanism & outcome">

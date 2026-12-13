@@ -542,14 +542,14 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
                 p10Record.stage1AcquittalVerified ? ' is-verified' : ''
               }`}
             >
-              <span className="fc-p10-stage-kicker">1 · Acquitted</span>
+              <span className="fc-p10-stage-kicker">1 · Court order</span>
               <span className="fc-p10-stage-val">
                 {clipCardText(
                   [p10Record.acquittalOrderDate, p10Record.acquittalCourt || p10Record.acquittalCaseNumber]
                     .filter(Boolean)
                     .join(' · '),
                   compact ? 42 : 68,
-                ) || 'Release order'}
+                ) || (p10Record.stage1AcquittalVerified ? 'Order recorded' : 'Unconfirmed')}
               </span>
             </li>
             <li
@@ -557,7 +557,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
                 p10Record.stage2ContinuedDetentionVerified ? ' is-verified' : ''
               }`}
             >
-              <span className="fc-p10-stage-kicker">2 · Held in Prison</span>
+              <span className="fc-p10-stage-kicker">2 · Custody</span>
               <span className="fc-p10-stage-val">
                 {clipCardText(
                   [
@@ -567,7 +567,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
                     .filter(Boolean)
                     .join(' · '),
                   compact ? 42 : 68,
-                ) || (p10Mechanism?.isCleared ? 'Timely release' : 'Detention overrun')}
+                ) || (p10Record.stage2ContinuedDetentionVerified ? 'Continued custody' : 'No confirmed overrun')}
               </span>
             </li>
             <li
@@ -575,7 +575,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
                 p10Record.stage3ContemptVerified ? ' is-verified' : ''
               }`}
             >
-              <span className="fc-p10-stage-kicker">3 · Contempt</span>
+              <span className="fc-p10-stage-kicker">3 · Court action</span>
               <span className="fc-p10-stage-val">
                 {clipCardText(
                   [
@@ -585,7 +585,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
                     .filter(Boolean)
                     .join(' · '),
                   compact ? 42 : 68,
-                ) || (p10Mechanism?.isCleared ? 'Not required' : 'Proceeding logged')}
+                ) || (p10Record.stage3ContemptVerified ? 'Action recorded' : 'Unconfirmed')}
               </span>
             </li>
             <li
@@ -593,7 +593,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
                 p10Record.stage4ReleaseVerified ? ' is-verified' : ''
               }`}
             >
-              <span className="fc-p10-stage-kicker">4 · Released</span>
+              <span className="fc-p10-stage-kicker">4 · Outcome</span>
               <span className="fc-p10-stage-val">
                 {clipCardText(
                   [
@@ -605,7 +605,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
                     .filter(Boolean)
                     .join(' · '),
                   compact ? 42 : 68,
-                ) || 'Compliance recorded'}
+                ) || (p10Record.stage4ReleaseVerified ? 'Remedy recorded' : 'Unconfirmed')}
               </span>
             </li>
           </ol>

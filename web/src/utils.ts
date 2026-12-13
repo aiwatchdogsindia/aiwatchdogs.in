@@ -2590,20 +2590,86 @@ const P10_MECHANISM_SET = new Set([
   'p10_institutional_compliance_gap',
 ]);
 
+// The dashboard and the finding API can both carry older, sparse assessments.
+// Explicit verification results take priority over inferred stages and totals.
+export function normalizeCustodyEvidence<T extends Record<string, unknown>>(raw: T) {
+  const accepted = (key: string) => raw[key] === undefined || metricBool(raw, key);
+  const stage = (key: string, fallback: boolean) =>
+    raw[key] === undefined ? fallback : metricBool(raw, key);
+  const chain = metricStr(raw, 'chain_status');
+  const count = metricNum(raw, 'stages_verified_count');
+  const compliant =
+    formatCustodyOverrunMechanism(metricStr(raw, 'overrun_mechanism', 'signal_category')).isCleared ||
+    chain?.toLowerCase() === 'compliant_control';
+  const stageKeys = [
+    'stage_1_acquittal_verified',
+    'stage_2_continued_detention_verified',
+    'stage_3_contempt_verified',
+    'stage_4_release_verified',
+  ];
+  const assessed = stageKeys.some((key) => raw[key] !== undefined);
+  const legacyFull = !assessed && !compliant && (chain === 'full_4_stage_chain' || count === 4);
+  const orderDate = accepted('acquittal_order_date_verified')
+    ? metricStr(raw, 'acquittal_order_date')
+    : null;
+  const days = metricNum(raw, 'overrun_days');
+  const duration = accepted('overrun_days_verified') && days != null &&
+    Number.isSafeInteger(days) && days >= 0 && days <= 36_500 ? days : null;
+  const amount = metricNum(raw, 'compensation_inr');
+  const compensation = accepted('compensation_inr_verified') && amount != null &&
+    amount >= 0 && amount <= 1e14 ? amount : null;
+  const releaseDate = accepted('release_date_verified') ? metricStr(raw, 'release_date') : null;
+  const release = stage('release_verified', Boolean(releaseDate) && accepted(stageKeys[3]));
+  const s1 = stage(stageKeys[0], legacyFull || Boolean(orderDate || raw.acquittal_case_number || raw.acquittal_quote));
+  const s2 = stage(stageKeys[1], legacyFull || (!compliant && Boolean((duration ?? 0) > 0 || raw.non_release_reason)));
+  const s3 = stage(stageKeys[2], legacyFull || Boolean(
+    raw.contempt_case_number || raw.contempt_court || raw.contempt_filing_date ||
+    raw.contempt_order_date || raw.contempt_quote,
+  ));
+  const s4 = stage(stageKeys[3], legacyFull || release);
+  const computed = [s1, s2, s3, s4].filter(Boolean).length;
+  const derivedChain = computed === 4 ? 'full_4_stage_chain'
+    : computed === 3 ? 'partial_3_stage' : 'institutional_record';
+
+  return {
+    ...raw,
+    stages_verified_count: assessed ? computed : count ?? (computed || null),
+    chain_status: assessed && !compliant ? derivedChain : chain ?? undefined,
+    stage_1_acquittal_verified: s1,
+    stage_2_continued_detention_verified: s2,
+    stage_3_contempt_verified: s3,
+    stage_4_release_verified: s4,
+    acquittal_order_date: s1 ? orderDate : null,
+    acquittal_quote: s1 ? metricStr(raw, 'acquittal_quote') : null,
+    non_release_reason: s2 ? metricStr(raw, 'non_release_reason') : null,
+    overrun_days: s2 || duration === 0 ? duration : null,
+    overrun_window: s2 && duration != null ? metricStr(raw, 'overrun_window') : null,
+    contempt_case_number: s3 ? metricStr(raw, 'contempt_case_number') : null,
+    contempt_court: s3 ? metricStr(raw, 'contempt_court') : null,
+    contempt_filing_date: s3 ? metricStr(raw, 'contempt_filing_date') : null,
+    contempt_order_date: s3 ? metricStr(raw, 'contempt_order_date') : null,
+    contempt_quote: s3 ? metricStr(raw, 'contempt_quote') : null,
+    release_verified: release,
+    release_date: release ? releaseDate : null,
+    compensation_inr: compensation,
+  };
+}
+
 export function extractInnocentButLockedUpMetrics(
   metrics?: Record<string, unknown> | null,
 ): ParsedInnocentButLockedUpMetrics | null {
   if (!metrics || typeof metrics !== 'object') return null;
 
+  const evidence = normalizeCustodyEvidence(metrics);
   const overrunMechanism = metricStr(metrics, 'overrun_mechanism');
   const portalCategory = metricStr(metrics, 'portal_category');
   const acquittalCourt = metricStr(metrics, 'acquittal_court');
   const acquittalCaseNumber = metricStr(metrics, 'acquittal_case_number');
-  const contemptCaseNumber = metricStr(metrics, 'contempt_case_number');
+  const contemptCaseNumber = evidence.contempt_case_number;
   const prisonName = metricStr(metrics, 'prison_name');
-  const chainStatus = metricStr(metrics, 'chain_status');
+  const chainStatus = evidence.chain_status ?? null;
   const signalCategory = metricStr(metrics, 'signal_category');
-  const overrunDays = metricNum(metrics, 'overrun_days');
+  const overrunDays = evidence.overrun_days;
 
   const normSignal = (signalCategory || '').toLowerCase().replace(/[\s-]+/g, '_');
   const hasP10Signal = Boolean(normSignal && P10_MECHANISM_SET.has(normSignal));
@@ -2622,40 +2688,6 @@ export function extractInnocentButLockedUpMetrics(
     return null;
   }
 
-  const isCompliant =
-    formatCustodyOverrunMechanism(overrunMechanism || signalCategory).isCleared ||
-    (chainStatus || '').trim().toLowerCase() === 'compliant_control';
-  const acquittalOrderDate = metricStr(metrics, 'acquittal_order_date');
-  const acquittalQuote = metricStr(metrics, 'acquittal_quote');
-  const nonReleaseReason = metricStr(metrics, 'non_release_reason');
-  const contemptCourt = metricStr(metrics, 'contempt_court');
-  const contemptFilingDate = metricStr(metrics, 'contempt_filing_date');
-  const contemptOrderDate = metricStr(metrics, 'contempt_order_date');
-  const contemptQuote = metricStr(metrics, 'contempt_quote');
-  const releaseDate = metricStr(metrics, 'release_date');
-
-  const stage1 =
-    metrics.stage_1_acquittal_verified !== undefined
-      ? metricBool(metrics, 'stage_1_acquittal_verified')
-      : Boolean(acquittalOrderDate || acquittalCaseNumber || acquittalQuote);
-  const stage2 =
-    metrics.stage_2_continued_detention_verified !== undefined
-      ? metricBool(metrics, 'stage_2_continued_detention_verified')
-      : isCompliant && (overrunDays == null || overrunDays === 0)
-        ? false
-        : Boolean((overrunDays != null && overrunDays > 0) || (nonReleaseReason && !isCompliant));
-  const stage3 =
-    metrics.stage_3_contempt_verified !== undefined
-      ? metricBool(metrics, 'stage_3_contempt_verified')
-      : Boolean(contemptCaseNumber || contemptCourt || contemptFilingDate || contemptOrderDate || contemptQuote);
-  const releaseVerified = metricBool(metrics, 'release_verified');
-  const stage4 =
-    metrics.stage_4_release_verified !== undefined
-      ? metricBool(metrics, 'stage_4_release_verified')
-      : Boolean(releaseVerified || releaseDate);
-  const computedStages = [stage1, stage2, stage3, stage4].filter(Boolean).length;
-  const rawStagesCount = metricNum(metrics, 'stages_verified_count');
-
   return {
     caseKey: metricStr(metrics, 'case_key'),
     caseTitle: metricStr(metrics, 'case_title'),
@@ -2670,30 +2702,30 @@ export function extractInnocentButLockedUpMetrics(
     signalCategory,
     verdict: metricStr(metrics, 'verdict'),
     triggeredRules: metricStrList(metrics, 'triggered_rules'),
-    stagesVerifiedCount: rawStagesCount ?? (computedStages > 0 ? computedStages : null),
+    stagesVerifiedCount: evidence.stages_verified_count,
     chainStatus,
-    stage1AcquittalVerified: stage1,
-    acquittalOrderDate,
+    stage1AcquittalVerified: evidence.stage_1_acquittal_verified,
+    acquittalOrderDate: evidence.acquittal_order_date,
     acquittalCourt,
     acquittalCaseNumber,
     acquittalOrderType: metricStr(metrics, 'acquittal_order_type'),
-    acquittalQuote,
-    stage2ContinuedDetentionVerified: stage2,
+    acquittalQuote: evidence.acquittal_quote,
+    stage2ContinuedDetentionVerified: evidence.stage_2_continued_detention_verified,
     prisonName,
     custodyAuthority: metricStr(metrics, 'custody_authority'),
-    nonReleaseReason,
+    nonReleaseReason: evidence.non_release_reason,
     overrunDays,
-    overrunWindow: metricStr(metrics, 'overrun_window'),
-    stage3ContemptVerified: stage3,
+    overrunWindow: evidence.overrun_window,
+    stage3ContemptVerified: evidence.stage_3_contempt_verified,
     contemptCaseNumber,
-    contemptCourt,
-    contemptFilingDate,
-    contemptOrderDate,
-    contemptQuote,
-    stage4ReleaseVerified: stage4,
-    releaseDate,
-    releaseVerified: releaseVerified || stage4,
-    compensationInr: metricNum(metrics, 'compensation_inr'),
+    contemptCourt: evidence.contempt_court,
+    contemptFilingDate: evidence.contempt_filing_date,
+    contemptOrderDate: evidence.contempt_order_date,
+    contemptQuote: evidence.contempt_quote,
+    stage4ReleaseVerified: evidence.stage_4_release_verified,
+    releaseDate: evidence.release_date,
+    releaseVerified: evidence.release_verified,
+    compensationInr: evidence.compensation_inr,
     judicialDirectionSummary: metricStr(metrics, 'judicial_direction_summary'),
     custodyOrderExcerpt: metricStr(metrics, 'custody_order_excerpt'),
     custodyOrderLocator: metricStr(metrics, 'custody_order_locator'),
@@ -2727,6 +2759,18 @@ type FindingMetricSource = {
   quarantined?: boolean;
   status?: string;
 };
+
+export function custodyCompensation(
+  finding: FindingMetricSource,
+  record: ParsedInnocentButLockedUpMetrics | null,
+): number | null {
+  const metrics = finding.anomaly_metrics;
+  // Legacy exposure is an alias only for reports without a compensation assessment.
+  const amount = metrics?.compensation_inr !== undefined || metrics?.compensation_inr_verified !== undefined
+    ? record ? record.compensationInr : normalizeCustodyEvidence(metrics).compensation_inr
+    : finding.monetary_exposure_inr;
+  return amount != null && amount > 0 && amount <= 1e14 ? amount : null;
+}
 
 /**
  * Resolve the headline metric shown in FindingDrawer's metadata strip.
@@ -2835,12 +2879,7 @@ export function resolveFindingDrawerMetric(
 
   if (finding.methodology_code === 'P10' && !isQuarantined) {
     const p10Record = extractInnocentButLockedUpMetrics(finding.anomaly_metrics);
-    const compVal =
-      p10Record?.compensationInr != null && p10Record.compensationInr > 0
-        ? p10Record.compensationInr
-        : finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-          ? finding.monetary_exposure_inr
-          : null;
+    const compVal = custodyCompensation(finding, p10Record);
     if (p10Record?.overrunDays != null && p10Record.overrunDays > 0) {
       const daysLabel = `+${p10Record.overrunDays.toLocaleString('en-IN')} ${
         p10Record.overrunDays === 1 ? 'day' : 'days'
@@ -2994,12 +3033,7 @@ export function resolveFindingCardMetric(
 
   if (finding.methodology_code === 'P10') {
     const p10Record = extractInnocentButLockedUpMetrics(finding.anomaly_metrics);
-    const compVal =
-      p10Record?.compensationInr != null && p10Record.compensationInr > 0
-        ? p10Record.compensationInr
-        : finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-          ? finding.monetary_exposure_inr
-          : null;
+    const compVal = custodyCompensation(finding, p10Record);
     if (p10Record?.overrunDays != null && p10Record.overrunDays > 0) {
       const base = `+${p10Record.overrunDays.toLocaleString('en-IN')}d overrun`;
       return {

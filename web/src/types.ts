@@ -1338,7 +1338,19 @@ export interface VisualInnocentButLockedUpPrison {
   total_overrun_days?: number;
 }
 
-export interface VisualInnocentButLockedUpAnchor {
+export interface CustodyVerificationFlags {
+  stage_1_acquittal_verified?: boolean;
+  stage_2_continued_detention_verified?: boolean;
+  stage_3_contempt_verified?: boolean;
+  stage_4_release_verified?: boolean;
+  release_verified?: boolean;
+  acquittal_order_date_verified?: boolean;
+  release_date_verified?: boolean;
+  overrun_days_verified?: boolean;
+  compensation_inr_verified?: boolean;
+}
+
+export interface VisualInnocentButLockedUpAnchor extends CustodyVerificationFlags {
   task_id?: string;
   finding_id?: string | null;
   case_title: string;
@@ -1367,7 +1379,6 @@ export interface VisualInnocentButLockedUpAnchor {
   contempt_order_date?: string | null;
   contempt_quote?: string | null;
   release_date?: string | null;
-  release_verified?: boolean;
   compensation_inr?: number | null;
   judicial_direction_summary?: string | null;
   source_url?: string | null;
@@ -1377,7 +1388,7 @@ export interface VisualInnocentButLockedUpAnchor {
   secondary_sha256?: string | null;
 }
 
-export interface VisualInnocentButLockedUpLead {
+export interface VisualInnocentButLockedUpLead extends CustodyVerificationFlags {
   finding_id: string;
   title: string;
   case_key?: string;
@@ -1409,7 +1420,6 @@ export interface VisualInnocentButLockedUpLead {
   contempt_order_date?: string | null;
   contempt_quote?: string | null;
   release_date?: string | null;
-  release_verified?: boolean;
   compensation_inr?: number | null;
   judicial_direction_summary?: string | null;
   is_anchor_case?: boolean;

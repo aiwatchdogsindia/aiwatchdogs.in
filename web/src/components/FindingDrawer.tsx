@@ -30,7 +30,9 @@ import {
   downloadTextFile,
   extractAssuranceMetrics,
   extractAuditingGovernmentExamsMetrics,
+  custodyCompensation,
   extractInnocentButLockedUpMetrics,
+  normalizeCustodyEvidence,
   extractOnlyOneBidMetrics,
   extractSovereignLiesMetrics,
   formatAcquittalOrderType,
@@ -625,12 +627,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     ? formatChainStatus(p10Record.chainStatus, p10Record.stagesVerifiedCount)
     : null;
   const p10OverrunLabel = p10Record ? formatOverrunDays(p10Record.overrunDays) : null;
-  const p10Compensation =
-    p10Record?.compensationInr != null && p10Record.compensationInr > 0
-      ? p10Record.compensationInr
-      : finding && finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-        ? finding.monetary_exposure_inr
-        : null;
+  const p10Compensation = finding && p10Record
+    ? custodyCompensation(finding, p10Record)
+    : null;
   const p10OrderCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'acquittal_and_custody_order' || r === 'acquittal_order_document';
@@ -653,8 +652,14 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const p10ContemptSha = p10ContemptCit?.sha256 || prov?.secondary_sha256 || prov?.observed_sha256 || null;
 
   const drawerMetric = finding ? resolveFindingDrawerMetric(finding) : null;
+  // Retain the diagnostic fields supplied by the engine. Apply the same
+  // evidence checks to existing display keys without adding inferred ones.
+  const custodyMetrics: Record<string, unknown> | null =
+    p10Record && finding?.anomaly_metrics ? normalizeCustodyEvidence(finding.anomaly_metrics) : null;
   const displayMetricEntries = finding
-    ? Object.entries(finding.anomaly_metrics ?? {}).filter(
+    ? Object.entries(finding.anomaly_metrics ?? {}).map(([key, value]) =>
+        [key, custodyMetrics ? custodyMetrics[key] : value] as const,
+      ).filter(
         ([k]) =>
           !(
             (p6Record && (k === 'original_promise' || k === 'followup_answer')) ||
@@ -1997,7 +2002,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               : 'Acquittal / Release Order'}
                           </span>
                           <span className="drawer-p8-delta-val">
-                            {p10Record.acquittalOrderDate || p10Record.documentDate || 'Recorded'}
+                            {p10Record.acquittalOrderDate || 'Date unconfirmed'}
                           </span>
                           {p10Record.acquittalCaseNumber && (
                             <span className="drawer-p8-delta-sub font-mono">
@@ -2015,9 +2020,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           <span className="drawer-p8-delta-val">
                             {p10OverrunLabel && (p10Record.overrunDays ?? 0) > 0
                               ? `+${p10OverrunLabel}`
-                              : p10Mechanism?.isCleared
-                                ? 'Timely (0 days)'
-                                : p10Record.overrunWindow || 'Documented delay'}
+                              : p10Record.overrunDays === 0
+                                ? '0 days'
+                                : 'Duration unconfirmed'}
                           </span>
                           {p10Record.overrunWindow && (p10Record.overrunDays ?? 0) > 0 && (
                             <span className="drawer-p8-delta-sub">{p10Record.overrunWindow}</span>
@@ -2030,8 +2035,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {p10Record.releaseDate
                               ? p10Record.releaseDate
                               : p10Record.releaseVerified
-                                ? 'Verified Released'
-                                : 'Status Logged'}
+                                ? 'Release verified'
+                                : 'Unconfirmed'}
                           </span>
                           {p10Record.contemptCaseNumber && (
                             <span className="drawer-p8-delta-sub font-mono">
@@ -2066,7 +2071,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             <span className="p10-stage-title">
                               {p10Record.acquittalOrderType
                                 ? formatAcquittalOrderType(p10Record.acquittalOrderType)
-                                : 'Acquitted / Release Order'}
+                                : 'Court order'}
                             </span>
                           </div>
                           {p10Record.acquittalOrderDate && (
@@ -2077,7 +2082,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           <p className="p10-stage-primary">
                             {[p10Record.acquittalCourt, p10Record.acquittalCaseNumber]
                               .filter(Boolean)
-                              .join(' · ') || 'Judicial release or acquittal order verified in official record.'}
+                              .join(' · ') || (p10Record.stage1AcquittalVerified ? 'Court order verified.' : 'Court order unconfirmed.')}
                           </p>
                           {p10Record.acquittalQuote && (
                             <blockquote className="p10-stage-quote">
@@ -2095,7 +2100,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         >
                           <div className="p10-stage-head">
                             <span className="p10-stage-num font-mono" aria-hidden="true">2</span>
-                            <span className="p10-stage-title">Held in Prison</span>
+                            <span className="p10-stage-title">Custody</span>
                           </div>
                           {p10OverrunLabel && (p10Record.overrunDays ?? 0) > 0 && (
                             <span className="p10-stage-badge p10-stage-badge--s2 tabular">
@@ -2106,9 +2111,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {[p10Record.prisonName, p10Record.custodyAuthority]
                               .filter(Boolean)
                               .join(' · ') ||
-                              (p10Mechanism?.isCleared
-                                ? 'Timely release verified without post-acquittal custody overrun.'
-                                : 'Continued custody following judicial release order.')}
+                              (p10Record.stage2ContinuedDetentionVerified
+                                ? 'Continued custody after the court order.'
+                                : 'Continued custody unconfirmed.')}
                           </p>
                           {p10Record.nonReleaseReason && (
                             <p className="p10-stage-sub">
@@ -2126,7 +2131,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         >
                           <div className="p10-stage-head">
                             <span className="p10-stage-num font-mono" aria-hidden="true">3</span>
-                            <span className="p10-stage-title">Contempt Filed</span>
+                            <span className="p10-stage-title">Court action</span>
                           </div>
                           {(p10Record.contemptOrderDate || p10Record.contemptFilingDate) && (
                             <span className="p10-stage-badge p10-stage-badge--s3 tabular">
@@ -2139,9 +2144,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {[p10Record.contemptCourt, p10Record.contemptCaseNumber]
                               .filter(Boolean)
                               .join(' · ') ||
-                              (p10Mechanism?.isCleared
-                                ? 'No contempt proceedings required (timely release).'
-                                : 'Contempt / habeas corpus compliance action recorded.')}
+                              (p10Record.stage3ContemptVerified
+                                ? 'Court action recorded.'
+                                : 'No separate proceeding confirmed.')}
                           </p>
                           {p10Record.contemptQuote && (
                             <blockquote className="p10-stage-quote">
@@ -2159,7 +2164,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         >
                           <div className="p10-stage-head">
                             <span className="p10-stage-num font-mono" aria-hidden="true">4</span>
-                            <span className="p10-stage-title">Released &amp; Directions</span>
+                            <span className="p10-stage-title">Release and directions</span>
                           </div>
                           {p10Record.releaseDate && (
                             <span className="p10-stage-badge p10-stage-badge--s4 tabular">
@@ -2169,7 +2174,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           <p className="p10-stage-primary">
                             {p10Record.releaseVerified
                               ? 'Release verified in official primary record.'
-                              : 'Release status logged from primary institutional record.'}
+                              : 'Release unconfirmed.'}
                             {p10Compensation != null ? ` Compensation ordered: ${formatInr(p10Compensation)}.` : ''}
                           </p>
                           {p10Record.judicialDirectionSummary && (
