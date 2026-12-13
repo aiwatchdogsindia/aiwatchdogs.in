@@ -235,6 +235,7 @@ export function WebsiteAuditVisualizer({
   const [showAllMatrix, setShowAllMatrix] = useState(false);
   const [fetchedMatrix, setFetchedMatrix] = useState<{
     endpoint: string;
+    progress: string;
     matrix_summary?: VisualWebsiteAudit['matrix_summary'];
     sections?: VisualWebsiteSection[];
     matrix?: VisualWebsiteMatrixItem[];
@@ -249,6 +250,23 @@ export function WebsiteAuditVisualizer({
     [web?.matrix],
   );
   const matrixEndpoint = resolveMatrixEndpoint(web?.matrix_endpoint, mission.slug);
+
+  const batchesDone = Math.max(0, safeNum(web?.batches_done ?? mission.completed_tasks, 0));
+  const batchesTotal = Math.max(0, safeNum(web?.batches_total ?? mission.total_tasks, 0));
+  const hostsObserved = Math.max(0, safeNum(web?.hosts_observed, 0));
+  const hostsUnassessable = Math.max(0, safeNum(web?.hosts_unassessable, 0));
+  const hostsTotal = Math.max(0, safeNum(web?.hosts_total, hostsObserved + hostsUnassessable));
+  const totalDirectoryHosts = Math.max(0, safeNum(web?.total_directory_hosts, 0));
+  const hasObservations = batchesDone > 0 && hostsTotal > 0;
+
+  // A new object from polling is not necessarily a new observation. Include
+  // corrected indicators even when the completed batch count stays the same.
+  const matrixProgress = JSON.stringify([
+    batchesDone, hostsObserved, hostsUnassessable,
+    safeArr<VisualWebsiteCheckpoint>(web?.checkpoints).map((cp) => [
+      cp.key, cp.observed, cp.not_observed, cp.unassessable, cp.not_applicable, cp.observed_pct,
+    ]),
+  ]);
 
   useEffect(() => {
     if (inlineMatrixItems.length > 0 || !matrixEndpoint) {
@@ -266,6 +284,7 @@ export function WebsiteAuditVisualizer({
         if (cancelled || controller.signal.aborted) return;
         setFetchedMatrix({
           endpoint: matrixEndpoint,
+          progress: matrixProgress,
           matrix_summary: res.matrix_summary,
           sections: res.sections,
           matrix: res.matrix,
@@ -285,18 +304,12 @@ export function WebsiteAuditVisualizer({
       cancelled = true;
       controller.abort();
     };
-  }, [inlineMatrixItems.length, matrixEndpoint, matrixRetryTick]);
+  }, [inlineMatrixItems.length, matrixEndpoint, matrixProgress, matrixRetryTick]);
 
   const activeFetchedMatrix =
-    fetchedMatrix && fetchedMatrix.endpoint === matrixEndpoint ? fetchedMatrix : null;
-
-  const batchesDone = Math.max(0, safeNum(web?.batches_done ?? mission.completed_tasks, 0));
-  const batchesTotal = Math.max(0, safeNum(web?.batches_total ?? mission.total_tasks, 0));
-  const hostsObserved = Math.max(0, safeNum(web?.hosts_observed, 0));
-  const hostsUnassessable = Math.max(0, safeNum(web?.hosts_unassessable, 0));
-  const hostsTotal = Math.max(0, safeNum(web?.hosts_total, hostsObserved + hostsUnassessable));
-  const totalDirectoryHosts = Math.max(0, safeNum(web?.total_directory_hosts, 0));
-  const hasObservations = batchesDone > 0 && hostsTotal > 0;
+    fetchedMatrix && fetchedMatrix.endpoint === matrixEndpoint && fetchedMatrix.progress === matrixProgress
+      ? fetchedMatrix
+      : null;
 
   const matrixSummary = web?.matrix_summary ?? activeFetchedMatrix?.matrix_summary;
   const rawSections = useMemo(() => {

@@ -1474,7 +1474,10 @@ export const api = {
       slugOrEndpoint.startsWith('/') ? safeInternalPath(slugOrEndpoint) : null;
     const url =
       safeEndpoint || `/api/missions/${encodeURIComponent(slugOrEndpoint)}/matrix`;
-    const raw = await fetchJson<Record<string, unknown>>(url, { signal: options?.signal });
+    const raw = await fetchJson<Record<string, unknown>>(url, {
+      signal: options?.signal,
+      cache: 'no-cache',
+    });
     const summaryRaw = raw.summary ?? raw.matrix_summary;
     const sectionsRaw = raw.sections;
     const itemsRaw = raw.checkpoints ?? raw.matrix ?? raw.items;

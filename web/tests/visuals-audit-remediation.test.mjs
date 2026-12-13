@@ -1290,3 +1290,59 @@ test('W1 distinguishes unavailable evidence from exemptions and negative results
     await mounted.cleanup();
   }
 });
+
+test('W1 refreshes the matrix when batch results change and retires stale scores', async () => {
+  const original = globalThis.fetch;
+  let score = 10;
+  let attempts = 0;
+  globalThis.fetch = async () => {
+    attempts++;
+    if (score == null) throw new Error('Unavailable');
+    const payload = {
+      summary: { total_checkpoints: 1, automated_http_html: 1 },
+      checkpoints: [{
+        id: 'HSTS', section_id: 'quality', section_name: 'Quality', framework: 'GIGW',
+        title: 'HSTS', requirement_text: 'Serve HSTS.', verification_mode: 'automated_http_html',
+        automation_coverage: 'full', observed_pct: score, applicable_hosts_assessed: 10,
+      }],
+    };
+    return new Response(JSON.stringify(payload), { headers: { 'content-type': 'application/json' } });
+  };
+  let batches = 1;
+  let found = 1;
+  const render = () => wrapProviders(React.createElement(WebsiteAuditVisualizer, {
+    mission: { slug: 'gov-in-public-information', title: 'Gov.in', methodology_code: 'W1' },
+    visualSummary: {
+      website_audit: {
+        batches_done: batches, batches_total: 3, hosts_observed: 10, hosts_total: 10,
+        checkpoints: [{ key: 'hsts_header', label: 'HSTS', observed: found, not_observed: 10 - found }],
+      },
+    },
+  }));
+  const mounted = await mountDom(render);
+  const current = () => mounted.container.querySelector('.pv-matrix-obs')?.textContent;
+  try {
+    await mounted.act(async () => flushMicrotasks(10));
+    assert.equal(current(), '10.0%');
+    const initial = attempts;
+    await mounted.rerender(render);
+    assert.equal(attempts, initial, 'unchanged progress must reuse the current matrix');
+    score = 40;
+    batches = 2;
+    found = 4;
+    await mounted.rerender(render);
+    assert.equal(current(), '40.0%');
+    score = 70;
+    found = 7;
+    await mounted.rerender(render);
+    assert.equal(current(), '70.0%', 'corrected counts can change at the same batch count');
+    score = null;
+    batches = 3;
+    await mounted.rerender(render);
+    assert.equal(current(), undefined);
+    assert.match(mounted.container.textContent, /Could not load conformity matrix/);
+  } finally {
+    await mounted.cleanup();
+    globalThis.fetch = original;
+  }
+});

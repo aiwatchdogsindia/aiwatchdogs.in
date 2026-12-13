@@ -103,7 +103,9 @@ const DETAIL_READ_CACHE: &str = "public, max-age=15, s-maxage=60, stale-while-re
 const LIVE_SWARM_CACHE: &str = "public, max-age=0, s-maxage=5, stale-while-revalidate=15";
 const EVENTS_READ_CACHE: &str = "public, max-age=0, s-maxage=5, stale-while-revalidate=15";
 const OBSERVATIONS_CACHE: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400";
-const MATRIX_CACHE: &str = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400";
+// Matrix responses include live results. Revalidate against the generation-aware
+// ReadCache when the dashboard requests fresh scores after a batch.
+const MATRIX_CACHE: &str = "public, max-age=0, must-revalidate";
 const HASHED_ASSET_CACHE: &str = "public, max-age=31536000, s-maxage=31536000, immutable";
 const STATIC_FILE_CACHE: &str =
     "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400";
@@ -6375,7 +6377,7 @@ mod tests {
         );
 
         // Finding #19: /api/missions/{slug}/matrix caches W1 matrix in ReadCache
-        let (st_m1, _, _) = oneshot_req(
+        let (st_m1, matrix_headers, _) = oneshot_req(
             &app,
             Request::builder()
                 .uri("/api/missions/w1-matrix-audit-test/matrix")
@@ -6384,6 +6386,10 @@ mod tests {
         )
         .await;
         assert_eq!(st_m1, StatusCode::OK);
+        assert_eq!(
+            matrix_headers["cache-control"],
+            "public, max-age=0, must-revalidate"
+        );
         let sentinel_hit = state
             .read_cache
             .get_or_compute(
