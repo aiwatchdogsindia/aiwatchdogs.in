@@ -2908,13 +2908,12 @@ pub fn build_csr_lookup(secondary_records: &[Map<String, Value>]) -> CsrLookup {
     // A company name and a CIN with the same spelling are different keys.
     let mut companies: BTreeMap<(Option<String>, String), CsrAccumulator> = BTreeMap::new();
     for row in secondary_records {
-        let field = |keys: &[&str]| {
-            keys.iter()
-                .map(|k| val_to_str(row.get(*k)))
-                .find(|s| !s.is_empty())
-        };
-        let name = field(&["company_name", "Company Name"]).unwrap_or_default();
-        let cin = field(&["cin", "CIN"]).map(|id| id.to_uppercase());
+        let name = registry_field(row, &["company_name", "Company Name"]).unwrap_or_default();
+        let ids = source_company_ids(row, &["cin", "CIN"]);
+        if ids.len() > 1 {
+            continue;
+        }
+        let cin = ids.into_iter().next();
         if name.is_empty() && cin.is_none() {
             continue;
         }
@@ -2972,6 +2971,10 @@ pub fn build_csr_lookup(secondary_records: &[Map<String, Value>]) -> CsrLookup {
         let mut core_keys = BTreeSet::new();
         for name in company.names {
             let (strict, core) = normalize_company_name(&name);
+            let entry = CsrEntry {
+                company_name: name,
+                ..entry.clone()
+            };
             if !strict.is_empty() && strict_keys.insert(strict.clone()) {
                 lookup
                     .strict_map
@@ -2993,190 +2996,207 @@ fn round_dp(val: f64, factor: f64) -> Value {
         .unwrap_or(Value::Null)
 }
 
+pub fn usable_registry_text(value: &str) -> bool {
+    value.chars().any(|ch| ch.is_alphanumeric() && ch != '0')
+        && !matches!(
+            value
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+                .as_str(),
+            "na" | "n/a"
+                | "n.a."
+                | "nil"
+                | "null"
+                | "unknown"
+                | "none"
+                | "not available"
+                | "not applicable"
+                | "not provided"
+                | "not disclosed"
+                | "not specified"
+        )
+}
+
+pub fn registry_field(rec: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        let value = rec.get(*key)?;
+        if !value.is_string() && !value.is_number() {
+            return None;
+        }
+        let field = val_to_str(Some(value));
+        usable_registry_text(&field).then_some(field)
+    })
+}
+
+/// Source identifiers stay separate from anything derived from a CSR match.
+pub fn source_company_ids(row: &Map<String, Value>, keys: &[&str]) -> BTreeSet<String> {
+    keys.iter()
+        .filter_map(|key| row.get(*key)?.as_str())
+        .map(|id| id.trim().to_uppercase())
+        .filter(|id| usable_registry_text(id))
+        .collect()
+}
+
+impl CsrLookup {
+    pub fn is_empty(&self) -> bool {
+        self.strict_map.is_empty() && self.cin_map.is_empty()
+    }
+
+    /// Recompute the link from primary fields whenever the reference table is available.
+    pub fn enrich(&self, row: &mut Map<String, Value>) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let ids = source_company_ids(row, &["bond_source_cin", "cin", "CIN"]);
+        let source = ids.first();
+        let purchaser = registry_field(
+            row,
+            &[
+                "purchaser_name",
+                "Name of the Purchaser",
+                "vendor_name",
+                "company_name",
+            ],
+        )
+        .unwrap_or_default();
+        if purchaser.is_empty() && ids.is_empty() {
+            return false;
+        }
+        for key in [
+            "matched_csr_cin",
+            "csr_company_name",
+            "csr_total_inr",
+            "csr_total_crore",
+            "csr_rank",
+            "join_basis",
+            "join_match_tier",
+            "exact_identifier_verified",
+            "join_ambiguous",
+            "join_candidate_count",
+            "join_candidate_cins",
+            "join_candidate_names",
+            "matched_normalized_key",
+        ] {
+            row.remove(key);
+        }
+        let (strict, core) = normalize_company_name(&purchaser);
+        let (candidates, tier, normalized_key): (&[CsrEntry], _, _) = if ids.len() > 1 {
+            row.insert("join_basis".into(), Value::String("conflicting_cin".into()));
+            return false;
+        } else if let Some(known) = source.and_then(|id| self.cin_map.get(id)) {
+            (std::slice::from_ref(known), "exact_cin", None)
+        } else if let Some(candidates) = self.strict_map.get(&strict) {
+            (candidates, "strict_normalized_name", Some(strict))
+        } else if let Some(candidates) = self.core_map.get(&core) {
+            (candidates, "core_normalized_name", Some(core))
+        } else {
+            row.insert("join_basis".into(), Value::String("unmatched".into()));
+            return false;
+        };
+        if source.is_some_and(|id| candidates.iter().any(|c| !c.cin.is_empty() && &c.cin != id)) {
+            row.insert("join_basis".into(), Value::String("conflicting_cin".into()));
+            return false;
+        }
+        let exact = normalized_key.is_none();
+        let ambiguous = candidates.len() > 1;
+        let names: BTreeSet<_> = candidates
+            .iter()
+            .map(|c| &c.company_name)
+            .filter(|n| !n.is_empty())
+            .collect();
+        let cins: BTreeSet<_> = candidates
+            .iter()
+            .map(|c| &c.cin)
+            .filter(|n| !n.is_empty())
+            .collect();
+        row.insert("bond_source_cin".into(), serde_json::json!(source));
+        row.insert(
+            "join_basis".into(),
+            Value::String(
+                if exact {
+                    "exact_cin"
+                } else {
+                    "normalized_name"
+                }
+                .into(),
+            ),
+        );
+        row.insert("join_match_tier".into(), Value::String(tier.into()));
+        if let Some(key) = normalized_key {
+            row.insert("matched_normalized_key".into(), Value::String(key));
+        }
+        row.insert("exact_identifier_verified".into(), Value::Bool(exact));
+        row.insert("join_ambiguous".into(), Value::Bool(ambiguous));
+        row.insert(
+            "join_candidate_count".into(),
+            serde_json::json!(candidates.len()),
+        );
+        row.insert("join_candidate_cins".into(), serde_json::json!(cins));
+        row.insert("join_candidate_names".into(), serde_json::json!(names));
+        if let [company] = candidates {
+            row.insert(
+                "matched_csr_cin".into(),
+                serde_json::json!((!company.cin.is_empty()).then_some(&company.cin)),
+            );
+            row.insert(
+                "csr_company_name".into(),
+                serde_json::json!(
+                    (!company.company_name.is_empty()).then_some(&company.company_name)
+                ),
+            );
+            row.insert(
+                "csr_total_inr".into(),
+                round_dp(company.csr_total_inr, 100.0),
+            );
+            row.insert(
+                "csr_total_crore".into(),
+                round_dp(company.csr_total_inr / 10_000_000.0, 10_000.0),
+            );
+            if let Some(rank) = company.csr_rank {
+                row.insert("csr_rank".into(), Value::Number(rank.into()));
+            }
+        } else {
+            for key in [
+                "matched_csr_cin",
+                "csr_company_name",
+                "csr_total_inr",
+                "csr_total_crore",
+            ] {
+                row.insert(key.into(), Value::Null);
+            }
+        }
+        true
+    }
+}
+
 fn join_secondary_records(
     primary_records: Vec<Map<String, Value>>,
     secondary_records: &[Map<String, Value>],
     secondary_ref: &str,
     secondary_sha256: &str,
 ) -> Vec<Map<String, Value>> {
-    let CsrLookup {
-        strict_map,
-        core_map,
-        cin_map,
-    } = build_csr_lookup(secondary_records);
-    if strict_map.is_empty() && cin_map.is_empty() {
+    let lookup = build_csr_lookup(secondary_records);
+    if lookup.is_empty() {
         return primary_records;
     }
-    let mut enriched = Vec::with_capacity(primary_records.len());
-
-    for rec in primary_records {
-        let primary_cin = {
-            let c1 = val_to_str(rec.get("cin"));
-            if !c1.is_empty() {
-                c1
-            } else {
-                val_to_str(rec.get("CIN"))
-            }
-        }
-        .to_ascii_uppercase();
-
-        let purchaser = [
-            "purchaser_name",
-            "Name of the Purchaser",
-            "vendor_name",
-            "company_name",
-        ]
+    primary_records
         .into_iter()
-        .map(|k| val_to_str(rec.get(k)))
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
-
-        if !primary_cin.is_empty() {
-            if let Some(m) = cin_map.get(&primary_cin) {
-                let mut updated = rec;
-                updated.insert("bond_source_cin".into(), Value::String(primary_cin));
-                updated.insert(
-                    "matched_csr_cin".into(),
-                    if m.cin.is_empty() {
-                        Value::Null
-                    } else {
-                        Value::String(m.cin.clone())
-                    },
-                );
-                updated.insert(
-                    "csr_company_name".into(),
-                    Value::String(m.company_name.clone()),
-                );
-                updated.insert("csr_total_inr".into(), round_dp(m.csr_total_inr, 100.0));
-                updated.insert(
-                    "csr_total_crore".into(),
-                    round_dp(m.csr_total_inr / 10_000_000.0, 10_000.0),
-                );
-                if let Some(rank) = m.csr_rank {
-                    updated.insert("csr_rank".into(), Value::Number(rank.into()));
-                }
-                updated.insert("join_basis".into(), Value::String("exact_cin".into()));
-                updated.insert("join_match_tier".into(), Value::String("exact_cin".into()));
-                updated.insert("exact_identifier_verified".into(), Value::Bool(true));
-                updated.insert("join_ambiguous".into(), Value::Bool(false));
-                updated.insert("join_candidate_count".into(), Value::Number(1u64.into()));
-                updated.insert(
-                    "join_candidate_cins".into(),
-                    Value::Array(vec![Value::String(m.cin.clone())]),
-                );
-                updated.insert(
-                    "join_candidate_names".into(),
-                    Value::Array(vec![Value::String(m.company_name.clone())]),
-                );
-                updated.insert(
+        .map(|mut row| {
+            if lookup.enrich(&mut row) {
+                row.insert(
                     "secondary_source_url".into(),
                     Value::String(secondary_ref.to_string()),
                 );
-                updated.insert(
+                row.insert(
                     "secondary_sha256".into(),
                     Value::String(secondary_sha256.to_string()),
                 );
-                enriched.push(updated);
-                continue;
             }
-        }
-
-        if !purchaser.is_empty() {
-            let (strict, core) = normalize_company_name(&purchaser);
-            let matched_group: Option<(&[CsrEntry], &str, String)> =
-                if let Some(cands) = strict_map.get(&strict).filter(|_| !strict.is_empty()) {
-                    Some((cands.as_slice(), "strict_normalized_name", strict))
-                } else if core.len() >= 6 {
-                    core_map
-                        .get(&core)
-                        .map(|cands| (cands.as_slice(), "core_normalized_name", core))
-                } else {
-                    None
-                };
-
-            if let Some((candidates, match_tier, matched_key)) = matched_group {
-                let mut updated = rec;
-                let ambiguous = candidates.len() > 1;
-                updated.insert(
-                    "bond_source_cin".into(),
-                    if primary_cin.is_empty() {
-                        Value::Null
-                    } else {
-                        Value::String(primary_cin)
-                    },
-                );
-                updated.insert("join_basis".into(), Value::String("normalized_name".into()));
-                updated.insert("join_match_tier".into(), Value::String(match_tier.into()));
-                updated.insert("matched_normalized_key".into(), Value::String(matched_key));
-                updated.insert("exact_identifier_verified".into(), Value::Bool(false));
-                updated.insert("join_ambiguous".into(), Value::Bool(ambiguous));
-                updated.insert(
-                    "join_candidate_count".into(),
-                    Value::Number((candidates.len() as u64).into()),
-                );
-                let cins: BTreeSet<String> = candidates
-                    .iter()
-                    .filter(|c| !c.cin.is_empty())
-                    .map(|c| c.cin.clone())
-                    .collect();
-                let names: BTreeSet<String> = candidates
-                    .iter()
-                    .filter(|c| !c.company_name.is_empty())
-                    .map(|c| c.company_name.clone())
-                    .collect();
-                updated.insert(
-                    "join_candidate_cins".into(),
-                    Value::Array(cins.into_iter().map(Value::String).collect()),
-                );
-                updated.insert(
-                    "join_candidate_names".into(),
-                    Value::Array(names.into_iter().map(Value::String).collect()),
-                );
-                if !ambiguous {
-                    let m = &candidates[0];
-                    updated.insert(
-                        "matched_csr_cin".into(),
-                        if m.cin.is_empty() {
-                            Value::Null
-                        } else {
-                            Value::String(m.cin.clone())
-                        },
-                    );
-                    updated.insert(
-                        "csr_company_name".into(),
-                        Value::String(m.company_name.clone()),
-                    );
-                    updated.insert("csr_total_inr".into(), round_dp(m.csr_total_inr, 100.0));
-                    updated.insert(
-                        "csr_total_crore".into(),
-                        round_dp(m.csr_total_inr / 10_000_000.0, 10_000.0),
-                    );
-                    if let Some(rank) = m.csr_rank {
-                        updated.insert("csr_rank".into(), Value::Number(rank.into()));
-                    }
-                } else {
-                    updated.insert("matched_csr_cin".into(), Value::Null);
-                    updated.insert("csr_company_name".into(), Value::Null);
-                    updated.insert("csr_total_inr".into(), Value::Null);
-                    updated.insert("csr_total_crore".into(), Value::Null);
-                }
-                updated.insert(
-                    "secondary_source_url".into(),
-                    Value::String(secondary_ref.to_string()),
-                );
-                updated.insert(
-                    "secondary_sha256".into(),
-                    Value::String(secondary_sha256.to_string()),
-                );
-                enriched.push(updated);
-                continue;
-            }
-        }
-
-        enriched.push(rec);
-    }
-
-    enriched
+            row
+        })
+        .collect()
 }
 
 fn apply_context_filters(
@@ -5307,6 +5327,41 @@ mod tests {
             assert_eq!(lookup.strict_map["L1"][0].cin, "");
             rows.reverse();
         }
+    }
+
+    #[test]
+    fn secondary_csr_rechecks_primary_ids_and_leaves_other_rows_alone() {
+        let reference = vec![
+            json!({"cin":"ID1","company_name":"Early Name"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            json!({"cin":"ID1","company_name":"Other Name","csr_total":5})
+                .as_object()
+                .unwrap()
+                .clone(),
+            json!({"cin":"N/A","company_name":"Unidentified"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ];
+        let inputs=[
+            json!({"purchaser_name":"Other Name","bond_source_cin":"id1"}),
+            json!({"purchaser_name":"Other Name","cin":"ID2","matched_csr_cin":"ID1","exact_identifier_verified":true}),
+            json!({"purchaser_name":"Other Name","cin":"NA"}),
+            json!({"purchaser_name":"Unidentified","cin":"N/A"}),
+            json!({"report":"unrelated","join_basis":"area_code"}),
+        ].into_iter().map(|v|v.as_object().unwrap().clone()).collect();
+        let rows = join_secondary_records(inputs, &reference, "https://example.org/annual", "aaa");
+        assert_eq!(rows[0]["join_basis"], "exact_cin");
+        assert_eq!(rows[1]["join_basis"], "conflicting_cin");
+        assert!(!rows[1].contains_key("exact_identifier_verified"));
+        assert!(!rows[1].contains_key("matched_csr_cin"));
+        assert_eq!(rows[2]["csr_company_name"], "Other Name");
+        assert_eq!(rows[2]["join_basis"], "normalized_name");
+        assert_eq!(rows[3]["join_basis"], "normalized_name");
+        assert!(rows[3]["matched_csr_cin"].is_null());
+        assert_eq!(rows[4]["join_basis"], "area_code");
     }
 
     #[test]

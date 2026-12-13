@@ -13,7 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use aiwatchdogs_connectors::{
-    loader::{build_csr_lookup, CsrLookup},
+    loader::{
+        build_csr_lookup, registry_field, source_company_ids, usable_registry_text, CsrLookup,
+    },
     normalize_company_name,
 };
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
@@ -367,35 +369,6 @@ fn as_str_list(val: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn usable_registry_text(value: &str) -> bool {
-    value.chars().any(|ch| ch.is_alphanumeric() && ch != '0')
-        && !matches!(
-            norm_ws_lower(value).as_str(),
-            "na" | "n/a"
-                | "n.a."
-                | "nil"
-                | "null"
-                | "unknown"
-                | "none"
-                | "not available"
-                | "not applicable"
-                | "not provided"
-                | "not disclosed"
-                | "not specified"
-        )
-}
-
-fn registry_field(rec: &Record, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        let value = rec.get(*key)?;
-        if !value.is_string() && !value.is_number() {
-            return None;
-        }
-        let field = val_to_clean_str(Some(value));
-        usable_registry_text(&field).then_some(field)
-    })
-}
-
 fn director_ids(rec: &Record) -> Vec<String> {
     for key in ["director_dins", "dins"] {
         let Some(value) = rec.get(key) else {
@@ -735,18 +708,124 @@ fn is_electoral_bond_ledger(records: &[Record]) -> bool {
     records.iter().any(is_electoral_bond_record)
 }
 
+#[derive(Default)]
+struct BondJoin {
+    matched_csr_cin: Option<String>,
+    csr_name: Option<String>,
+    csr_total_inr: f64,
+    csr_rank: Option<i64>,
+    join_basis: Option<String>,
+    join_match_tier: Option<String>,
+    exact_verified: bool,
+    join_ambiguous: bool,
+    candidate_cins: Vec<String>,
+    candidate_names: Vec<String>,
+    candidate_count: usize,
+}
+
+// Validate both freshly enriched rows and previously joined files. A label or
+// a boolean alone is not evidence of an identifier match.
+fn bond_join(rec: &Record, purchaser: &str, source_cin: Option<&str>) -> Result<BondJoin, ()> {
+    let basis = norm_str(rec.get("join_basis"), "");
+    match basis.as_str() {
+        "" | "unmatched" => return Ok(BondJoin::default()),
+        "exact_cin" | "normalized_name" => {}
+        _ => return Err(()),
+    }
+    let matched = source_company_ids(rec, &["matched_csr_cin"])
+        .into_iter()
+        .next();
+    let name = registry_field(rec, &["csr_company_name"]);
+    let mut cins: BTreeSet<_> = as_str_list(rec.get("join_candidate_cins"))
+        .into_iter()
+        .filter(|s| usable_registry_text(s))
+        .map(|s| s.to_uppercase())
+        .collect();
+    let mut names: BTreeSet<_> = as_str_list(rec.get("join_candidate_names"))
+        .into_iter()
+        .filter(|s| usable_registry_text(s))
+        .collect();
+    if let Some(id) = &matched {
+        cins.insert(id.clone());
+    }
+    if let Some(company) = &name {
+        names.insert(company.clone());
+    }
+    if source_cin.is_some_and(|id| cins.iter().any(|c| c != id)) {
+        return Err(());
+    }
+    let count = to_int_opt(rec.get("join_candidate_count"))
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_default()
+        .max(cins.len())
+        .max(names.len());
+    let ambiguous = count > 1 || rec.get("join_ambiguous").and_then(Value::as_bool) == Some(true);
+    if count > cins.len() + names.len()
+        || (ambiguous && (matched.is_some() || name.is_some() || count < 2))
+    {
+        return Err(());
+    }
+    let exact = !ambiguous
+        && basis == "exact_cin"
+        && source_cin
+            .zip(matched.as_deref())
+            .is_some_and(|(a, b)| a == b);
+    let tier = if exact {
+        "exact_cin"
+    } else {
+        // An uncorroborated exact label may still have a real name match.
+        let (strict, core) = normalize_company_name(purchaser);
+        if names.is_empty() || strict.is_empty() {
+            return Err(());
+        }
+        if names.iter().all(|n| normalize_company_name(n).0 == strict) {
+            "strict_normalized_name"
+        } else if core.len() >= 6 && names.iter().all(|n| normalize_company_name(n).1 == core) {
+            "core_normalized_name"
+        } else {
+            return Err(());
+        }
+    };
+    Ok(BondJoin {
+        matched_csr_cin: matched,
+        csr_name: name,
+        csr_total_inr: if ambiguous {
+            0.0
+        } else {
+            to_float_opt(rec.get("csr_total_inr"))
+                .filter(|&v| v >= 0.0)
+                .unwrap_or(0.0)
+        },
+        csr_rank: to_int_opt(rec.get("csr_rank")).filter(|&r| !ambiguous && r > 0),
+        join_basis: Some(
+            if exact {
+                "exact_cin"
+            } else {
+                "normalized_name"
+            }
+            .to_owned(),
+        ),
+        join_match_tier: Some(tier.into()),
+        exact_verified: exact,
+        join_ambiguous: ambiguous,
+        candidate_cins: cins.into_iter().collect(),
+        candidate_names: names.into_iter().collect(),
+        candidate_count: count,
+    })
+}
+
 fn run_electoral_bond_csr_disclosure(
     records: &[Record],
     ctx: &Context,
 ) -> Result<EngineOutput, EngineError> {
-    let mut eb_rows: Vec<&Record> = Vec::new();
+    let mut eb_rows: Vec<(usize, &Record)> = Vec::new();
     let mut inline_csr_rows: Vec<Record> = Vec::new();
     let mut already_joined = false;
     let mut unmatched_records: usize = 0;
 
-    for rec in records {
+    for (idx, rec) in records.iter().enumerate() {
         if is_electoral_bond_record(rec) {
-            eb_rows.push(rec);
+            eb_rows.push((idx, rec));
             if !val_to_clean_str(rec.get("join_basis")).is_empty()
                 || !val_to_clean_str(rec.get("matched_csr_cin")).is_empty()
                 || !val_to_clean_str(rec.get("csr_company_name")).is_empty()
@@ -761,11 +840,7 @@ fn run_electoral_bond_csr_disclosure(
         }
     }
 
-    let CsrLookup {
-        strict_map: strict_csr,
-        core_map: core_csr,
-        cin_map: cin_csr,
-    } = if !inline_csr_rows.is_empty() {
+    let lookup = if !inline_csr_rows.is_empty() {
         build_csr_lookup(&inline_csr_rows)
     } else if let Some(Value::Array(arr)) = ctx.get("secondary_records") {
         let sec_recs: Vec<Record> = arr.iter().filter_map(|v| v.as_object().cloned()).collect();
@@ -774,7 +849,7 @@ fn run_electoral_bond_csr_disclosure(
         CsrLookup::default()
     };
 
-    let has_csr_mode = already_joined || !strict_csr.is_empty() || !cin_csr.is_empty();
+    let has_csr_mode = already_joined || !lookup.is_empty();
     let min_standalone_inr = to_float_opt(ctx.get("min_disclosure_inr"))
         .filter(|&v| v.is_finite() && v > 0.0)
         .unwrap_or(50.0 * INR_CRORE);
@@ -793,6 +868,8 @@ fn run_electoral_bond_csr_disclosure(
         join_ambiguous: bool,
         join_candidate_cins: BTreeSet<String>,
         join_candidate_names: BTreeSet<String>,
+        candidate_count: usize,
+        exact_bonds: usize,
         is_csr_linked: bool,
         eb_total_inr: f64,
         bond_count: usize,
@@ -813,9 +890,18 @@ fn run_electoral_bond_csr_disclosure(
         unevaluable_records += records.len();
     }
 
-    for (idx, rec) in eb_rows.iter().enumerate() {
+    for &(idx, original) in &eb_rows {
+        let mut enriched;
+        let rec = if lookup.is_empty() {
+            original
+        } else {
+            enriched = original.clone();
+            lookup.enrich(&mut enriched);
+            &enriched
+        };
         let amt_opt = first_num_opt(rec, &["amount", "Denominations"]);
-        let purchaser = first_nonempty_str(rec, &["purchaser_name", "Name of the Purchaser"], "");
+        let purchaser =
+            registry_field(rec, &["purchaser_name", "Name of the Purchaser"]).unwrap_or_default();
         let party = first_nonempty_str(
             rec,
             &["political_party_name", "Name of the Political Party"],
@@ -823,7 +909,7 @@ fn run_electoral_bond_csr_disclosure(
         );
         // Never substitute the redeeming political party as the bond purchaser when
         // purchaser_name is absent (e.g., encashment-only rows).
-        let (strict_k, core_k) = normalize_company_name(&purchaser);
+        let (strict_k, _) = normalize_company_name(&purchaser);
         if purchaser.is_empty() || strict_k.is_empty() {
             unevaluable_records += 1;
             continue;
@@ -832,134 +918,38 @@ fn run_electoral_bond_csr_disclosure(
             unevaluable_records += 1;
             continue;
         };
+        let ids = source_company_ids(rec, &["bond_source_cin", "cin", "CIN"]);
+        if ids.len() > 1 {
+            unevaluable_records += 1;
+            continue;
+        }
+        let bond_source_cin = ids.into_iter().next();
+        let Ok(BondJoin {
+            matched_csr_cin,
+            csr_name,
+            csr_total_inr,
+            csr_rank,
+            join_basis,
+            join_match_tier,
+            exact_verified,
+            join_ambiguous,
+            candidate_cins,
+            candidate_names,
+            candidate_count,
+        }) = bond_join(rec, &purchaser, bond_source_cin.as_deref())
+        else {
+            unevaluable_records += 1;
+            continue;
+        };
+        let is_csr_linked = join_basis.is_some();
         if (total_audited + amt).is_finite() {
             total_audited += amt;
         }
 
-        let bond_source_cin = {
-            let s = first_nonempty_str(rec, &["bond_source_cin", "cin"], "");
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        };
-        let mut matched_csr_cin = {
-            let s = norm_str(rec.get("matched_csr_cin"), "");
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        };
-        let mut csr_name = {
-            let s = norm_str(rec.get("csr_company_name"), "");
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        };
-        let mut csr_total_inr = to_float_opt(rec.get("csr_total_inr"))
-            .filter(|&v| v >= 0.0)
-            .unwrap_or(0.0);
-        let mut csr_rank = to_int_opt(rec.get("csr_rank"));
-        let mut join_basis = {
-            let s = norm_str(rec.get("join_basis"), "");
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        };
-        let mut join_match_tier = {
-            let s = norm_str(rec.get("join_match_tier"), "");
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        };
-        let mut exact_verified = rec
-            .get("exact_identifier_verified")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut join_ambiguous = rec
-            .get("join_ambiguous")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut candidate_cins = as_str_list(rec.get("join_candidate_cins"));
-        let mut candidate_names = as_str_list(rec.get("join_candidate_names"));
-
-        if join_basis.is_none() && (!strict_csr.is_empty() || !cin_csr.is_empty()) {
-            if let Some(m) = bond_source_cin
-                .as_deref()
-                .and_then(|c| cin_csr.get(&c.to_uppercase()))
-            {
-                matched_csr_cin = Some(m.cin.clone());
-                csr_name = Some(m.company_name.clone());
-                csr_total_inr = clamp_nonneg_finite(m.csr_total_inr);
-                csr_rank = m.csr_rank;
-                join_basis = Some("exact_cin".to_string());
-                join_match_tier = Some("exact_cin".to_string());
-                exact_verified = true;
-                join_ambiguous = false;
-                candidate_cins = vec![m.cin.clone()];
-                candidate_names = vec![m.company_name.clone()];
-            } else {
-                let cands_opt = strict_csr.get(&strict_k).or_else(|| {
-                    if core_k.len() >= 6 {
-                        core_csr.get(&core_k)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(cands) = cands_opt {
-                    if !cands.is_empty() {
-                        join_basis = Some("normalized_name".to_string());
-                        join_match_tier = Some(if strict_csr.contains_key(&strict_k) {
-                            "strict_normalized_name".to_string()
-                        } else {
-                            "core_normalized_name".to_string()
-                        });
-                        exact_verified = false;
-                        join_ambiguous = cands.len() > 1;
-                        candidate_cins = cands
-                            .iter()
-                            .filter(|c| !c.cin.is_empty())
-                            .map(|c| c.cin.clone())
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
-                        candidate_names = cands
-                            .iter()
-                            .filter(|c| !c.company_name.is_empty())
-                            .map(|c| c.company_name.clone())
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
-                        if !join_ambiguous {
-                            let m = &cands[0];
-                            matched_csr_cin = (!m.cin.is_empty()).then(|| m.cin.clone());
-                            csr_name = (!m.company_name.is_empty()).then(|| m.company_name.clone());
-                            csr_total_inr = clamp_nonneg_finite(m.csr_total_inr);
-                            csr_rank = m.csr_rank;
-                        }
-                    }
-                }
-            }
-        }
-
-        let is_csr_linked = matches!(
-            join_basis.as_deref(),
-            Some("exact_cin") | Some("normalized_name")
-        ) && (matched_csr_cin.as_deref().is_some_and(|c| !c.is_empty())
-            || csr_name.as_deref().is_some_and(|n| !n.is_empty())
-            || !candidate_cins.is_empty()
-            || !candidate_names.is_empty());
-
         let group_key = if let Some(cin) = matched_csr_cin.as_deref().filter(|s| !s.is_empty()) {
             format!("csr:{cin}")
+        } else if let Some(id) = &bond_source_cin {
+            format!("source:{id}")
         } else if !candidate_cins.is_empty() {
             let mut sorted_c = candidate_cins.clone();
             sorted_c.sort();
@@ -993,6 +983,8 @@ fn run_electoral_bond_csr_disclosure(
             join_ambiguous,
             join_candidate_cins: BTreeSet::new(),
             join_candidate_names: BTreeSet::new(),
+            candidate_count,
+            exact_bonds: 0,
             is_csr_linked,
             eb_total_inr: 0.0,
             bond_count: 0,
@@ -1069,6 +1061,8 @@ fn run_electoral_bond_csr_disclosure(
             entry.eb_total_inr += amt.max(0.0);
         }
         entry.bond_count += 1;
+        entry.exact_bonds += usize::from(exact_verified);
+        entry.candidate_count = entry.candidate_count.max(candidate_count);
         entry.row_indices.push(row_idx);
         let party_slot = entry.party_totals.entry(party.clone()).or_insert(0.0);
         if (*party_slot + amt.max(0.0)).is_finite() {
@@ -1266,8 +1260,17 @@ fn run_electoral_bond_csr_disclosure(
         } else {
             "False"
         };
+        let join_counts = if entry.exact_bonds > 0 && entry.exact_bonds < entry.bond_count {
+            format!(
+                "{} bond(s) have matching identifiers and {} link by name only. ",
+                entry.exact_bonds,
+                entry.bond_count - entry.exact_bonds
+            )
+        } else {
+            String::new()
+        };
         let summary = format!(
-            "Corporate-Electoral Public Disclosure summary for {safe_company}: SBI/ECI statutory disclosures ({date_span}; bond purchaser name(s): {}; bond source CIN: {}) record {} electoral bond(s) with disclosed bond value INR {:.2} Cr across {} political recipient(s), with largest recipient {safe_party} receiving {top_party_share_pct:.1}% (INR {:.2} Cr). Join basis: {safe_join_basis} (exact_identifier_verified={exact_py}; ambiguous={ambig_py}). {csr_clause}These inputs describe statutory disclosures only — no tender award establishes a procurement relationship, and this summary makes no allegation of improper conduct, regulatory breach, or quid pro quo.",
+            "Corporate-Electoral Public Disclosure summary for {safe_company}: SBI/ECI statutory disclosures ({date_span}; bond purchaser name(s): {}; bond source CIN: {}) record {} electoral bond(s) with disclosed bond value INR {:.2} Cr across {} political recipient(s), with largest recipient {safe_party} receiving {top_party_share_pct:.1}% (INR {:.2} Cr). Join basis: {safe_join_basis} (exact_identifier_verified={exact_py}; ambiguous={ambig_py}). {join_counts}{csr_clause}These inputs describe statutory disclosures only — no tender award establishes a procurement relationship, and this summary makes no allegation of improper conduct, regulatory breach, or quid pro quo.",
             safe_purchasers.join(", "),
             safe_bond_source_cin.as_deref().unwrap_or("absent in bond file"),
             entry.bond_count,
@@ -1365,9 +1368,13 @@ fn run_electoral_bond_csr_disclosure(
             json!(entry.exact_identifier_verified),
         );
         metrics.insert("join_ambiguous".into(), json!(entry.join_ambiguous));
+        metrics.insert("exact_cin_bond_count".into(), json!(entry.exact_bonds));
         metrics.insert(
             "join_candidate_count".into(),
-            json!(safe_cand_cins.len().max(safe_cand_names.len())),
+            json!(entry
+                .candidate_count
+                .max(safe_cand_cins.len())
+                .max(safe_cand_names.len())),
         );
         metrics.insert("join_candidate_cins".into(), json!(safe_cand_cins));
         metrics.insert("join_candidate_names".into(), json!(safe_cand_names));
@@ -1900,6 +1907,58 @@ mod tests {
     }
 
     #[test]
+    fn bond_joins_validate_primary_and_candidate_identifiers() {
+        let mut base = rec(
+            json!({"purchaser_name":"Alpha Ltd","csr_company_name":"Alpha Limited",
+            "matched_csr_cin":"L12345MH2000PLC000001","amount":500_000_000,
+            "join_basis":"exact_cin","join_match_tier":"exact_cin","exact_identifier_verified":true}),
+        );
+        let out = run_m8(&[base.clone()], &Context::new()).unwrap();
+        let m = &out.leads[0].anomaly_metrics;
+        assert_eq!(m["join_basis"], "normalized_name");
+        assert_eq!(m["exact_identifier_verified"], false);
+        assert!(m["cin"].is_null());
+        base.insert("bond_source_cin".into(), json!("l12345mh2000plc000001"));
+        let out = run_m8(&[base.clone()], &Context::new()).unwrap();
+        assert_eq!(
+            out.leads[0].anomaly_metrics["exact_identifier_verified"],
+            true
+        );
+        for changes in [
+            json!({"bond_source_cin":"OTHER"}),
+            json!({"cin":"OTHER"}),
+            json!({"join_ambiguous":true,"join_candidate_cins":["L12345MH2000PLC000001","OTHER"]}),
+            json!({"join_candidate_cins":["OTHER"]}),
+            json!({"bond_source_cin":null,"csr_company_name":"Unrelated Company"}),
+            json!({"bond_source_cin":"N/A","matched_csr_cin":"N/A","csr_company_name":"Unrelated Company"}),
+        ] {
+            let mut row = base.clone();
+            row.extend(rec(changes.clone()));
+            let out = run_m8(&[row], &Context::new()).unwrap();
+            assert_eq!(
+                (out.leads.len(), out.unevaluable_count, out.cleared_count),
+                (0, 1, 0),
+                "{changes}"
+            );
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+    }
+
+    #[test]
+    fn bond_joins_do_not_merge_distinct_source_ids_or_conflict_with_inline_records() {
+        let first =
+            rec(json!({"purchaser_name":"Alpha Ltd","amount":300_000_000,"bond_source_cin":"ID1"}));
+        let mut other = first.clone();
+        other.insert("bond_source_cin".into(), json!("ID2"));
+        let out = run_m8(&[first.clone(), other], &Context::new()).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.cleared_count, 2);
+        let csr = rec(json!({"cin":"ID2","company_name":"Alpha Limited","csr_total":5}));
+        let out = run_m8(&[first, csr], &Context::new()).unwrap();
+        assert_eq!((out.leads.len(), out.unevaluable_count), (0, 1));
+    }
+
+    #[test]
     fn procurement_coverage_requires_an_evaluated_row_and_supported_amounts() {
         let rows = vec![
             rec(json!({"award_value_inr":80_000_000})),
@@ -2264,6 +2323,8 @@ mod tests {
         assert_eq!(out.leads.len(), 1);
         let m = &out.leads[0].anomaly_metrics;
         assert_eq!(m.get("exact_identifier_verified"), Some(&json!(true)));
+        assert_eq!(m["exact_cin_bond_count"], 1);
+        assert!(out.leads[0].summary.contains("1 link by name only"));
         assert_eq!(m.get("join_basis"), Some(&json!("exact_cin")));
         assert_eq!(m.get("cin"), Some(&json!("L12345MH2000PLC000001")));
     }
