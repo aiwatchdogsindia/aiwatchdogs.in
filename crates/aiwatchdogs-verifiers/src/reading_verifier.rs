@@ -2556,6 +2556,39 @@ fn reading_shape_failure(mut checks: Map<String, Value>, message: String) -> Ver
     )
 }
 
+fn nonzero_total(totals: Option<&Map<String, Value>>) -> bool {
+    totals.is_some_and(|m| m.values().filter_map(to_float).any(|v| v.abs() > 1e-6))
+}
+
+fn has_golden_rows(reference: Option<&Value>) -> bool {
+    reference
+        .and_then(|v| v.get("rows"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty())
+}
+
+/// Offer an empty extraction only for tasks where the verifier permits it.
+/// The hub removes calibration answers before sharing the task.
+pub fn allows_empty_reading(payload: &Map<String, Value>) -> bool {
+    if payload
+        .get("requires_matching_rows")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    let ctx = aiwatchdogs_projects::reading::reading_settings(payload);
+    let doc = ctx
+        .get("document_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    !(doc.eq_ignore_ascii_case("union_budget_sbe")
+        || (doc.eq_ignore_ascii_case(ECI_SEGMENT_REPORT) && ctx.contains_key("eci_state"))
+        || nonzero_total(ctx.get("expected_grand_total").and_then(Value::as_object))
+        || has_golden_rows(ctx.get("golden_expected")))
+}
+
 /// Return `true` when an R1 extraction explicitly declares that the verified document
 /// contains no rows matching the project's extraction schema (`no_qualifying_records: true`).
 pub fn is_no_qualifying_records_extraction(submission: &Value) -> bool {
@@ -4233,9 +4266,7 @@ pub fn verify_document_extraction(
             checks.insert("schema_fields".into(), Value::String("fail".into()));
             errors.push("A state election assignment requires its printed segments and constituency totals.".into());
         }
-        let expected_gt_nonzero = opts
-            .expected_grand_total
-            .is_some_and(|m| m.values().filter_map(to_float).any(|v| v.abs() > 1e-6));
+        let expected_gt_nonzero = nonzero_total(opts.expected_grand_total);
         let printed_gt_nonzero = printed_gt.values().any(|v| v.abs() > 1e-6);
         if expected_gt_nonzero {
             checks.insert("vertical_grand_total".into(), Value::String("fail".into()));
@@ -4250,12 +4281,7 @@ pub fn verify_document_extraction(
                     .into(),
             );
         }
-        let golden_has_rows = opts
-            .golden_expected
-            .and_then(Value::as_object)
-            .and_then(|o| o.get("rows"))
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
+        let golden_has_rows = has_golden_rows(opts.golden_expected);
         let golden_accuracy = evaluate_golden_calibration(
             &[],
             opts.golden_expected,

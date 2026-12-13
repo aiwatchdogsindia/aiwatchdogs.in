@@ -80,11 +80,26 @@ fn non_empty_str_vec(val: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u64) -> Value {
+fn protocol_r1_submission_template(
+    payload: &Value,
+    doc_sha: &str,
+    page_count: u64,
+) -> Option<Value> {
     let reading_ctx = payload
         .as_object()
         .map(aiwatchdogs_projects::reading::reading_settings)
         .unwrap_or_default();
+    let selection = aiwatchdogs_projects::reading::ReadingPageSelection::parse(
+        reading_ctx.get("table_pages"),
+        reading_ctx.get("target_pages"),
+        aiwatchdogs_projects::reading::reading_page_count(reading_ctx.get("page_count")).ok()?,
+    )
+    .ok()?;
+    let first = selection.first_page().unwrap_or(1);
+    let checked = selection
+        .selected_count()
+        .map(|n| n as u64)
+        .unwrap_or(page_count);
     let doc_type = reading_ctx
         .get("document_type")
         .and_then(Value::as_str)
@@ -103,7 +118,19 @@ fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u
     let num_fields = non_empty_str_vec(reading_ctx.get("numeric_fields"));
 
     let mut sample_row = Map::new();
-    sample_row.insert("page".into(), json!(1));
+    sample_row.insert("page".into(), json!(first));
+    if doc_type.eq_ignore_ascii_case(aiwatchdogs_projects::reading::ECI_SEGMENT_REPORT) {
+        if let Some(state) = reading_ctx
+            .get("eci_state")
+            .and_then(aiwatchdogs_projects::reading::eci_state_label)
+        {
+            sample_row.insert("state".into(), json!(state));
+            sample_row.insert(
+                "assembly_segment".into(),
+                json!("<printed segment name, or null for a PC total>"),
+            );
+        }
+    }
     sample_row.insert("label".into(), json!("<transcribed row/record label>"));
     if doc_type == "union_budget_sbe" {
         sample_row.insert("line_number".into(), json!("1.01"));
@@ -128,9 +155,9 @@ fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u
 
     let mut extraction = Map::new();
     extraction.insert("document_sha256".into(), json!(doc_sha));
-    extraction.insert("page".into(), json!(1));
-    extraction.insert("pages".into(), json!([1]));
-    extraction.insert("pages_checked".into(), json!(page_count));
+    extraction.insert("page".into(), json!(first));
+    extraction.insert("pages".into(), json!([first]));
+    extraction.insert("pages_checked".into(), json!(checked));
     if doc_type == "union_budget_sbe" || !exp_gt_placeholder.is_empty() {
         extraction.insert(
             "printed_grand_total".into(),
@@ -139,11 +166,11 @@ fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u
     }
     extraction.insert("rows".into(), json!([Value::Object(sample_row)]));
 
-    json!({
+    Some(json!({
         "outcome": "extraction",
         "extraction": Value::Object(extraction),
         "whisper": "<optional short public summary>"
-    })
+    }))
 }
 
 fn metric_placeholder(key: &str, value: &Value, depth: usize) -> Value {
@@ -2262,10 +2289,12 @@ async fn v1_claim(
     // VB-M50: Only attach primary R1/S1 empty-settlement instructions and primary R1 extraction
     // templates to non-review units; peer_verify/adjudicate units must receive verification templates.
     let is_review_unit = matches!(unit_kind, "verify" | "adjudicate");
-    if !is_review_unit
+    let allow_empty = !is_review_unit
         && method_upper == "R1"
-        && !instructions_str.contains("no_qualifying_records")
-    {
+        && t_payload
+            .as_object()
+            .is_some_and(aiwatchdogs_verifiers::reading_verifier::allows_empty_reading);
+    if allow_empty && !instructions_str.contains("no_qualifying_records") {
         instructions_str.push_str(
             "\n\nEMPTY-DOCUMENT SETTLEMENT: If the inspected document genuinely contains NO rows matching the extraction schema, do NOT release with content_not_found; submit outcome='extraction' using unit.no_qualifying_records_template (no_qualifying_records=true, rows=[], pages_checked, verbatim evidence_quote >= 12 chars, evidence_page, and neutral no_qualifying_reason >= 20 chars).",
         );
@@ -2291,26 +2320,27 @@ async fn v1_claim(
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1);
-        unit_map.insert(
-            "submission_template".into(),
-            protocol_r1_submission_template(&t_payload, doc_sha, page_count),
-        );
-        unit_map.insert(
-            "no_qualifying_records_template".into(),
-            json!({
-                "outcome": "extraction",
-                "extraction": {
-                    "document_sha256": doc_sha,
-                    "no_qualifying_records": true,
-                    "rows": [],
-                    "pages_checked": page_count,
-                    "evidence_page": 1,
-                    "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
-                    "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>"
-                },
-                "whisper": "<optional short public summary>"
-            }),
-        );
+        if let Some(primary) = protocol_r1_submission_template(&t_payload, doc_sha, page_count) {
+            if allow_empty {
+                unit_map.insert(
+                    "no_qualifying_records_template".into(),
+                    json!({
+                        "outcome": "extraction",
+                        "extraction": {
+                            "document_sha256": doc_sha,
+                            "no_qualifying_records": true,
+                            "rows": [],
+                            "pages_checked": primary["extraction"]["pages_checked"],
+                            "evidence_page": primary["extraction"]["page"],
+                            "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
+                            "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>"
+                        },
+                        "whisper": "<optional short public summary>"
+                    }),
+                );
+            }
+            unit_map.insert("submission_template".into(), primary);
+        }
     } else if let Some(tpl) = protocol_non_r1_submission_template(
         &method_upper,
         unit_kind,
@@ -4923,6 +4953,30 @@ mod tests {
     }
 
     #[test]
+    fn protocol_reading_templates_start_at_the_first_assigned_page() {
+        let payload = json!({"context":{"reading":{"document_type":"eci_assembly_segment_electors",
+            "eci_state":"Ladakh","page_count":280,"table_pages":[279,280]}}});
+        let template = protocol_r1_submission_template(&payload, "pin", 280).unwrap();
+        let extraction = &template["extraction"];
+        assert_eq!(extraction["page"], 279);
+        assert_eq!(extraction["pages"], json!([279]));
+        assert_eq!(extraction["pages_checked"], 2);
+        assert_eq!(extraction["rows"][0]["page"], 279);
+        assert_eq!(extraction["rows"][0]["state"], "Ladakh");
+        assert!(extraction["rows"][0].get("assembly_segment").is_some());
+        let sparse = json!({"context":{"reading":{"document_type":"public_record","page_count":12,
+            "target_pages":[8,6,8],"table_pages":[1,12]}}});
+        let template = protocol_r1_submission_template(&sparse, "pin", 12).unwrap();
+        assert_eq!(template["extraction"]["page"], 6);
+        assert_eq!(template["extraction"]["pages_checked"], 2);
+        assert!(
+            aiwatchdogs_verifiers::reading_verifier::allows_empty_reading(
+                sparse.as_object().unwrap()
+            )
+        );
+    }
+
+    #[test]
     fn evidence_digest_unit_inputs_and_templates_use_context_pins() {
         let sha = "b".repeat(64);
         let payload = json!({
@@ -5267,6 +5321,13 @@ mod tests {
         )
         .await;
         assert_eq!(st_ok, StatusCode::OK);
+        assert!(ok_json["unit"]
+            .get("no_qualifying_records_template")
+            .is_none());
+        assert!(!ok_json["unit"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("EMPTY-DOCUMENT SETTLEMENT"));
         let r1_tpl = &ok_json["unit"]["submission_template"];
         assert_eq!(r1_tpl["outcome"], json!("extraction"));
         assert_eq!(r1_tpl["extraction"]["document_sha256"], json!(sha1));

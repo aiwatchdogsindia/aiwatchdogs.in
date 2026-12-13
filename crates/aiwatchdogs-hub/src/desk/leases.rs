@@ -3272,6 +3272,16 @@ impl DeskService {
         }
         // VB2-AWD-H40 (W2-LA-08): Never expose server-side R1 golden calibration ground truth
         // in claimed task payloads (tasks.payload_json in DB remains intact for verification).
+        let allow_empty = method == "R1"
+            && task_type != "peer_verify"
+            && payload
+                .as_object()
+                .is_some_and(reading_verifier::allows_empty_reading);
+        if method == "R1" && task_type != "peer_verify" && !allow_empty {
+            if let Some(fields) = payload.as_object_mut() {
+                fields.insert("requires_matching_rows".into(), json!(true));
+            }
+        }
         strip_server_only_calibration_keys(&mut payload);
         let role = json!({
             "name": role_name,
@@ -3285,7 +3295,7 @@ impl DeskService {
         let method_upper = method_code_str.trim().to_ascii_uppercase();
         let mut instructions_str = task_row.get_str("instructions");
         if task_type != "peer_verify" {
-            if method_upper == "R1" && !instructions_str.contains("no_qualifying_records") {
+            if allow_empty && !instructions_str.contains("no_qualifying_records") {
                 instructions_str.push_str(
                     "\n\nEMPTY-DOCUMENT SETTLEMENT: If the inspected document genuinely contains NO rows matching the extraction schema, do NOT release with content_not_found; submit no_qualifying_records=true (rows=[], pages_checked, verbatim evidence_quote >= 12 chars, evidence_page, and neutral no_qualifying_reason >= 20 chars) using the bundle's no_qualifying_records_template.",
                 );

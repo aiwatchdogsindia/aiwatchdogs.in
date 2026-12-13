@@ -92,6 +92,14 @@ impl ReadingPageSelection {
         }
     }
 
+    pub fn first_page(&self) -> Option<usize> {
+        match self {
+            Self::All => None,
+            Self::Table([start, _]) => Some(*start),
+            Self::Targets(pages) => pages.first().copied(),
+        }
+    }
+
     pub fn selected_count(&self) -> Option<usize> {
         match self {
             Self::All => None,

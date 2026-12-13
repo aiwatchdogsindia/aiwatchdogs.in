@@ -2426,11 +2426,7 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
                 "whisper": "<optional short public summary>",
             }),
         );
-        if common
-            .get("reading_context")
-            .and_then(|ctx| ctx.get("eci_state"))
-            .is_none()
-        {
+        if aiwatchdogs_engines::reading_verifier::allows_empty_reading(payload) {
             common.insert(
                 "no_qualifying_records_template".into(),
                 json!({
@@ -2440,7 +2436,7 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
                         "no_qualifying_records": true,
                         "rows": [],
                         "pages_checked": page_texts.len().max(1),
-                        "evidence_page": 1,
+                        "evidence_page": page_texts.keys().next().copied().unwrap_or(1),
                         "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
                         "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>",
                     },
@@ -2791,6 +2787,40 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swarm_templates_only_offer_eligible_negative_readings_on_selected_pages() {
+        let pages = BTreeMap::from([
+            (6, "District statistics".to_owned()),
+            (8, "Additional material".to_owned()),
+        ]);
+        let build = |ctx: Value| {
+            let lease = json!({"task":{"id":"r1-template","methodology_code":"R1","task_type":"extract_data",
+                "payload":{"context":{"reading":ctx}}}});
+            build_coding_agent_swarm_bundle(
+                &lease,
+                &pages,
+                Some(&"a".repeat(64)),
+                &BTreeMap::new(),
+                &[],
+                None,
+            )
+        };
+        let yes =
+            build(json!({"document_type":"public_record","target_pages":[8,6],"page_count":12}));
+        let negative = &yes["no_qualifying_records_template"]["extraction"];
+        assert_eq!(negative["evidence_page"], 6);
+        assert_eq!(negative["pages_checked"], 2);
+        for reading in [
+            json!({"document_type":"union_budget_sbe"}),
+            json!({"document_type":"public_record","expected_grand_total":{"count":"1,200"}}),
+            json!({"document_type":"public_record","golden_expected":{"rows":[{"label":"East"}]}}),
+        ] {
+            assert!(build(reading)
+                .get("no_qualifying_records_template")
+                .is_none());
+        }
+    }
 
     #[test]
     fn scoped_election_templates_include_the_region_only_for_direct_assignments() {
