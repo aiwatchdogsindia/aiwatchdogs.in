@@ -263,6 +263,82 @@ mod tests {
 
     const ECI: &str = "eci_assembly_segment_electors";
 
+    #[test]
+    fn pinned_report_covers_all_states_and_reconciles_every_pc_total() {
+        use super::{IndexedPageLines, Report, COLUMNS};
+        use aiwatchdogs_core::safety::compute_sha256;
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects");
+        let project: Value = serde_json::from_slice(
+            &std::fs::read(root.join("constituency-size-before-delimitation.json")).unwrap(),
+        )
+        .unwrap();
+        let mut states = BTreeSet::new();
+        let (mut segments, mut totals) = (0, 0);
+        for task in project["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["methodology_code"] == "R1")
+        {
+            let payload = &task["payload"];
+            let ctx = &payload["context"]["reading"];
+            let state = ctx["eci_state"].as_str().unwrap();
+            assert!(states.insert(state), "{state}");
+            let path = format!(
+                "constituency-size-before-delimitation/reading_pages/{}.json",
+                task["id"].as_str().unwrap()
+            );
+            assert_eq!(ctx["page_texts_path"], path);
+            let raw = std::fs::read(root.join(path)).unwrap();
+            assert_eq!(
+                compute_sha256(&raw),
+                ctx["page_texts_sha256"].as_str().unwrap()
+            );
+            let bundle: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(bundle["document_sha256"], payload["expected_sha256"]);
+            assert_eq!(bundle["task_id"], task["id"]);
+            assert_eq!(bundle["source_url"], payload["retrieval_url"]);
+            let pages = bundle["pages"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(n, t)| {
+                    (
+                        n.parse().unwrap(),
+                        IndexedPageLines::from_raw(t.as_str().unwrap()),
+                    )
+                })
+                .collect();
+            let report = Report::index(&pages, None);
+            let mut sum = [0u64; COLUMNS.len()];
+            let mut active = None;
+            let mut count = 0;
+            for line in report.pages.values().flatten() {
+                assert_eq!(line.state, super::name(state));
+                assert_eq!(*active.get_or_insert(&line.pc), &line.pc);
+                count += 1;
+                if line.is_pc_total {
+                    assert_ne!(sum[11], 0);
+                    assert_eq!(line.counts.map(u64::from), sum, "{state} {}", line.pc);
+                    sum.fill(0);
+                    active = None;
+                    totals += 1;
+                } else {
+                    for (cell, n) in sum.iter_mut().zip(line.counts) {
+                        *cell += u64::from(n);
+                    }
+                    segments += 1;
+                }
+            }
+            assert!(active.is_none(), "{state} missing a PC total");
+            assert_eq!(ctx["min_rows"], count, "{state}");
+        }
+        assert_eq!((states.len(), segments, totals), (36, 4134, 542));
+    }
+
     fn segment() -> Value {
         json!({"page":2,"label":"East","state":"NCT OF Delhi",
            "parliamentary_constituency":"New Delhi","total_electors":213,"verbatim_quote":SEGMENT})

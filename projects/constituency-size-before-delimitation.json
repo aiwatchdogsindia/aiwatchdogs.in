@@ -144,13 +144,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 25,
-      "spawn_cross_check": true
+      "min_rows": 200,
+      "spawn_cross_check": true,
+      "eci_state": "Andhra Pradesh",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-andhra-pradesh.json",
+      "page_texts_sha256": "7ae604321172ddd93b39283f124c06cf6b84234278427cc731d48aaadd7f7b7f"
      }
     }
    }
@@ -382,13 +389,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 2,
-      "spawn_cross_check": true
+      "min_rows": 62,
+      "spawn_cross_check": true,
+      "eci_state": "Arunachal Pradesh",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-arunachal-pradesh.json",
+      "page_texts_sha256": "4279d7f9691c8ac3de370be544c19cf5f7bb7e351001314933f3391f06305be6"
      }
     }
    }
@@ -620,13 +634,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 14,
-      "spawn_cross_check": true
+      "min_rows": 140,
+      "spawn_cross_check": true,
+      "eci_state": "Assam",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-assam.json",
+      "page_texts_sha256": "225da2d61170d2b958a7ee9290b95e474db84109c2183bd8a2c86f052f9a7ee2"
      }
     }
    }
@@ -860,13 +881,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 40,
-      "spawn_cross_check": true
+      "min_rows": 283,
+      "spawn_cross_check": true,
+      "eci_state": "Bihar",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-bihar.json",
+      "page_texts_sha256": "29c8e0181b397313b13a12d571f4659480f6d3f0138290b6a9a527c9d5dc57e3"
      }
     }
    }
@@ -1098,13 +1126,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 2,
-      "spawn_cross_check": true
+      "min_rows": 42,
+      "spawn_cross_check": true,
+      "eci_state": "Goa",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-goa.json",
+      "page_texts_sha256": "c7e33bc97f5f21b2e5ed71f8c34d6d428a053d3dbf9e0abd5548f03a1c9ad08e"
      }
     }
    }
@@ -1336,13 +1371,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 26,
-      "spawn_cross_check": true
+      "min_rows": 200,
+      "spawn_cross_check": true,
+      "eci_state": "Gujarat",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-gujarat.json",
+      "page_texts_sha256": "5919a7622b0a3cab152a424a93c0720bdce4608fb210d61dabf8b1dc0eebdd2c"
      }
     }
    }
@@ -1570,13 +1612,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 10,
-      "spawn_cross_check": true
+      "min_rows": 100,
+      "spawn_cross_check": true,
+      "eci_state": "Haryana",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-haryana.json",
+      "page_texts_sha256": "35d12eff18a4b0ec17ec3ec9adf89e68d1f9aba37eb9453f3243aab590fb26ec"
      }
     }
    }
@@ -1808,13 +1857,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 4,
-      "spawn_cross_check": true
+      "min_rows": 72,
+      "spawn_cross_check": true,
+      "eci_state": "Himachal Pradesh",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-himachal-pradesh.json",
+      "page_texts_sha256": "aaf5a97e9cc7258af6205f67d70dc7241175ab5a965f3e0e60c6da19ccc333b9"
      }
     }
    }
@@ -2042,13 +2098,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 28,
-      "spawn_cross_check": true
+      "min_rows": 252,
+      "spawn_cross_check": true,
+      "eci_state": "Karnataka",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-karnataka.json",
+      "page_texts_sha256": "d0c0107cf07d955c8e1f9fd4d5051df978c2f18b2dea137cc1724f876a1dac0f"
      }
     }
    }
@@ -2280,13 +2343,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 20,
-      "spawn_cross_check": true
+      "min_rows": 160,
+      "spawn_cross_check": true,
+      "eci_state": "Kerala",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-kerala.json",
+      "page_texts_sha256": "25fea6447d05d12605664bbf0155eaae80c1f54a8f3b7f59715721e0f7ecf97c"
      }
     }
    }
@@ -2518,13 +2588,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 29,
-      "spawn_cross_check": true
+      "min_rows": 259,
+      "spawn_cross_check": true,
+      "eci_state": "Madhya Pradesh",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-madhya-pradesh.json",
+      "page_texts_sha256": "78a0d20a3f198333a5673760b14cafa6797a75bbfe927582e39d3df9c9b52c52"
      }
     }
    }
@@ -2752,13 +2829,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 48,
-      "spawn_cross_check": true
+      "min_rows": 336,
+      "spawn_cross_check": true,
+      "eci_state": "Maharashtra",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-maharashtra.json",
+      "page_texts_sha256": "ffdbcec190f6321a77feb26863c2661c0053da5a94484395b2e4e01315a5a011"
      }
     }
    }
@@ -2990,13 +3074,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 2,
-      "spawn_cross_check": true
+      "min_rows": 64,
+      "spawn_cross_check": true,
+      "eci_state": "Manipur",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-manipur.json",
+      "page_texts_sha256": "6bb6b3940a4bd9401d9427b40cd097c381061abe2a47bdb991c76b417748ee96"
      }
     }
    }
@@ -3228,13 +3319,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 2,
-      "spawn_cross_check": true
+      "min_rows": 62,
+      "spawn_cross_check": true,
+      "eci_state": "Meghalaya",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-meghalaya.json",
+      "page_texts_sha256": "02e85fd0778a82479761200bbf732a4a6e1a5e873e7026f3ff55e3234602068c"
      }
     }
    }
@@ -3466,13 +3564,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 1,
-      "spawn_cross_check": true
+      "min_rows": 41,
+      "spawn_cross_check": true,
+      "eci_state": "Mizoram",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-mizoram.json",
+      "page_texts_sha256": "ffaeb66b8b8f967217f71b46e37ca03a6879cd8a08cd3f617d6e17053bf53ea7"
      }
     }
    }
@@ -3704,13 +3809,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 1,
-      "spawn_cross_check": true
+      "min_rows": 61,
+      "spawn_cross_check": true,
+      "eci_state": "Nagaland",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-nagaland.json",
+      "page_texts_sha256": "0128f5b316525b8e093fbcbec122c91980ee96491c26d995f45082cc3bcae808"
      }
     }
    }
@@ -3942,13 +4054,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 21,
-      "spawn_cross_check": true
+      "min_rows": 168,
+      "spawn_cross_check": true,
+      "eci_state": "Odisha",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-odisha.json",
+      "page_texts_sha256": "24dcd12fccf60708ea8ce0a8a4797a7ae9db6a55da5f7c4e912310894182e2c8"
      }
     }
    }
@@ -4180,13 +4299,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 13,
-      "spawn_cross_check": true
+      "min_rows": 130,
+      "spawn_cross_check": true,
+      "eci_state": "Punjab",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-punjab.json",
+      "page_texts_sha256": "7e05e2576803759c35499ac03fb2bd3a13e2c2916582ed9f5efe8c51fc269e50"
      }
     }
    }
@@ -4418,13 +4544,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 25,
-      "spawn_cross_check": true
+      "min_rows": 225,
+      "spawn_cross_check": true,
+      "eci_state": "Rajasthan",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-rajasthan.json",
+      "page_texts_sha256": "b06b1eef61660274e3c36645b1f085d703571c498e9f1e046be6445ded30a8c6"
      }
     }
    }
@@ -4656,13 +4789,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 1,
-      "spawn_cross_check": true
+      "min_rows": 32,
+      "spawn_cross_check": true,
+      "eci_state": "Sikkim",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-sikkim.json",
+      "page_texts_sha256": "7efa2d535c305afd28c506477799ba3be3730f0b83de15b2d457ceeb169d4b61"
      }
     }
    }
@@ -4890,13 +5030,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 39,
-      "spawn_cross_check": true
+      "min_rows": 273,
+      "spawn_cross_check": true,
+      "eci_state": "Tamil Nadu",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-tamil-nadu.json",
+      "page_texts_sha256": "a116d653f107f4ee6861cd66bb0c4232dccf9a7d2d58a7c6223a6341e4eccfe6"
      }
     }
    }
@@ -5128,13 +5275,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 2,
-      "spawn_cross_check": true
+      "min_rows": 62,
+      "spawn_cross_check": true,
+      "eci_state": "Tripura",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-tripura.json",
+      "page_texts_sha256": "b0b1513c5f60195f88e782eaff43dd57e9dc45b58831c33754475507feab7171"
      }
     }
    }
@@ -5366,13 +5520,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 80,
-      "spawn_cross_check": true
+      "min_rows": 483,
+      "spawn_cross_check": true,
+      "eci_state": "Uttar Pradesh",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-uttar-pradesh.json",
+      "page_texts_sha256": "e638629c6aa93b8ae9c01c9f993ffd312e275e1c7b50c88570f6d9980d2a037c"
      }
     }
    }
@@ -5604,13 +5765,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 42,
-      "spawn_cross_check": true
+      "min_rows": 336,
+      "spawn_cross_check": true,
+      "eci_state": "West Bengal",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-west-bengal.json",
+      "page_texts_sha256": "47719f9f3046640037b6156d2adcfcf5f88b8e7ffc3f1018ca5af316faad95a1"
      }
     }
    }
@@ -5842,13 +6010,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 11,
-      "spawn_cross_check": true
+      "min_rows": 101,
+      "spawn_cross_check": true,
+      "eci_state": "Chhattisgarh",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-chhattisgarh.json",
+      "page_texts_sha256": "49a11c898a70ecb1db40975bd8636e086c0b43d9cb98e49c1639e15667f57915"
      }
     }
    }
@@ -6076,13 +6251,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 14,
-      "spawn_cross_check": true
+      "min_rows": 95,
+      "spawn_cross_check": true,
+      "eci_state": "Jharkhand",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-jharkhand.json",
+      "page_texts_sha256": "3c668083dccb247897b4046cd7710040599ab1a08eb58fc06e30c17fbd9bb475"
      }
     }
    }
@@ -6314,13 +6496,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 5,
-      "spawn_cross_check": true
+      "min_rows": 75,
+      "spawn_cross_check": true,
+      "eci_state": "Uttarakhand",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-uttarakhand.json",
+      "page_texts_sha256": "c23300e8956b60a299f5391c58f64dd1ef6cee9d07c82c61e17ae3f94d4fb7e8"
      }
     }
    }
@@ -6552,13 +6741,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 17,
-      "spawn_cross_check": true
+      "min_rows": 136,
+      "spawn_cross_check": true,
+      "eci_state": "Telangana",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-telangana.json",
+      "page_texts_sha256": "127637a35e9d20fae53b8b7f1b9c3365b0ce04574bfb0c04604cb258a08c91b2"
      }
     }
    }
@@ -6790,13 +6986,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 1,
-      "spawn_cross_check": true
+      "min_rows": 2,
+      "spawn_cross_check": true,
+      "eci_state": "Andaman & Nicobar Islands",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-andaman-and-nicobar-islands.json",
+      "page_texts_sha256": "96e387876c975414178d28b41446d56ce6a81bbd28112aa120de2df61576fb8c"
      }
     }
    }
@@ -6985,13 +7188,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 1,
-      "spawn_cross_check": true
+      "min_rows": 2,
+      "spawn_cross_check": true,
+      "eci_state": "Chandigarh",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-chandigarh.json",
+      "page_texts_sha256": "1fef522b2886673be65b48ebe127e1ad6cf45fa2206fdbbc7ab509b19919c1ae"
      }
     }
    }
@@ -7183,13 +7393,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 2,
-      "spawn_cross_check": true
+      "min_rows": 5,
+      "spawn_cross_check": true,
+      "eci_state": "Dadra & Nagar Haveli and Daman & Diu",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-dnh-and-dd.json",
+      "page_texts_sha256": "6bd1f20ed4728a645c9d3b807e7ffa221dc6a982c685c3cd18f8b9a57caeaf99"
      }
     }
    }
@@ -7381,13 +7598,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 7,
-      "spawn_cross_check": true
+      "min_rows": 77,
+      "spawn_cross_check": true,
+      "eci_state": "NCT OF Delhi",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-nct-of-delhi.json",
+      "page_texts_sha256": "0746cabc3d79b7476045507379161443770996144a7b011fbdf111105485b176"
      }
     }
    }
@@ -7619,13 +7843,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 1,
-      "spawn_cross_check": true
+      "min_rows": 2,
+      "spawn_cross_check": true,
+      "eci_state": "Lakshadweep",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-lakshadweep.json",
+      "page_texts_sha256": "1d1e8be9643eb3ef6cdd74c00bbeebc109b943f650b720ed46f7ae6652ea0ee6"
      }
     }
    }
@@ -7817,13 +8048,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 1,
-      "spawn_cross_check": true
+      "min_rows": 31,
+      "spawn_cross_check": true,
+      "eci_state": "Puducherry",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-puducherry.json",
+      "page_texts_sha256": "0c084e7c12875b37a9db5d0b4637008363f0a4441338a4ac0265f882758fe015"
      }
     }
    }
@@ -8055,13 +8293,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 5,
-      "spawn_cross_check": true
+      "min_rows": 104,
+      "spawn_cross_check": true,
+      "eci_state": "Jammu and Kashmir",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-jammu-and-kashmir.json",
+      "page_texts_sha256": "f456b0ea98f3ec3db0f48d24507807a42bc1c3d26caf755811f256ba8e45c5a1"
      }
     }
    }
@@ -8293,13 +8538,20 @@
        "total_electors"
       ],
       "numeric_fields": [
+       "general_electors_men",
+       "general_electors_women",
+       "general_electors_third_gender",
        "general_electors_total",
        "nri_electors_total",
        "service_electors_total",
        "total_electors"
       ],
-      "min_rows": 1,
-      "spawn_cross_check": true
+      "min_rows": 3,
+      "spawn_cross_check": true,
+      "eci_state": "Ladakh",
+      "require_text_verification": true,
+      "page_texts_path": "constituency-size-before-delimitation/reading_pages/elps-r1-ge2024-ladakh.json",
+      "page_texts_sha256": "55a73e4abac597cdfd9b3fec8bb4f669175dca2dafc135f2d06eb53fea0f511c"
      }
     }
    }
