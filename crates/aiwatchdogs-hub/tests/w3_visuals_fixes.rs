@@ -1933,3 +1933,139 @@ async fn budget_chart_retains_each_threshold_and_small_rupee_difference() {
     assert!(top[2]["threshold_pct"].is_null());
     assert!(top[3]["threshold_pct"].is_null());
 }
+
+#[tokio::test]
+async fn union_budget_counts_the_two_pinned_editions_separately() {
+    let task = json!({"context":{"union_budget":{
+        "financial_year":"2023-24",
+        "estimates_document":{"budget":"2024-25","demand_no":7},
+        "actuals_document":{"budget":"2025-26","demand_no":7},
+        "lines":[{"key":"a","actuals":[{"number":"1","name":"Schools"}]}]
+    }}});
+    let result = featured_reports(
+        "union-budget-unspent-funds",
+        "UB1",
+        "union_budget",
+        task,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(result["statements"], 2);
+    assert_eq!(result["financial_years"], json!(["2023-24"]));
+    assert_eq!(result["years"][0]["tasks"], 1);
+    assert_eq!(result["reading_tasks"], 0);
+}
+
+#[tokio::test]
+async fn union_budget_readings_do_not_imply_a_financial_year_comparison() {
+    let reading = json!({"context":{"reading":{"document_type":"union_budget_sbe",
+        "union_budget":"2016-17","demand_no":25}}});
+    let result = featured_reports(
+        "union-budget-unspent-funds",
+        "UB1",
+        "union_budget",
+        reading,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(result["statements"], 1);
+    assert_eq!(result["financial_years"], json!([]));
+    assert_eq!(result["years"], json!([]));
+    assert_eq!(result["reading_tasks"], 1);
+    assert_eq!(result["readings_done"], 1);
+    assert_eq!(result["readings_claimed"], 0);
+}
+
+#[tokio::test]
+async fn union_budget_ranks_corrected_shortfalls_and_separates_revisions() {
+    let task = json!({"context":{"union_budget":{"financial_year":"2024-25",
+        "lines":[{"key":"a","actuals":[{"number":"1"}]},{"key":"b"},{"key":"c"}]}}});
+    let reports = [
+        (
+            "f-a",
+            "corrected",
+            90_000_000,
+            json!({"budget_estimate":100,"revised_estimate":95,
+         "revised_cut":5,"revised_cut_pct":5,"actual":50,"unspent":9,"unspent_pct":9,
+         "compare":"actual_vs_budget_estimate"}),
+        ),
+        (
+            "f-b",
+            "peer_review",
+            500_000_000,
+            json!({"budget_estimate_crore":100,
+         "revised_estimate_crore":80,"actual":10,"unspent":90,"unspent_pct":90,
+         "compare":"revised_vs_budget_estimate"}),
+        ),
+        (
+            "f-c",
+            "verified",
+            800_000_000,
+            json!({"budget_estimate":100,"actual":null,
+         "revised_cut":80,"unspent":null,"compare":"actual_vs_budget_estimate"}),
+        ),
+        ("f-d", "disputed", 999_000_000, json!({"unspent":100})),
+        ("f-e", "retired", 990_000_000, json!({"unspent":99})),
+    ];
+    let s = featured_reports(
+        "union-budget-unspent-funds",
+        "UB1",
+        "union_budget",
+        task,
+        &reports,
+        None,
+    )
+    .await;
+    assert_eq!(s["leads"], 3);
+    assert_eq!(s["below_estimate_cr"], 70.0);
+    assert_eq!(s["actual_shortfall_cr"], 50.0);
+    assert_eq!(s["revised_cut_cr"], 20.0);
+    assert_eq!(s["years"][0]["below_estimate_cr"], 70.0);
+    assert_eq!(s["years"][0]["leads"], 3);
+    assert_eq!(s["years"][0]["with_actuals"], 1);
+    let rows = s["top_leads"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["finding_id"], "f-a");
+    assert_eq!(rows[0]["below_estimate_pct"], 50.0);
+    assert_eq!(rows[1]["finding_id"], "f-b");
+    assert_eq!(rows[1]["below_estimate_pct"], 20.0);
+    assert_eq!(rows[1]["compare"], "revised_vs_budget_estimate");
+    assert!(rows[1]["actual_cr"].is_null());
+}
+
+#[tokio::test]
+async fn union_budget_keeps_printed_nil_distinct_from_estimated_zero_and_legacy_amounts() {
+    let reports = [
+        (
+            "f-c",
+            "peer_review",
+            10_000_000,
+            json!({"budget_estimate":12,"actual":0,"actual_printed":false}),
+        ),
+        (
+            "f-b",
+            "verified",
+            10_000_000,
+            json!({"budget_estimate":12,"actual":0,"actual_printed":true}),
+        ),
+        ("f-a", "verified", 10_000_000, json!({})),
+    ];
+    let s = featured_reports(
+        "union-budget-unspent-funds",
+        "UB1",
+        "union_budget",
+        json!({}),
+        &reports,
+        None,
+    )
+    .await;
+    let rows = s["top_leads"].as_array().unwrap();
+    assert_eq!(rows[0]["finding_id"], "f-b");
+    assert_eq!(rows[0]["actual_printed"], true);
+    assert_eq!(rows[1]["actual_printed"], false);
+    assert_eq!(rows[2]["below_estimate_cr"], 1.0);
+    assert!(rows[2]["compare"].is_null());
+    assert_eq!(s["other_shortfall_cr"], 1.0);
+}

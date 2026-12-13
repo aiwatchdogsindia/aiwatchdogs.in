@@ -20,18 +20,11 @@ use crate::registry::{
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
-fn format_threshold_pct(threshold: f64) -> String {
-    let clean = if !threshold.is_finite() || threshold.abs() < 1e-12 {
-        0.0
-    } else {
-        threshold
-    };
-    if (clean - clean.round()).abs() < 1e-9 {
-        format!("{:.0}", clean.round())
-    } else {
-        let s = format!("{clean:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    }
+// Leave room for floating point roundoff in the inclusive comparison.
+// A fixed absolute allowance can turn zero into a qualifying shortfall
+// for small but valid thresholds.
+fn below_threshold(value: f64, minimum: f64) -> bool {
+    minimum - value > 4.0 * f64::EPSILON * minimum
 }
 
 fn resolve_max_leads(ctx: &Context, default_cap: usize) -> usize {
@@ -805,6 +798,24 @@ fn row_from_segment(
     }
 }
 
+fn printed_year(caps: &regex::Captures<'_>, first: usize) -> Option<i32> {
+    let start = caps.get(first)?.as_str().parse::<i32>().ok()?;
+    let end = caps.get(first + 1)?.as_str().parse::<i32>().ok()?;
+    (end == start + 1).then_some(start)
+}
+
+fn printed_periods(caps: &regex::Captures<'_>) -> Option<[String; 4]> {
+    let actual = printed_year(caps, 1)?;
+    let periods = [
+        actual,
+        printed_year(caps, 3)?,
+        printed_year(caps, 5)?,
+        printed_year(caps, 7)?,
+    ];
+    // The shared estimate joins adjacent statements only if both have this layout.
+    (periods == [actual, actual + 1, actual + 1, actual + 2]).then(|| periods.map(financial_year))
+}
+
 pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
     let mut doc = SbeDocument {
         pages: pages.len(),
@@ -813,6 +824,7 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
     let mut order = 0usize;
     let mut previous_text_line = String::new();
     let mut await_department = false;
+    let mut inconsistent_years = false;
 
     for (&page, raw_page) in pages {
         let mut saw_blank = false;
@@ -825,11 +837,10 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
             let indent = raw_line.chars().take_while(|c| *c == ' ').count();
             let after_blank = saw_blank;
             saw_blank = false;
-            if doc.budget.is_empty() {
-                if let Some(caps) = BUDGET_TITLE_RE.captures(line) {
-                    if let Some(y) = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok()) {
-                        doc.budget = financial_year(y);
-                    }
+            if let Some(caps) = BUDGET_TITLE_RE.captures(line) {
+                match printed_year(&caps, 1).map(financial_year) {
+                    Some(year) if doc.budget.is_empty() || doc.budget == year => doc.budget = year,
+                    _ => inconsistent_years = true,
                 }
             }
             if doc.demand_no.is_none() {
@@ -863,20 +874,12 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
                 }
                 await_department = false;
             }
-            if doc.periods.is_none() {
-                if let Some(caps) = PERIOD_RE.captures(line) {
-                    let y0 = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok());
-                    let y1 = caps.get(3).and_then(|m| m.as_str().parse::<i32>().ok());
-                    let y2 = caps.get(5).and_then(|m| m.as_str().parse::<i32>().ok());
-                    let y3 = caps.get(7).and_then(|m| m.as_str().parse::<i32>().ok());
-                    if let (Some(a), Some(b), Some(c), Some(d)) = (y0, y1, y2, y3) {
-                        doc.periods = Some([
-                            financial_year(a),
-                            financial_year(b),
-                            financial_year(c),
-                            financial_year(d),
-                        ]);
+            if let Some(caps) = PERIOD_RE.captures(line) {
+                match printed_periods(&caps) {
+                    Some(periods) if doc.periods.as_ref().is_none_or(|p| p == &periods) => {
+                        doc.periods = Some(periods)
                     }
+                    _ => inconsistent_years = true,
                 }
             }
             if doc.subcolumns.is_none() {
@@ -914,6 +917,15 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
             previous_text_line = line.to_string();
         }
     }
+    if inconsistent_years
+        || doc
+            .periods
+            .as_ref()
+            .is_some_and(|p| !doc.budget.is_empty() && doc.budget != p[3])
+    {
+        doc.periods = None;
+        doc.table_end = None;
+    }
     doc
 }
 
@@ -930,6 +942,13 @@ pub struct LineReading {
 }
 
 impl LineReading {
+    fn funded_in_comparison_year(&self) -> bool {
+        // A scheme can move spending between its components at revision.
+        [COL_BUDGET_PREV, COL_REVISED_PREV]
+            .iter()
+            .any(|&column| self.values[column].is_some_and(|v| v > 0.0))
+    }
+
     pub fn full_name(&self) -> String {
         if self.parents.is_empty() {
             self.name.clone()
@@ -1132,14 +1151,12 @@ pub fn numbered_lines(doc: &SbeDocument) -> Vec<LineReading> {
         .collect();
     let mut readings: Vec<LineReading> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut ambiguous = HashSet::new();
     let mut heading_names: HashMap<String, String> = HashMap::new();
 
     for (k, &i) in starts.iter().enumerate() {
         let head = rows[i];
         let number = head.number.clone().unwrap_or_default();
-        if seen.contains(&number) {
-            continue;
-        }
         let stop = starts.get(k + 1).copied().unwrap_or(rows.len());
         let block = &rows[i + 1..stop];
         let reading = read_line_block(head, block);
@@ -1149,6 +1166,10 @@ pub fn numbered_lines(doc: &SbeDocument) -> Vec<LineReading> {
             .unwrap_or_else(|| heading_name(head, block));
         heading_names.entry(number.clone()).or_insert(h_name);
         if let Some(mut r) = reading {
+            if !seen.insert(number.clone()) {
+                ambiguous.insert(number);
+                continue;
+            }
             let parts: Vec<&str> = number.split('.').collect();
             let mut parents = Vec::new();
             for depth in 1..parts.len() {
@@ -1161,32 +1182,45 @@ pub fn numbered_lines(doc: &SbeDocument) -> Vec<LineReading> {
             }
             r.parents = parents;
             readings.push(r);
-            seen.insert(number);
         }
     }
+    // Headings can repeat. Two readings with figures for a single locator
+    // are ambiguous even if the task asks for only one of those readings.
+    readings.retain(|r| !ambiguous.contains(&r.number));
     readings
 }
 
-fn pages_by_document(records: &[Record]) -> (BTreeMap<i64, String>, BTreeMap<i64, String>) {
-    let mut primary = BTreeMap::new();
-    let mut secondary = BTreeMap::new();
+#[derive(Default)]
+struct StatementPages {
+    pages: BTreeMap<i64, String>,
+    conflicting_page: bool,
+}
+
+fn pages_by_document(records: &[Record]) -> (StatementPages, StatementPages) {
+    let mut primary = StatementPages::default();
+    let mut secondary = StatementPages::default();
     for rec in records {
         let page = match rec.get("page") {
             Some(Value::Number(n)) => n.as_i64(),
             Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
             _ => None,
         };
-        let Some(pg) = page else {
+        let Some(pg) = page.filter(|&p| (1..=i64::from(u32::MAX)).contains(&p)) else {
             continue;
         };
         let raw_text = first_non_blank_value(rec, &["raw_text", "text"])
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if record_is_secondary(rec) {
-            secondary.insert(pg, raw_text);
+        let statement = if record_is_secondary(rec) {
+            &mut secondary
         } else {
-            primary.insert(pg, raw_text);
+            &mut primary
+        };
+        if let Some(previous) = statement.pages.get(&pg) {
+            statement.conflicting_page |= previous != &raw_text;
+        } else {
+            statement.pages.insert(pg, raw_text);
         }
     }
     (primary, secondary)
@@ -1289,7 +1323,7 @@ fn read_rows<'a>(
         let Some(reading) = lines_by_number.get(&number) else {
             let disp = if number.is_empty() { "?" } else { &number };
             return Err(format!(
-                "line {disp} is not printed with figures in this statement"
+                "line {disp} is missing or ambiguous among the rows with figures in this statement"
             ));
         };
         if let Some(expected) = obj.get("name").and_then(Value::as_str) {
@@ -1327,7 +1361,7 @@ fn pair_allocations<'a>(
     Vec<String>,
 ) {
     if estimates.len() == 1 && actuals.len() == 1 {
-        let pairs = if estimates[0].values[COL_BUDGET_PREV].unwrap_or(0.0) > 0.0 {
+        let pairs = if estimates[0].funded_in_comparison_year() {
             vec![(estimates[0], actuals[0])]
         } else {
             Vec::new()
@@ -1338,7 +1372,7 @@ fn pair_allocations<'a>(
     let funded_estimates: Vec<&'a LineReading> = estimates
         .iter()
         .copied()
-        .filter(|row| row.values[COL_BUDGET_PREV].unwrap_or(0.0) > 0.0)
+        .filter(|row| row.funded_in_comparison_year())
         .collect();
     let mut unmatched_actuals: Vec<&'a LineReading> = actuals.to_vec();
     let mut pairs: Vec<(&'a LineReading, &'a LineReading)> = Vec::new();
@@ -1398,6 +1432,45 @@ fn pair_allocations<'a>(
         }
         missing.push(row.number.clone());
     }
+    // Later budgets can introduce a component with no spending in the comparison
+    // year. Check these only after matching every funded estimate. A new line
+    // already present in the common year must be corroborated by both budgets.
+    let mut future_estimates: Vec<_> = estimates
+        .iter()
+        .copied()
+        .filter(|est| {
+            est.values[COL_ACTUAL + 1..=COL_REVISED_PREV]
+                .iter()
+                .all(Option::is_none)
+                && est.values[COL_BUDGET].is_some_and(|v| v > 0.0)
+        })
+        .collect();
+    unmatched_actuals.retain(|act| {
+        if act.values[..=COL_ACTUAL].iter().any(Option::is_some) {
+            return true;
+        }
+        if act.values[COL_ACTUAL + 1..=COL_BUDGET_PREV]
+            .iter()
+            .all(Option::is_none)
+        {
+            return ![COL_REVISED_PREV, COL_BUDGET]
+                .iter()
+                .any(|&col| act.values[col].is_some_and(|v| v > 0.0));
+        }
+        let Some(common) = act.values[COL_BUDGET_PREV].filter(|&v| v > 0.0) else {
+            return true;
+        };
+        let name = normalise_name(&act.name);
+        if let Some(idx) = future_estimates.iter().position(|est| {
+            !name.is_empty()
+                && normalise_name(&est.name) == name
+                && est.values[COL_BUDGET].is_some_and(|v| (common - v).abs() <= FIGURE_TOLERANCE)
+        }) {
+            future_estimates.remove(idx);
+            return false;
+        }
+        true
+    });
     let extra_actuals: Vec<String> = unmatched_actuals
         .into_iter()
         .map(|a| a.number.clone())
@@ -1415,9 +1488,6 @@ fn unevaluable_nil_actual_components(pairs: &[(&LineReading, &LineReading)]) -> 
             continue;
         }
         let comp_be = est_row.values[COL_BUDGET_PREV].unwrap_or(0.0);
-        if comp_be <= 0.0 {
-            continue;
-        }
         let comp_re = est_row.values[COL_REVISED_PREV].unwrap_or(0.0);
         let comp_carried = match (est_row.values[COL_BUDGET], act_row.values[COL_BUDGET_PREV]) {
             (Some(ce), Some(ca)) => {
@@ -1426,6 +1496,7 @@ fn unevaluable_nil_actual_components(pairs: &[(&LineReading, &LineReading)]) -> 
             _ => false,
         };
         if !comp_be.is_finite()
+            || comp_be <= 0.0
             || !comp_re.is_finite()
             || comp_re < 0.0
             || !comp_carried
@@ -1435,6 +1506,21 @@ fn unevaluable_nil_actual_components(pairs: &[(&LineReading, &LineReading)]) -> 
         }
     }
     bad
+}
+
+// A row number or a task label cannot identify a programme across budgets.
+// Compare the printed headings and names, preserving multiplicity if rows move.
+fn same_printed_names(estimates: &[&LineReading], actuals: &[&LineReading]) -> bool {
+    let names = |rows: &[&LineReading]| {
+        let mut names: Vec<_> = rows
+            .iter()
+            .map(|r| normalise_name(&r.full_name()))
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let est = names(estimates);
+    est.iter().all(|name| !name.is_empty()) && est == names(actuals)
 }
 
 fn column_sum(rows: &[&LineReading], column: usize) -> Option<f64> {
@@ -1580,7 +1666,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Union of India"),
     );
-    let threshold_pct_str = format_threshold_pct(threshold_pct);
+    let threshold_pct_str = threshold_pct.to_string();
     let lead_source_url = (!estimates_url.is_empty()).then(|| estimates_url.clone());
     let lead_artifact_sha = lead_source_url
         .as_ref()
@@ -1626,8 +1712,14 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     }
 
     let (primary_pages, secondary_pages) = pages_by_document(records);
-    let estimates_doc = parse_statement(&primary_pages);
-    let actuals_doc = (!secondary_pages.is_empty()).then(|| parse_statement(&secondary_pages));
+    if primary_pages.conflicting_page {
+        return Ok(skip_all(
+            "the estimates statement has conflicting text for the same page",
+        ));
+    }
+    let estimates_doc = parse_statement(&primary_pages.pages);
+    let actuals_doc = (!secondary_pages.conflicting_page && !secondary_pages.pages.is_empty())
+        .then(|| parse_statement(&secondary_pages.pages));
 
     match &estimates_doc.periods {
         Some(p) if p[1] == year && p[2] == year => {}
@@ -1815,9 +1907,11 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 reading_obj.insert("status".into(), Value::String("unevaluable".into()));
                 reading_obj.insert(
                     "reason".into(),
-                    Value::String(format!(
-                        "the actuals statement does not print actuals for {year}"
-                    )),
+                    Value::String(if secondary_pages.conflicting_page {
+                        "the actuals statement has conflicting text for the same page".to_string()
+                    } else {
+                        format!("the actuals statement does not print actuals for {year}")
+                    }),
                 );
                 readings.push(Value::Object(reading_obj));
                 continue;
@@ -1881,15 +1975,22 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                     continue;
                 }
             }
-            if link != "name" && !both_printed {
+            if !both_printed
+                && (link != "name"
+                    || common_est.is_some()
+                    || common_act.is_some()
+                    || !same_printed_names(&est_rows, &act_rows))
+            {
                 unevaluable += 1;
                 reading_obj.insert("status".into(), Value::String("unevaluable".into()));
-                reading_obj.insert(
-                    "reason".into(),
-                    Value::String(
-                        "the two budgets do not print a common figure for this line".into(),
-                    ),
-                );
+                let reason = if link != "name" {
+                    "the two budgets do not print a common figure for this line"
+                } else if common_est.is_some() || common_act.is_some() {
+                    "only one budget prints an estimate for the year in between"
+                } else {
+                    "the printed names or headings differ between the two budgets"
+                };
+                reading_obj.insert("reason".into(), Value::String(reason.into()));
                 readings.push(Value::Object(reading_obj));
                 continue;
             }
@@ -1989,7 +2090,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             }
 
             // Inclusive thresholds per METHODOLOGY.md: at least threshold_pct (10%) and at least threshold_crore (1 Cr).
-            if unspent + 1e-9 < threshold_crore || pct + 1e-9 < threshold_pct {
+            if below_threshold(unspent, threshold_crore) || below_threshold(pct, threshold_pct) {
                 cleared += 1;
                 continue;
             }
@@ -2141,7 +2242,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
 
         // Inclusive thresholds per METHODOLOGY.md: at least threshold_pct (10%) and at least threshold_crore (1 Cr).
-        if cut + 1e-9 < threshold_crore || pct + 1e-9 < threshold_pct {
+        if below_threshold(cut, threshold_crore) || below_threshold(pct, threshold_pct) {
             cleared += 1;
             continue;
         }
@@ -2308,6 +2409,108 @@ mod tests {
         .join("\n")
     }
 
+    fn sample_comparison(pages: &[Record]) -> EngineOutput {
+        let ctx: Context = serde_json::from_value(json!({"union_budget": {
+            "financial_year":"2019-20",
+            "estimates_document":{"budget":"2020-21","demand_no":42},
+            "actuals_document":{"budget":"2021-22","demand_no":44},
+            "lines":[
+                {"key":"1","estimates":[{"number":"1"}]},
+                {"key":"2","estimates":[{"number":"2"}],"actuals":[{"number":"2"}]}
+            ]
+        }}))
+        .unwrap();
+        run_ub1(pages, &ctx).unwrap()
+    }
+
+    fn sample_page(text: &str, document: &str) -> Record {
+        serde_json::from_value(json!({"page":1,"raw_text":text,"document":document})).unwrap()
+    }
+
+    #[test]
+    fn budget_page_collisions_are_scoped_to_the_statement_and_order_independent() {
+        let est = sample_page(&sample_est_page(), "primary");
+        let act = sample_page(&sample_act_page(), "secondary");
+        let other = sample_page(&sample_act_page().replace("55.00", "95.00"), "secondary");
+        for pages in [
+            [est.clone(), act.clone(), other.clone()],
+            [other, est.clone(), act.clone()],
+        ] {
+            let out = sample_comparison(&pages);
+            assert_eq!((out.cleared_count, out.unevaluable_count), (1, 1));
+            assert!(out.leads.is_empty());
+            assert_eq!(out.monetary_audited_inr, 12.0 * CRORE);
+            assert!(out.engine_meta["readings"][1]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("page"));
+        }
+        let duplicate = sample_comparison(&[est.clone(), act.clone(), act.clone()]);
+        assert_eq!((duplicate.cleared_count, duplicate.leads.len()), (1, 1));
+        let ambiguous = sample_page(&sample_est_page().replace("100.00", "105.00"), "primary");
+        let out = sample_comparison(&[est.clone(), ambiguous, act.clone()]);
+        assert_eq!(out.unevaluable_count, 2);
+        assert_eq!(out.monetary_audited_inr, 0.0);
+        for pg in [0, -1, i64::from(u32::MAX) + 1] {
+            let mut invalid = act.clone();
+            invalid.insert("page".into(), json!(pg));
+            assert_eq!(
+                sample_comparison(&[est.clone(), invalid]).unevaluable_count,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn budget_numbered_rows_cannot_silently_select_one_of_two_amounts() {
+        let est = sample_page(&sample_est_page(), "primary");
+        for value in ["55.00", "95.00"] {
+            let act = sample_act_page().replace("55.00",value).replace("Grand Total",
+                &format!("2. National AIDS Control Programme {0} ... {0} 120.00 ... 120.00 110.00 ... 110.00 130.00 ... 130.00\nGrand Total", if value=="55.00" {"95.00"} else {"55.00"}));
+            let out = sample_comparison(&[est.clone(), sample_page(&act, "secondary")]);
+            assert_eq!((out.cleared_count, out.unevaluable_count), (1, 1));
+            assert_eq!(out.monetary_audited_inr, 12.0 * CRORE);
+            assert!(out.leads.is_empty());
+        }
+    }
+
+    #[test]
+    fn budget_periods_require_complete_spans_and_the_same_intervening_year() {
+        let est = sample_est_page();
+        let act = sample_act_page();
+        let run = |a: &str, b: &str| {
+            sample_comparison(&[sample_page(a, "primary"), sample_page(b, "secondary")])
+        };
+        let good = run(&est, &act);
+        assert_eq!(
+            (good.cleared_count, good.leads.len(), good.unevaluable_count),
+            (1, 1, 0)
+        );
+
+        for wrong in [
+            est.replace("Revised 2019-2020", "Revised 2019-2021"),
+            est.replace("Budget 2020-2021", "Budget 2021-2022"),
+            est.replace("Grants, 2020-2021", "Grants, 2020-2022"),
+            format!("{est}\nActual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022"),
+        ] {
+            let out = run(&wrong, &act);
+            assert_eq!(out.unevaluable_count, 2, "{wrong}");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+        for wrong in [
+            act.replace("Actual 2019-2020", "Actual 2019-2029"),
+            act.replace("Budget 2020-2021", "Budget 2019-2020"),
+            act.replace("Grants, 2021-2022", "Grants, 2021-2023"),
+            format!("{act}\nNotes on Demands for Grants, 2022-2023 62"),
+        ] {
+            let out = run(&est, &wrong);
+            assert_eq!(out.unevaluable_count, 1, "{wrong}");
+            assert_eq!(out.cleared_count, 1);
+            assert!(out.leads.is_empty());
+        }
+    }
+
     #[test]
     fn split_segments_prevents_crit04_column_shift_on_adjacent_subline_number() {
         let line = "12.02 First Scheme 1.00 2.00 3.00 4.00 5.00 6.00 7.00 8.00 9.00 10.00 11.00 12.00 12.03 Second Scheme 13.00 ... 13.00 14.00 ... 14.00 15.00 ... 15.00 16.00 ... 16.00";
@@ -2433,6 +2636,26 @@ mod tests {
         assert_eq!(out.leads.len(), 1);
         assert_eq!(out.leads[0].rule_triggered, "UB1-RE-BELOW-BE>=10%");
         assert_eq!(out.leads[0].anomaly_metrics["line_key"], json!("1"));
+    }
+
+    #[test]
+    fn ub1_rule_preserves_the_threshold_that_the_engine_applied() {
+        let rec: Record =
+            serde_json::from_value(json!({"page":1,"raw_text":sample_est_page()})).unwrap();
+        let mut ctx:Context=serde_json::from_value(json!({"union_budget":{
+            "financial_year":"2019-20",
+            "estimates_document":{"budget":"2020-21","demand_no":42},
+            "thresholds":{"unspent_pct":39.995,"unspent_crore":0.5},
+            "lines":[{"key":"2","estimates":[{"number":"2","name":"National AIDS Control Programme"}]}]
+        }})).unwrap();
+        let out = run_ub1(std::slice::from_ref(&rec), &ctx).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].rule_triggered, "UB1-RE-BELOW-BE>=39.995%");
+        assert_eq!(out.leads[0].anomaly_metrics["threshold_pct"], 39.995);
+        ctx["union_budget"]["thresholds"]["unspent_pct"] = json!(40.0000000005);
+        let out = run_ub1(&[rec], &ctx).unwrap();
+        assert_eq!(out.cleared_count, 1);
+        assert!(out.leads.is_empty());
     }
 
     #[test]
@@ -2591,6 +2814,168 @@ mod tests {
             by_num["4"].name,
             "National Institute of Rural Development and Panchayati Raj, Hyderabad"
         );
+    }
+
+    #[test]
+    fn name_only_links_require_matching_printed_names_and_two_absent_figures() {
+        let ctx: Context = serde_json::from_value(json!({"union_budget": {
+            "financial_year":"2019-20",
+            "estimates_document":{"budget":"2020-21","demand_no":42},
+            "actuals_document":{"budget":"2021-22","demand_no":44},
+            "lines":[{"key":"2","link":"name","estimates":[{"number":"2"}],"actuals":[{"number":"2"}]}]
+        }})).unwrap();
+        let run = |est: &str, act: &str| {
+            let pages: Vec<Record> = serde_json::from_value(json!([
+                {"page":1,"raw_text":est,"document":"primary"},
+                {"page":1,"raw_text":act,"document":"secondary"}
+            ]))
+            .unwrap();
+            run_ub1(&pages, &ctx).unwrap()
+        };
+        let no_est = sample_est_page()
+            .replace("120.00 ... 120.00", "... ... ...")
+            .replace("133.00 ... 133.00", "13.00 ... 13.00");
+        let no_act = sample_act_page()
+            .replace("120.00 ... 120.00", "... ... ...")
+            .replace("133.00 ... 133.00", "13.00 ... 13.00");
+        let renamed = no_act.replace("National AIDS Control Programme", "Other Programme");
+        for (est, act) in [
+            (&no_est, &renamed),
+            (&no_est, &sample_act_page()),
+            (&sample_est_page(), &no_act),
+        ] {
+            let out = run(est, act);
+            assert_eq!(
+                out.unevaluable_count, 1,
+                "{:?}",
+                out.engine_meta["readings"]
+            );
+            assert!(out.leads.is_empty());
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+        let out = run(&no_est, &no_act.replace("National AIDS", "National-AIDS"));
+        assert_eq!(out.leads.len(), 1, "{:?}", out.engine_meta["readings"]);
+        assert_eq!(out.engine_meta["readings"][0]["link"], "name");
+    }
+
+    #[test]
+    fn grouped_actuals_distinguish_later_budgets_from_unmatched_spending() {
+        // Condensed Demand 24 (FY 2020–21) plus 4.04, first printed two years later.
+        let rows =
+            |page: &str| numbered_lines(&parse_statement(&BTreeMap::from([(1, page.to_owned())])));
+        let est = rows(&[
+            "Notes on Demands for Grants, 2021-2022 1",
+            "DEMAND NO. 24",
+            "Actual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "4.01 Support for Scholarship ... ... ... ... ... ... ... ... ... 350.00 ... 350.00",
+            "4.02 Gross Budgetary Support 22.46 ... 22.46 173.00 ... 173.00 150.00 ... 150.00 ... ... ...",
+            "4.03 Support from Kosh 308.80 ... 308.80 200.00 ... 200.00 200.00 ... 200.00 ... ... ...",
+            "Grand Total 331.26 ... 331.26 373.00 ... 373.00 350.00 ... 350.00 350.00 ... 350.00",
+        ].join("\n"));
+        let act = rows(&[
+            "Notes on Demands for Grants, 2022-2023 1",
+            "DEMAND NO. 24",
+            "Actual 2020-2021 Budget 2021-2022 Revised 2021-2022 Budget 2022-2023",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "4.01 Support for Scholarship ... ... ... 350.00 ... 350.00 284.20 ... 284.20 350.00 ... 350.00",
+            "4.02 Gross Budgetary Support 146.00 ... 146.00 ... ... ... ... ... ... ... ... ...",
+            "4.03 Support from Kosh 175.11 ... 175.11 ... ... ... ... ... ... ... ... ...",
+            "4.04 New Fund ... ... ... ... ... ... ... ... ... 100.00 ... 100.00",
+            "Grand Total 321.11 ... 321.11 350.00 ... 350.00 284.20 ... 284.20 450.00 ... 450.00",
+        ].join("\n"));
+        let estimates = est.iter().collect::<Vec<_>>();
+        let actuals = act.iter().collect::<Vec<_>>();
+        let (pairs, missing, extra) = pair_allocations(&estimates, &actuals);
+        assert!(extra.is_empty(), "{extra:?}");
+        assert!(missing.is_empty());
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(column_sum(&actuals, COL_ACTUAL), Some(321.11));
+
+        // Never discard current spending or a one-sided common-year budget,
+        // even when another column prints a later allocation.
+        assert_eq!(pair_allocations(&estimates[1..], &actuals).2, ["4.01"]);
+        for value in [0.0, 1.0, -1.0] {
+            let mut changed = act.clone();
+            changed[0].values[COL_ACTUAL] = Some(value);
+            changed[3].values[COL_ACTUAL] = Some(value);
+            assert_eq!(
+                pair_allocations(&estimates, &changed.iter().collect::<Vec<_>>()).2,
+                ["4.01", "4.04"]
+            );
+        }
+        let mut duplicate = act[0].clone();
+        duplicate.number = "4.05".into();
+        let mut actuals = actuals;
+        actuals.push(&duplicate);
+        assert_eq!(pair_allocations(&estimates, &actuals).2, ["4.05"]);
+    }
+
+    #[test]
+    fn grouped_actuals_include_components_first_funded_at_revision() {
+        // Condensed National Ganga Plan example for FY 2022-23, Demand 62.
+        // The second component appears in RE and continues into the next BE.
+        let est = [
+            "Notes on Demands for Grants, 2023-2024 1",
+            "DEMAND NO. 62",
+            "Actual 2021-2022 Budget 2022-2023 Revised 2022-2023 Budget 2023-2024",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "20. National Ganga Plan",
+            "20.01 EAP Component ... ... ... 2800.00 ... 2800.00 1100.00 ... 1100.00 1000.00 ... 1000.00",
+            "20.02 Non EAP Component ... ... ... ... ... ... 1400.00 ... 1400.00 3000.00 ... 3000.00",
+            "Grand Total ... ... ... 2800.00 ... 2800.00 2500.00 ... 2500.00 4000.00 ... 4000.00",
+        ].join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2024-2025 1",
+            "DEMAND NO. 62",
+            "Actual 2022-2023 Budget 2023-2024 Revised 2023-2024 Budget 2024-2025",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "19. National Ganga Plan",
+            "19.01 EAP Component 869.37 ... 869.37 1000.00 ... 1000.00 900.00 ... 900.00 1000.00 ... 1000.00",
+            "19.03 Non EAP Component 1314.31 ... 1314.31 3000.00 ... 3000.00 1500.00 ... 1500.00 2345.70 ... 2345.70",
+            "19.05 Recoveries -135.70 ... -135.70 ... ... ... ... ... ... ... ... ...",
+            "Grand Total 2047.98 ... 2047.98 4000.00 ... 4000.00 2400.00 ... 2400.00 3345.70 ... 3345.70",
+        ].join("\n");
+        let mut ctx: Context = serde_json::from_value(json!({"union_budget": {
+            "financial_year":"2022-23",
+            "estimates_document":{"budget":"2023-24","demand_no":62},
+            "actuals_document":{"budget":"2024-25","demand_no":62},
+            "lines":[{
+                "key":"20.01", "name":"National Ganga Plan",
+                "estimates":[{"number":"20.01"},{"number":"20.02"}],
+                "actuals":[{"number":"19.01"},{"number":"19.03"},{"number":"19.05"}]
+            }]
+        }}))
+        .unwrap();
+        let run = |actuals: &str, ctx: &Context| {
+            let pages: Vec<Record> = serde_json::from_value(json!([
+                {"page":1,"raw_text":est,"document":"primary"},
+                {"page":1,"raw_text":actuals,"document":"secondary"}
+            ]))
+            .unwrap();
+            run_ub1(&pages, ctx).unwrap()
+        };
+        let out = run(&act, &ctx);
+        assert_eq!(
+            out.unevaluable_count, 0,
+            "{:?}",
+            out.engine_meta["readings"]
+        );
+        assert_eq!(out.leads.len(), 1);
+        let m = &out.leads[0].anomaly_metrics;
+        assert_eq!(m["actual"], 2183.68);
+        assert_eq!(m["unspent"], 616.32);
+        assert_eq!(m["unspent_pct"], 22.01);
+        assert_eq!(out.monetary_audited_inr, 2800.0 * CRORE);
+        let nil = act.replace("1314.31 ... 1314.31", "... ... ...");
+        assert_eq!(run(&nil, &ctx).unevaluable_count, 1);
+        ctx["union_budget"]["lines"][0]["actuals"] = json!([{"number":"19.01"}]);
+        let missing = run(&act, &ctx);
+        assert_eq!(missing.monetary_audited_inr, 0.0);
+        assert!(missing.engine_meta["readings"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("20.02"));
     }
 
     #[test]
@@ -3129,7 +3514,8 @@ mod tests {
             parse_threshold(Some(&json!(12.5)), DEFAULT_UNSPENT_PCT),
             12.5
         );
-        assert_eq!(format_threshold_pct(12.5), "12.5");
+        assert!(below_threshold(0.0, 1e-12));
+        assert!(!below_threshold(12.5 - 2.0 * f64::EPSILON * 12.5, 12.5));
 
         // VB-M101, VB-M111, VB-H62, VB-H63, VB-I19:
         // Case-insensitive/trimmed " Secondary ", negative RE rejected in Actuals stage,
