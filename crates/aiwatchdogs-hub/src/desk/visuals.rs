@@ -3060,6 +3060,74 @@ impl ExamMeasures {
     }
 }
 
+// A coverage file can outlive the task it describes. Only preview a
+// linked example while its assignment is still public and unresolved.
+fn p9_preview(c: &LoadedVisualCorpus, sample: &Value) -> Option<Value> {
+    if !sample.is_object() || !sample["finding_id"].is_null() {
+        return None;
+    }
+    let Some(id) = sample.get("task_id") else {
+        // Early coverage files contain illustrative rows without task IDs.
+        return Some(sample.clone());
+    };
+    let id = id.as_str()?.trim();
+    let index = c
+        .task_by_id
+        .get(id)
+        .or_else(|| c.task_by_id.get(&aiwatchdogs_projects::project_task_id(id)))?;
+    let task = c.tasks.get(*index)?;
+    if c.cleared_by_task_id.contains_key(&task.id) || task.status == "unevaluable" {
+        return None;
+    }
+    let spec = extract_task_ctx(&task.payload, "auditing_government_exams");
+    if spec["disruption_type"] == "flawless_conduct"
+        || [
+            "case_key",
+            "exam_slug",
+            "scheduled_date",
+            "actual_or_event_date",
+            "disruption_type",
+            "disruption_reason_category",
+        ]
+        .iter()
+        .any(|k| {
+            sample
+                .get(*k)
+                .zip(spec.get(*k))
+                .is_some_and(|(a, b)| a != b)
+        })
+    {
+        return None;
+    }
+    let mut row = sample.clone();
+    let measures = ExamMeasures::read(spec, None, false);
+    if row["delay_days"] != json!(measures.delay)
+        || row["affected_candidates_count"] != json!(measures.candidates)
+    {
+        // A catalog correction invalidates the score computed for the old inputs.
+        row["severity"] = Value::Null;
+    }
+    row["delay_days"] = json!(measures.delay);
+    row["notice_date"] = json!(measures.notice_date);
+    row["affected_candidates_count"] = json!(measures.candidates);
+    row["affected_candidates_basis"] = json!(measures.basis);
+    row["status"] = json!("corpus_queued");
+    for (field, key) in [
+        ("source_url", "retrieval_url"),
+        ("secondary_url", "secondary_url"),
+        ("portal_url", "source_landing_page"),
+    ] {
+        let url = sanitize_visual_url(jopt_str(&task.payload, key));
+        if let Some(previous) = jopt_str(sample, field) {
+            if Some(&previous) != url.as_ref() {
+                return None;
+            }
+        }
+        row[field] = json!(url);
+    }
+    Some(row)
+}
+
 fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
     let mut exams_set = HashSet::new();
     let mut auth_set = HashSet::new();
@@ -3536,8 +3604,12 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             .and_then(|cov| cov.get("sample_leads"))
             .and_then(Value::as_array)
         {
-            sample_leads_total = samples.len();
-            leads = stratify_p9_sample_leads(samples, 50);
+            let visible: Vec<_> = samples
+                .iter()
+                .filter_map(|row| p9_preview(c, row))
+                .collect();
+            sample_leads_total = visible.len();
+            leads = stratify_p9_sample_leads(&visible, 50);
         }
     }
     let hook = c

@@ -536,8 +536,27 @@ async fn w3_awd_h21_p8_sgb_count_and_multistate_schemes() {
 }
 
 async fn exam_reports(fields: Value, reports: &[(&str, &str, i64, Value)]) -> Value {
+    exam_reports_with_coverage(fields, reports, None).await
+}
+
+async fn exam_reports_with_coverage(
+    fields: Value,
+    reports: &[(&str, &str, i64, Value)],
+    samples: Option<Value>,
+) -> Value {
     let tmp = TempDir::new().unwrap();
-    let (app, state) = make_hub(&tmp, None).await;
+    let projects = samples.map(|rows| {
+        let pdir = tmp.path().join("projects");
+        let dir = pdir.join("auditing-government-exams");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("coverage.json"),
+            json!({"sample_leads": rows}).to_string(),
+        )
+        .unwrap();
+        pdir
+    });
+    let (app, state) = make_hub(&tmp, projects).await;
     let now = "2026-12-08T00:00:00Z";
     let mut tx = state.db.tx().await.unwrap();
     tx.execute(
@@ -558,7 +577,7 @@ async fn exam_reports(fields: Value, reports: &[(&str, &str, i64, Value)]) -> Va
     let task = json!({"context": {"auditing_government_exams": spec}});
     tx.execute(
         "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
-         VALUES ('t1', 'mis-p9', 'auditing-government-exams', 'P9', 'audit', 'Task', 'inst', 'completed', ?, ?, ?)",
+         VALUES ('prj-t1', 'mis-p9', 'auditing-government-exams', 'P9', 'audit', 'Task', 'inst', 'completed', ?, ?, ?)",
         &[DbValue::from(task.to_string()), DbValue::from(now), DbValue::from(now)],
     )
     .await
@@ -566,7 +585,7 @@ async fn exam_reports(fields: Value, reports: &[(&str, &str, i64, Value)]) -> Va
     for (id, status, exposure, metrics) in reports {
         tx.execute(
             "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
-             VALUES (?, 'mis-p9', 'auditing-government-exams', 't1', 'P9', 'services', 'Union of India', '2024', 'high', 'P9', 'https://nta.ac.in/test.pdf', 'Lead', 's', 'HC', ?, 0, ?, ?, 'bot1', ?)",
+             VALUES (?, 'mis-p9', 'auditing-government-exams', 'prj-t1', 'P9', 'services', 'Union of India', '2024', 'high', 'P9', 'https://nta.ac.in/test.pdf', 'Lead', 's', 'HC', ?, 0, ?, ?, 'bot1', ?)",
             &[DbValue::from(*id), DbValue::from(*status), DbValue::from(metrics.to_string()), DbValue::from(*exposure), DbValue::from(now)],
         )
         .await
@@ -683,6 +702,38 @@ async fn exam_cleared_record_no_longer_reports_an_affected_cohort() {
     assert_eq!(p9["anchor_cases"][0]["disruption_type"], "flawless_conduct");
     assert!(p9["anchor_cases"][0]["affected_candidates_count"].is_null());
     assert!(p9["anchor_cases"][0]["delay_days"].is_null());
+}
+
+#[tokio::test]
+async fn exam_previews_must_still_correspond_to_a_visible_disruption() {
+    let samples = json!([
+        {"task_id":"removed", "case_key":"obsolete", "disruption_type":"delayed"},
+        {"task_id":"t1", "case_key":"active", "delay_days":90, "affected_candidates_count": 999, "severity":"high", "disruption_type":"delayed"},
+        {"task_id":"t1", "case_key":"old-version", "disruption_type":"postponed"},
+    ]);
+    let fields = json!({"case_key":"active", "delay_days":null,"affected_candidates_count":11});
+    let p9 = exam_reports_with_coverage(fields.clone(), &[], Some(samples.clone())).await;
+    assert_eq!(p9["leads_source"], "corpus_fallback");
+    assert_eq!(p9["sample_leads_total"], 1);
+    let leads = p9["leads"].as_array().unwrap();
+    assert_eq!(leads.len(), 1);
+    assert_eq!(leads[0]["case_key"], "active");
+    assert_eq!(leads[0]["affected_candidates_count"], 11);
+    assert!(leads[0]["delay_days"].is_null());
+    assert!(leads[0]["severity"].is_null());
+
+    let cleared = exam_reports_with_coverage(
+        fields.clone(),
+        &[("f", "cleared", 0, json!({}))],
+        Some(samples.clone()),
+    )
+    .await;
+    assert_eq!(cleared["leads"], json!([]));
+    assert_eq!(cleared["sample_leads_total"], 0);
+    let held =
+        exam_reports_with_coverage(fields, &[("f", "quarantined", 0, json!({}))], Some(samples))
+            .await;
+    assert_eq!(held["leads"], json!([]));
 }
 
 async fn custody_summary(metrics: Value, status: &str) -> Value {
@@ -1063,6 +1114,14 @@ async fn w3_visuals_real_p8_p9_p10_manifests_match_expected_invariants() {
         .expect("copy manifest");
     }
 
+    let exam_dir = "auditing-government-exams";
+    std::fs::create_dir_all(pdir.join(exam_dir)).unwrap();
+    std::fs::copy(
+        repo_projects.join(exam_dir).join("coverage.json"),
+        pdir.join(exam_dir).join("coverage.json"),
+    )
+    .unwrap();
+
     let (app, _state) = make_hub(&tmp, Some(pdir)).await;
 
     // P8 real manifest
@@ -1090,6 +1149,8 @@ async fn w3_visuals_real_p8_p9_p10_manifests_match_expected_invariants() {
     assert_eq!(st9, StatusCode::OK);
     let p9 = &b9["auditing_government_exams"];
     assert_eq!(p9["unique_documents_count"], json!(852));
+    assert_eq!(p9["sample_leads_total"], 120);
+    assert_eq!(p9["leads"].as_array().unwrap().len(), 50);
     let p9_anchors = p9["anchor_cases"].as_array().unwrap();
     assert_eq!(p9_anchors.len(), 12);
     assert!(
