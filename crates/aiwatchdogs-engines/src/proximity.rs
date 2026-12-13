@@ -264,8 +264,32 @@ fn first_num_opt(rec: &Record, keys: &[&str]) -> Option<f64> {
     None
 }
 
-fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
-    first_num_opt(rec, keys).unwrap_or(default)
+// An explicit zero is a reported value. Missing markers may use an alias,
+// while malformed or contradictory figures cannot support a monetary signal.
+fn reported_amount(rec: &Record, keys: &[&str]) -> Result<Option<f64>, ()> {
+    let mut amount = None;
+    for key in keys {
+        let Some(value) = first_non_blank_value(rec, &[*key]) else {
+            continue;
+        };
+        if value.as_str().is_some_and(|s| {
+            s.trim().eq_ignore_ascii_case("NA") || s.trim().eq_ignore_ascii_case("N/A")
+        }) {
+            continue;
+        }
+        let parsed = to_float_opt(Some(value))
+            .filter(|&v| v.is_finite() && v >= 0.0)
+            .ok_or(())?;
+        if amount.is_some_and(|prev| round_dp(prev, 2) != round_dp(parsed, 2)) {
+            return Err(());
+        }
+        amount.get_or_insert(parsed);
+    }
+    Ok(amount)
+}
+
+fn award_amount(rec: &Record) -> Result<Option<f64>, ()> {
+    reported_amount(rec, &["award_value_inr", "value_inr"])
 }
 
 fn safe_int(val: Option<&Value>, default: i64) -> i64 {
@@ -579,7 +603,7 @@ enum BidderCheck {
 }
 
 fn compare_overlap_rows(a: &Record, b: &Record) -> std::cmp::Ordering {
-    let amount = |rec: &Record| first_num(rec, &["award_value_inr", "value_inr"], 0.0).max(0.0);
+    let amount = |rec: &Record| award_amount(rec).ok().flatten().unwrap_or(-1.0);
     let vendor = |rec: &Record| {
         first_nonempty_str(rec, &["vendor_name", "supplier_name"], "").to_lowercase()
     };
@@ -1651,6 +1675,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut leads: Vec<AuditLead> = Vec::new();
     let mut cleared_count: usize = 0;
     let mut unevaluable_count: usize = 0;
+    let mut deduplicated_count = 0_usize;
     let mut incompatible_date_count: usize = 0;
     let mut total_audited = 0.0_f64;
 
@@ -1671,13 +1696,9 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             unevaluable_count += 1;
             continue;
         }
-        let award_val_opt = first_num_opt(rec, &["award_value_inr", "value_inr"]);
-        let award_val_neg = award_val_opt.is_some_and(|v| v < 0.0);
-        let award_val_valid = award_val_opt.filter(|&v| v >= 0.0);
+        let award_input = award_amount(rec);
+        let award_val_valid = award_input.unwrap_or_default();
         let award_val = award_val_valid.unwrap_or(0.0);
-        if (total_audited + award_val).is_finite() {
-            total_audited += award_val;
-        }
 
         let fallback_tid = format!("PROX-{}", idx + 1);
         let tender_id = norm_str(rec.get("tender_id"), &fallback_tid);
@@ -1718,12 +1739,10 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let shared_addrs = &evidence.shared_addrs;
         let overlap_flag = evidence.overlap();
 
-        let electoral_inr = first_num(
-            rec,
-            &["electoral_bond_inr", "political_disclosure_inr"],
-            0.0,
-        )
-        .max(0.0);
+        let electoral_input =
+            reported_amount(rec, &["electoral_bond_inr", "political_disclosure_inr"]);
+        let electoral_amount = electoral_input.unwrap_or_default();
+        let electoral_inr = electoral_amount.unwrap_or(0.0);
         let gap = AwardInterval::DisclosureGap.days(rec);
         let gap_invalid = gap.is_err();
         let days_gap = gap.unwrap_or_default();
@@ -1743,22 +1762,36 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             || matches!(bidder_checks[idx], BidderCheck::Clear)
             || (electoral_inr > 0.0 && days_gap.is_some() && award_val_valid.is_some());
 
-        if !(new_entity_flag || overlap_flag || disclosure_proximity_flag) {
+        let has_lead = new_entity_flag || overlap_flag || disclosure_proximity_flag;
+        if !has_lead {
             if matches!(bidder_checks[idx], BidderCheck::Deduplicated) {
-                // Losing co-colliding bidder row on a flagged tender: deduplicated, not cleared.
-            } else if date_chronology_incompatible
+                deduplicated_count += 1;
+                continue;
+            }
+            if date_chronology_incompatible
                 || gap_invalid
                 || disclosure_unmeasured
-                || award_val_neg
+                || award_input.is_err()
+                || electoral_input.is_err()
                 || award_missing_for_risk
                 || !has_any_evaluable_signal
             {
                 unevaluable_count += 1;
-            } else {
-                cleared_count += 1;
+                continue;
             }
+        }
+
+        // Only rows that reached an actual decision contribute coverage.
+        if (total_audited + award_val).is_finite() {
+            total_audited += award_val;
+        }
+        if !has_lead {
+            cleared_count += 1;
             continue;
         }
+        let award_label = award_val_valid
+            .map(|v| format!("INR {}", format_commas_0(v)))
+            .unwrap_or_else(|| "unavailable".to_string());
 
         let safe_shared_dins: Vec<String> =
             shared_dins.iter().map(|d| neutralize_text(d)).collect();
@@ -1803,8 +1836,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             Severity::Medium
         };
         let summary = format!(
-            "Corporate-Procurement Disclosure / Proximity Lead on tender {safe_tender_id} ({buyer}, {safe_jurisdiction}, {safe_fiscal_year}) involving {vendor} ({cin}, award INR {}). Public registry cross-check notes structural disclosure signal(s): {}. This entry records factual public registry overlap for transparent eligibility verification and makes no allegation of improper conduct or quid pro quo.",
-            format_commas_0(award_val),
+            "Corporate-Procurement Disclosure / Proximity Lead on tender {safe_tender_id} ({buyer}, {safe_jurisdiction}, {safe_fiscal_year}) involving {vendor} ({cin}, award {award_label}). Public registry cross-check notes structural disclosure signal(s): {}. This entry records factual public registry overlap for transparent eligibility verification and makes no allegation of improper conduct or quid pro quo.",
             signals.join("; ")
         );
         let r_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
@@ -1819,7 +1851,10 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         metrics.insert("tender_id".into(), json!(safe_tender_id));
         metrics.insert("vendor_name".into(), json!(vendor));
         metrics.insert("cin".into(), json!(cin));
-        metrics.insert("award_value_inr".into(), json!(round_dp(award_val, 2)));
+        metrics.insert(
+            "award_value_inr".into(),
+            json!(award_val_valid.map(|v| round_dp(v, 2))),
+        );
         metrics.insert("company_age_days".into(), json!(company_age_days));
         metrics.insert(
             "date_chronology_incompatible".into(),
@@ -1839,11 +1874,11 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
         metrics.insert(
             "disclosed_bond_value_inr".into(),
-            json!(round_dp(electoral_inr, 2)),
+            json!(electoral_amount.map(|v| round_dp(v, 2))),
         );
         metrics.insert(
             "electoral_disclosure_inr".into(),
-            json!(round_dp(electoral_inr, 2)),
+            json!(electoral_amount.map(|v| round_dp(v, 2))),
         );
         metrics.insert("days_between_disclosure_and_award".into(), json!(days_gap));
         metrics.insert("disclosure_only".into(), json!(true));
@@ -1877,8 +1912,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 source_url: safe_citation_url_opt(rec.get("source_url"))
                     .or_else(|| Some("https://mca.gov.in".to_string())),
                 excerpt: Some(format!(
-                    "Tender {safe_tender_id} ({vendor}, {cin}): award=INR {}; signals={}",
-                    format_commas_0(award_val),
+                    "Tender {safe_tender_id} ({vendor}, {cin}): award={award_label}; signals={}",
                     signals.join("; ")
                 )),
                 extra: cit_extra,
@@ -1921,7 +1955,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         format!("{} neutral disclosure/proximity lead(s)", leads.len())
     };
     let summary_text = format!(
-        "M8 scanned {} corporate-procurement records (INR {} audited): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s).",
+        "M8 scanned {} corporate-procurement records (INR {} audited): {lead_note}, {deduplicated_count} duplicate overlap record(s), {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s).",
         records.len(),
         format_commas_0(total_audited)
     );
@@ -1930,6 +1964,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     engine_meta.insert("summary".into(), json!(summary_text));
     engine_meta.insert("unevaluable_count".into(), json!(unevaluable_count));
     engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert("deduplicated_count".into(), json!(deduplicated_count));
     engine_meta.insert(
         "incompatible_date_count".into(),
         json!(incompatible_date_count),
@@ -1953,6 +1988,59 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn procurement_coverage_requires_an_evaluated_row_and_supported_amounts() {
+        let rows = vec![
+            rec(json!({"award_value_inr":80_000_000})),
+            rec(json!({"award_value_inr":70_000_000,"company_age_days":-2})),
+            rec(json!({"award_value_inr":60_000_000,"electoral_bond_inr":2000})),
+            rec(
+                json!({"award_value_inr":50_000_000,"company_age_days":500,"electoral_bond_inr":-2000}),
+            ),
+            rec(json!({"award_value_inr":"bad","value_inr":40_000_000,"company_age_days":10})),
+            rec(json!({"award_value_inr":30_000_000,"value_inr":300_000,"company_age_days":10})),
+            rec(json!({"award_value_inr":20_000_000,"company_age_days":10})),
+            rec(json!({"award_value_inr":"N/A","value_inr":10_000_000,"company_age_days":500})),
+        ];
+        let out = run_m8(&rows, &Context::new()).unwrap();
+        assert_eq!(out.monetary_audited_inr, 30_000_000.0);
+        assert_eq!(
+            (out.leads.len(), out.cleared_count, out.unevaluable_count),
+            (1, 1, 6)
+        );
+    }
+
+    #[test]
+    fn procurement_coverage_distinguishes_duplicates_and_missing_amounts() {
+        let a = rec(
+            json!({"tender_id":"T1","vendor_name":"A","dins":"10101010","award_value_inr":1000}),
+        );
+        let mut b = rec(
+            json!({"tender_id":"T1","vendor_name":"B","dins":"10101010","award_value_inr":1500}),
+        );
+        let out = run_m8(&[a, b.clone()], &Context::new()).unwrap();
+        assert_eq!(out.monetary_audited_inr, 1500.0);
+        assert_eq!(out.engine_meta["deduplicated_count"], 1);
+        b.remove("award_value_inr");
+        b.insert(
+            "competing_bidders".into(),
+            json!([{"name":"A","dins":"10101010"},{"name":"B","dins":"10101010"}]),
+        );
+        let out = run_m8(&[b.clone()], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert!(out.leads[0].anomaly_metrics["award_value_inr"].is_null());
+        assert!(out.leads[0].anomaly_metrics["disclosed_bond_value_inr"].is_null());
+        assert!(!out.leads[0].summary.contains("award INR 0"));
+        assert!(!out.leads[0].citations[0]
+            .excerpt
+            .as_ref()
+            .unwrap()
+            .contains("award=INR 0"));
+        b.insert("award_value_inr".into(), json!(0));
+        let out = run_m8(&[b], &Context::new()).unwrap();
+        assert_eq!(out.leads[0].anomaly_metrics["award_value_inr"], json!(0.0));
     }
 
     #[test]
