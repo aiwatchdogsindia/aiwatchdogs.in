@@ -2703,14 +2703,15 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     };
 
-    let mut secondary_role = val_to_str(spec.get("secondary_role")).trim().to_lowercase();
-    if !VALID_SECONDARY_ROLES.contains(&secondary_role.as_str()) {
-        secondary_role = if !secondary_records.is_empty() {
-            "walkback_document".to_string()
-        } else {
-            String::new()
-        };
-    }
+    let Some(secondary_role) =
+        crate::registry::secondary_document_role(spec, VALID_SECONDARY_ROLES)
+    else {
+        return uneval(
+            meta,
+            "invalid_secondary_role",
+            format!("P8 unevaluable ({case_key}): invalid secondary document role."),
+        );
+    };
 
     let mf_raw = selector.get("match_field");
     let mv_raw = selector.get("match_value");
@@ -2802,7 +2803,6 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         ctx,
         &["secondary_url", "secondary_dataset_url"],
     ));
-    let spec_secondary_role_configured = !val_to_str(spec.get("secondary_role")).trim().is_empty();
     let has_secondary_digest_or_path = first_non_blank_value(
         ctx,
         &[
@@ -2816,7 +2816,7 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     .is_some();
     let has_secondary_config = (!raw_secondary_url.is_empty()
         && raw_secondary_url != raw_retrieval_url)
-        || spec_secondary_role_configured
+        || !secondary_role.is_empty()
         || has_secondary_digest_or_path;
     let has_secondary = !secondary_records.is_empty() || has_secondary_config;
     if has_secondary_config && secondary_records.is_empty() {
@@ -2840,40 +2840,23 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .and_then(|p| u32::try_from(p).ok())
         .filter(|&p| p > 0);
 
+    // In corroborating mode cite one document for each claim. The reverse
+    // checks below ensure each can independently substantiate both claims.
     let (promise_segments, walkback_segments, walkback_pool): (
-        Vec<TextSegment>,
-        Vec<TextSegment>,
-        Vec<Record>,
+        &[TextSegment],
+        &[TextSegment],
+        &[Record],
     ) = if has_secondary && secondary_role == "promise_document" {
-        (
-            secondary_segments.clone(),
-            primary_segments.clone(),
-            primary_records.clone(),
-        )
-    } else if has_secondary && (secondary_role.is_empty() || secondary_role == "walkback_document")
-    {
-        (
-            primary_segments.clone(),
-            secondary_segments.clone(),
-            secondary_records.clone(),
-        )
-    } else if has_secondary && secondary_role == "corroborating_record" {
-        let mut both_segs = primary_segments.clone();
-        both_segs.extend(secondary_segments.clone());
-        let mut both_recs = primary_records.clone();
-        both_recs.extend(secondary_records.clone());
-        (both_segs.clone(), both_segs, both_recs)
+        (&secondary_segments, &primary_segments, &primary_records)
+    } else if has_secondary {
+        (&primary_segments, &secondary_segments, &secondary_records)
     } else {
-        (
-            primary_segments.clone(),
-            primary_segments.clone(),
-            primary_records.clone(),
-        )
+        (&primary_segments, &primary_segments, &primary_records)
     };
 
-    let promise_ver = verify_evidence_tokens(&promise_tokens, &promise_segments, promise_page_hint);
+    let promise_ver = verify_evidence_tokens(&promise_tokens, promise_segments, promise_page_hint);
     let walkback_ver =
-        verify_evidence_tokens(&walkback_tokens, &walkback_segments, walkback_page_hint);
+        verify_evidence_tokens(&walkback_tokens, walkback_segments, walkback_page_hint);
     let promise_uses_secondary = promise_ver.best_doc_role == "secondary";
     let walkback_uses_secondary = walkback_ver.best_doc_role == "secondary";
 
@@ -2912,43 +2895,9 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     if has_secondary && secondary_role == "corroborating_record" {
-        let pri_chars: usize = primary_segments
-            .iter()
-            .map(|s| s.norm_text.chars().count())
-            .sum();
-        let sec_chars: usize = secondary_segments
-            .iter()
-            .map(|s| s.norm_text.chars().count())
-            .sum();
-        if pri_chars < MIN_READABLE_DOC_CHARS || sec_chars < MIN_READABLE_DOC_CHARS {
-            meta.insert("primary_chars".into(), json!(pri_chars));
-            meta.insert("secondary_chars".into(), json!(sec_chars));
-            return uneval(
-                meta,
-                "unreadable_or_empty_document",
-                format!(
-                    "P8 unevaluable ({case_key}): corroborating primary or secondary document lacks readable text."
-                ),
-            );
-        }
-        let pri_combined = primary_segments
-            .iter()
-            .map(|s| s.norm_text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let sec_combined = secondary_segments
-            .iter()
-            .map(|s| s.norm_text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let pri_hit = promise_tokens
-            .iter()
-            .chain(walkback_tokens.iter())
-            .any(|t| find_token_in_norm(&norm_search(t), &pri_combined).is_some());
-        let sec_hit = promise_tokens
-            .iter()
-            .chain(walkback_tokens.iter())
-            .any(|t| find_token_in_norm(&norm_search(t), &sec_combined).is_some());
+        let pri_hit = verify_evidence_tokens(&walkback_tokens, &primary_segments, None).all_matched;
+        let sec_hit =
+            verify_evidence_tokens(&promise_tokens, &secondary_segments, None).all_matched;
         if !pri_hit || !sec_hit {
             meta.insert("primary_corroborated".into(), json!(pri_hit));
             meta.insert("secondary_corroborated".into(), json!(sec_hit));
@@ -2956,7 +2905,7 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 meta,
                 "secondary_document_uncorroborated",
                 format!(
-                    "P8 unevaluable ({case_key}): corroborating primary/secondary document lacked evidence token overlap."
+                    "P8 unevaluable ({case_key}): each corroborating document must contain both sets of required evidence tokens."
                 ),
             );
         }
@@ -3116,8 +3065,8 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     if walkback_mechanism != "grandfathered_or_honored" {
         let (num_ok, num_reason, num_detail) = verify_numeric_funding_binding_with_state(
             spec,
-            &walkback_pool,
-            &walkback_segments,
+            walkback_pool,
+            walkback_segments,
             resolved_state_for_binding.as_deref(),
         );
         if !num_ok {
@@ -3142,8 +3091,8 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     if walkback_mechanism == "arrears_or_unfunded_promise" {
         let (arr_ok, arr_reason) = verify_arrears_documentary_evidence_with_state(
             &walkback_tokens,
-            &walkback_segments,
-            &walkback_pool,
+            walkback_segments,
+            walkback_pool,
             resolved_state_for_binding.as_deref(),
         );
         if !arr_ok {
@@ -3166,8 +3115,8 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             all_verified_segments.extend(secondary_segments.clone());
         }
         let (ann_dt, ann_status) =
-            extract_announced_end_date(spec, &promise_segments, &all_verified_segments, promise_dt);
-        let (act_dt, act_status) = extract_actual_end_date(spec, &walkback_segments, promise_dt);
+            extract_announced_end_date(spec, promise_segments, &all_verified_segments, promise_dt);
+        let (act_dt, act_status) = extract_actual_end_date(spec, walkback_segments, promise_dt);
         announced_end_dt = ann_dt;
         actual_end_dt = act_dt;
         if ann_dt.is_none() || act_dt.is_none() {
@@ -3746,6 +3695,60 @@ mod tests {
             "walkback_evidence_tokens":["amendment","narrowed eligibility"]
         }));
         (records, ctx)
+    }
+
+    #[test]
+    fn corroborating_documents_must_each_support_both_claims() {
+        let (_, mut ctx) = dated_scheme_case();
+        ctx.insert(
+            "retrieval_url".into(),
+            json!("https://example.gov.in/primary.pdf"),
+        );
+        ctx.insert(
+            "secondary_url".into(),
+            json!("https://example.gov.in/secondary.pdf"),
+        );
+        ctx["sovereign_lies"]["secondary_role"] = json!("corroborating_record");
+        let first = "The scheme promised tax relief for registered subscribers.";
+        let second = "The amendment narrowed eligibility to new subscribers.";
+        let complete = format!("{first} {second}");
+        let run = |ctx: &Context, a: &str, b: &str| {
+            let page = |role: &str, text: &str| {
+                json!({"document":role,"page":1,"raw_text":text})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            };
+            run_p8(&[page("primary", a), page("secondary", b)], ctx).unwrap()
+        };
+        for (a, b) in [(first, second), (first, &complete), (&complete, second)] {
+            let out = run(&ctx, a, b);
+            assert_eq!(out.unevaluable_count, 1, "{a} / {b}");
+            assert_eq!(out.cleared_count, 0);
+            assert!(out.leads.is_empty());
+        }
+        let out = run(
+            &ctx,
+            &complete,
+            &format!("Additional official confirmation. {complete}"),
+        );
+        assert_eq!(out.leads.len(), 1, "{:?}", out.engine_meta);
+        let cites = &out.leads[0].citations;
+        assert_eq!(
+            cites[0].source_url.as_deref(),
+            Some("https://example.gov.in/primary.pdf")
+        );
+        assert_eq!(
+            cites[1].source_url.as_deref(),
+            Some("https://example.gov.in/secondary.pdf")
+        );
+        for role in [json!("unknown"), json!(true)] {
+            ctx["sovereign_lies"]["secondary_role"] = role;
+            assert_eq!(
+                run(&ctx, first, second).engine_meta["reason"],
+                "invalid_secondary_role"
+            );
+        }
     }
 
     #[test]

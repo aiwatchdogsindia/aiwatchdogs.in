@@ -584,6 +584,20 @@ pub(crate) fn slice_scrubbed_char_window(scrubbed: &str, start_c: usize, end_c: 
     sanitize_external_neutrality_text(&scrub_pii(&combined))
 }
 
+/// Missing roles use the methodology's default. An invalid role must never
+/// silently change which document is responsible for a piece of evidence.
+pub(crate) fn secondary_document_role(
+    spec: &Map<String, Value>,
+    valid_roles: &[&str],
+) -> Option<String> {
+    let raw = match spec.get("secondary_role") {
+        None | Some(Value::Null) => "",
+        Some(value) => value.as_str()?,
+    };
+    let role = raw.trim().to_ascii_lowercase();
+    valid_roles.contains(&role.as_str()).then_some(role)
+}
+
 /// Return the first non-null, non-blank-string, non-empty-array JSON value matching any key in `keys`.
 pub(crate) fn first_non_blank_value<'a>(
     map: &'a Map<String, Value>,

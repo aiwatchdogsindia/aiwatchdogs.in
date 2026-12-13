@@ -2708,18 +2708,16 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .and_then(|v| v.as_object())
         .unwrap_or(&empty_map);
 
-    let mut secondary_role = spec
-        .get("secondary_role")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !VALID_SECONDARY_ROLES.contains(&secondary_role.as_str()) {
-        secondary_role = if !secondary_records.is_empty() {
-            "contempt_order_document".to_string()
-        } else {
-            String::new()
-        };
-    }
+    let Some(secondary_role) =
+        crate::registry::secondary_document_role(spec, VALID_SECONDARY_ROLES)
+    else {
+        return Ok(make_unevaluable(
+            meta,
+            "invalid_secondary_role",
+            format!("P10 unevaluable ({case_key}): invalid secondary document role."),
+            &case_key,
+        ));
+    };
 
     // Apply optional archive_member filter (filter secondary_records independently even when primary_records is NOT an archive).
     let archive_member = value_as_nonempty_str(selector.get("archive_member")).unwrap_or_default();
@@ -2909,8 +2907,6 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             u
         }
     };
-    let spec_secondary_role_configured =
-        value_as_nonempty_str(spec.get("secondary_role")).is_some();
     let has_secondary_digest_or_path = first_non_blank_value(
         ctx,
         &[
@@ -2924,7 +2920,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     .is_some();
     let has_secondary_config = (!raw_secondary_url.is_empty()
         && raw_secondary_url != raw_retrieval_url)
-        || spec_secondary_role_configured
+        || !secondary_role.is_empty()
         || has_secondary_digest_or_path;
     let has_secondary = !secondary_records.is_empty() || has_secondary_config;
     if has_secondary_config && secondary_records.is_empty() {
@@ -2941,24 +2937,13 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let order_page_hint = positive_u32_strict(selector.get("order_page"));
     let contempt_page_hint = positive_u32_strict(selector.get("contempt_page"));
 
-    let combined_segments: Vec<TextSegment>;
+    // In corroborating mode cite one document for each claim. The reverse
+    // checks below ensure each can independently substantiate both claims.
     let (custody_segments, contempt_segments): (&[TextSegment], &[TextSegment]) =
         if has_secondary && secondary_role == "acquittal_order_document" {
             (&secondary_segments, &primary_segments)
-        } else if has_secondary
-            && matches!(
-                secondary_role.as_str(),
-                "" | "contempt_order_document" | "release_or_compliance_record"
-            )
-        {
+        } else if has_secondary {
             (&primary_segments, &secondary_segments)
-        } else if has_secondary && secondary_role == "corroborating_record" {
-            combined_segments = primary_segments
-                .iter()
-                .cloned()
-                .chain(secondary_segments.iter().cloned())
-                .collect();
-            (&combined_segments, &combined_segments)
         } else {
             (&primary_segments, &primary_segments)
         };
@@ -3013,50 +2998,9 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     }
 
     if has_secondary && secondary_role == "corroborating_record" {
-        let pri_chars: usize = primary_segments
-            .iter()
-            .map(|s| s.norm_text.chars().count())
-            .sum();
-        let sec_chars: usize = secondary_segments
-            .iter()
-            .map(|s| s.norm_text.chars().count())
-            .sum();
-        if pri_chars < MIN_READABLE_DOC_CHARS || sec_chars < MIN_READABLE_DOC_CHARS {
-            meta.insert("primary_chars".into(), json!(pri_chars));
-            meta.insert("secondary_chars".into(), json!(sec_chars));
-            return Ok(make_unevaluable(
-                meta,
-                "unreadable_or_empty_document",
-                format!(
-                    "P10 unevaluable ({case_key}): corroborating primary or secondary document lacks readable text."
-                ),
-                &case_key,
-            ));
-        }
-        let pri_combined = primary_segments
-            .iter()
-            .map(|s| s.norm_text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let sec_combined = secondary_segments
-            .iter()
-            .map(|s| s.norm_text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let pri_hit = custody_tokens
-            .iter()
-            .chain(contempt_tokens.iter())
-            .any(|t| {
-                let nt = norm_search(t);
-                is_valid_evidence_token(&nt) && match_token_in_norm(&nt, &pri_combined).is_some()
-            });
-        let sec_hit = custody_tokens
-            .iter()
-            .chain(contempt_tokens.iter())
-            .any(|t| {
-                let nt = norm_search(t);
-                is_valid_evidence_token(&nt) && match_token_in_norm(&nt, &sec_combined).is_some()
-            });
+        let pri_hit = verify_evidence_tokens(&contempt_tokens, &primary_segments, None).all_matched;
+        let sec_hit =
+            verify_evidence_tokens(&custody_tokens, &secondary_segments, None).all_matched;
         if !pri_hit || !sec_hit {
             meta.insert("primary_corroborated".into(), json!(pri_hit));
             meta.insert("secondary_corroborated".into(), json!(sec_hit));
@@ -3064,7 +3008,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 meta,
                 "secondary_document_uncorroborated",
                 format!(
-                    "P10 unevaluable ({case_key}): corroborating primary/secondary document lacked evidence token overlap."
+                    "P10 unevaluable ({case_key}): each corroborating document must contain both sets of required evidence tokens."
                 ),
                 &case_key,
             ));
@@ -4321,6 +4265,62 @@ mod tests {
             out_b.engine_meta.get("reason"),
             Some(&json!("contradictory_compliant_spec"))
         );
+    }
+
+    #[test]
+    fn corroborating_documents_must_each_support_both_claims() {
+        let spec = base_spec("bail_or_release_order_contempt");
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+        ctx.insert(
+            "retrieval_url".into(),
+            json!("https://example.gov.in/primary.pdf"),
+        );
+        ctx.insert(
+            "secondary_url".into(),
+            json!("https://example.gov.in/secondary.pdf"),
+        );
+        ctx["innocent_but_locked_up"]["secondary_role"] = json!("corroborating_record");
+        let first="Supreme Court order in Crl.A. 1234/2025 directed petitioner be released forthwith immediately.";
+        let second="Contempt order concerning District Jail Ghaziabad ordering interim compensation to the released petitioner.";
+        let complete = format!("{first} {second}");
+        let run = |ctx: &Context, a: &str, b: &str| {
+            let page = |role: &str, text: &str| {
+                json!({"document":role,"page":1,"raw_text":text})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            };
+            run_p10(&[page("primary", a), page("secondary", b)], ctx).unwrap()
+        };
+        for (a, b) in [(first, second), (first, &complete), (&complete, second)] {
+            let out = run(&ctx, a, b);
+            assert_eq!(out.unevaluable_count, 1, "{a} / {b}");
+            assert_eq!(out.cleared_count, 0);
+            assert!(out.leads.is_empty());
+        }
+        let out = run(
+            &ctx,
+            &complete,
+            &format!("Additional official confirmation. {complete}"),
+        );
+        assert_eq!(out.leads.len(), 1, "{:?}", out.engine_meta);
+        let cites = &out.leads[0].citations;
+        assert_eq!(
+            cites[0].source_url.as_deref(),
+            Some("https://example.gov.in/primary.pdf")
+        );
+        assert_eq!(
+            cites[1].source_url.as_deref(),
+            Some("https://example.gov.in/secondary.pdf")
+        );
+        for role in [json!("unknown"), json!(true)] {
+            ctx["innocent_but_locked_up"]["secondary_role"] = role;
+            assert_eq!(
+                run(&ctx, first, second).engine_meta["reason"],
+                "invalid_secondary_role"
+            );
+        }
     }
 
     #[test]

@@ -2565,18 +2565,16 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .and_then(|v| v.as_object())
         .unwrap_or(&empty_map);
 
-    let mut secondary_role = spec
-        .get("secondary_role")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !VALID_SECONDARY_ROLES.contains(&secondary_role.as_str()) {
-        secondary_role = if !secondary_records.is_empty() {
-            "outcome_document".to_string()
-        } else {
-            String::new()
-        };
-    }
+    let Some(secondary_role) =
+        crate::registry::secondary_document_role(spec, VALID_SECONDARY_ROLES)
+    else {
+        return Ok(make_unevaluable(
+            meta,
+            "invalid_secondary_role",
+            format!("P9 unevaluable ({case_key}): invalid secondary document role."),
+            &case_key,
+        ));
+    };
 
     let mf_raw = selector.get("match_field");
     let mv_raw = selector.get("match_value");
@@ -2675,8 +2673,6 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             u
         }
     };
-    let spec_secondary_role_configured =
-        value_as_nonempty_str(spec.get("secondary_role")).is_some();
     let has_secondary_digest_or_path = first_non_blank_value(
         ctx,
         &[
@@ -2690,7 +2686,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     .is_some();
     let has_secondary_config = (!raw_secondary_url.is_empty()
         && raw_secondary_url != raw_retrieval_url)
-        || spec_secondary_role_configured
+        || !secondary_role.is_empty()
         || has_secondary_digest_or_path;
     let has_secondary = !secondary_records.is_empty() || has_secondary_config;
     if has_secondary_config && secondary_records.is_empty() {
@@ -2707,23 +2703,16 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let schedule_page_hint = positive_u32_strict(selector.get("schedule_page"));
     let outcome_page_hint = positive_u32_strict(selector.get("outcome_page"));
 
-    let combined_segments: Vec<TextSegment>;
-    let (schedule_segments, outcome_segments): (&[TextSegment], &[TextSegment]) = if has_secondary
-        && secondary_role == "schedule_document"
-    {
-        (&secondary_segments, &primary_segments)
-    } else if has_secondary && (secondary_role.is_empty() || secondary_role == "outcome_document") {
-        (&primary_segments, &secondary_segments)
-    } else if has_secondary && secondary_role == "corroborating_record" {
-        combined_segments = primary_segments
-            .iter()
-            .cloned()
-            .chain(secondary_segments.iter().cloned())
-            .collect();
-        (&combined_segments, &combined_segments)
-    } else {
-        (&primary_segments, &primary_segments)
-    };
+    // In corroborating mode cite one document for each claim. The reverse
+    // checks below ensure each can independently substantiate both claims.
+    let (schedule_segments, outcome_segments): (&[TextSegment], &[TextSegment]) =
+        if has_secondary && secondary_role == "schedule_document" {
+            (&secondary_segments, &primary_segments)
+        } else if has_secondary {
+            (&primary_segments, &secondary_segments)
+        } else {
+            (&primary_segments, &primary_segments)
+        };
 
     let schedule_ver =
         verify_evidence_tokens(&schedule_tokens, schedule_segments, schedule_page_hint);
@@ -2775,50 +2764,9 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     if has_secondary && secondary_role == "corroborating_record" {
-        let pri_chars: usize = primary_segments
-            .iter()
-            .map(|s| s.norm_text.chars().count())
-            .sum();
-        let sec_chars: usize = secondary_segments
-            .iter()
-            .map(|s| s.norm_text.chars().count())
-            .sum();
-        if pri_chars < MIN_READABLE_DOC_CHARS || sec_chars < MIN_READABLE_DOC_CHARS {
-            meta.insert("primary_chars".into(), json!(pri_chars));
-            meta.insert("secondary_chars".into(), json!(sec_chars));
-            return Ok(make_unevaluable(
-                meta,
-                "unreadable_or_empty_document",
-                format!(
-                    "P9 unevaluable ({case_key}): corroborating primary or secondary document lacks readable text."
-                ),
-                &case_key,
-            ));
-        }
-        let pri_combined = primary_segments
-            .iter()
-            .map(|s| s.norm_text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let sec_combined = secondary_segments
-            .iter()
-            .map(|s| s.norm_text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let pri_hit = schedule_tokens
-            .iter()
-            .chain(outcome_tokens.iter())
-            .any(|t| {
-                let nt = norm_search(t);
-                is_valid_evidence_token(&nt) && match_token_in_norm(&nt, &pri_combined).is_some()
-            });
-        let sec_hit = schedule_tokens
-            .iter()
-            .chain(outcome_tokens.iter())
-            .any(|t| {
-                let nt = norm_search(t);
-                is_valid_evidence_token(&nt) && match_token_in_norm(&nt, &sec_combined).is_some()
-            });
+        let pri_hit = verify_evidence_tokens(&outcome_tokens, &primary_segments, None).all_matched;
+        let sec_hit =
+            verify_evidence_tokens(&schedule_tokens, &secondary_segments, None).all_matched;
         if !pri_hit || !sec_hit {
             meta.insert("primary_corroborated".into(), json!(pri_hit));
             meta.insert("secondary_corroborated".into(), json!(sec_hit));
@@ -2826,7 +2774,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 meta,
                 "secondary_document_uncorroborated",
                 format!(
-                    "P9 unevaluable ({case_key}): corroborating primary/secondary document lacked evidence token overlap."
+                    "P9 unevaluable ({case_key}): each corroborating document must contain both sets of required evidence tokens."
                 ),
                 &case_key,
             ));
@@ -3747,6 +3695,66 @@ mod tests {
             rec.insert(k.into(), json!(v));
         }
         rec
+    }
+
+    #[test]
+    fn corroborating_documents_must_each_support_both_claims() {
+        let mut spec = base_spec("delayed", "administrative_or_logistical", false);
+        spec.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["stands withdrawn", "19.06.2024"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        ctx.insert(
+            "retrieval_url".into(),
+            json!("https://example.gov.in/primary.pdf"),
+        );
+        ctx.insert(
+            "secondary_url".into(),
+            json!("https://example.gov.in/secondary.pdf"),
+        );
+        ctx["auditing_government_exams"]["secondary_role"] = json!("corroborating_record");
+        let first="National Testing Agency Public Notice: UGC-NET examination scheduled on 18.06.2024 across centres.";
+        let second="Notice dated 19.06.2024: The UGC-NET recruitment notification stands withdrawn with immediate effect prior to conduct.";
+        let complete = format!("{first} {second}");
+        let run = |ctx: &Context, a: &str, b: &str| {
+            let page = |role: &str, text: &str| {
+                json!({"document":role,"page":1,"raw_text":text})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            };
+            run_p9(&[page("primary", a), page("secondary", b)], ctx).unwrap()
+        };
+        for (a, b) in [(first, second), (first, &complete), (&complete, second)] {
+            let out = run(&ctx, a, b);
+            assert_eq!(out.unevaluable_count, 1, "{a} / {b}");
+            assert_eq!(out.cleared_count, 0);
+            assert!(out.leads.is_empty());
+        }
+        let out = run(
+            &ctx,
+            &complete,
+            &format!("Additional official confirmation. {complete}"),
+        );
+        assert_eq!(out.leads.len(), 1, "{:?}", out.engine_meta);
+        let cites = &out.leads[0].citations;
+        assert_eq!(
+            cites[0].source_url.as_deref(),
+            Some("https://example.gov.in/primary.pdf")
+        );
+        assert_eq!(
+            cites[1].source_url.as_deref(),
+            Some("https://example.gov.in/secondary.pdf")
+        );
+        for role in [json!("unknown"), json!(true)] {
+            ctx["auditing_government_exams"]["secondary_role"] = role;
+            assert_eq!(
+                run(&ctx, first, second).engine_meta["reason"],
+                "invalid_secondary_role"
+            );
+        }
     }
 
     #[test]
