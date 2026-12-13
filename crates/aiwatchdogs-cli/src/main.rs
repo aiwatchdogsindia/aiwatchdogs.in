@@ -1012,7 +1012,7 @@ fn run_summary_exit_code(summary: &RunSummary, targeted_task_id: Option<&str>) -
     }
     let targeted = targeted_task_id.map(str::trim).filter(|s| !s.is_empty());
     if let Some(tid) = targeted {
-        if summary.tasks_completed == 0 {
+        if summary.tasks_completed == 0 || !summary.completed_task_ids.iter().any(|id| id == tid) {
             eprintln!(
                 "ERROR: Targeted task '{tid}' did not complete (stopped_reason={}, errors={}, aborted_410={}).",
                 summary.stopped_reason, summary.errors, summary.aborted_410
@@ -6366,6 +6366,25 @@ mod tests {
         };
         assert!(flag_hub.read_only);
         assert!(Cli::try_parse_from(["aiwatchdogs", "hub", "--read-only=maybe"]).is_err());
+    }
+
+    #[test]
+    fn targeted_claim_exit_code_requires_the_requested_completion() {
+        let mut summary = RunSummary::new(
+            "alice",
+            "https://aiwatchdogs.in",
+            "https://aiwatchdogs.in/u/alice",
+        );
+        summary.tasks_completed = 1;
+        summary.completed_task_ids.push("different".to_owned());
+        assert_eq!(
+            run_summary_exit_code(&summary, Some("specific")),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_summary_exit_code(&summary, Some(" different ")),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]

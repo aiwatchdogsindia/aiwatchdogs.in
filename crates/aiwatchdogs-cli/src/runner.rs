@@ -4019,7 +4019,8 @@ impl AgentRunner {
         if let Some(pm) = preferred_mission.map(str::trim).filter(|s| !s.is_empty()) {
             body.insert("preferred_mission".to_string(), json!(pm));
         }
-        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let target = task_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(tid) = target {
             body.insert("task_id".to_string(), json!(tid));
         }
 
@@ -4105,12 +4106,45 @@ impl AgentRunner {
             ));
         }
         let lease = resp.json_value()?;
-        if let Some(lid) = lease.get("lease_id").and_then(Value::as_str) {
-            if !lid.trim().is_empty() {
-                self.set_active_lease(Some(lid.to_string()));
-                let exp = lease.get("lease_expires_at").and_then(Value::as_str);
-                self.note_lease_async(lid, exp).await;
-            }
+        let valid_id =
+            |id: &&str| !id.is_empty() && *id == id.trim() && !id.contains(char::is_control);
+        let lid = lease
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .filter(valid_id)
+            .ok_or_else(|| {
+                HubError::InvalidResponse("Hub returned a claim without a valid lease ID.".into())
+            })?;
+        self.set_active_lease(Some(lid.to_string()));
+        let expiry = lease.get("lease_expires_at");
+        self.note_lease_async(lid, expiry.and_then(Value::as_str))
+            .await;
+
+        // A lease can already exist on the hub even when the response is
+        // unusable. Release only that lease and retain recovery on failure.
+        let returned = lease
+            .pointer("/task/id")
+            .and_then(Value::as_str)
+            .filter(valid_id);
+        let rejection = if !matches!(resp.status, 200 | 201) {
+            Some("Hub did not confirm the task claim.")
+        } else if returned.is_none() {
+            Some("Hub returned a claim without a valid task ID.")
+        } else if target.is_some() && target != returned {
+            Some("Hub returned a different task from the requested task ID.")
+        } else if expiry.is_some_and(|v| is_expired_iso(v.as_str())) {
+            Some("Hub returned an expired or invalid lease expiry.")
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            let release = self
+                .release_detailed(lid, "execution_error", Some(reason), None, 0, 0)
+                .await;
+            return Err(HubError::InvalidResponse(match release {
+                Ok(_) => reason.to_string(),
+                Err(_) => format!("{reason} Release unconfirmed for lease {lid}."),
+            }));
         }
         self.emit("task_claimed", &lease);
         Ok(Some(lease))
@@ -8701,6 +8735,97 @@ mod tests {
             assert!(!runner.per_lease_note_path(id).unwrap().exists());
         }
         assert!(runner.release_on_interrupt("lse-valid").await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn targeted_claim_checks_the_lease_and_returned_task_before_execution() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+
+        let releases = Arc::new(Mutex::new(Vec::new()));
+        let seen = releases.clone();
+        let app = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|Json(body): Json<Value>| async move {
+                    let id = body["task_id"].as_str().unwrap_or("untargeted");
+                    let mut lease = json!({"lease_id":format!("lse-{id}"), "task":{"id":id}});
+                    let mut status = StatusCode::OK;
+                    match id {
+                        "untargeted" => lease = Value::Null,
+                        "blank" => lease["lease_id"] = json!(" "),
+                        "incomplete" => lease["task"] = json!({}),
+                        "expired" => lease["lease_expires_at"] = json!("2001-01-01T00:00:00Z"),
+                        "pending" => status = StatusCode::ACCEPTED,
+                        "wrong" | "stuck" => lease["task"]["id"] = json!("unrelated"),
+                        _ => {}
+                    }
+                    (status, Json(lease))
+                }),
+            )
+            .route(
+                "/api/desk/release",
+                post(move |Json(body): Json<Value>| async move {
+                    seen.lock().push(body["lease_id"].clone());
+                    if body["lease_id"] == "lse-stuck" {
+                        Json(json!({"status":"pending"}))
+                    } else {
+                        Json(json!({"status":"released","lease_id":body["lease_id"]}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = AgentConfig::new("claim_test", format!("http://{addr}"));
+        config.api_token = "awd_test_claim".into();
+        let mut runner = AgentRunner::new(
+            config,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: true,
+                config_path: Some(tmp.path().join("profile.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for target in [
+            None,
+            Some("blank"),
+            Some("incomplete"),
+            Some("expired"),
+            Some("pending"),
+            Some("wrong"),
+        ] {
+            let result = runner.claim_next(None, target, None, None, None).await;
+            assert!(
+                matches!(result, Err(HubError::InvalidResponse(_))),
+                "{target:?} {result:?}"
+            );
+            assert_eq!(runner.get_active_lease(), None);
+            assert!(runner.unreleased_snapshot().is_empty());
+        }
+        assert_eq!(
+            *releases.lock(),
+            ["lse-incomplete", "lse-expired", "lse-pending", "lse-wrong"]
+        );
+        let claim = runner
+            .claim_next(None, Some(" specific "), None, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim["task"]["id"], "specific");
+        runner
+            .release_detailed("lse-specific", "execution_error", None, None, 0, 0)
+            .await
+            .unwrap();
+        let result = runner
+            .claim_next(None, Some("stuck"), None, None, None)
+            .await;
+        assert!(matches!(result, Err(HubError::InvalidResponse(_))));
+        assert_eq!(runner.unreleased_snapshot(), ["lse-stuck"]);
+        assert!(runner.per_lease_note_path("lse-stuck").unwrap().exists());
         server.abort();
     }
 
