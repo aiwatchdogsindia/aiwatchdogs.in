@@ -2747,6 +2747,7 @@ fn detect_report_metadata(full_text: &str, source_ref: &str) -> (String, String,
 
 #[derive(Clone)]
 struct HeaderMatch {
+    numbered: bool,
     start: usize,
     end: usize,
     sec_num: String,
@@ -2791,20 +2792,6 @@ fn extract_paras_from_pages(
         return Vec::new();
     }
 
-    let page_and_url_for_offset = |pos: usize| -> (i64, String) {
-        let mut found_pg = 1_i64;
-        let mut found_url = doc_source_ref.clone();
-        for (offset, pg, url) in &page_offsets {
-            if *offset <= pos {
-                found_pg = *pg;
-                found_url = url.clone();
-            } else {
-                break;
-            }
-        }
-        (found_pg, found_url)
-    };
-
     let (report_no, mut jurisdiction, fiscal_year) =
         detect_report_metadata(&full_text, &doc_source_ref);
     if let Some(hint) = jurisdiction_hint {
@@ -2823,6 +2810,7 @@ fn extract_paras_from_pages(
                 return None;
             }
             Some(HeaderMatch {
+                numbered: false,
                 start: full.start(),
                 end: full.end(),
                 sec_num,
@@ -2858,6 +2846,7 @@ fn extract_paras_from_pages(
                 return None;
             }
             Some(HeaderMatch {
+                numbered: true,
                 start: full.start(),
                 end: full.end(),
                 sec_num,
@@ -2866,154 +2855,169 @@ fn extract_paras_from_pages(
         })
         .collect();
 
-    if numbered_matches.is_empty() && legacy_matches.is_empty() {
-        return Vec::new();
-    }
+    // A report can change heading convention between chapters.
+    // Both styles mark paragraph boundaries for the same pass.
+    let mut matches = legacy_matches;
+    matches.extend(numbered_matches);
+    matches.sort_by_key(|m| m.start);
+    let mut extracted: Vec<Record> = Vec::new();
+    let mut seen_keys: HashMap<(String, String), usize> = HashMap::new();
 
-    let extract_pass = |use_numbered: bool, matches: &[HeaderMatch]| -> Vec<Record> {
-        let mut extracted: Vec<Record> = Vec::new();
-        let mut seen_keys: HashMap<(String, String), usize> = HashMap::new();
+    for (i, hm) in matches.iter().enumerate() {
+        let start = hm.start;
+        let next_start = matches
+            .get(i + 1)
+            .map(|m| m.start)
+            .unwrap_or(full_text.len());
+        let mut end = next_start.min(start + 3000);
+        while end < full_text.len() && !full_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let snippet = full_text[start..end].trim();
+        let body_start = hm.end.min(end);
+        let lower_snip = snippet.to_lowercase();
+        let lower_heading = hm.heading.to_lowercase();
 
-        for (i, hm) in matches.iter().enumerate() {
-            let start = hm.start;
-            let next_start = matches
-                .get(i + 1)
-                .map(|m| m.start)
-                .unwrap_or(full_text.len());
-            let mut end = next_start.min(start + 3000);
-            while end < full_text.len() && !full_text.is_char_boundary(end) {
-                end -= 1;
+        let mut typology = "compliance_observation";
+        let mut has_typology_keyword = false;
+        for &(kw, label) in TYPOLOGY_KEYWORDS {
+            if lower_heading.contains(kw) || lower_snip.contains(kw) {
+                typology = label;
+                has_typology_keyword = true;
+                break;
             }
-            let snippet = full_text[start..end].trim();
-            let body_start = hm.end.min(end);
-            let body_only = full_text[body_start..end].trim();
-            let lower_snip = snippet.to_lowercase();
-            let lower_heading = hm.heading.to_lowercase();
+        }
 
-            let mut typology = "compliance_observation";
-            let mut has_typology_keyword = false;
-            for &(kw, label) in TYPOLOGY_KEYWORDS {
-                if lower_heading.contains(kw) || lower_snip.contains(kw) {
-                    typology = label;
-                    has_typology_keyword = true;
+        if hm.numbered
+            && (BOILERPLATE_HEADING_RE.is_match(&hm.heading)
+                || NON_FINDING_HEADING_RE.is_match(&hm.heading))
+            && !has_typology_keyword
+        {
+            continue;
+        }
+
+        // Track the page where the selected evidence appears, even
+        // when the heading is at the bottom of the preceding page.
+        let heading_page = page_offsets
+            .partition_point(|(offset, _, _)| *offset <= start)
+            .saturating_sub(1);
+        let mut evidence_page = heading_page;
+        let mut linked = (None, "unrecorded", None);
+        for (page, (offset, _, _)) in page_offsets.iter().enumerate().skip(heading_page) {
+            if *offset >= end {
+                break;
+            }
+            let page_end = page_offsets
+                .get(page + 1)
+                .map_or(end, |next| next.0.min(end));
+            let body = &full_text[body_start.max(*offset)..page_end];
+            let heading = if page == heading_page {
+                &hm.heading[..]
+            } else {
+                ""
+            };
+            let candidate = extract_linked_cag_amount(heading, body.trim());
+            if candidate.0 > linked.0 {
+                evidence_page = page;
+                linked = candidate;
+                if linked.1 == "heading_explicit" {
                     break;
                 }
             }
-
-            if use_numbered
-                && (BOILERPLATE_HEADING_RE.is_match(&hm.heading)
-                    || NON_FINDING_HEADING_RE.is_match(&hm.heading))
-                && !has_typology_keyword
-            {
-                continue;
-            }
-
-            let (amount_inr, amount_linkage, linked_sentence) =
-                extract_linked_cag_amount(&hm.heading, body_only);
-
-            if use_numbered && amount_inr.is_none_or(|a| a <= 0.0) {
-                continue;
-            }
-
-            let (atn_status, years_pending, disposition_date, pac_atr_filed) =
-                extract_dated_disposition(snippet);
-            let repeat_count = if ["repeat", "recurring", "earlier audit", "previous audit"]
-                .iter()
-                .any(|w| lower_snip.contains(w))
-            {
-                2
-            } else {
-                1
-            };
-            let (page_num, page_source_url) = page_and_url_for_offset(start);
-
-            let para_id = format!("Para {}", hm.sec_num);
-            let norm_head: String = lower_heading
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(40)
-                .collect();
-            let dedup_key = (para_id.clone(), norm_head);
-
-            let mut record = Record::new();
-            record.insert("para_id".into(), json!(para_id));
-            record.insert("report_no".into(), json!(report_no));
-            record.insert(
-                "ministry_name".into(),
-                json!(truncate_scrubbed_then_neutralize(&hm.heading, 85, false)),
-            );
-            record.insert(
-                "title".into(),
-                json!(neutralize_text(&scrub_pii(&hm.heading))),
-            );
-            record.insert(
-                "summary_text".into(),
-                json!(truncate_scrubbed_then_neutralize(
-                    &collapse_ws(snippet),
-                    360,
-                    false
-                )),
-            );
-            record.insert("typology".into(), json!(typology));
-            record.insert("quantified_impact_inr".into(), json!(amount_inr));
-            record.insert("amount_linkage".into(), json!(amount_linkage));
-            record.insert(
-                "linked_evidence_sentence".into(),
-                json!(linked_sentence.as_deref().map(neutralize_text)),
-            );
-            record.insert("atn_status".into(), json!(atn_status));
-            record.insert("years_pending".into(), json!(years_pending));
-            record.insert("disposition_evidence_date".into(), json!(disposition_date));
-            record.insert("pac_atr_filed".into(), json!(pac_atr_filed));
-            record.insert("repeat_cycle_count".into(), json!(repeat_count));
-            record.insert("page".into(), json!(page_num));
-            record.insert("source_url".into(), json!(page_source_url));
-            record.insert("jurisdiction".into(), json!(jurisdiction));
-            record.insert("fiscal_year".into(), json!(fiscal_year));
-
-            if let Some(&existing_idx) = seen_keys.get(&dedup_key) {
-                let existing_amt =
-                    to_float(extracted[existing_idx].get("quantified_impact_inr"), 0.0);
-                if amount_inr.unwrap_or(0.0) > existing_amt {
-                    extracted[existing_idx] = record;
-                }
-            } else {
-                seen_keys.insert(dedup_key, extracted.len());
-                extracted.push(record);
-            }
         }
-        extracted
-    };
+        let (amount_inr, amount_linkage, linked_sentence) = linked;
+        if hm.numbered && amount_inr.is_none_or(|a| a <= 0.0) {
+            continue;
+        }
 
-    let numbered_extracted = if !numbered_matches.is_empty() {
-        extract_pass(true, &numbered_matches)
-    } else {
-        Vec::new()
-    };
-    let legacy_extracted = if !legacy_matches.is_empty() {
-        extract_pass(false, &legacy_matches)
-    } else {
-        Vec::new()
-    };
+        let (atn_status, years_pending, disposition_date, pac_atr_filed) =
+            extract_dated_disposition(snippet);
+        let repeat_count = if ["repeat", "recurring", "earlier audit", "previous audit"]
+            .iter()
+            .any(|w| lower_snip.contains(w))
+        {
+            2
+        } else {
+            1
+        };
+        let (_, page_num, page_source_url) = &page_offsets[evidence_page];
 
-    let legacy_actionable = legacy_extracted
-        .iter()
-        .filter(|r| {
-            to_float_opt(r.get("quantified_impact_inr")).is_some_and(|v| v > 0.0)
-                || to_float_opt(r.get("years_pending")).is_some_and(|v| v >= 2.0)
-                || safe_int(r.get("repeat_cycle_count"), 1) >= 2
-        })
-        .count();
+        let para_id = format!("Para {}", hm.sec_num);
+        let norm_head: String = lower_heading
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(40)
+            .collect();
+        let dedup_key = (para_id.clone(), norm_head);
 
-    if numbered_extracted.len() > legacy_extracted.len()
-        || (!numbered_extracted.is_empty() && legacy_actionable == 0)
-    {
-        numbered_extracted
-    } else if !legacy_extracted.is_empty() {
-        legacy_extracted
-    } else {
-        numbered_extracted
+        let mut record = Record::new();
+        record.insert("para_id".into(), json!(para_id));
+        record.insert("report_no".into(), json!(report_no));
+        record.insert(
+            "ministry_name".into(),
+            json!(truncate_scrubbed_then_neutralize(&hm.heading, 85, false)),
+        );
+        record.insert(
+            "title".into(),
+            json!(neutralize_text(&scrub_pii(&hm.heading))),
+        );
+        record.insert(
+            "summary_text".into(),
+            json!(truncate_scrubbed_then_neutralize(
+                &collapse_ws(snippet),
+                360,
+                false
+            )),
+        );
+        record.insert("typology".into(), json!(typology));
+        record.insert("quantified_impact_inr".into(), json!(amount_inr));
+        record.insert("amount_linkage".into(), json!(amount_linkage));
+        record.insert(
+            "linked_evidence_sentence".into(),
+            json!(linked_sentence.as_deref().map(neutralize_text)),
+        );
+        record.insert("atn_status".into(), json!(atn_status));
+        record.insert("years_pending".into(), json!(years_pending));
+        record.insert("disposition_evidence_date".into(), json!(disposition_date));
+        record.insert("pac_atr_filed".into(), json!(pac_atr_filed));
+        record.insert("repeat_cycle_count".into(), json!(repeat_count));
+        if let Some(member) = sorted_pages[evidence_page]
+            .2
+            .get("archive_member")
+            .and_then(Value::as_str)
+        {
+            record.insert("archive_member".into(), json!(member));
+        }
+        record.insert("page".into(), json!(page_num));
+        record.insert("source_url".into(), json!(page_source_url));
+        record.insert("jurisdiction".into(), json!(jurisdiction));
+        record.insert("fiscal_year".into(), json!(fiscal_year));
+
+        if let Some(&existing_idx) = seen_keys.get(&dedup_key) {
+            let existing_amt = to_float(extracted[existing_idx].get("quantified_impact_inr"), 0.0);
+            if amount_inr.unwrap_or(0.0) > existing_amt {
+                extracted[existing_idx] = record;
+            }
+        } else {
+            seen_keys.insert(dedup_key, extracted.len());
+            extracted.push(record);
+        }
     }
+    extracted
+}
+
+fn cag_document_key(rec: &Record) -> (String, String, String) {
+    let source = first_nonempty_str(rec, &["source_url", "source_ref"], "");
+    // A viewer's page fragment identifies a page in the same PDF. An
+    // archive member or distinct source identifies a separate report.
+    let document = source
+        .split_once("#page=")
+        .map_or(&*source, |(base, _)| base);
+    (
+        document.to_string(),
+        norm_str(rec.get("archive_member"), ""),
+        norm_str(rec.get("document_id"), ""),
+    )
 }
 
 /// M6: CAG Audit Para extraction and quantified observation tracker.
@@ -3026,13 +3030,16 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let min_impact_inr = positive_finite_ctx(ctx, "min_impact_inr", 1.0 * INR_CRORE, None);
 
-    let mut raw_pages: Vec<&Record> = Vec::new();
+    let mut documents: BTreeMap<_, Vec<&Record>> = BTreeMap::new();
     let mut normalized_records: Vec<Record> = Vec::new();
 
     for rec in records {
         let has_para_id = !val_to_clean_str(rec.get("para_id")).is_empty();
         if rec.get("raw_text").is_some_and(Value::is_string) && !has_para_id {
-            raw_pages.push(rec);
+            documents
+                .entry(cag_document_key(rec))
+                .or_default()
+                .push(rec);
         } else {
             normalized_records.push(rec.clone());
         }
@@ -3043,7 +3050,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut unevaluable_count: usize = 0;
     let mut total_audited = 0.0_f64;
 
-    if !raw_pages.is_empty() {
+    for raw_pages in documents.into_values() {
         let hint = ctx.get("jurisdiction").and_then(Value::as_str);
         let extracted = extract_paras_from_pages(&raw_pages, hint);
         if extracted.is_empty() {
@@ -3269,6 +3276,16 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let mut cit_extra = Map::new();
         cit_extra.insert("record_id".into(), json!(format!("{report_no}:{para_id}")));
         cit_extra.insert("para_id".into(), json!(para_id));
+        if let Some(member) = rec
+            .get("archive_member")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            cit_extra.insert(
+                "archive_member".into(),
+                json!(truncate_scrubbed_then_neutralize(member, 256, false)),
+            );
+        }
         cit_extra.insert("row_id".into(), json!(idx + 1));
 
         leads.push(AuditLead {
@@ -4153,6 +4170,87 @@ mod tests {
             .1,
             None
         );
+    }
+
+    #[test]
+    fn cag_matching_paragraph_numbers_from_two_reports_are_independent() {
+        for via_archive in [false, true] {
+            let mut pages = Vec::new();
+            for (n, state, cr) in [(1, "Assam", 2), (2, "Punjab", 5)] {
+                let src = if via_archive {
+                    "https://cag.gov.in/books.zip".to_string()
+                } else {
+                    format!("https://cag.gov.in/book{n}.pdf")
+                };
+                let mut page = rec(json!({"page":1,"source_url":src,
+                    "raw_text":format!("Report No. {n} of 2025 Government of {state}\nPara 2.1 Avoidable expenditure on highways\nAvoidable expenditure of Rs. {cr} crore.")}));
+                if via_archive {
+                    page.insert("archive_member".into(), json!(format!("r{n}.pdf")));
+                }
+                pages.push(page);
+            }
+            pages.push(rec(json!({"page":1,"source_url":"https://cag.gov.in/blank.pdf","raw_text":"Uninterpretable export"})));
+            let out = run_m6(&pages, &Context::new()).unwrap();
+            assert_eq!(out.leads.len(), 2);
+            assert_eq!(out.unevaluable_count, 1);
+            assert_eq!(out.monetary_audited_inr, 7. * INR_CRORE);
+            for (n, state, cr) in [(1, "Assam", 2.), (2, "Punjab", 5.)] {
+                let lead = out
+                    .leads
+                    .iter()
+                    .find(|l| l.jurisdiction == format!("State:{state}"))
+                    .unwrap();
+                assert_eq!(
+                    lead.anomaly_metrics["report_no"],
+                    format!("CAG Report No. {n} of 2025")
+                );
+                if via_archive {
+                    assert_eq!(
+                        lead.citations[0].extra["archive_member"],
+                        format!("r{n}.pdf")
+                    );
+                }
+                assert_eq!(lead.monetary_exposure_inr, cr * INR_CRORE);
+            }
+        }
+    }
+
+    #[test]
+    fn cag_mixed_heading_styles_share_boundaries_but_keep_both_observations() {
+        let page = rec(
+            json!({"page":4,"raw_text":"Para 2.1 Excess payment on bridges\nExcess payment of Rs. 2 crore.\n2.2 Avoidable expenditure on highways\nAvoidable expenditure of Rs. 5 crore."}),
+        );
+        let out = run_m6(&[page], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 2);
+        assert_eq!(out.monetary_audited_inr, 7. * INR_CRORE);
+        let first = out
+            .leads
+            .iter()
+            .find(|l| l.anomaly_metrics["para_id"] == "Para 2.1")
+            .unwrap();
+        assert_eq!(first.monetary_exposure_inr, 2. * INR_CRORE);
+    }
+
+    #[test]
+    fn cag_cites_the_page_with_the_impact_and_does_not_cross_sources() {
+        let header = rec(
+            json!({"page":2,"source_url":"https://cag.gov.in/report.pdf#page=2","raw_text":"Para 4.2 Excess payment for village roads"}),
+        );
+        for (url, same) in [
+            ("https://cag.gov.in/report.pdf#page=3", true),
+            ("https://cag.gov.in/unrelated.pdf", false),
+        ] {
+            let continuation =
+                rec(json!({"page":3,"source_url":url,"raw_text":"Excess payment of Rs. 9 crore."}));
+            let out = run_m6(&[continuation, header.clone()], &Context::new()).unwrap();
+            if same {
+                assert_eq!(out.leads[0].anomaly_metrics["page"], 3);
+                assert_eq!(out.leads[0].citations[0].page, Some(3));
+                assert_eq!(out.leads[0].citations[0].source_url.as_deref(), Some(url));
+            } else {
+                assert!(out.leads.is_empty());
+            }
+        }
     }
 
     #[test]
