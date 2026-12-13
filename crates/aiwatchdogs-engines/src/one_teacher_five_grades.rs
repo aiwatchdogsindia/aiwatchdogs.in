@@ -220,6 +220,8 @@ impl UdiseStateMetrics {
         }
     }
 
+    /// Compares the sizes of two populations. This is a share of government
+    /// schools only when every school has government management.
     pub fn single_teacher_vs_gov_schools_pct(&self) -> f64 {
         if self.gov_total_schools <= 0 {
             0.0
@@ -943,7 +945,9 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         format!("{share_pct:.2}")
     };
-    let per_teacher_1_str = if per_teacher_raw > SEVERE_OVERCROWDING_STUDENTS_PER_TEACHER
+    let per_teacher_1_str = if m.single_teacher_schools == 0 {
+        "n/a".to_owned()
+    } else if per_teacher_raw > SEVERE_OVERCROWDING_STUDENTS_PER_TEACHER
         && format!("{per_teacher:.1}") == "30.0"
     {
         format!("{per_teacher_raw:.4}")
@@ -1107,7 +1111,10 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         json!(m.single_teacher_enrolments),
     );
     metrics.insert("single_teacher_share_pct".into(), json!(share_pct));
-    metrics.insert("students_per_single_teacher".into(), json!(per_teacher));
+    metrics.insert(
+        "students_per_single_teacher".into(),
+        json!((m.single_teacher_schools > 0).then_some(per_teacher)),
+    );
     metrics.insert("gov_total_schools".into(), json!(m.gov_total_schools));
     metrics.insert(
         "gov_school_share_pct".into(),
@@ -1135,7 +1142,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     metrics.insert("gov_primary_ptr".into(), json!(m.gov_primary_ptr()));
     metrics.insert(
         "single_teacher_vs_gov_schools_pct".into(),
-        json!(m.single_teacher_vs_gov_schools_pct()),
+        json!((m.total_schools == m.gov_total_schools).then_some(share_pct)),
     );
     metrics.insert("table_2_2_page".into(), json!(m.table_2_2_page));
     metrics.insert("table_3_3_page".into(), json!(m.table_3_3_page));
@@ -1415,6 +1422,61 @@ mod tests {
         ] {
             assert!(changed.validate_metric_bounds().is_err());
         }
+    }
+
+    fn evaluate_school_pages(pages: BTreeMap<i64, String>) -> EngineOutput {
+        let records: Vec<Record> = pages
+            .into_iter()
+            .map(|(page, text)| {
+                serde_json::from_value(json!({"page":page,"raw_text":text})).unwrap()
+            })
+            .collect();
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url":"https://dashboard.udiseplus.gov.in/report.pdf",
+            "expected_sha256":"a".repeat(64),
+            "one_teacher_five_grades":{"academic_year":"2025-26","state_name":"Jharkhand"}
+        }))
+        .unwrap();
+        run_p5(&records, &ctx).unwrap()
+    }
+
+    #[test]
+    fn publishes_only_school_ratios_with_compatible_populations() {
+        let mut pages = school_pages("Jharkhand");
+        let out = evaluate_school_pages(pages.clone());
+        let metrics = &out.leads[0].anomaly_metrics;
+        assert_eq!(metrics["single_teacher_share_pct"], json!(22.14));
+        assert_eq!(metrics["gov_primary_ptr"], Value::Null);
+        assert_eq!(metrics["single_teacher_vs_gov_schools_pct"], Value::Null);
+        pages.insert(32, pages[&32].replace("44378", "35788"));
+        let out = evaluate_school_pages(pages);
+        let metrics = &out.leads[0].anomaly_metrics;
+        assert_eq!(
+            metrics["single_teacher_vs_gov_schools_pct"],
+            metrics["single_teacher_share_pct"]
+        );
+    }
+
+    #[test]
+    fn no_single_teacher_schools_means_no_pupils_per_school_ratio() {
+        let mut pages = school_pages("Jharkhand");
+        pages.insert(32, pages[&32].replace("9827 440346", "0 0"));
+        let mut cleared = pages.clone();
+        cleared.insert(54, pages[&54].replace("116372 35945", "126372 45945"));
+        let out = evaluate_school_pages(cleared);
+        assert_eq!(out.cleared_count, 1);
+        assert!(!out.engine_meta["summary"]
+            .as_str()
+            .unwrap()
+            .contains("0.0 students/school"));
+        let out = evaluate_school_pages(pages);
+        assert_eq!(
+            out.leads[0].anomaly_metrics["students_per_single_teacher"],
+            Value::Null
+        );
+        assert!(!out.leads[0]
+            .summary
+            .contains("0.0 students per single-teacher school"));
     }
 
     #[test]
