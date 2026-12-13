@@ -488,6 +488,73 @@ fn consistent_id<'a>(
     Ok(expected)
 }
 
+/// Map a named worker input onto the corresponding native task source.
+/// An input digest and a payload pin describe the same bytes. A staged
+/// file name alone is never a source reference.
+fn bind_protocol_inputs(
+    task_payload: &Value,
+    unit_payload: &Value,
+    resolved: &mut Value,
+) -> Result<(), String> {
+    use aiwatchdogs_core::evidence::{read_digest, task_field, PRIMARY_PINS, SECONDARY_PINS};
+
+    let inputs = match &resolved["inputs"] {
+        Value::Array(items) => items.as_slice(),
+        Value::Null => &[],
+        _ => return Err("Protocol inputs must be a list".into()),
+    };
+    let sources = [
+        task_payload,
+        &task_payload["context"],
+        unit_payload,
+        &unit_payload["context"],
+    ];
+    let mut payload = unit_payload.as_object().cloned().unwrap_or_default();
+    if let Some(fields) = task_payload.as_object() {
+        for (key, value) in fields {
+            if !value.is_null() || !payload.contains_key(key) {
+                payload.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for (name, pins, urls) in [
+        (
+            "primary-source",
+            PRIMARY_PINS,
+            ["retrieval_url", "dataset_url"],
+        ),
+        (
+            "secondary-source",
+            SECONDARY_PINS,
+            ["secondary_url", "secondary_dataset_url"],
+        ),
+    ] {
+        let mut named = inputs.iter().filter(|input| input["name"] == name);
+        let input = named.next().unwrap_or(&Value::Null);
+        if named.next().is_some() {
+            return Err(format!("Multiple {name} inputs in the assignment"));
+        }
+        let declared = read_digest(&sources, pins)?;
+        let staged = read_digest(&[input], &["sha256"])?;
+        if matches!((&declared,&staged), (Some(a),Some(b)) if a != b) {
+            return Err(format!("Assigned {name} checksum mismatch"));
+        }
+        if let Some(pin) = declared.or(staged) {
+            payload.insert(pins[0].to_owned(), json!(pin));
+        }
+        if task_field(task_payload, &urls)
+            .or_else(|| task_field(unit_payload, &urls))
+            .is_none()
+        {
+            if let Some(reference) = task_field(input, &["url", "uri"]).filter(|s| is_http_url(s)) {
+                payload.insert(urls[0].to_owned(), json!(reference));
+            }
+        }
+    }
+    resolved["payload"] = Value::Object(payload);
+    Ok(())
+}
+
 /// The worker writes a complete claim, while standalone validators can
 /// receive just the unit. Resolve the same assignment for both paths.
 pub fn protocol_task(envelope: &Value, worker_unit_id: Option<&str>) -> Result<Value, String> {
@@ -567,13 +634,24 @@ pub fn protocol_task(envelope: &Value, worker_unit_id: Option<&str>) -> Result<V
         .unwrap_or("")
         .to_ascii_lowercase();
     let review = matches!(kind.as_str(), "verify" | "adjudicate");
-    let role = nonblank(task.get("task_type"))
-        .or_else(|| nonblank(unit_payload.get("task_type")))
-        .unwrap_or(if review {
-            "peer_verify"
-        } else {
-            "anomaly_scan"
-        });
+    let mut roles = [
+        task.get("task_type"),
+        task_payload.get("task_type"),
+        unit.get("task_type"),
+        unit_payload.get("task_type"),
+    ]
+    .into_iter()
+    .filter_map(nonblank);
+    let role = roles.next().unwrap_or(if review {
+        "peer_verify"
+    } else {
+        "anomaly_scan"
+    });
+    if roles.any(|other| {
+        other.eq_ignore_ascii_case("peer_verify") != role.eq_ignore_ascii_case("peer_verify")
+    }) {
+        return Err("Conflicting review roles in the assignment".into());
+    }
     if matches!(
         kind.as_str(),
         "verify" | "adjudicate" | "execute" | "extract" | "discover" | "scan"
@@ -589,26 +667,36 @@ pub fn protocol_task(envelope: &Value, worker_unit_id: Option<&str>) -> Result<V
     resolved["id"] = json!(id.unwrap_or("unit"));
     resolved["methodology_code"] = json!(method.to_ascii_uppercase());
     resolved["task_type"] = json!(role.to_ascii_lowercase());
-    if resolved["payload"].as_object().is_none_or(Map::is_empty) {
-        resolved["payload"] = if unit_payload.is_object() {
-            unit_payload.clone()
-        } else {
-            json!({})
-        };
-    }
-    if resolved["target_finding_id"].is_null() {
-        resolved["target_finding_id"] = resolved["payload"]["target_finding_id"].clone();
-    }
-    let project = nonblank(task.get("mission_slug"))
-        .or_else(|| nonblank(unit.get("project_slug")))
-        .or_else(|| nonblank(unit.get("project")))
-        .unwrap_or("");
-    resolved["mission_slug"] = json!(project);
+    let target = consistent_id(
+        "review target",
+        [
+            task.get("target_finding_id"),
+            task_payload.get("target_finding_id"),
+            unit.get("target_finding_id"),
+            unit_payload.get("target_finding_id"),
+        ],
+        None,
+    )?;
+    resolved["target_finding_id"] = json!(target);
+    let project = consistent_id(
+        "project",
+        [
+            task.get("mission_slug"),
+            task.get("project_slug"),
+            unit.get("mission_slug"),
+            unit.get("project_slug"),
+            unit.get("project"),
+            envelope.pointer("/lease/project"),
+        ],
+        None,
+    )?;
+    resolved["mission_slug"] = json!(project.unwrap_or(""));
     for key in ["title", "instructions", "inputs"] {
         if resolved[key].is_null() && !unit[key].is_null() {
             resolved[key] = unit[key].clone();
         }
     }
+    bind_protocol_inputs(task_payload, unit_payload, &mut resolved)?;
     Ok(resolved)
 }
 
@@ -1710,6 +1798,47 @@ mod tests {
             out.get("release_reason").is_some(),
             "expected release_reason when symlink inputs_dir is refused: {out}"
         );
+    }
+
+    #[test]
+    fn protocol_task_binds_project_role_target_and_source_across_claim_representations() {
+        let sha = "ab".repeat(32);
+        let unit = json!({"id":"unit-1","project":"alpha","program":"M1","kind":"verify",
+            "inputs":[{"name":"primary-source","sha256":sha,"url":"https://example.org/data.csv"}],
+            "payload":{"target_finding_id":"finding","context":{"artifact_sha256":sha.to_uppercase()}}
+        });
+        let task = json!({"id":"unit-1","mission_slug":"alpha","task_type":"peer_verify","target_finding_id":"finding",
+            "payload":{"format":"csv","expected_sha256":sha}});
+        let claim = json!({"unit":unit,"task":task,"lease":{"unit_id":"unit-1","project":"alpha"}});
+        for input in [unit, claim.clone()] {
+            let resolved = protocol_task(&input, None).unwrap();
+            assert_eq!(resolved["payload"]["expected_sha256"], sha);
+            assert_eq!(
+                resolved["payload"]["retrieval_url"],
+                "https://example.org/data.csv"
+            );
+            assert_eq!(resolved["mission_slug"], "alpha");
+            assert_eq!(resolved["target_finding_id"], "finding");
+        }
+        let bare = protocol_task(&task, None).unwrap();
+        assert_eq!(bare["task_type"], "peer_verify");
+        assert_eq!(bare["mission_slug"], "alpha");
+        assert_eq!(bare["target_finding_id"], "finding");
+
+        for (path, value) in [
+            ("/lease/project", json!("beta")),
+            ("/unit/project", json!("beta")),
+            ("/task/target_finding_id", json!("another")),
+            ("/unit/inputs/0/sha256", json!("f".repeat(64))),
+            (
+                "/unit/payload/context/artifact_sha256",
+                json!("1".repeat(64)),
+            ),
+        ] {
+            let mut invalid = claim.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(protocol_task(&invalid, None).is_err(), "{path}");
+        }
     }
 
     #[test]
