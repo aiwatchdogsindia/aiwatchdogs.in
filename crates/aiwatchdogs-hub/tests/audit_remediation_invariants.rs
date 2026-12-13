@@ -246,7 +246,7 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     )
     .expect("write r1");
 
-    let (app, _state) = create_hub(HubConfig {
+    let (app, state) = create_hub(HubConfig {
         db_path: Some(tmp.path().join("inv.db")),
         database_url: None,
         projects_dir: Some(pdir),
@@ -709,6 +709,8 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
         "C2: expected incomplete batch error, got: {w1_partial}"
     );
 
+    let mut with_extra = valid_w1_obs("alpha.gov.in");
+    with_extra["local_notes"] = json!({"data":"local-only-marker"});
     let (st_w1_full, w1_full) = post_json(
         &app,
         "/api/desk/submit",
@@ -716,7 +718,7 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
             "lease_id": w1_lease,
             "outcome": "observations",
             "observations": [
-                valid_w1_obs("alpha.gov.in"),
+                with_extra,
                 valid_w1_obs("beta.gov.in")
             ]
         }),
@@ -728,6 +730,31 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
         StatusCode::OK,
         "C2: complete 2-of-2 W1 batch should succeed: {w1_full}"
     );
+
+    let w1_id = w1_full["task_id"].as_str().unwrap();
+    let (st, public) = get_json(
+        &app,
+        &format!("/api/missions/gov-in-public-information/observations/{w1_id}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        public["observations"],
+        json!([valid_w1_obs("alpha.gov.in"), valid_w1_obs("beta.gov.in")])
+    );
+    let stored = state
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT output_json FROM tasks WHERE id = ?",
+            &[aiwatchdogs_hub::db::DbValue::from(w1_id)],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("output_json");
+    assert!(!stored.contains("local-only-marker"));
 
     // 10. H3: Harness/model spelling & punctuation variants are blocked in pairwise independence
     let author_id = ParticipantIdentity {

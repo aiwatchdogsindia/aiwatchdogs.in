@@ -951,6 +951,145 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
+/// A read view for validated reports and older stored observations. Keep the
+/// original row private so a new field cannot become public by default.
+pub struct WebsiteObservation<'a> {
+    pub domain: String,
+    pub outcome: &'static str,
+    pub reason: Option<&'a str>,
+    checks: &'a Map<String, Value>,
+    row: &'a Value,
+}
+
+impl<'a> WebsiteObservation<'a> {
+    fn read(row: &'a Value, fallback: Option<&str>) -> Option<Self> {
+        let raw = row
+            .get("domain")
+            .or_else(|| row.get("host"))
+            .and_then(Value::as_str)
+            .or(fallback)?;
+        let domain = normalize_website_domain(raw);
+        if !is_valid_gov_domain(&domain) {
+            return None;
+        }
+        let checks = row.get("checks")?.as_object()?;
+        let outcome = match row
+            .get("outcome")
+            .or_else(|| row.get("status"))?
+            .as_str()?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "observed" => "observed",
+            "unassessable" | "unreachable" => "unassessable",
+            _ => return None,
+        };
+        let reason = row
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| W1_REASON_KEYS.contains(r) || matches!(*r, "timeout" | "unreachable"));
+        Some(Self {
+            domain,
+            outcome,
+            reason,
+            checks,
+            row,
+        })
+    }
+
+    pub fn indicators(&self) -> impl Iterator<Item = (&str, &'static str)> + '_ {
+        self.checks.iter().filter_map(|(key, value)| {
+            // Two pre-matrix names are still in historical reports.
+            if !W1_CHECKS.contains(&key.as_str())
+                && !matches!(key.as_str(), "hindi_version" | "https_enabled")
+            {
+                return None;
+            }
+            let state = match value {
+                Value::Bool(true) => "observed",
+                Value::Bool(false) => "not_observed",
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "observed" | "present" | "pass" | "true" => "observed",
+                    "not_observed" | "missing" | "absent" | "fail" | "false" => "not_observed",
+                    "not_applicable" | "na" | "n/a" => "not_applicable",
+                    _ => "unassessable",
+                },
+                _ => "unassessable",
+            };
+            Some((key.as_str(), state))
+        })
+    }
+
+    fn public_value(&self) -> Value {
+        let checks = self
+            .indicators()
+            .map(|(key, state)| (key.to_owned(), json!(state)))
+            .collect::<Map<_, _>>();
+        let pages: Vec<_> = self
+            .row
+            .get("pages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|page| validate_evidence_url(page, &self.domain))
+            .take(3)
+            .collect();
+        let mut public = json!({
+            "domain":self.domain,
+            "outcome":self.outcome,
+            "reason":self.reason,
+            "pages":pages,
+            "checks":checks,
+        });
+        if let Some(stamp) = self
+            .row
+            .get("observed_at")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_utc_timestamp(s))
+        {
+            public["observed_at"] = json!(stamp);
+        }
+        public
+    }
+}
+
+/// Legacy outputs use arrays, single objects, wrappers or maps keyed by host.
+/// New submissions still have to pass strict report validation before use.
+pub fn website_rows(input: &Value) -> Vec<WebsiteObservation<'_>> {
+    let rows = input
+        .get("observations")
+        .filter(|v| v.is_array())
+        .unwrap_or(input);
+    match rows {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|row| WebsiteObservation::read(row, None))
+            .collect(),
+        Value::Object(map)
+            if map.contains_key("domain")
+                || map.contains_key("host")
+                || map.contains_key("checks") =>
+        {
+            WebsiteObservation::read(rows, None).into_iter().collect()
+        }
+        Value::Object(map) => map
+            .iter()
+            .filter_map(|(host, row)| WebsiteObservation::read(row, Some(host)))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+pub fn public_website_observations(input: &Value) -> Vec<Value> {
+    website_rows(input)
+        .iter()
+        .map(WebsiteObservation::public_value)
+        .collect()
+}
+
 /// Validate a W1 website observation report (either a single observation object, a JSON array of
 /// observation objects, or an object wrapping `{"observations": [...]}`).
 pub fn validate_website_report(report: &Value) -> Result<(), String> {
@@ -1011,6 +1150,32 @@ mod tests {
         row.insert("pages".into(), json!([format!("https://{domain}/")]));
         row.insert("checks".into(), Value::Object(checks));
         row
+    }
+
+    #[test]
+    fn website_public_fields_match_across_arrays_wrappers_and_legacy_maps() {
+        let expected = Value::Object(valid_observed_row("dept.gov.in"));
+        let mut raw = expected.clone();
+        raw["private_notes"] = json!(["unpublished"]);
+        for input in [
+            raw.clone(),
+            json!([raw]),
+            json!({"observations":[raw],"run_notes":"extra"}),
+        ] {
+            let output = public_website_observations(&input);
+            assert_eq!(output, vec![expected.clone()]);
+            validate_website_report(&Value::Array(output)).unwrap();
+        }
+        let mut old = raw;
+        old.as_object_mut().unwrap().remove("domain");
+        old["observed_at"] = json!("unpublished");
+        old["reason"] = json!("unpublished");
+        old["checks"]["email"] = json!({"text":"unpublished"});
+        let output = public_website_observations(&json!({"dept.gov.in":old}));
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["domain"], "dept.gov.in");
+        assert_eq!(output[0]["checks"]["email"], "unassessable");
+        assert!(!json!(output).to_string().contains("unpublished"));
     }
 
     #[test]

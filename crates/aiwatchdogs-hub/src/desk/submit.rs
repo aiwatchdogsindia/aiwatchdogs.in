@@ -2395,17 +2395,7 @@ impl DeskService {
                 )?;
                 // WV-07 + VB-M24: Normalize object/wrapper-shaped observations onto canonical JSON array
                 // and persist ONLY whitelisted validated fields in stored_output.
-                let normalized_obs: Value = match &obs {
-                    Value::Array(_) => obs.clone(),
-                    Value::Object(map) => {
-                        if let Some(Value::Array(inner)) = map.get("observations") {
-                            Value::Array(inner.clone())
-                        } else {
-                            Value::Array(vec![Value::Object(map.clone())])
-                        }
-                    }
-                    _ => Value::Array(Vec::new()),
-                };
+                let normalized_obs = gigw_matrix::public_website_observations(&obs);
                 stored_output = json!({
                     "outcome": "observations",
                     "observations": normalized_obs,

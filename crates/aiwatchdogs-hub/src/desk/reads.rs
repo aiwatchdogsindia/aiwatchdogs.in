@@ -2050,8 +2050,14 @@ impl DeskService {
             file_sig_async("host-scopes.json"),
         );
 
+        // Previously cached W1 summaries included unfiltered legacy keys.
+        let projection = if method.eq_ignore_ascii_case("W1") {
+            "w1-public-v1|"
+        } else {
+            ""
+        };
         Ok(format!(
-            "v5:{method}:slug={canon_slug}|day={day}|catalog={revision}|m={progress}/{m_clr}/{m_unev}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
+            "v5:{method}:{projection}slug={canon_slug}|day={day}|catalog={revision}|m={progress}/{m_clr}/{m_unev}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
         ))
     }
 
@@ -2755,60 +2761,25 @@ impl DeskService {
 
         for r in &w_rows {
             let out = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
-            let obs_items: Vec<&Value> = match out.get("observations") {
-                Some(Value::Array(arr)) => arr.iter().collect(),
-                Some(obs_val @ Value::Object(map)) => {
-                    if let Some(Value::Array(inner)) = map.get("observations") {
-                        inner.iter().collect()
-                    } else if map.contains_key("domain") || map.contains_key("checks") {
-                        vec![obs_val]
-                    } else {
-                        map.values().filter(|v| v.is_object()).collect()
-                    }
-                }
-                _ => Vec::new(),
-            };
-            for obs in obs_items {
-                let status_str = obs
-                    .get("outcome")
-                    .or_else(|| obs.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                let explicit_reason = obs
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if status_str == "unassessable" || status_str == "unreachable" {
+            for obs in gigw_matrix::website_rows(&out["observations"]) {
+                if obs.outcome == "unassessable" {
                     hosts_unassessable += 1;
-                    let reason = explicit_reason.unwrap_or("unreachable").to_string();
-                    *reasons.entry(reason).or_insert(0) += 1;
+                    *reasons
+                        .entry(obs.reason.unwrap_or("unreachable").to_owned())
+                        .or_default() += 1;
                 } else {
                     hosts_observed += 1;
-                    // WV-07: Tally non-empty reasons (e.g. contact_unavailable, rti_unavailable)
-                    // on observed hosts as well!
-                    if let Some(reason) = explicit_reason {
-                        *reasons.entry(reason.to_string()).or_insert(0) += 1;
+                    if let Some(reason) = obs.reason {
+                        *reasons.entry(reason.to_owned()).or_default() += 1;
                     }
                 }
-                if let Some(checks_obj) = obs.get("checks").and_then(Value::as_object) {
-                    for (ck, cv) in checks_obj {
-                        let entry = ck_stats.entry(ck.clone()).or_insert((0, 0, 0, 0));
-                        match cv {
-                            Value::Bool(true) => entry.0 += 1,
-                            Value::Bool(false) => entry.1 += 1,
-                            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                                "observed" | "present" | "pass" | "true" => entry.0 += 1,
-                                "not_observed" | "missing" | "absent" | "fail" | "false" => {
-                                    entry.1 += 1
-                                }
-                                "not_applicable" | "na" | "n/a" => entry.3 += 1,
-                                _ => entry.2 += 1,
-                            },
-                            _ => entry.2 += 1,
-                        }
+                for (key, state) in obs.indicators() {
+                    let entry = ck_stats.entry(key.to_owned()).or_default();
+                    match state {
+                        "observed" => entry.0 += 1,
+                        "not_observed" => entry.1 += 1,
+                        "not_applicable" => entry.3 += 1,
+                        _ => entry.2 += 1,
                     }
                 }
             }
@@ -7376,7 +7347,7 @@ impl DeskService {
             "task_id": row.get_str("id"),
             "mission_slug": canon,
             "status": row.get_str("status"),
-            "observations": output.get("observations").cloned().unwrap_or_else(|| json!([])),
+            "observations": gigw_matrix::public_website_observations(&output["observations"]),
             "completed_at": row.get_opt_str("completed_at"),
         }))
     }
@@ -8037,6 +8008,44 @@ mod tests {
                 .any(|m| m["coding_agent"] == json!("Gemini CLI") && m["agents"] == json!(1)),
             "SQL-aggregated model_breakdown must include registered 0-task agent models: {mb:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn website_observations_project_legacy_rows_and_skip_invalid_hosts() {
+        let (db, desk) = make_desk().await;
+        let now = utc_now_iso();
+        let output = json!({"observations":[
+            {"host":"Alpha.GOV.IN.","status":"observed","raw_page":"internal-marker",
+             "pages":["https://alpha.gov.in/","https://alpha.gov.in/rti","https://alpha.gov.in/internal-marker"],
+             "reason":"internal-marker",
+             "checks":{"contact_link":true,"email":"pass","hindi_version":"na","internal-marker":"observed"}},
+            {"domain":"beta.gov.in","outcome":"unassessable","reason":"timeout","checks":{"email":"unassessable"}},
+            {"domain":"other.example","outcome":"observed","checks":{"email":"observed"}},
+            null, {"outcome":"observed"}, "internal-marker"
+        ]});
+        let mut tx = db.tx().await.unwrap();
+        tx.execute("INSERT INTO missions (id,slug,title,description,pillar,methodology_code,jurisdiction,ministry_or_authority,status,created_at) VALUES ('m-w','legacy-w','Website','d','disclosure','W1','India','NIC','active',?)",&[DbValue::from(now.as_str())]).await.unwrap();
+        tx.execute("INSERT INTO tasks (id,mission_id,mission_slug,methodology_code,task_type,title,instructions,status,output_json,created_at,updated_at) VALUES ('t-w','m-w','legacy-w','W1','audit','Website','i','completed',?,?,?)",&[DbValue::from(output.to_string()),DbValue::from(now.as_str()),DbValue::from(now.as_str())]).await.unwrap();
+        tx.commit().await.unwrap();
+        let reply = desk.website_observations("legacy-w", "t-w").await.unwrap();
+        assert!(!reply.to_string().contains("internal-marker"));
+        let rows = reply["observations"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["domain"], "alpha.gov.in");
+        assert_eq!(
+            rows[0]["pages"],
+            json!(["https://alpha.gov.in/", "https://alpha.gov.in/rti"])
+        );
+        assert_eq!(rows[0]["checks"]["email"], "observed");
+        assert_eq!(rows[0]["checks"]["hindi_version"], "not_applicable");
+        assert_eq!(rows[1]["reason"], "timeout");
+        let summary = desk
+            .get_project_summary("legacy-w", "website_audit")
+            .await
+            .unwrap();
+        assert!(!summary.to_string().contains("internal-marker"));
+        assert_eq!(summary["website_audit"]["hosts_observed"], 1);
+        assert_eq!(summary["website_audit"]["hosts_unassessable"], 1);
     }
 
     #[tokio::test]
