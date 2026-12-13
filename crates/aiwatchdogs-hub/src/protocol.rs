@@ -5418,7 +5418,7 @@ mod tests {
             "filled verify submission_template must pass v1_submit cleanly, got: {sub_json}"
         );
 
-        // 8. `/v1/projects` and `/v1/projects/{slug}` expose `listing_source`, `P30` auto code,
+        // 8. `/v1/projects` and `/v1/projects/{slug}` expose `listing_source`, a distinct auto code,
         // and short `s-maxage=5` Cache-Control!
         state.read_cache.clear();
         let (st_list, cc_list, _, list_json) = send(
@@ -5436,7 +5436,11 @@ mod tests {
         let p_auto = projs.iter().find(|p| p["slug"] == "m-other-auto").unwrap();
         assert_eq!(p_man["listing_source"], json!("manual"));
         assert_eq!(p_auto["listing_source"], json!("auto"));
-        assert_eq!(p_auto["project_code"], json!("P30"));
+        let expected_code = format!(
+            "P{}",
+            aiwatchdogs_projects::CANONICAL_PROJECT_CODES.len() + 1
+        );
+        assert_eq!(p_auto["project_code"], expected_code);
 
         let (st_p, cc_p, _, det_json) = send(
             Request::builder()
@@ -5449,7 +5453,7 @@ mod tests {
         assert_eq!(st_p, StatusCode::OK);
         assert!(cc_p.contains("s-maxage=5"));
         assert_eq!(det_json["listing_source"], json!("auto"));
-        assert_eq!(det_json["project_code"], json!("P30"));
+        assert_eq!(det_json["project_code"], expected_code);
     }
 
     #[test]

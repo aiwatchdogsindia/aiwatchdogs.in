@@ -61,6 +61,10 @@ const TOPIC_LABELS: Record<string, string> = {
   'one-teacher-five-grades': 'One Teacher, Five Grades',
   'parliaments-to-do-list': "Parliament's To-Do List",
   'only-one-bid': 'Only One Bid',
+  'only-one-bid-round-2': 'Only One Bid, Round 2',
+  'only-one-bid-round-3': 'Only One Bid, Round 3',
+  'greater-hyderabad-municipal-ulb-coverage': 'Greater Hyderabad Municipal Coverage',
+  'constituency-size-before-delimitation': 'Constituency Size Before Delimitation',
   'sovereign-lies': 'Sovereign Lies',
   'auditing-government-exams': 'Auditing Government Exams',
   'innocent-but-locked-up': 'Innocent But Locked Up',
@@ -138,7 +142,7 @@ function projectTrends(missions: MissionItem[]): ProjectTrend[] {
   for (const m of missions) {
     const slug = (m.slug || '').trim();
     if (!slug || m.status === 'archived' || isProposalMission(m)) continue;
-    const name = TOPIC_LABELS[slug] || (m.title || slug).split(':')[0].trim();
+    const name = Object.hasOwn(TOPIC_LABELS, slug) ? TOPIC_LABELS[slug] : (m.title || slug).split(':')[0].trim();
     const code = projectCodeFor(m);
     out.push({ slug, code, label: code ? `${code} · ${name}` : name, count: Number(m.verified_findings_count || 0) });
   }

@@ -929,6 +929,11 @@ fn is_valid_project_code_for_slug(code: &str, slug: &str) -> bool {
         return false;
     }
     let trimmed = code.trim();
+    if trimmed[1..].parse::<u32>().is_err()
+        || canonical_project_code(slug).is_some_and(|assigned| assigned != trimmed)
+    {
+        return false;
+    }
     if let Some(&(owner_slug, _)) = CANONICAL_PROJECT_CODES
         .iter()
         .find(|&&(_, c)| c.eq_ignore_ascii_case(trimmed))

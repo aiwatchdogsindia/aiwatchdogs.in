@@ -121,7 +121,7 @@ pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "source_discovery",
 ];
 
-/// Canonical sequential public project codes (`P1`..`P29`).
+/// Permanent codes for reviewed projects. Multiple projects can use the same methodology.
 pub const CANONICAL_PROJECT_CODES: &[(&str, &str)] = &[
     ("police-finances", "P1"),
     ("gov-in-public-information", "P2"),
@@ -152,6 +152,10 @@ pub const CANONICAL_PROJECT_CODES: &[(&str, &str)] = &[
     ("chennai-metro-phase-2-porur-connectivity", "P27"),
     ("just-released", "P28"),
     ("ap-liquor-procurement", "P29"),
+    ("only-one-bid-round-2", "P30"),
+    ("only-one-bid-round-3", "P31"),
+    ("greater-hyderabad-municipal-ulb-coverage", "P32"),
+    ("constituency-size-before-delimitation", "P33"),
 ];
 
 const HUB_SPAWNED_REF_KEYS: &[&str] = &[
@@ -4240,6 +4244,19 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             }
             Some(raw_code) => {
                 let trimmed_code = raw_code.trim();
+                if trimmed_code[1..].parse::<u32>().is_err() {
+                    errors.push("'project_code' number exceeds the supported range.".to_string());
+                }
+                if let Some((_, expected)) = CANONICAL_PROJECT_CODES
+                    .iter()
+                    .find(|(s, _)| Some(*s) == slug_str)
+                {
+                    if trimmed_code != *expected {
+                        errors.push(format!(
+                            "This project's assigned 'project_code' is {expected}."
+                        ));
+                    }
+                }
                 if let Some(&(owner_slug, _)) = CANONICAL_PROJECT_CODES
                     .iter()
                     .find(|&&(_, c)| c.eq_ignore_ascii_case(trimmed_code))

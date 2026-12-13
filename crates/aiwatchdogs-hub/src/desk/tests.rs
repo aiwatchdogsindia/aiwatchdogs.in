@@ -13459,7 +13459,7 @@ async fn r2_with_legacy_pre_ip_partial_harness_s1_unblocks_verified_peers_and_ke
 }
 
 #[tokio::test]
-async fn auto_listed_projects_survive_catalog_sync_get_p30_codes_expose_listing_source_and_run_full_pipeline(
+async fn auto_listed_projects_survive_catalog_sync_get_distinct_codes_expose_listing_source_and_run_full_pipeline(
 ) {
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_test_desk(&tmp).await;
@@ -13544,7 +13544,9 @@ async fn auto_listed_projects_survive_catalog_sync_get_p30_codes_expose_listing_
     // 4. Verify `/api/missions`, `/api/missions/{slug}`, `/api/head`, and `/projects/{slug}.md`:
     // - `just-released` keeps P28 & `listing_source == "manual"` first in priority order.
     // - Auto-listed missions survive active, preserve their auto title, expose `listing_source == "auto"`,
-    //   and deterministically receive `P30` and `P31`!
+    //   and deterministically follow the reviewed projects.
+    let first_auto = format!("P{}", CANONICAL_PROJECT_CODES.len() + 1);
+    let second_auto = format!("P{}", CANONICAL_PROJECT_CODES.len() + 2);
     let list = desk.list_missions().await.expect("list_missions");
     let missions = list["missions"].as_array().unwrap();
     assert_eq!(missions.len(), 3);
@@ -13556,19 +13558,19 @@ async fn auto_listed_projects_survive_catalog_sync_get_p30_codes_expose_listing_
     assert_eq!(missions[1]["title"], json!("CCI Orders Live Feed"));
     assert_eq!(missions[1]["status"], json!("active"));
     assert_eq!(missions[1]["listing_source"], json!("auto"));
-    assert_eq!(missions[1]["project_code"], json!("P30"));
+    assert_eq!(missions[1]["project_code"], json!(first_auto));
 
     assert_eq!(missions[2]["slug"], json!("tn-gos-auto"));
     assert_eq!(missions[2]["status"], json!("active"));
     assert_eq!(missions[2]["listing_source"], json!("auto"));
-    assert_eq!(missions[2]["project_code"], json!("P31"));
+    assert_eq!(missions[2]["project_code"], json!(second_auto));
 
     let detail = desk
         .get_mission_detail("cci-orders-auto", Some(10), 0, Some(20), 0)
         .await
         .expect("detail");
     assert_eq!(detail["listing_source"], json!("auto"));
-    assert_eq!(detail["project_code"], json!("P30"));
+    assert_eq!(detail["project_code"], json!(first_auto));
 
     let head = desk.get_head().await.expect("head");
     let head_cci = head["missions"]
@@ -13578,7 +13580,7 @@ async fn auto_listed_projects_survive_catalog_sync_get_p30_codes_expose_listing_
         .find(|m| m["slug"] == "cci-orders-auto")
         .expect("auto mission in /api/head");
     assert_eq!(head_cci["listing_source"], json!("auto"));
-    assert_eq!(head_cci["project_code"], json!("P30"));
+    assert_eq!(head_cci["project_code"], json!(first_auto));
 
     let md = crate::agent_access::render_project_detail_md(
         &desk,
@@ -13588,8 +13590,8 @@ async fn auto_listed_projects_survive_catalog_sync_get_p30_codes_expose_listing_
     .await
     .expect("project detail md");
     assert!(
-        md.contains("# CCI Orders Live Feed (`P30` · `S1`)"),
-        "auto-listed markdown page must render P30 identically to manual projects, got:\n{md}"
+        md.contains(&format!("# CCI Orders Live Feed (`{first_auto}` · `S1`)")),
+        "auto-listed markdown page must render {first_auto} identically to manual projects, got:\n{md}"
     );
 
     // 5. Verify auto-listed S1 -> R1 -> R2 pipeline parity with `just-released`:
@@ -13940,4 +13942,46 @@ async fn catalog_regression_source_cleanup_respects_overlapping_project_slugs() 
         sources["sources"][0]["name"],
         "portal-src-district Official Portal"
     );
+}
+
+#[tokio::test]
+async fn project_code_assignment_handles_manual_reservations_duplicate_feeds_and_u32_boundary() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _) = make_test_desk(&tmp).await;
+    let mut tx = desk.db.tx().await.unwrap();
+    for (slug, code) in [
+        ("first-auto", "P30"),
+        ("second-auto", "P65"),
+        ("third-auto", "P65"),
+    ] {
+        tx.execute(
+            "INSERT INTO missions (id,slug,title,description,pillar,methodology_code,jurisdiction,ministry_or_authority,listing_source,project_scope_json,created_at) \
+             VALUES (?, ?, 'Public records', 'A feed', 'budget', 'S1', 'India', 'Department', 'auto', ?, '2026-12-01')",
+            &[DbValue::from(slug), DbValue::from(slug), DbValue::from(json!({"project_code":code}).to_string())],
+        ).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let list = desk.list_missions().await.unwrap();
+    let mut assigned = HashSet::new();
+    for m in list["missions"].as_array().unwrap() {
+        let slug = m["slug"].as_str().unwrap();
+        let code = m["project_code"].as_str().unwrap();
+        assert_ne!(code, "P30");
+        assert!(assigned.insert(code));
+        if slug == "second-auto" {
+            assert_eq!(code, "P65");
+        }
+        let detail = desk
+            .get_mission_detail(slug, None, 0, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(detail["project_code"], code);
+    }
+    assert_eq!(assigned.len(), 3);
+
+    desk.project_codes
+        .write()
+        .insert("latest".into(), format!("P{}", u32::MAX));
+    let codes = desk.assign_auto_project_codes(&[("test-auto".into(), json!({}))]);
+    assert_eq!(codes["test-auto"], "P4294967296");
 }

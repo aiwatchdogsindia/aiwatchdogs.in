@@ -274,20 +274,20 @@ impl DeskService {
         &self,
         auto_rows: &[(String, Value)],
     ) -> HashMap<String, String> {
-        fn parse_p_num(code: &str) -> Option<u32> {
-            let rest = code
-                .trim()
-                .strip_prefix('P')
-                .or_else(|| code.trim().strip_prefix('p'))?;
-            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        fn parse_p_num(code: &str) -> Option<u64> {
+            let code = code.trim();
+            let suffix = code.strip_prefix('P').or_else(|| code.strip_prefix('p'))?;
+            if suffix.starts_with('0') || !suffix.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            rest.parse::<u32>().ok().filter(|&n| n > 0)
+            // Leave room for generating the next code after the maximum
+            // supported manual project number.
+            suffix.parse::<u32>().ok().map(u64::from)
         }
 
         let codes_guard = self.project_codes.read();
-        let mut used_nums: HashSet<u32> = HashSet::new();
-        let mut max_manual: u32 = CANONICAL_PROJECT_CODES.len() as u32;
+        let mut used_nums: HashSet<u64> = HashSet::new();
+        let mut max_manual = CANONICAL_PROJECT_CODES.len() as u64;
         for &(_, code) in CANONICAL_PROJECT_CODES {
             if let Some(n) = parse_p_num(code) {
                 used_nums.insert(n);
@@ -314,10 +314,9 @@ impl DeskService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Some(n) = parse_p_num(explicit) {
-                    used_nums.insert(n);
+                if let Some(n) = parse_p_num(explicit).filter(|n| used_nums.insert(*n)) {
+                    out.insert(slug.clone(), format!("P{n}"));
                 }
-                out.insert(slug.clone(), explicit.to_string());
             }
         }
         drop(codes_guard);
@@ -348,6 +347,9 @@ impl DeskService {
         if let Some(code) = self.project_codes.read().get(&canon) {
             return code.clone();
         }
+        if let Some(ac) = auto_code.map(str::trim).filter(|s| !s.is_empty()) {
+            return ac.to_string();
+        }
         if let Some(explicit) = scope_json
             .get("project_code")
             .and_then(Value::as_str)
@@ -355,9 +357,6 @@ impl DeskService {
             .filter(|s| !s.is_empty())
         {
             return explicit.to_string();
-        }
-        if let Some(ac) = auto_code.map(str::trim).filter(|s| !s.is_empty()) {
-            return ac.to_string();
         }
         fallback.to_string()
     }
@@ -374,66 +373,54 @@ impl DeskService {
         if let Some(code) = self.project_codes.read().get(&canon) {
             return code.clone();
         }
-        if let Some(explicit) = scope_json
-            .get("project_code")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return explicit.to_string();
+        if !listing_source.trim().eq_ignore_ascii_case("auto") {
+            return self.resolve_project_code_with_scope(slug, scope_json, None, fallback);
         }
-        if listing_source.eq_ignore_ascii_case("auto") {
-            let cur_gen = self.db.write_generation();
-            let ttl =
-                crate::cache::read_cache_ttl_from_env().min(std::time::Duration::from_secs(60));
-            let now_inst = std::time::Instant::now();
-            if let Some((cached_gen, cached_at, ref cached_map)) =
-                *self.auto_project_codes_cache.read()
-            {
-                if cached_gen == cur_gen
-                    && !ttl.is_zero()
-                    && now_inst.duration_since(cached_at) < ttl
-                {
-                    if let Some(code) = cached_map.get(slug).or_else(|| cached_map.get(&canon)) {
-                        return code.clone();
-                    }
+        // Only the shared assignment pass can tell whether a feed's stored
+        // code now belongs to a manual project or a higher-priority feed.
+        let cur_gen = self.db.write_generation();
+        let ttl = crate::cache::read_cache_ttl_from_env().min(std::time::Duration::from_secs(60));
+        let now_inst = std::time::Instant::now();
+        if let Some((cached_gen, cached_at, ref cached_map)) = *self.auto_project_codes_cache.read()
+        {
+            if cached_gen == cur_gen && !ttl.is_zero() && now_inst.duration_since(cached_at) < ttl {
+                if let Some(code) = cached_map.get(slug).or_else(|| cached_map.get(&canon)) {
+                    return code.clone();
                 }
             }
-            match read
-                .query_all(
-                    "SELECT slug, project_scope_json FROM missions \
-                     WHERE status != 'archived' AND COALESCE(listing_source, 'manual') = 'auto' \
+        }
+        match read
+            .query_all(
+                "SELECT slug, project_scope_json FROM missions \
+                     WHERE status != 'archived' AND LOWER(TRIM(listing_source)) = 'auto' \
                      ORDER BY priority ASC, created_at ASC, slug ASC",
-                    &[],
-                )
-                .await
-            {
-                Ok(rows) => {
-                    let auto_rows: Vec<(String, Value)> = rows
-                        .into_iter()
-                        .map(|r| {
-                            let s = r.get_str("slug");
-                            let sc = loads_json(
-                                r.get_opt_str("project_scope_json").as_deref(),
-                                json!({}),
-                            );
-                            (s, sc)
-                        })
-                        .collect();
-                    let assigned = self.assign_auto_project_codes(&auto_rows);
-                    let resolved = assigned.get(slug).or_else(|| assigned.get(&canon)).cloned();
-                    *self.auto_project_codes_cache.write() = Some((cur_gen, now_inst, assigned));
-                    if let Some(code) = resolved {
-                        return code;
-                    }
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => {
+                let auto_rows: Vec<(String, Value)> = rows
+                    .into_iter()
+                    .map(|r| {
+                        let s = r.get_str("slug");
+                        let sc =
+                            loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({}));
+                        (s, sc)
+                    })
+                    .collect();
+                let assigned = self.assign_auto_project_codes(&auto_rows);
+                let resolved = assigned.get(slug).or_else(|| assigned.get(&canon)).cloned();
+                *self.auto_project_codes_cache.write() = Some((cur_gen, now_inst, assigned));
+                if let Some(code) = resolved {
+                    return code;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        slug = %slug,
-                        error = %e,
-                        "Failed to load auto missions while resolving project code; using fallback"
-                    );
-                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    slug = %slug,
+                    error = %e,
+                    "Failed to load auto missions while resolving project code; using fallback"
+                );
             }
         }
         fallback.to_string()

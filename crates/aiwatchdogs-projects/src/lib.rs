@@ -104,6 +104,28 @@ mod tests {
     }
 
     #[test]
+    fn project_code_ownership_and_range_match_for_headers_and_validation() {
+        let tmp = TempDir::new().unwrap();
+        for (slug, code) in [
+            ("only-one-bid-round-2", "P77"),
+            ("another-project", "P31"),
+            ("other-project", "P4294967296"),
+        ] {
+            let mut manifest = make_valid_project(slug, "M5", "active");
+            manifest["project_code"] = json!(code);
+            assert!(validate_project(&manifest, Some(slug))
+                .iter()
+                .any(|msg| msg.contains("project_code")));
+            fs::write(
+                tmp.path().join(format!("{slug}.json")),
+                manifest.to_string(),
+            )
+            .unwrap();
+        }
+        assert!(list_project_headers(tmp.path()).is_empty());
+    }
+
+    #[test]
     fn validates_all_real_checked_in_project_manifests() {
         let pdir = repo_projects_dir();
         assert!(
@@ -166,7 +188,13 @@ mod tests {
             }
         }
 
-        // Verify project codes map covers all 29 canonical codes.
+        // Reviewed codes must remain unique, contiguous and consistent with
+        // the checked-in manifests. Pending submissions can still omit a code.
+        for (i, &(slug, code)) in CANONICAL_PROJECT_CODES.iter().enumerate() {
+            assert_eq!(code, format!("P{}", i + 1));
+            let project = result.valid.iter().find(|pf| pf.slug() == slug).unwrap();
+            assert_eq!(project.project_code().as_deref(), Some(code), "{slug}");
+        }
         let codes = project_codes_by_slug(&pdir);
         assert_eq!(
             codes.get(POLICE_FINANCES_PROJECT_SLUG).map(String::as_str),

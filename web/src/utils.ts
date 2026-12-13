@@ -251,6 +251,10 @@ export const SLUG_PROJECT_CODES: Record<string, string> = {
   'chennai-metro-phase-2-porur-connectivity': 'P27',
   'just-released': 'P28',
   'ap-liquor-procurement': 'P29',
+  'only-one-bid-round-2': 'P30',
+  'only-one-bid-round-3': 'P31',
+  'greater-hyderabad-municipal-ulb-coverage': 'P32',
+  'constituency-size-before-delimitation': 'P33',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {
@@ -280,7 +284,7 @@ export function projectCodeFor(
   const explicit = (mission?.project_code || '').trim().toUpperCase();
   if (explicit) return explicit;
   const slug = (mission?.slug || '').trim().toLowerCase();
-  if (slug && SLUG_PROJECT_CODES[slug]) return SLUG_PROJECT_CODES[slug];
+  if (slug && Object.hasOwn(SLUG_PROJECT_CODES, slug)) return SLUG_PROJECT_CODES[slug];
   const method = (mission?.methodology_code || '').trim().toUpperCase();
   if (method && METHODOLOGY_PROJECT_CODES[method]) return METHODOLOGY_PROJECT_CODES[method];
   return method || 'PRJ';
