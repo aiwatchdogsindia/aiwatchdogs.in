@@ -1632,6 +1632,27 @@ export function formatElapsedPromiseSpan(days?: number | null): string | null {
   return `${rounded.toLocaleString('en-IN')} ${rounded === 1 ? 'day' : 'days'}`;
 }
 
+function positiveSchemeAmount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1e16;
+}
+
+/** Mirror the hub's P8 rejection markers. Older reports can omit the assessment. */
+export function publishedSchemeExposure(finding: FindingMetricSource): number | null {
+  const metrics = finding.anomaly_metrics;
+  const checked = metrics?.estimated_exposure_inr_verified;
+  const estimate = metrics?.estimated_exposure_inr;
+  if (
+    finding.quarantined || finding.status === 'quarantined' ||
+    (checked !== undefined && checked !== true) ||
+    metrics?.unverified_estimated_exposure_claimed != null ||
+    (estimate !== undefined && !positiveSchemeAmount(estimate))
+  ) return null;
+
+  // An explicit zero is a withdrawal. Legacy responses may omit the field.
+  const amount = finding.monetary_exposure_inr ?? estimate;
+  return positiveSchemeAmount(amount) ? amount : null;
+}
+
 export interface ParsedSovereignLiesMetrics {
   caseKey: string | null;
   schemeName: string | null;
@@ -1724,6 +1745,9 @@ export function extractSovereignLiesMetrics(
     return null;
   }
 
+  const exposure = publishedSchemeExposure({ methodology_code: 'P8', anomaly_metrics: metrics });
+  const elapsed = metricNum(metrics, 'days_from_promise_to_walkback');
+
   return {
     caseKey: metricStr(metrics, 'case_key'),
     schemeName,
@@ -1750,7 +1774,7 @@ export function extractSovereignLiesMetrics(
     walkbackExcerpt: metricStr(metrics, 'walkback_excerpt'),
     walkbackLocator: metricStr(metrics, 'walkback_locator'),
     walkbackTokensMatched: metricStrList(metrics, 'walkback_tokens_matched'),
-    daysFromPromiseToWalkback: metricNum(metrics, 'days_from_promise_to_walkback'),
+    daysFromPromiseToWalkback: elapsed != null && Number.isSafeInteger(elapsed) && elapsed >= 0 ? elapsed : null,
     walkbackMechanism,
     retroactiveImpact,
     signalCategory,
@@ -1760,8 +1784,8 @@ export function extractSovereignLiesMetrics(
     revisedMetric,
     metricUnit: metricStr(metrics, 'metric_unit'),
     affectedGroup: metricStr(metrics, 'affected_group'),
-    estimatedExposureInr: metricNum(metrics, 'estimated_exposure_inr'),
-    exposureBasis: metricStr(metrics, 'exposure_basis'),
+    estimatedExposureInr: exposure,
+    exposureBasis: exposure != null ? metricStr(metrics, 'exposure_basis') : null,
     statutoryAnchor: metricStr(metrics, 'statutory_anchor'),
     secondaryRole: metricStr(metrics, 'secondary_role'),
     isSgbAnchor: metricBool(metrics, 'is_sgb_anchor'),
@@ -2827,13 +2851,8 @@ export function resolveFindingDrawerMetric(
 
   if (finding.methodology_code === 'P8' && !isQuarantined) {
     const p8Record = extractSovereignLiesMetrics(finding.anomaly_metrics);
-    const publishedVal =
-      finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-        ? finding.monetary_exposure_inr
-        : p8Record?.estimatedExposureInr != null && p8Record.estimatedExposureInr > 0
-          ? p8Record.estimatedExposureInr
-          : null;
-    if (publishedVal != null && publishedVal > 0) {
+    const publishedVal = publishedSchemeExposure(finding);
+    if (publishedVal != null) {
       return {
         label: 'Published Scheme Exposure',
         value: formatInr(publishedVal),
@@ -2984,13 +3003,8 @@ export function resolveFindingCardMetric(
 
   if (finding.methodology_code === 'P8') {
     const p8Record = extractSovereignLiesMetrics(finding.anomaly_metrics);
-    const publishedVal =
-      finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-        ? finding.monetary_exposure_inr
-        : p8Record?.estimatedExposureInr != null && p8Record.estimatedExposureInr > 0
-          ? p8Record.estimatedExposureInr
-          : null;
-    if (publishedVal != null && publishedVal > 0) {
+    const publishedVal = publishedSchemeExposure(finding);
+    if (publishedVal != null) {
       return { value: formatInr(publishedVal), prominent: true };
     }
     if (p8Record?.promisedMetric && p8Record?.revisedMetric) {

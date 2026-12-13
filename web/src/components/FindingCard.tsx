@@ -36,6 +36,7 @@ import {
   formatSingleBidMechanism,
   formatWalkbackMechanism,
   isUnverifiedStatus,
+  isVerifiedStatus,
   resolveFindingCardMetric,
   truncateChars,
 } from '../utils';
@@ -207,7 +208,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
               {p8Impact.shortLabel}
             </span>
           )}
-          {p8Record?.isSgbAnchor && (
+          {p8Record?.isSgbAnchor && isVerifiedStatus(finding.status) && (
             <span className="p8-sgb-chip" title="Flagship Sovereign Gold Bond anchor case">
               SGB Anchor
             </span>

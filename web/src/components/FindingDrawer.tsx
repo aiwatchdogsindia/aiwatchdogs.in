@@ -66,6 +66,8 @@ import {
   formatWalkbackMechanism,
   isOfficialGovUrl,
   resolveCitationHref,
+  isVerifiedStatus,
+  publishedSchemeExposure,
   resolveFindingDrawerMetric,
   safeExternalUrl,
 } from '../utils';
@@ -537,12 +539,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const p8ElapsedLabel = p8Record
     ? formatElapsedPromiseSpan(p8Record.daysFromPromiseToWalkback)
     : null;
-  const p8PublishedExposure =
-    finding && finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-      ? finding.monetary_exposure_inr
-      : p8Record?.estimatedExposureInr != null && p8Record.estimatedExposureInr > 0
-        ? p8Record.estimatedExposureInr
-        : null;
+  const p8PublishedExposure = finding && p8Record ? publishedSchemeExposure(finding) : null;
   const p8PromiseCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'original_promise' || r === 'promise_document';
@@ -649,9 +646,16 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   // evidence checks to existing display keys without adding inferred ones.
   const custodyMetrics: Record<string, unknown> | null =
     p10Record && finding?.anomaly_metrics ? normalizeCustodyEvidence(finding.anomaly_metrics) : null;
+  const schemeMetrics: Record<string, unknown> | null =
+    finding?.methodology_code === 'P8' ? {
+      ...finding.anomaly_metrics,
+      estimated_exposure_inr: p8PublishedExposure,
+      exposure_basis: p8PublishedExposure != null ? p8Record?.exposureBasis : null,
+      days_from_promise_to_walkback: p8Record?.daysFromPromiseToWalkback,
+    } : null;
   const displayMetricEntries = finding
     ? Object.entries(finding.anomaly_metrics ?? {}).map(([key, value]) =>
-        [key, custodyMetrics ? custodyMetrics[key] : value] as const,
+        [key, custodyMetrics ? custodyMetrics[key] : schemeMetrics ? schemeMetrics[key] : value] as const,
       ).filter(
         ([k]) =>
           !(
@@ -1328,7 +1332,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             Sovereign Scheme Dossier · Original Promise vs. Subsequent Revision
                           </div>
                           <div className="drawer-p6-meta">
-                            {p8Record.isSgbAnchor && (
+                            {p8Record.isSgbAnchor && isVerifiedStatus(finding.status) && (
                               <span className="p8-sgb-chip">SGB Flagship Anchor</span>
                             )}
                             {p8Jurisdiction && (
