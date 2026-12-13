@@ -163,13 +163,19 @@ static TRAILING_NON_MONETARY_NOUN_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid TRAILING_NON_MONETARY_NOUN_RE")
 });
 static PDF_HEADER_CURRENCY_SCALE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:\b(?:rs\.?|inr|rupees?)|₹)\s*(?:\.\s*)?(?:in\s+)?(crores?|crs?|lakhs?|lacs?|thousands?|millions?|billions?)\b",
-    )
-    .expect("valid PDF_HEADER_CURRENCY_SCALE_RE")
+    Regex::new(&format!(
+        r"(?i)(?:\b(?:rs\.?|inr|rupees?)|₹)\s*(?:\.\s*)?(?:in\s+)?({SCALE_WORD}(?:\s+{SCALE_WORD})*)\b"
+    )).expect("valid currency scale heading")
 });
-static PLAIN_NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(\d{1,3}(?:,\d{2,3})*(?:\.\d+)?|\d+(?:\.\d+)?)\b").expect("valid")
+static STATE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:s\.?\s*no\.?\s+|sl\.?\s*no\.?\s+)?(?:name of (?:the )?)?(?:states?|uts?)\b(?:\s*(?:[/&|]|$)|\s+(?:(?:fy\s*)?20\d\d|ut|name|amount|budget|outlay|funds?|release|allocation|expenditure|beneficiaries)\b)")
+        .expect("valid state table heading")
+});
+static TABLE_BREAK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:page|source|notes?|footnotes?|annex(?:ure)?|table|section|chapter|appendix)\b",
+    )
+    .expect("valid table boundary")
 });
 static ARREARS_DOCUMENTARY_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -1345,55 +1351,156 @@ fn is_funding_or_bare_fy_col(k_spaced: &str) -> bool {
         })
 }
 
+fn row_matches_state(row: &Record, norm_state: &str) -> bool {
+    if norm_state.is_empty() {
+        return true;
+    }
+    let mut identified = false;
+    for (key, val) in row {
+        let label = key.replace(['_', '/', '-'], " ").to_ascii_lowercase();
+        if matches!(
+            label.trim(),
+            "state"
+                | "state name"
+                | "state ut"
+                | "state or ut"
+                | "state ut name"
+                | "name of state"
+                | "name of the state"
+                | "state union territory"
+        ) {
+            identified = true;
+            if val.as_str().is_none_or(|v| norm_search(v) != norm_state) {
+                return false;
+            }
+        }
+    }
+    identified
+        || find_token_in_norm(norm_state, &norm_search(&flatten_record_text(row, 0))).is_some()
+}
+
+/// A page can contain several tables, footnotes and unrelated counts.
+/// Apply an unambiguous heading only to trailing value cells in labelled
+/// rows of the following table, never to its serial numbers or fiscal years.
+fn page_has_exposure(text: &str, state: &str, matches_val: impl Fn(f64) -> bool + Copy) -> bool {
+    let mut scale = None;
+    let mut state_table = false;
+    for raw in text.lines() {
+        let line = raw.trim().trim_matches('|').trim();
+        if line.is_empty() || TABLE_BREAK_RE.is_match(line) {
+            scale = None;
+            state_table = false;
+        }
+        let mut headers = PDF_HEADER_CURRENCY_SCALE_RE.captures_iter(line);
+        let heading = headers.next();
+        let state_header = STATE_HEADER_RE.is_match(line);
+        if let Some(header) = heading {
+            state_table = state_header;
+            scale = if headers.next().is_none()
+                && !NON_MONETARY_UNIT_NOUN_RE.is_match(line)
+                && !OTHER_CURRENCY_RE.is_match(line)
+            {
+                try_amount_unit_cell(&header[1])
+            } else {
+                None
+            };
+            continue;
+        }
+        if state_header {
+            state_table = true;
+            if NON_MONETARY_UNIT_NOUN_RE.is_match(line) || EXPOSURE_NON_AMOUNT_RE.is_match(line) {
+                scale = None;
+            }
+            continue;
+        }
+        if (!state_table
+            || state.is_empty()
+            || find_token_in_norm(state, &norm_search(line)).is_some())
+            && inline_exposure(line, matches_val)
+        {
+            return true;
+        }
+        let Some(mult) = scale else { continue };
+        if NON_MONETARY_UNIT_NOUN_RE.is_match(line)
+            || EXPOSURE_NON_AMOUNT_RE.is_match(line)
+            || OTHER_CURRENCY_RE.is_match(line)
+        {
+            scale = None;
+            continue;
+        }
+        if FY_TOKEN_RE.is_match(line) || SCALE_IN_LABEL_RE.is_match(line) {
+            continue;
+        }
+        let fields = line.replace('|', " ");
+        let mut label = fields.trim_end();
+        let mut matched = false;
+        for word in fields.split_whitespace().rev() {
+            let token = word.trim_end_matches('*');
+            if let Some(base) = parse_decimal(token) {
+                let year = !token.contains(['.', ',']) && (1900.0..=2099.0).contains(&base);
+                matched |= !year && matches_val(base * mult);
+            } else if !is_numeric_cell_token(token) {
+                break;
+            }
+            label = label.strip_suffix(word).unwrap_or(label).trim_end();
+        }
+        if label.is_empty() || !label.contains(char::is_alphabetic) {
+            continue;
+        }
+        let normalized = norm_search(label);
+        if !state.is_empty() && find_token_in_norm(state, &normalized).is_none() {
+            continue;
+        }
+        if matched
+            && (state_table
+                || !state.is_empty()
+                || MONETARY_COL_KEY_RE.is_match(label)
+                || RELEASE_COL_PRIORITY_RE.is_match(label)
+                || FUNDING_DOMAIN_RE.is_match(label)
+                || ARREARS_COL_KEY_RE.is_match(label)
+                || matches!(normalized.as_str(), "total" | "grand total"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 fn verify_exposure_inr_in_sources(
     exposure_inr: f64,
     segments: &[TextSegment],
     records: &[Record],
     metric_unit: &str,
 ) -> bool {
+    verify_state_exposure(exposure_inr, segments, records, metric_unit, None)
+}
+
+fn verify_state_exposure(
+    exposure_inr: f64,
+    segments: &[TextSegment],
+    records: &[Record],
+    metric_unit: &str,
+    state: Option<&str>,
+) -> bool {
     if !exposure_inr.is_finite() || exposure_inr < 0.0 {
         return false;
     }
     let matches_val =
         |v: f64| v.is_finite() && v >= 0.0 && (v - exposure_inr).abs() <= exposure_inr * 0.005;
-    for seg in segments.iter().filter(|seg| seg.is_page_text) {
-        if inline_exposure(&seg.raw_text, matches_val) {
-            return true;
-        }
-        // Support PDF table-header currency scale (e.g. "(Rs. in Crore)" / "(INR in Lakhs)") on page-text segments only.
-        if seg.is_page_text {
-            let header_scales: Vec<f64> = PDF_HEADER_CURRENCY_SCALE_RE
-                .captures_iter(&seg.raw_text)
-                .filter_map(|c| c.get(1).and_then(|m| try_amount_unit_cell(m.as_str())))
-                .filter(|&m| m > 1.0)
-                .collect();
-            if !header_scales.is_empty() {
-                for m in PLAIN_NUMBER_RE.find_iter(&seg.raw_text) {
-                    if TRAILING_NON_MONETARY_NOUN_RE.is_match(&seg.raw_text[m.end()..]) {
-                        continue;
-                    }
-                    let raw_tok = m.as_str();
-                    if let Some(base) = parse_decimal(raw_tok) {
-                        // Skip plain 4-digit calendar years (1900..=2099) without decimals/commas.
-                        if !raw_tok.contains('.')
-                            && !raw_tok.contains(',')
-                            && (1900.0..=2099.0).contains(&base)
-                        {
-                            continue;
-                        }
-                        if header_scales.iter().any(|&mult| matches_val(base * mult)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
+    let state = state.map(norm_search).unwrap_or_default();
+    if segments
+        .iter()
+        .filter(|seg| seg.is_page_text)
+        .any(|seg| page_has_exposure(&seg.raw_text, &state, matches_val))
+    {
+        return true;
     }
     let unit_mult = monetary_metric_unit_multiplier(metric_unit);
     let invalid_metric_unit = unit_mult.is_none()
         && (OTHER_CURRENCY_RE.is_match(metric_unit) || SCALE_IN_LABEL_RE.is_match(metric_unit));
     for row in records {
-        if is_page_text_record(row) {
+        if is_page_text_record(row) || !row_matches_state(row, &state) {
             continue;
         }
         for (k, v) in row {
@@ -3212,16 +3319,18 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         unverified_estimated_exposure_claimed,
     ) = match explicit_exposure_inr {
         Some(c)
-            if verify_exposure_inr_in_sources(
+            if verify_state_exposure(
                 c,
                 &primary_segments,
                 &primary_records,
                 &metric_unit,
-            ) || verify_exposure_inr_in_sources(
+                resolved_state_for_binding.as_deref(),
+            ) || verify_state_exposure(
                 c,
                 &secondary_segments,
                 &secondary_records,
                 &metric_unit,
+                resolved_state_for_binding.as_deref(),
             ) =>
         {
             (Some(c), true, None)
@@ -3939,6 +4048,89 @@ mod tests {
             out2.engine_meta.get("reason"),
             Some(&json!("primary_sha256_mismatch"))
         );
+    }
+
+    fn pdf_exposure(text: &str, amount: f64) -> bool {
+        let rows = [rec(json!({"page":1,"raw_text":text}))];
+        verify_exposure_inr_in_sources(amount, &build_segments(&rows, "primary"), &rows, "")
+    }
+
+    #[test]
+    fn pdf_exposure_cannot_reprice_a_whole_page() {
+        let text="Preliminary count 38\nAmount (Rs. in crore)\nState/UT  2023-24  2024-25\n7  Goa  45.75  88.00\nPage 31";
+        for value in [38.0, 7.0, 2023.0, 24.0, 25.0, 31.0] {
+            assert!(!pdf_exposure(text, value * 10_000_000.0), "{value}");
+        }
+        assert!(pdf_exposure(
+            "State government released ₹1.25 crore.",
+            12_500_000.0
+        ));
+        assert!(pdf_exposure(text, 457_500_000.0));
+        assert!(pdf_exposure(text, 880_000_000.0));
+        for row in [
+            "25 farmers",
+            "Applications received 25",
+            "Goa 25%",
+            "Funds 25.0.3",
+            "Total 2,5",
+            "Total -25",
+            "25",
+            "Grant INR 25 lakh",
+            "Grant 25 lakh households",
+        ] {
+            assert!(
+                !pdf_exposure(&format!("Figures (Rs. in crore)\n{row}"), 250_000_000.0),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdf_exposure_stops_at_the_next_header_or_section() {
+        let text="Amount (Rs. in crore)\nRelease  54.2\nAmount (INR lakh)\nGrant  26.7\n\nBeneficiaries\nTotal 52";
+        assert!(pdf_exposure(text, 542_000_000.0));
+        assert!(pdf_exposure(text, 2_670_000.0));
+        assert!(!pdf_exposure(
+            "Amount (INR crore)\nState/UT  2024-25\nGoa  11.00\nBeneficiaries\nGoa  56",
+            560_000_000.0
+        ));
+        for amount in [5_420_000.0, 267_000_000.0, 5_200_000.0, 520_000_000.0] {
+            assert!(!pdf_exposure(text, amount), "{amount}");
+        }
+        let compound = "Amount (INR lakh crore)\nOutlay 3.5";
+        assert!(pdf_exposure(compound, 3_500_000_000_000.0));
+        assert!(!pdf_exposure(compound, 350_000.0));
+        assert!(!pdf_exposure(
+            "Amount (Rs. in crore) and value (Rs. in lakh)\nGrant 45",
+            450_000_000.0
+        ));
+    }
+
+    #[test]
+    fn scheme_exposure_must_belong_to_the_named_state() {
+        let (rows, mut ctx) = dated_scheme_case();
+        ctx["sovereign_lies"]["state_or_ut"] = json!("Goa");
+        ctx["sovereign_lies"]["jurisdiction"] = json!("State:Goa");
+        ctx["sovereign_lies"]["estimated_exposure_inr"] = json!(120_000_000);
+        let verify = |extra: Value| {
+            let mut records = rows.clone();
+            records.push(rec(extra));
+            run_p8(&records, &ctx).unwrap().leads[0].monetary_exposure_inr
+        };
+        for (state, expected) in [("Bihar", 0.0), ("Goa", 120_000_000.0)] {
+            assert_eq!(
+                verify(
+                    json!({"state_name":state,"amount_inr_crore":12,"notes":"Goa was listed separately"})
+                ),
+                expected
+            );
+            assert_eq!(
+                verify(
+                    json!({"page":2,"raw_text":format!("Amount (INR crore)\nState/UT 2023-24\n{state}  12.00")})
+                ),
+                expected
+            );
+        }
     }
 
     #[test]
