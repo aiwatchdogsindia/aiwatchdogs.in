@@ -1,8 +1,21 @@
-//! Strict scalar parsing for imported government records.
+//! Strict scalar parsing for imported government records and metric comparison.
 
 use std::borrow::Cow;
 
 use serde_json::Value;
+
+/// Relative tolerance for independent reproduction of audit metrics.
+pub const METRIC_TOLERANCE: f64 = 0.01;
+
+/// Symmetric relative comparison with a small absolute allowance at zero.
+/// A unit-sized scale floor would allow 0.019 to reproduce 0.010.
+pub fn within_tolerance(expected: f64, actual: f64, rel_tol: f64) -> bool {
+    if !expected.is_finite() || !actual.is_finite() || !rel_tol.is_finite() || rel_tol < 0.0 {
+        return false;
+    }
+    let scale = expected.abs().max(actual.abs());
+    (expected - actual).abs() <= (rel_tol * scale).max(1e-6)
+}
 
 /// Check either Western (1,234,567) or Indian (12,34,567) digit groups.
 pub fn is_valid_comma_grouping(integer: &str) -> bool {

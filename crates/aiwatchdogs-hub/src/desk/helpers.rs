@@ -1,4 +1,5 @@
 use super::*;
+use aiwatchdogs_core::numbers::{parse_decimal, within_tolerance, METRIC_TOLERANCE};
 
 /// Compare the original assignment with a deferred catalog revision. Engines,
 /// loaders and reading agents consume different (and evolving) payload fields.
@@ -590,8 +591,7 @@ pub fn check_reproduced_metrics_consistency(
         {
             return None;
         }
-        let cleaned = t.replace(',', "");
-        cleaned.parse::<f64>().ok().filter(|f| f.is_finite())
+        parse_decimal(t)
     }
 
     fn collect_string_numbers_recursive(
@@ -720,7 +720,7 @@ pub fn check_reproduced_metrics_consistency(
                         nv.as_f64().filter(|x| x.is_finite()),
                     ) {
                         (Some(tf), Some(nf)) => {
-                            if (tf - nf).abs() > (0.01_f64).max(0.01 * nf.abs().max(1.0)) {
+                            if !within_tolerance(tf, nf, METRIC_TOLERANCE) {
                                 mismatches.push(format!(
                                     "{nk}: conflicting top-level ({tf}) vs anomaly_metrics ({nf})"
                                 ));
@@ -756,15 +756,28 @@ pub fn check_reproduced_metrics_consistency(
         ) else {
             return false;
         };
-        if !merged.contains_key("numerator") || !merged.contains_key("denominator") || den <= 0.0 {
-            return false;
-        }
-        let expected_calc = if lk.ends_with("_pct") {
-            num / den * 100.0
-        } else {
-            num / den
+        // Rounding both components in opposite directions can change the
+        // ratio by almost twice their individual error. Validate the implied
+        // ratio on both sides before allowing the reviewer to omit it.
+        let component = |k: &str| {
+            let value = merged.get(k)?;
+            value.as_f64().or_else(|| {
+                if expected_string_only {
+                    parse_strict_numeric_str(value.as_str()?)
+                } else {
+                    None
+                }
+            })
         };
-        (f_val - expected_calc).abs() <= (0.05_f64).max(0.01 * expected_calc.abs().max(1.0))
+        let (Some(repro_num), Some(repro_den)) = (component("numerator"), component("denominator"))
+        else {
+            return false;
+        };
+        let scale = if lk.ends_with("_pct") { 100.0 } else { 1.0 };
+        den > 0.0
+            && repro_den > 0.0
+            && within_tolerance(f_val, num / den * scale, METRIC_TOLERANCE)
+            && within_tolerance(f_val, repro_num / repro_den * scale, METRIC_TOLERANCE)
     };
 
     let mut matched_keys = HashSet::new();
@@ -788,8 +801,7 @@ pub fn check_reproduced_metrics_consistency(
             mismatches.push(format!("{key}: non-finite metric"));
             continue;
         };
-        let denom = f_val.abs().max(1.0);
-        if (f_val - r_val).abs() > (0.01_f64).max(0.01 * denom) {
+        if !within_tolerance(f_val, r_val, METRIC_TOLERANCE) {
             mismatches.push(format!("{key} (finding={f_val}, reproduced={r_val})"));
             continue;
         }

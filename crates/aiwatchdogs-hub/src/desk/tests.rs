@@ -14243,3 +14243,63 @@ fn peer_reproduction_snapshot_is_scoped_and_stable_on_claim_replay() {
     copy_peer_reproduction_inputs(&mut empty, &json!({}));
     assert_eq!(empty["audit_context_fields"], json!({}));
 }
+
+#[test]
+fn metric_precision_small_shares_follow_cli_tolerance() {
+    let finding = json!({"single_bid_share":0.01});
+    for bad in [
+        json!({"single_bid_share":0.019}),
+        json!({"single_bid_share":0.019,"anomaly_metrics":{"single_bid_share":0.01}}),
+    ] {
+        assert!(
+            !check_reproduced_metrics_consistency(&finding, &bad).0,
+            "{bad}"
+        );
+    }
+    assert!(check_reproduced_metrics_consistency(&finding, &json!({"single_bid_share":0.01005})).0);
+    assert!(
+        !check_reproduced_metrics_consistency(&json!({"share":0.0}), &json!({"share":0.001})).0
+    );
+    assert!(
+        check_reproduced_metrics_consistency(&json!({"share":0.0}), &json!({"share":0.0000001})).0
+    );
+}
+
+#[test]
+fn metric_precision_omitted_ratio_must_follow_reproduced_components() {
+    let share = json!({"numerator":1,"denominator":100,"share_ratio":0.01});
+    assert!(
+        !check_reproduced_metrics_consistency(
+            &share,
+            &json!({"numerator":1.009,"denominator":99.1})
+        )
+        .0
+    );
+    assert!(
+        !check_reproduced_metrics_consistency(
+            &json!({"numerator":1,"denominator":100,"share_ratio":0.05}),
+            &json!({"numerator":1,"denominator":100})
+        )
+        .0
+    );
+    assert!(
+        check_reproduced_metrics_consistency(&share, &json!({"numerator":1.001,"denominator":100}))
+            .0
+    );
+    assert!(
+        check_reproduced_metrics_consistency(
+            &json!({"numerator":1,"denominator":100,"share_pct":1.0}),
+            &json!({"numerator":1,"denominator":100})
+        )
+        .0
+    );
+}
+
+#[test]
+fn metric_precision_rejects_malformed_legacy_grouping() {
+    let finding = json!({"spending_inr":"12,34,567"});
+    assert!(
+        !check_reproduced_metrics_consistency(&finding, &json!({"spending_inr":"1,2,34567"})).0
+    );
+    assert!(check_reproduced_metrics_consistency(&finding, &json!({"spending_inr":"1,234,567"})).0);
+}

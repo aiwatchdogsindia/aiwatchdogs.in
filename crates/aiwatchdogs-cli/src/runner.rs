@@ -32,6 +32,7 @@ use url::Url;
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::models::{AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS};
+use aiwatchdogs_core::numbers::within_tolerance;
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
     compute_sha256, contains_pii, lint_lead_neutrality, scan_forbidden_terms, scrub_pii,
@@ -61,7 +62,7 @@ use crate::reading::{extract_records_to_reading_pages, run_llm_budget_extraction
 
 pub const CLI_USER_AGENT: &str = concat!("AIWatchdogs-India-AgentCLI/", env!("CARGO_PKG_VERSION"));
 pub const MAX_HUB_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
-pub const MATH_TOLERANCE: f64 = 0.01;
+pub use aiwatchdogs_core::numbers::METRIC_TOLERANCE as MATH_TOLERANCE;
 
 pub const CHECK_PASS: &str = "pass";
 pub const CHECK_FAIL: &str = "fail";
@@ -710,12 +711,6 @@ fn is_finite_number(val: Option<&Value>) -> Option<f64> {
         Some(Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()),
         _ => None,
     }
-}
-
-fn within_tolerance(expected: f64, actual: f64, rel_tol: f64) -> bool {
-    let diff = (expected - actual).abs();
-    let scale = expected.abs().max(actual.abs());
-    diff <= (rel_tol * scale).max(1e-6)
 }
 
 fn norm_exact(val: Option<&Value>) -> String {
