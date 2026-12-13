@@ -368,12 +368,25 @@ async fn vb_c01_vb_h13_vb_m24_submit_nul_urls_cleared_usage_and_output_whitelist
         .expect_err("oversized/negative usage must be rejected");
     assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
 
+    // A final submission can supply the missing half of a prior cache report.
+    desk.report_usage(
+        &[cl1["task"]["id"].as_str().unwrap().to_string()],
+        &UsageReport {
+            cache_read_tokens: Some(80),
+            ..Default::default()
+        },
+        Some(&tok),
+    )
+    .await
+    .unwrap();
+
     // VB-M24: Whitelisted tasks.output_json strips unvalidated top-level keys
     desk.submit_task(
         &json!({
             "lease_id": lease1,
             "outcome": "finding",
             "finding": valid_finding_obj(),
+            "usage": {"cache_write_tokens":20},
             "arbitrary_unvalidated_blob": "should_not_be_persisted_9876543210"
         }),
         Some(&tok),
@@ -383,15 +396,18 @@ async fn vb_c01_vb_h13_vb_m24_submit_nul_urls_cleared_usage_and_output_whitelist
     .expect("valid finding submit");
     {
         let read = desk.db.read().await;
-        let out_raw = read
+        let task = read
             .query_opt(
-                "SELECT output_json FROM tasks WHERE id = ?",
+                "SELECT output_json, reported_tokens, usage_json FROM tasks WHERE id = ?",
                 &[DbValue::from(cl1["task"]["id"].as_str().unwrap())],
             )
             .await
             .unwrap()
-            .unwrap()
-            .get_str("output_json");
+            .unwrap();
+        assert_eq!(task.get_i64("reported_tokens"), 100);
+        let usage: Value = serde_json::from_str(&task.get_str("usage_json")).unwrap();
+        assert_eq!(usage["agent"]["cached_input_tokens"], 100);
+        let out_raw = task.get_str("output_json");
         assert!(
             !out_raw.contains("arbitrary_unvalidated_blob"),
             "VB-M24: raw unvalidated top-level payload keys must NOT persist to tasks.output_json"
@@ -1363,6 +1379,24 @@ async fn vb_h14_vb_h15_vb_h17_vb_h18_vb_l17_vb_l19_leases_and_unsupported_engine
         desk.db.write_generation() > gen_u,
         "VB-L19: report_usage must call tx.mark_mutated() when updating tasks"
     );
+    // A write-only report must preserve the earlier cache read count.
+    for (read, write, expected) in [
+        (Some(80), None, 248),
+        (None, Some(20), 268),
+        (None, Some(20), 268),
+        (Some(100), None, 288),
+    ] {
+        let delta = UsageReport {
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+            ..Default::default()
+        };
+        let reply = desk
+            .report_usage(std::slice::from_ref(&t3_id), &delta, Some(&tok_a))
+            .await
+            .unwrap();
+        assert_eq!(reply["reported_tokens"], expected);
+    }
     let _ = aid_a;
 }
 

@@ -6631,8 +6631,7 @@ impl DeskService {
         let mut any_reported_tokens = false;
 
         for ((tid, existing_usage), part_usage) in owned_tasks.into_iter().zip(parts) {
-            let incoming_layered = part_usage.to_layered_value();
-            let merged = merge_usage_layers(&existing_usage, &incoming_layered);
+            let merged = part_usage.merge_into(&existing_usage);
             let part_spent = tokens_used(&merged);
             if let Some(t) = part_spent {
                 total_reported_tokens = total_reported_tokens.saturating_add(t);

@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use aiwatchdogs_core::numbers::is_valid_comma_grouping;
 use aiwatchdogs_core::safety::{
     is_public_ip, lint_lead_neutrality, scrub_pii, truncate_preserving_redaction_tokens,
     validate_safe_http_url_opts,
 };
+use aiwatchdogs_core::usage::{parse_nonneg_int, MAX_TOKENS};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -948,72 +950,59 @@ pub fn estimate_enrichment_cost_usd(
     round6(est.max(1e-6))
 }
 
-/// Strictly parse a provider token count JSON value into `(Option<i64>, is_malformed)`.
-/// Missing/null -> `(None, false)`. Negative, bool, NaN, Inf, non-numeric -> `(None, true)`.
+/// Parse whole token counts within the hub's reporting limit. Keep absence
+/// separate from malformed input so the budget fallback can account for it.
 pub fn parse_nonneg_int_strict(val: Option<&Value>) -> (Option<i64>, bool) {
-    let Some(v) = val else {
+    let Some(value) = val.filter(|v| !v.is_null()) else {
         return (None, false);
     };
-    match v {
-        Value::Null => (None, false),
-        Value::Bool(_) | Value::Array(_) | Value::Object(_) => (None, true),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                if i >= 0 {
-                    (Some(i), false)
-                } else {
-                    (None, true)
-                }
-            } else if let Some(u) = n.as_u64() {
-                (Some(i64::try_from(u).unwrap_or(i64::MAX)), false)
-            } else if let Some(f) = n.as_f64() {
-                if f.is_finite() && f >= 0.0 && f <= i64::MAX as f64 {
-                    (Some(f as i64), false)
-                } else {
-                    (None, true)
-                }
-            } else {
-                (None, true)
+    let parsed = if let Some(raw) = value.as_str() {
+        // Compatibility with formatted usage counters. Validate before
+        // stripping separators and never round a string through a float.
+        let digits = raw.trim();
+        let whole = match digits.split_once('.') {
+            Some((whole, fraction))
+                if !fraction.is_empty() && fraction.bytes().all(|b| b == b'0') =>
+            {
+                whole
             }
+            Some(_) => return (None, true),
+            None => digits,
+        };
+        if whole.contains(',') && !is_valid_comma_grouping(whole) {
+            return (None, true);
         }
-        Value::String(s) => {
-            let cleaned = s.trim().replace(',', "");
-            if cleaned.is_empty() {
-                return (None, true);
-            }
-            if let Ok(i) = cleaned.parse::<i64>() {
-                if i >= 0 {
-                    return (Some(i), false);
-                }
-                return (None, true);
-            }
-            if let Ok(f) = cleaned.parse::<f64>() {
-                if f.is_finite() && f >= 0.0 && f <= i64::MAX as f64 {
-                    return (Some(f as i64), false);
-                }
-            }
-            (None, true)
-        }
-    }
+        whole
+            .replace(',', "")
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v <= MAX_TOKENS)
+    } else {
+        parse_nonneg_int(value)
+    };
+    (parsed.map(|n| n as i64), parsed.is_none())
 }
 
-/// Include billed Gemini 2.5 `thoughtsTokenCount` in output token accounting cleanly.
-/// Returns `(combined_output_tokens, is_malformed)`.
+/// Combine Gemini candidate and thought tokens. Retain a known component
+/// when the other is malformed, but use the conservative budget fallback
+/// if the count cannot represent the complete response.
 pub fn combine_gemini_output_tokens(
     candidates_tok: Option<&Value>,
     thoughts_tok: Option<&Value>,
 ) -> (Option<i64>, bool) {
-    let (c_val, c_bad) = parse_nonneg_int_strict(candidates_tok);
-    let (t_val, t_bad) = parse_nonneg_int_strict(thoughts_tok);
-    if c_bad || t_bad {
-        return (None, true);
-    }
-    match (c_val, t_val) {
-        (None, None) => (None, false),
-        (Some(c), None) => (Some(c), false),
-        (None, Some(t)) => (if t > 0 { Some(t) } else { None }, false),
-        (Some(c), Some(t)) => (Some(c.saturating_add(t)), false),
-    }
+    let (candidates, bad_candidates) = parse_nonneg_int_strict(candidates_tok);
+    let (thoughts, bad_thoughts) = parse_nonneg_int_strict(thoughts_tok);
+    let combined = match (candidates, thoughts) {
+        (Some(c), Some(t)) if c + t > MAX_TOKENS as i64 => return (None, true),
+        (Some(c), Some(t)) => Some(c + t),
+        (Some(c), None) => Some(c),
+        (None, t) => t.filter(|&v| v > 0),
+    };
+    let missing_candidates = candidates.is_none() && combined.is_some();
+    (
+        combined,
+        bad_candidates || bad_thoughts || missing_candidates,
+    )
 }
 
 /// Compute actual USD spend from provider token usage with conservative missing-token accounting.
@@ -4346,6 +4335,80 @@ mod tests {
         *clock.lock() = "2026-12-02".to_string();
         assert!(!tracker.has_remaining_budget());
         assert!(tracker.snapshot().hard_stopped);
+    }
+
+    #[test]
+    fn token_usage_rejects_fractions_and_malformed_grouping_without_truncation() {
+        let limit = aiwatchdogs_core::usage::MAX_TOKENS;
+        for bad in [
+            json!(0.9),
+            json!("10.25"),
+            json!("1,2"),
+            json!("2,,500"),
+            json!(limit + 1),
+            json!(u64::MAX),
+            json!("NaN"),
+            json!(-2),
+            json!(true),
+        ] {
+            assert_eq!(parse_nonneg_int_strict(Some(&bad)), (None, true), "{bad}");
+        }
+        assert_eq!(parse_nonneg_int_strict(None), (None, false));
+        assert_eq!(parse_nonneg_int_strict(Some(&Value::Null)), (None, false));
+        for good in [
+            json!(1234567),
+            json!(1234567.0),
+            json!(" 1,234,567 "),
+            json!("12,34,567"),
+            json!("1234567.00"),
+            json!("1234567"),
+        ] {
+            assert_eq!(parse_nonneg_int_strict(Some(&good)), (Some(1234567), false));
+        }
+    }
+
+    #[test]
+    fn token_usage_keeps_known_gemini_counts_without_treating_partial_usage_as_complete() {
+        let gem = resolve_provider_config(Some("gemini"), Some("gemini-2.5-flash"), None, true);
+        for (meta, known) in [
+            (json!({"promptTokenCount":50,"thoughtsTokenCount":30}), 30),
+            (
+                json!({"promptTokenCount":50,"thoughtsTokenCount":30,"candidatesTokenCount":-1}),
+                30,
+            ),
+            (
+                json!({"promptTokenCount":50,"thoughtsTokenCount":"bad","candidatesTokenCount":40}),
+                40,
+            ),
+        ] {
+            let (_, usage) = parse_gemini_response(&json!({"usageMetadata":meta}));
+            assert_eq!(usage.completion_tokens, Some(known));
+            assert!(usage.malformed_tokens);
+            let cost = calculate_actual_cost_usd(
+                &gem,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.malformed_tokens,
+                None,
+                0.01,
+            );
+            assert!(
+                cost >= 0.01,
+                "incomplete counts reduced the fallback to {cost}"
+            );
+        }
+        let (_, normal) = parse_gemini_response(&json!({"usageMetadata":{
+            "promptTokenCount":50, "candidatesTokenCount":40
+        }}));
+        assert!(!normal.malformed_tokens);
+        assert_eq!(normal.completion_tokens, Some(40));
+        assert_eq!(
+            combine_gemini_output_tokens(
+                Some(&json!(aiwatchdogs_core::usage::MAX_TOKENS)),
+                Some(&json!(1))
+            ),
+            (None, true)
+        );
     }
 
     #[test]

@@ -445,48 +445,16 @@ impl UsageReport {
         map
     }
 
-    /// Serialize into canonical layered JSON (`{"agent": {...}}` or `{"engine": {...}}`) while
-    /// preserving and merging any explicit nested `layers` (explicit `layers` take precedence
-    /// over flat fallback fields, matching [`normalize_usage_layers`]).
+    /// Merge the measurements supplied in this report before deriving a
+    /// combined cache count. A write-only update is not a replacement total.
+    pub fn merge_into(&self, existing: &Value) -> Value {
+        merge_usage_layers(existing, &json!(self))
+    }
+
+    /// Canonical layered JSON for a standalone report. Explicit nested
+    /// layers override flat fields, as in [`normalize_usage_layers`].
     pub fn to_layered_value(&self) -> Value {
-        let mut root = Map::new();
-        let counts = self.to_counts_map();
-        if !counts.is_empty() {
-            let layer_key = self.normalized_layer_name().to_string();
-            let entry = root
-                .entry(layer_key)
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(obj) = entry.as_object_mut() {
-                merge_layer_fields(obj, &counts);
-            }
-        }
-        if let Some(ref layers) = self.layers {
-            // Merge `coding_agent` first, then `agent` so explicit `agent` keys take precedence
-            // without discarding disjoint fields from `coding_agent`, and explicit `layers`
-            // take precedence over top-level flat fallback fields.
-            for pass in 0..2 {
-                for (k, v) in layers {
-                    let trimmed_k = k.trim();
-                    let is_coding_agent = trimmed_k == "coding_agent";
-                    if (pass == 0 && !is_coding_agent) || (pass == 1 && is_coding_agent) {
-                        continue;
-                    }
-                    if let Some(vobj) = v.as_object() {
-                        let norm_k = if is_coding_agent { "agent" } else { trimmed_k };
-                        if norm_k.is_empty() {
-                            continue;
-                        }
-                        let entry = root
-                            .entry(norm_k.to_string())
-                            .or_insert_with(|| Value::Object(Map::new()));
-                        if let Some(dst) = entry.as_object_mut() {
-                            merge_layer_fields(dst, vobj);
-                        }
-                    }
-                }
-            }
-        }
-        Value::Object(root)
+        self.merge_into(&Value::Null)
     }
 }
 
@@ -565,10 +533,9 @@ fn merge_layer_fields(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
         .and_then(parse_nonneg_int)
         .or_else(|| src.get("cached_tokens").and_then(parse_nonneg_int));
     if let Some(v) = explicit_cached {
-        let src_read = src.get("cache_read_tokens").and_then(parse_nonneg_int);
-        let src_write = src.get("cache_write_tokens").and_then(parse_nonneg_int);
-        let eff = effective_cached_tokens(Some(v), src_read, src_write).unwrap_or(v);
-        dst.insert("cached_input_tokens".into(), Value::Number(eff.into()));
+        // A zero total can accompany a partial split report. Resolve it
+        // only once both layers and previously stored fields are available.
+        dst.insert("cached_input_tokens".into(), Value::Number(v.into()));
         dst.remove("cached_tokens");
     }
 }
@@ -712,21 +679,20 @@ pub fn merge_usage_layers(existing: &Value, incoming: &Value) -> Value {
                     .get("cached_input_tokens")
                     .and_then(parse_nonneg_int)
                     .or_else(|| inc_obj.get("cached_tokens").and_then(parse_nonneg_int));
-                let inc_split_cache = inc_obj
+                let has_read = inc_obj
                     .get("cache_read_tokens")
                     .and_then(parse_nonneg_int)
-                    .is_some()
-                    || inc_obj
-                        .get("cache_write_tokens")
-                        .and_then(parse_nonneg_int)
-                        .is_some();
+                    .is_some();
+                let has_write = inc_obj
+                    .get("cache_write_tokens")
+                    .and_then(parse_nonneg_int)
+                    .is_some();
 
                 merge_layer_fields(dst_obj, inc_obj);
 
-                // If incoming updated split cache counters without a non-zero explicit total,
-                // keep the maximum of prior explicit cached tokens and `cache_read + cache_write`
-                // so partial split updates never clobber a larger previously recorded cached total.
-                if inc_split_cache && inc_explicit_cached.is_none_or(|v| v == 0) {
+                // Keep a larger prior total when updating one component.
+                // A complete pair can also correct a previous overcount.
+                if (has_read || has_write) && inc_explicit_cached.is_none_or(|v| v == 0) {
                     let read = dst_obj
                         .get("cache_read_tokens")
                         .and_then(parse_nonneg_int)
@@ -736,7 +702,11 @@ pub fn merge_usage_layers(existing: &Value, incoming: &Value) -> Value {
                         .and_then(parse_nonneg_int)
                         .unwrap_or(0);
                     let split_sum = read.saturating_add(write);
-                    let merged_cached = prev_cached.unwrap_or(0).max(split_sum);
+                    let merged_cached = if has_read && has_write {
+                        split_sum
+                    } else {
+                        prev_cached.unwrap_or(0).max(split_sum)
+                    };
                     dst_obj.insert(
                         "cached_input_tokens".into(),
                         Value::Number(merged_cached.into()),
@@ -910,6 +880,44 @@ pub fn summarise_tokens(tasks: &[TaskTokenRow], planned: &[Value]) -> TokenSumma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_cache_reports_merge_before_computing_the_total() {
+        let original = json!({"agent":{"input_tokens":12,"cache_read_tokens":80, "cached_input_tokens":80}, "engine":{"output_tokens":5}});
+        for update in [
+            json!({"cache_write_tokens":20}),
+            json!({"cached_tokens":0,"cache_write_tokens":20}),
+            json!({"layers":{"coding_agent":{"cached_tokens":0,"cache_write_tokens":20}}}),
+        ] {
+            let report: UsageReport = serde_json::from_value(update).unwrap();
+            report.validate().unwrap();
+            let merged = report.merge_into(&original);
+            assert_eq!(merged["agent"]["cached_input_tokens"], 100);
+            assert_eq!(tokens_used(&merged), Some(117));
+            assert_eq!(report.merge_into(&merged), merged);
+        }
+
+        let mixed: UsageReport = serde_json::from_value(json!({
+            "cache_write_tokens":10,
+            "layers":{"agent":{"cache_read_tokens":50}}
+        }))
+        .unwrap();
+        assert_eq!(mixed.to_layered_value()["agent"]["cached_input_tokens"], 60);
+        assert_eq!(
+            mixed.merge_into(&original)["agent"]["cached_input_tokens"],
+            60
+        );
+
+        let partial = UsageReport {
+            cache_write_tokens: Some(3),
+            ..Default::default()
+        };
+        let larger = json!({"agent":{"cached_input_tokens":500}});
+        assert_eq!(
+            partial.merge_into(&larger)["agent"]["cached_input_tokens"],
+            500
+        );
+    }
 
     #[test]
     fn split_zero_errors_and_remainder_is_preserved() {

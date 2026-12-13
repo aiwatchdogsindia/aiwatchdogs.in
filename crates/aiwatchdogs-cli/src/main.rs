@@ -1012,7 +1012,7 @@ fn run_summary_exit_code(summary: &RunSummary, targeted_task_id: Option<&str>) -
     }
     let targeted = targeted_task_id.map(str::trim).filter(|s| !s.is_empty());
     if let Some(tid) = targeted {
-        if summary.tasks_completed == 0 {
+        if summary.tasks_completed == 0 || !summary.completed_task_ids.iter().any(|id| id == tid) {
             eprintln!(
                 "ERROR: Targeted task '{tid}' did not complete (stopped_reason={}, errors={}, aborted_410={}).",
                 summary.stopped_reason, summary.errors, summary.aborted_410
@@ -1035,7 +1035,7 @@ fn run_summary_exit_code(summary: &RunSummary, targeted_task_id: Option<&str>) -
             | "provider_config_error"
     );
     let zero_completed_with_errors = summary.tasks_completed == 0
-        && summary.errors > 0
+        && (summary.errors > 0 || summary.aborted_410 > 0)
         && summary.stopped_reason != "budget_exhausted";
     if is_fatal_stop || zero_completed_with_errors {
         eprintln!(
@@ -3520,6 +3520,9 @@ async fn cmd_heartbeat(args: HeartbeatArgs) -> ExitCode {
     let runner = match AgentRunner::new(
         cfg,
         AgentRunnerOptions {
+            // A one-shot heartbeat can extend a manual or another process's
+            // lease. Its own PID must never become the recovery owner.
+            record_lease_note: false,
             config_path,
             instance_id: explicit_iid.clone(),
             allow_insecure_http: args.allow_insecure_http,
@@ -6029,6 +6032,10 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
 
     let apportioned = apportion_usage_batches(&totals, &batch_sizes);
     let mut responses = Vec::new();
+    let mut confirmed = 0;
+    let mut legacy = 0;
+    let mut failed = false;
+    let mut batches_sent = 0;
 
     for (chunk, batch_metrics) in chunks.into_iter().zip(apportioned) {
         let mut usage_obj = Map::new();
@@ -6057,14 +6064,24 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
             "task_ids": chunk,
             "usage": Value::Object(usage_obj),
         });
-        match hub_client
-            .post_json("/api/desk/usage", true, &[], &body)
-            .await
-        {
-            Ok(r) => responses.push(r),
+        batches_sent += 1;
+        match hub_client.report_usage_batch(&body).await {
+            Ok((response, count)) => {
+                responses.push(response);
+                if let Some(updated) = count {
+                    confirmed += updated;
+                    if updated != chunk.len() {
+                        failed = true;
+                        eprintln!("ERROR: Hub updated {updated} of {} tasks in usage batch {batches_sent}.", chunk.len());
+                    }
+                } else {
+                    legacy += chunk.len();
+                }
+            }
             Err(e) => {
-                eprintln!("ERROR: Failed reporting usage batch: {e}");
-                return ExitCode::from(1);
+                eprintln!("ERROR: Failed reporting usage batch {batches_sent}: {e}");
+                failed = true;
+                break;
             }
         }
     }
@@ -6072,13 +6089,20 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "batches_sent": responses.len(),
-            "task_ids_reported": task_ids.len(),
+            "batches_sent": batches_sent,
+            "task_ids_requested": task_ids.len(),
+            "task_ids_reported": (legacy == 0).then_some(confirmed),
+            "task_ids_confirmed": confirmed,
+            "task_ids_without_counts": legacy,
             "responses": responses,
         }))
         .unwrap_or_else(|_| "{}".to_string())
     );
-    ExitCode::SUCCESS
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 async fn cmd_reconcile_votes(args: ReconcileVotesArgs) -> ExitCode {
@@ -6475,6 +6499,42 @@ mod tests {
         };
         assert!(flag_hub.read_only);
         assert!(Cli::try_parse_from(["aiwatchdogs", "hub", "--read-only=maybe"]).is_err());
+    }
+
+    #[test]
+    fn empty_queue_after_a_lost_lease_is_not_a_clean_empty_run() {
+        let mut summary = RunSummary::new(
+            "alice",
+            "https://aiwatchdogs.in",
+            "https://aiwatchdogs.in/u/alice",
+        );
+        summary.stopped_reason = "queue_empty".to_owned();
+        assert_eq!(run_summary_exit_code(&summary, None), ExitCode::SUCCESS);
+        summary.tasks_claimed = 1;
+        summary.aborted_410 = 1;
+        assert_eq!(run_summary_exit_code(&summary, None), ExitCode::FAILURE);
+        summary.tasks_claimed += 1;
+        summary.tasks_completed = 1;
+        assert_eq!(run_summary_exit_code(&summary, None), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn targeted_claim_exit_code_requires_the_requested_completion() {
+        let mut summary = RunSummary::new(
+            "alice",
+            "https://aiwatchdogs.in",
+            "https://aiwatchdogs.in/u/alice",
+        );
+        summary.tasks_completed = 1;
+        summary.completed_task_ids.push("different".to_owned());
+        assert_eq!(
+            run_summary_exit_code(&summary, Some("specific")),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_summary_exit_code(&summary, Some(" different ")),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]
