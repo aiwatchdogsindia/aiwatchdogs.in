@@ -1,4 +1,4 @@
-import type { FindingItem, PeerVerification } from '../types';
+import type { FindingItem, PeerVerification, RtiDraft } from '../types';
 
 // Older responses may have the individual checks but no aggregate. They
 // cannot establish independence, so use this fallback only for the count.
@@ -21,4 +21,21 @@ export function findingReview(finding?: FindingItem | null) {
   const corrected = finding?.status === 'corrected' || finding?.editorial_status === 'corrected';
   const pendingCorrection = corrected && (stale || confirmCount < required);
   return { confirmCount, required, stale, pendingCorrection };
+}
+
+// Mirror the finding and draft holds checked by the hub before generation.
+export function isRtiHeld(
+  finding: Pick<FindingItem, 'status' | 'editorial_status' | 'quarantined'> | null,
+  draft?: Pick<RtiDraft, 'status' | 'editorial_hold' | 'filing_blocked'> | null,
+): boolean {
+  const status = finding?.status?.trim().toLowerCase() ?? '';
+  const editorial = finding?.editorial_status?.trim().toLowerCase() ?? '';
+  return Boolean(
+    finding?.quarantined ||
+    ['retracted', 'retracted_false_positive', 'disputed', 'under_review',
+      'under_editorial_review', 'editorial_review', 'quarantined', 'withheld'].includes(status) ||
+    ['under_review', 'retracted', 'quarantined', 'withheld'].includes(editorial) ||
+    draft?.editorial_hold || draft?.filing_blocked ||
+    ['editorial_hold', 'quarantined', 'withheld'].includes(draft?.status?.trim().toLowerCase() ?? ''),
+  );
 }

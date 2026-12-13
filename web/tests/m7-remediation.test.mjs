@@ -877,3 +877,50 @@ test('F140: loadVisitorCount coordinates across concurrent calls/tabs with pre-c
     globalThis.fetch = origFetch;
   }
 });
+
+test('RTI drawer withholds filing actions on a draft or finding hold and keeps an active draft usable', async () => {
+  const originalDetail = api.getFindingDetail;
+  const originalView = api.recordFindingView;
+  const { normalizeFinding } = mods['src/api/client.ts'];
+  api.recordFindingView = async () => {};
+  try {
+    for (const [status, editorial, draftStatus, held] of [
+      ['verified', 'none', 'quarantined', true],
+      ['verified', 'none', 'editorial_hold', true],
+      ['verified', 'under_review', 'draft', true],
+      ['disputed', 'none', 'draft', true],
+      ['verified', 'restored', 'draft', false],
+    ]) {
+      const finding = normalizeFinding({
+        id: 'f-rti', status, editorial_status: editorial, title: 'Public record',
+        rti_draft: {
+          status: draftStatus, subject: 'Request', body_text: 'Records request fixture',
+          rti_portal_url: 'https://rtionline.gov.in/', jurisdiction_level: 'central',
+        },
+      });
+      api.getFindingDetail = async () => finding;
+      const mounted = await mountDom(() => wrapProviders(React.createElement(FindingDrawer, {
+        findingId: 'f-rti', onClose: () => {},
+      })));
+      try {
+        await mounted.act(async () => { await flushMicrotasks(6); });
+        const text = mounted.container.textContent || '';
+        if (held) {
+          assert.match(text, /Editorial Hold/i);
+          assert.doesNotMatch(text, /Filing Guide|rtionline\.gov\.in|Refresh Draft|Copy Text|Download \.txt/);
+          if (draftStatus === 'quarantined') assert.doesNotMatch(text, /Records request fixture/);
+        } else {
+          assert.match(text, /Refresh Draft/);
+          assert.match(text, /Filing Guide/);
+          assert.match(text, /Copy Text/);
+          assert.match(text, /Download \.txt/);
+        }
+      } finally {
+        await mounted.cleanup();
+      }
+    }
+  } finally {
+    api.getFindingDetail = originalDetail;
+    api.recordFindingView = originalView;
+  }
+});

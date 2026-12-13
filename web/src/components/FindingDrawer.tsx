@@ -1,4 +1,4 @@
-import { findingReview } from '../lib/findingReview';
+import { findingReview, isRtiHeld } from '../lib/findingReview';
 import {
   AlertTriangle,
   Check,
@@ -315,8 +315,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     }
   };
 
+  const isRtiOnEditorialHold = isRtiHeld(finding, rtiDraft);
   const handleGenerateRti = async () => {
-    if (!finding) return;
+    if (!finding || isRtiOnEditorialHold) return;
     const trimmedAuthority = rtiAuthority.trim();
     if (trimmedAuthority.length > 160) {
       toast('Target Public Authority must be 160 characters or fewer.');
@@ -347,6 +348,10 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
         return;
       }
       setRtiDraft(draft);
+      if (isRtiHeld(finding, draft)) {
+        toast('The hub placed this draft on hold.');
+        return;
+      }
       if (!shouldSendOverride && draft.public_authority) {
         const nextDefault = draft.public_authority.slice(0, 160);
         setDefaultRtiAuthority(nextDefault);
@@ -380,11 +385,6 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       }
     }
   };
-
-  const isRtiOnEditorialHold = Boolean(
-    rtiDraft &&
-      (rtiDraft.status === 'editorial_hold' || rtiDraft.editorial_hold || rtiDraft.filing_blocked),
-  );
 
   const handleCopyRti = () => {
     if (!rtiDraft) return;
@@ -2904,7 +2904,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         {rtiDraft?.version != null && (
                           <span className="tag-mono">v{rtiDraft.version}</span>
                         )}
-                        {rtiDraft && (
+                        {rtiDraft && !isRtiOnEditorialHold && (
                           <span
                             className={`font-mono tabular ${
                               rtiDraft.word_count <= 500 ? 'badge badge-verified' : 'badge badge-disputed'
@@ -2916,7 +2916,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       </div>
                     </div>
 
-                    {(hasEditorialNotice || rtiDraft?.editorial_warning || rtiDraft?.status === 'editorial_hold' || isRtiOnEditorialHold) && (
+                    {(hasEditorialNotice || rtiDraft?.editorial_warning || isRtiOnEditorialHold) && (
                       <div
                         role="alert"
                         style={{
@@ -2930,51 +2930,54 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         }}
                       >
                         <strong>
-                          {rtiDraft?.status === 'editorial_hold' || isRtiOnEditorialHold
+                          {isRtiOnEditorialHold
                             ? 'Editorial Hold:'
                             : 'Editorial Caution:'}
                         </strong>{' '}
                         {rtiDraft?.editorial_warning ||
-                          (rtiDraft?.status === 'editorial_hold' || isRtiOnEditorialHold
-                            ? 'This RTI draft is currently on editorial hold pending revised verified figures. Copy and download are disabled — do not file until the updated dossier is finalized.'
+                          (isRtiOnEditorialHold
+                            ? 'This record is on hold. Draft generation, copy and download are unavailable until the review is resolved.'
                             : 'This dossier carries an active editorial review or correction notice. Read the Correction History above before filing any RTI based on this record.')}
                       </div>
                     )}
 
-                    <div className="drawer-rti-form">
-                      <input
-                        type="text"
-                        className="input-field drawer-rti-input"
-                        value={rtiAuthority}
-                        onChange={(e) => {
-                          const nextVal = e.target.value;
-                          setRtiAuthority(nextVal);
-                          setRtiAuthorityEdited(nextVal.trim() !== defaultRtiAuthority.trim());
-                        }}
-                        placeholder="Target Public Authority / Ministry (optional personal override)"
-                        aria-label="Target Public Authority"
-                        maxLength={160}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-rti drawer-rti-submit"
-                        onClick={handleGenerateRti}
-                        disabled={rtiLoading}
-                      >
-                        <FileText size={14} />
-                        <span>
-                          {rtiLoading
-                            ? 'Drafting…'
-                            : rtiAuthorityEdited && rtiAuthority.trim() !== defaultRtiAuthority.trim()
-                              ? 'Preview Personal Draft'
-                              : rtiDraft
-                                ? 'Refresh Draft'
-                                : 'Generate RTI Act 2005 Draft'}
-                        </span>
-                      </button>
-                    </div>
+                    {!isRtiOnEditorialHold && (
+                      <div className="drawer-rti-form">
+                        <input
+                          type="text"
+                          className="input-field drawer-rti-input"
+                          value={rtiAuthority}
+                          disabled={rtiLoading}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            setRtiAuthority(nextVal);
+                            setRtiAuthorityEdited(nextVal.trim() !== defaultRtiAuthority.trim());
+                          }}
+                          placeholder="Target Public Authority / Ministry (optional personal override)"
+                          aria-label="Target Public Authority"
+                          maxLength={160}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-rti drawer-rti-submit"
+                          onClick={handleGenerateRti}
+                          disabled={rtiLoading}
+                        >
+                          <FileText size={14} />
+                          <span>
+                            {rtiLoading
+                              ? 'Drafting…'
+                              : rtiAuthorityEdited && rtiAuthority.trim() !== defaultRtiAuthority.trim()
+                                ? 'Preview Personal Draft'
+                                : rtiDraft
+                                  ? 'Refresh Draft'
+                                  : 'Generate RTI Act 2005 Draft'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
 
-                    {rtiDraft ? (
+                    {rtiDraft && rtiDraft.status !== 'quarantined' ? (
                       <>
                         <div
                           style={{
@@ -3029,108 +3032,110 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           </div>
                         </div>
 
-                        <div className="rti-paper">{rtiDraft.body_text}</div>
+                        {rtiDraft.body_text && <div className="rti-paper">{rtiDraft.body_text}</div>}
 
-                        <div
-                          style={{
-                            marginTop: 12,
-                            padding: '12px 14px',
-                            background: 'var(--ep-rti-bg)',
-                            border: '1px solid var(--ep-rti-bd)',
-                            borderRadius: 4,
-                            fontSize: 13,
-                            color: 'var(--ink-2)',
-                          }}
-                        >
-                          <div style={{ fontWeight: 600, color: 'var(--ep-rti-fg)', marginBottom: 4 }}>
-                            Human-in-the-Loop Filing Guide (
-                            {isUnresolvedRti
-                              ? 'Jurisdiction Unresolved — Verify Appropriate PIO'
-                              : isStateRti
-                                ? `${stateRtiLabel} State Jurisdiction`
-                                : 'Central / Union Jurisdiction'}
-                            )
+                        {!isRtiOnEditorialHold && (
+                          <div
+                            style={{
+                              marginTop: 12,
+                              padding: '12px 14px',
+                              background: 'var(--ep-rti-bg)',
+                              border: '1px solid var(--ep-rti-bd)',
+                              borderRadius: 4,
+                              fontSize: 13,
+                              color: 'var(--ink-2)',
+                            }}
+                          >
+                            <div style={{ fontWeight: 600, color: 'var(--ep-rti-fg)', marginBottom: 4 }}>
+                              Human-in-the-Loop Filing Guide (
+                              {isUnresolvedRti
+                                ? 'Jurisdiction Unresolved — Verify Appropriate PIO'
+                                : isStateRti
+                                  ? `${stateRtiLabel} State Jurisdiction`
+                                  : 'Central / Union Jurisdiction'}
+                              )
+                            </div>
+                            {rtiDraft.central_portal_warning && (
+                              <p style={{ margin: '0 0 8px', fontSize: 12.5, color: 'var(--ink-2)', fontWeight: 500 }}>
+                                {rtiDraft.central_portal_warning}
+                              </p>
+                            )}
+                            <ol style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <li>
+                                AI agents never auto-file legal requests. Review every line above and verify
+                                it seeks existing official records under Section 2(f).
+                              </li>
+                              <li>
+                                {isUnresolvedRti ? (
+                                  <>
+                                    <strong>Jurisdiction Unresolved:</strong> Confirm whether the public
+                                    authority is a Central Ministry, State department, or local/municipal
+                                    body before filing. Do <em>not</em> assume{' '}
+                                    <code className="font-mono">rtionline.gov.in</code> applies to local
+                                    or state bodies.{' '}
+                                    {rtiDraft.filing_channel ? (
+                                      <span>{rtiDraft.filing_channel}</span>
+                                    ) : (
+                                      <span>
+                                        File through the relevant State/local RTI portal or by
+                                        Registered/Speed Post to the designated Public Information Officer.
+                                      </span>
+                                    )}
+                                  </>
+                                ) : isStateRti ? (
+                                  <>
+                                    <strong>State Public Authority:</strong> Do <em>not</em> submit State
+                                    authority RTIs on Central <code className="font-mono">rtionline.gov.in</code>{' '}
+                                    (applications for State authorities are returned without refund).{' '}
+                                    {safeRtiPortalUrl ? (
+                                      <>
+                                        File via{' '}
+                                        <a
+                                          href={safeRtiPortalUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          style={{ color: 'var(--ep-rti-fg)', textDecoration: 'underline', fontWeight: 600 }}
+                                        >
+                                          {safeRtiPortalUrl}
+                                        </a>
+                                        .
+                                      </>
+                                    ) : (
+                                      <span>
+                                        {rtiDraft.filing_channel ||
+                                          `File via the official ${stateRtiLabel} State RTI Portal or by Registered/Speed Post to the designated State Public Information Officer (SPIO).`}
+                                      </span>
+                                    )}
+                                  </>
+                                ) : (
+                                  <>
+                                    Open{' '}
+                                    <a
+                                      href={safeRtiPortalUrl || 'https://rtionline.gov.in/'}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      style={{ color: 'var(--ep-rti-fg)', textDecoration: 'underline', fontWeight: 600 }}
+                                    >
+                                      {safeRtiPortalUrl || 'https://rtionline.gov.in/'}
+                                    </a>
+                                    , select the Public Authority, and paste the text (strictly ≤500 words per
+                                    Central RTI Rules 2012 Rule 3).
+                                  </>
+                                )}
+                              </li>
+                              <li>
+                                {rtiDraft.fee_note ||
+                                  (isUnresolvedRti
+                                    ? 'Confirm the fee prescribed under the applicable Central or State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory PIO response deadline is 30 days.'
+                                    : isStateRti
+                                      ? 'Pay the fee prescribed under the respective State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory SPIO response deadline is 30 days.'
+                                      : 'Pay the statutory ₹10 fee (exempt for BPL applicants under Section 7(5)). Statutory CPIO response deadline is 30 days (First Appeal under Section 19(1) if unanswered).')}
+                              </li>
+                            </ol>
                           </div>
-                          {rtiDraft.central_portal_warning && (
-                            <p style={{ margin: '0 0 8px', fontSize: 12.5, color: 'var(--ink-2)', fontWeight: 500 }}>
-                              {rtiDraft.central_portal_warning}
-                            </p>
-                          )}
-                          <ol style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            <li>
-                              AI agents never auto-file legal requests. Review every line above and verify
-                              it seeks existing official records under Section 2(f).
-                            </li>
-                            <li>
-                              {isUnresolvedRti ? (
-                                <>
-                                  <strong>Jurisdiction Unresolved:</strong> Confirm whether the public
-                                  authority is a Central Ministry, State department, or local/municipal
-                                  body before filing. Do <em>not</em> assume{' '}
-                                  <code className="font-mono">rtionline.gov.in</code> applies to local
-                                  or state bodies.{' '}
-                                  {rtiDraft.filing_channel ? (
-                                    <span>{rtiDraft.filing_channel}</span>
-                                  ) : (
-                                    <span>
-                                      File through the relevant State/local RTI portal or by
-                                      Registered/Speed Post to the designated Public Information Officer.
-                                    </span>
-                                  )}
-                                </>
-                              ) : isStateRti ? (
-                                <>
-                                  <strong>State Public Authority:</strong> Do <em>not</em> submit State
-                                  authority RTIs on Central <code className="font-mono">rtionline.gov.in</code>{' '}
-                                  (applications for State authorities are returned without refund).{' '}
-                                  {safeRtiPortalUrl ? (
-                                    <>
-                                      File via{' '}
-                                      <a
-                                        href={safeRtiPortalUrl}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        style={{ color: 'var(--ep-rti-fg)', textDecoration: 'underline', fontWeight: 600 }}
-                                      >
-                                        {safeRtiPortalUrl}
-                                      </a>
-                                      .
-                                    </>
-                                  ) : (
-                                    <span>
-                                      {rtiDraft.filing_channel ||
-                                        `File via the official ${stateRtiLabel} State RTI Portal or by Registered/Speed Post to the designated State Public Information Officer (SPIO).`}
-                                    </span>
-                                  )}
-                                </>
-                              ) : (
-                                <>
-                                  Open{' '}
-                                  <a
-                                    href={safeRtiPortalUrl || 'https://rtionline.gov.in/'}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    style={{ color: 'var(--ep-rti-fg)', textDecoration: 'underline', fontWeight: 600 }}
-                                  >
-                                    {safeRtiPortalUrl || 'https://rtionline.gov.in/'}
-                                  </a>
-                                  , select the Public Authority, and paste the text (strictly ≤500 words per
-                                  Central RTI Rules 2012 Rule 3).
-                                </>
-                              )}
-                            </li>
-                            <li>
-                              {rtiDraft.fee_note ||
-                                (isUnresolvedRti
-                                  ? 'Confirm the fee prescribed under the applicable Central or State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory PIO response deadline is 30 days.'
-                                  : isStateRti
-                                    ? 'Pay the fee prescribed under the respective State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory SPIO response deadline is 30 days.'
-                                    : 'Pay the statutory ₹10 fee (exempt for BPL applicants under Section 7(5)). Statutory CPIO response deadline is 30 days (First Appeal under Section 19(1) if unanswered).')}
-                            </li>
-                          </ol>
-                        </div>
+                        )}
                       </>
-                    ) : (
+                    ) : isRtiOnEditorialHold ? null : (
                       <div
                         style={{
                           display: 'flex',

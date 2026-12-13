@@ -1,4 +1,4 @@
-import { countCurrentConfirms } from '../lib/findingReview';
+import { countCurrentConfirms, isRtiHeld } from '../lib/findingReview';
 import {
   DEFAULT_IDLE_WINDOW_SECONDS,
   DEFAULT_LIVE_WINDOW_SECONDS,
@@ -530,7 +530,17 @@ export function normalizeVerification(raw: Record<string, unknown>): PeerVerific
 
 export function normalizeRtiDraft(raw: Record<string, unknown> | null | undefined): RtiDraft | null {
   if (!raw || typeof raw !== 'object') return null;
-  if (!raw.body_text && !raw.subject) return null;
+  const status = optStr(raw.status)?.toLowerCase() ?? 'draft';
+  if (isWithheldFinding(raw)) {
+    return {
+      status: 'quarantined', editorial_hold: true, filing_blocked: true,
+      public_authority: '', cpio_designation: '', rti_portal_url: '', statutory_sections: [],
+      subject: '', body_text: '', word_count: 0, requested_records: [],
+    };
+  }
+  const editorialHold = status === 'editorial_hold' || Boolean(raw.editorial_hold);
+  const filingBlocked = editorialHold || Boolean(raw.filing_blocked);
+  if (!raw.body_text && !raw.subject && !filingBlocked) return null;
   const stateName = optStr(raw.state_name);
   return {
     id: raw.id as string | number | undefined,
@@ -551,17 +561,11 @@ export function normalizeRtiDraft(raw: Record<string, unknown> | null | undefine
       raw.word_count ?? String(raw.body_text || '').trim().split(/\s+/).filter(Boolean).length,
     ),
     requested_records: asArray<string>(raw.requested_records ?? raw.requested_records_json),
-    status: raw.status ? String(raw.status) : 'draft',
+    status,
     editorial_warning: optStr(raw.editorial_notice ?? raw.editorial_warning ?? raw.correction_notice),
-    editorial_hold:
-      raw.editorial_hold !== undefined
-        ? Boolean(raw.editorial_hold)
-        : String(raw.status || '') === 'editorial_hold',
-    filing_blocked:
-      raw.filing_blocked !== undefined
-        ? Boolean(raw.filing_blocked)
-        : String(raw.status || '') === 'editorial_hold',
-    is_preview: raw.is_preview !== undefined ? Boolean(raw.is_preview) : undefined,
+    editorial_hold: editorialHold,
+    filing_blocked: filingBlocked,
+    is_preview: status === 'preview' || (raw.is_preview !== undefined ? Boolean(raw.is_preview) : undefined),
     persisted: raw.persisted !== undefined ? Boolean(raw.persisted) : undefined,
     version: optNum(raw.version) ?? undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
@@ -863,7 +867,8 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     downvotes: Number(raw.downvotes ?? 0),
     vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),
     verifications,
-    has_rti_draft: Boolean(raw.has_rti_draft || rti),
+    has_rti_draft: !isRtiHeld({ status: statusStr, editorial_status: editorialStatus }, rti)
+      && Boolean(raw.has_rti_draft || (rti && !rti.is_preview)),
     suggested_authority: optStr(raw.suggested_authority),
     rti_draft: rti,
     created_at: raw.created_at ? String(raw.created_at) : undefined,

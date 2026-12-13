@@ -448,3 +448,24 @@ test('A quarantine on either level of a finding detail envelope covers the entir
     globalThis.fetch = previous;
   }
 });
+
+test('RTI holds survive missing draft text, conflicting flags and status-only responses', () => {
+  const { normalizeRtiDraft } = mods['src/api/client.ts'];
+  for (const marker of [
+    { status: ' Quarantined ', editorial_hold: false, filing_blocked: false },
+    { status: 'editorial_hold', filing_blocked: false },
+    { editorial_hold: true },
+    { filing_blocked: true },
+  ]) {
+    const draft = normalizeRtiDraft(marker);
+    assert.equal(draft?.filing_blocked, true);
+    const record = normalizeFinding({
+      id: 'held', status: 'verified', has_rti_draft: true,
+      rti_draft: { ...marker, body_text: 'Previous text' },
+    });
+    assert.equal(record.has_rti_draft, false);
+    assert.equal(record.rti_draft.filing_blocked, true);
+  }
+  assert.equal(normalizeRtiDraft({ status: 'draft' }), null);
+  assert.equal(normalizeRtiDraft({ status: 'preview', body_text: 'Example' }).is_preview, true);
+});
