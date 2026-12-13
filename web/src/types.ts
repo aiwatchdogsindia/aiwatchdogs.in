@@ -276,6 +276,7 @@ export interface VisualWebsiteSection {
   internal_count: number;
   w1_check_keys: string[];
   avg_observed_pct: number | null;
+  applicable_hosts_assessed?: number | null;
 }
 
 export interface VisualWebsiteMatrixItem {

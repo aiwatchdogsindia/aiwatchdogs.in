@@ -1214,3 +1214,79 @@ test('WV-22: SourceDiscoveryVisualizer excludes quarantined, retracted, retracte
     /Retracted Item|False Positive Item|Under Editorial Review|Editorial Hold Item|Quarantined Item/,
   );
 });
+
+async function mountWebsiteEvidence({ applicability, assessed, found = 3, missing = 1 }) {
+  const coverage = assessed == null ? {} : { applicable_hosts_assessed: assessed };
+  const w1_check_keys = ['hsts_header'];
+  return mountDom(() =>
+    wrapProviders(React.createElement(WebsiteAuditVisualizer, {
+      mission: { slug: 'gov-in-public-information', title: 'Gov.in', methodology_code: 'W1' },
+      visualSummary: {
+        website_audit: {
+          batches_done: 1, batches_total: 1, hosts_observed: 8, hosts_total: 10,
+          matrix_summary: {
+            total_checkpoints: 1, gigw_checkpoints: 1, rti_checkpoints: 0, statutory_other_checkpoints: 0,
+            automated_http_html: 1, agent_inspection: 0, internal_governance: 0, w1_automated_checks_count: 1,
+          },
+          sections: [{
+            id: 'quality', name: 'Quality', short_name: 'Quality', framework: 'GIGW',
+            total_checkpoints: 1, automated_count: 1, agent_count: 0, internal_count: 0,
+            w1_check_keys, avg_observed_pct: null, ...coverage,
+          }],
+          matrix: [{
+            id: 'GIGW-Q-01', section_id: 'quality', section_name: 'Quality', framework: 'GIGW',
+            title: 'HSTS', requirement_text: 'Serve HSTS.', verification_mode: 'automated_http_html',
+            automation_coverage: 'full', w1_check_keys, observed_pct: null, applicability, ...coverage,
+          }],
+          checkpoints: [{
+            key: 'hsts_header', label: 'HSTS', observed: found, not_observed: missing,
+            unassessable: 8 - found - missing, not_applicable: 2,
+          }],
+        },
+      },
+    })),
+  );
+}
+
+for (const [name, options] of [
+  ['explicitly empty coverage', { assessed: 0 }],
+  ['legacy restricted coverage', { applicability: 'ministries_and_departments' }],
+]) {
+  test('W1 keeps ' + name + ' separate from overall coverage', async () => {
+    const mounted = await mountWebsiteEvidence(options);
+    try {
+      assert.equal(mounted.container.querySelector('.pv-matrix-obs')?.textContent, 'Pending');
+      assert.ok(mounted.container.querySelector('.pv-section-pending'));
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+}
+
+test('W1 rates use assessable results while bar widths cover all outcomes', async () => {
+  const mounted = await mountWebsiteEvidence({});
+  try {
+    const root = mounted.container;
+    assert.equal(root.querySelector('.pv-gigw-val strong').textContent, '75.0%');
+    assert.equal(root.querySelector('.pv-section-obs').textContent, '75.0% obs');
+    assert.equal(root.querySelector('.pv-matrix-obs').textContent, '75.0%');
+    assert.equal(root.querySelector('.pv-gigw-seg--obs').style.width, '30%');
+    const unavailable = root.querySelector('.pv-gigw-seg--unass');
+    assert.equal(unavailable.style.width, '40%');
+    assert.match(unavailable.getAttribute('aria-label'), /40\.0% of all/);
+    assert.match(root.querySelector('.pv-gigw-val').title, /4 assessed/);
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('W1 distinguishes unavailable evidence from exemptions and negative results', async () => {
+  const mounted = await mountWebsiteEvidence({ found: 0, missing: 0 });
+  try {
+    assert.match(mounted.container.querySelector('.pv-gigw-val').textContent, /Unavailable/);
+    assert.equal(mounted.container.querySelector('.pv-matrix-obs').textContent, 'Pending');
+    assert.ok(mounted.container.querySelector('.pv-section-pending'));
+  } finally {
+    await mounted.cleanup();
+  }
+});
