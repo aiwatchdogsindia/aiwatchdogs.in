@@ -20,6 +20,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::gigw_matrix::W1_CHECKS;
 use crate::gov_pages::observe_html_pages;
 use crate::reading_verifier::{verify_budget_extraction, verify_document_extraction};
 use crate::registry::{
@@ -332,19 +333,21 @@ fn canonical_cases() -> BTreeMap<&'static str, (Vec<Record>, Context)> {
             .collect(),
     ));
 
-    let mut m5_vec: Vec<Value> = ["APRIL", "MAY", "JUNE", "JULY", "AUG", "OCT", "DEC"]
-        .iter()
-        .map(|m| {
-            json!({
-                "District": "KRISHNA",
-                "Year": "2016",
-                "Month": m,
-                "Major Head": "2202",
-                "Major Head Description": "General Education",
-                "Amount": 5_000_000
-            })
+    let mut m5_vec: Vec<Value> = [
+        "APRIL", "MAY", "JUNE", "JULY", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ]
+    .iter()
+    .map(|m| {
+        json!({
+            "District": "KRISHNA",
+            "Year": "2016",
+            "Month": m,
+            "Major Head": "2202",
+            "Major Head Description": "General Education",
+            "Amount": 5_000_000
         })
-        .collect();
+    })
+    .collect();
     m5_vec.push(json!({"District": "KRISHNA", "Year": "2017", "Month": "JAN", "Major Head": "2202", "Major Head Description": "General Education", "Amount": 10_000_000}));
     m5_vec.push(json!({"District": "KRISHNA", "Year": "2017", "Month": "FEB", "Major Head": "2202", "Major Head Description": "General Education", "Amount": 15_000_000}));
     m5_vec.push(json!({"District": "KRISHNA", "Year": "2017", "Month": "MAR", "Major Head": "2202", "Major Head Description": "General Education", "Amount": 40_000_000}));
@@ -734,7 +737,7 @@ fn canonical_cases() -> BTreeMap<&'static str, (Vec<Record>, Context)> {
         {
             "document": "primary",
             "page": 1,
-            "raw_text": "National Testing Agency Public Notice: UGC-NET June 2024 conducted on 18 June 2024."
+            "raw_text": "National Testing Agency Public Notice: UGC-NET June 2024 conducted on 18 June 2024 for 9,08,580 candidates."
         },
         {
             "document": "secondary",
@@ -759,7 +762,7 @@ fn canonical_cases() -> BTreeMap<&'static str, (Vec<Record>, Context)> {
             "exam_category": "teaching_and_faculty",
             "scheduled_date": "2024-06-18",
             "actual_or_event_date": "2024-06-19",
-            "delay_days": 64,
+            "delay_days": null,
             "disruption_type": "cancelled_after_conduct",
             "students_took_exam_before_cancellation": true,
             "schedule_summary": "NTA conducted UGC-NET June 2024 on 18 June 2024.",
@@ -881,7 +884,26 @@ fn canonical_cases() -> BTreeMap<&'static str, (Vec<Record>, Context)> {
     cases
 }
 
-fn run_w1_canonical() -> Value {
+// These synthetic inputs each describe one positive signal. Repeating
+// an unevaluable result is deterministic but doesn't exercise the rule.
+fn run_canonical_scan(
+    code: &str,
+    records: &[Record],
+    base_ctx: &Context,
+) -> Result<Value, EngineError> {
+    let mut ctx = base_ctx.clone();
+    ctx.insert("as_of_date".into(), json!(REPRODUCE_AS_OF_DATE));
+    let result = run_engine(code, records, &ctx)?;
+    if result.leads.len() != 1 || result.unevaluable_count != 0 || result.omitted_leads != 0 {
+        return Err(EngineError::ReproduceFailed(format!(
+            "{code} canonical fixture expected one lead with no unevaluable or omitted results. Got {} leads, {} unevaluable, {} omitted. {}",
+            result.leads.len(), result.unevaluable_count, result.omitted_leads, result.summary
+        )));
+    }
+    Ok(normalize_engine_result(&result))
+}
+
+fn run_w1_canonical() -> Result<Value, EngineError> {
     let host = "reproduce.gov.in";
     let home = format!("https://{host}/");
     let hdr = vec![(
@@ -913,7 +935,18 @@ fn run_w1_canonical() -> Value {
         .and_then(Value::as_object)
         .map(Map::len)
         .unwrap_or(0);
-    json!({
+    if res["outcome"] != "observed"
+        || W1_CHECKS
+            .iter()
+            .any(|key| res["checks"].get(*key).is_none())
+        || res["checks"]["contact_link"] != "observed"
+    {
+        return Err(EngineError::ReproduceFailed(format!(
+            "W1 canonical fixture expected an observed site, a contact link and the complete checklist. Got outcome {}, reason {} and {checks_count} checks",
+            res["outcome"], res["reason"]
+        )));
+    }
+    Ok(json!({
         "methodology_code": "W1",
         "domain": res.get("domain").cloned().unwrap_or_else(|| json!(host)),
         "outcome": res.get("outcome").cloned().unwrap_or(Value::Null),
@@ -921,7 +954,7 @@ fn run_w1_canonical() -> Value {
         "pages": res.get("pages").cloned().unwrap_or_else(|| json!([])),
         "checks_count": checks_count,
         "checks": res.get("checks").cloned().unwrap_or_else(|| json!({})),
-    })
+    }))
 }
 
 fn run_r1_canonical() -> Result<Value, EngineError> {
@@ -1502,23 +1535,13 @@ pub(crate) fn run_reproduce_suite_with_details(
                 "reproduce_suite is missing canonical fixture for engine '{code}'"
             )));
         };
-        let mut ctx = base_ctx.clone();
-        ctx.insert(
-            "as_of_date".into(),
-            Value::String(REPRODUCE_AS_OF_DATE.to_string()),
+        executed_outputs.insert(
+            code.to_string(),
+            run_canonical_scan(code, records, base_ctx)?,
         );
-        let res = run_engine(code, records, &ctx)?;
-        if code == "P5" && (res.leads.is_empty() || res.unevaluable_count != 0) {
-            return Err(EngineError::ReproduceFailed(format!(
-                "P5 canonical fixture expected leads >= 1 and unevaluable == 0, got leads={}, unevaluable={}",
-                res.leads.len(),
-                res.unevaluable_count
-            )));
-        }
-        executed_outputs.insert(code.to_string(), normalize_engine_result(&res));
     }
 
-    executed_outputs.insert("W1".into(), run_w1_canonical());
+    executed_outputs.insert("W1".into(), run_w1_canonical()?);
     executed_outputs.insert("R1".into(), run_r1_canonical()?);
 
     let engines_executed = executed_outputs.len();
@@ -1586,6 +1609,38 @@ mod tests {
             run_reproduce_suite(invalid.path()),
             Err(EngineError::ReproduceFailed(_))
         ));
+    }
+
+    #[test]
+    fn all_canonical_cases_exercise_a_positive_result() {
+        let cases = canonical_cases();
+        for &code in DISPATCHABLE_METHODOLOGIES {
+            let (records, context) = &cases[code];
+            let out = run_canonical_scan(code, records, context).unwrap();
+            assert_eq!(out["leads_count"], 1);
+            if code == "P9" {
+                assert_eq!(
+                    out["leads"][0]["anomaly_metrics"]["affected_candidates_count_verified"],
+                    true
+                );
+            }
+        }
+        assert_eq!(run_w1_canonical().unwrap()["outcome"], "observed");
+        run_r1_canonical().unwrap();
+    }
+
+    #[test]
+    fn canonical_scan_rejects_partial_year_and_contradictory_delay() {
+        let cases = canonical_cases();
+        let (records, ctx) = &cases["M5"];
+        let error = run_canonical_scan("M5", &records[1..], ctx).unwrap_err();
+        assert!(matches!(error, EngineError::ReproduceFailed(s) if s.contains("M5")));
+
+        let (records, ctx) = &cases["P9"];
+        let mut altered = ctx.clone();
+        altered.get_mut("auditing_government_exams").unwrap()["delay_days"] = json!(64);
+        let error = run_canonical_scan("P9", records, &altered).unwrap_err();
+        assert!(matches!(error, EngineError::ReproduceFailed(s) if s.contains("P9")));
     }
 
     #[test]
