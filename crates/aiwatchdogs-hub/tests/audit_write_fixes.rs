@@ -3182,6 +3182,11 @@ async fn w2_vb2_awd_h08_h09_h10_h40_sybil_reclaim_disconnect_and_golden_strip() 
         .expect("claim golden R1")
         .expect("claimed");
     let cl_payload = &cl_gold["task"]["payload"];
+    assert_eq!(cl_payload["requires_matching_rows"], true);
+    assert!(!cl_gold["task"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("no_qualifying_records"));
     assert!(cl_payload.get("golden_expected").is_none());
     assert!(cl_payload.get("min_golden_accuracy").is_none());
     assert!(cl_payload.pointer("/context/golden_expected").is_none());

@@ -6,16 +6,21 @@
 //! horizontal triple checks, cross-line figure-mixing anti-spoofing, contextual scale-unit
 //! grounding, and seeded golden calibration.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::numbers::is_valid_comma_grouping;
 use aiwatchdogs_core::safety::{scan_forbidden_terms, scrub_pii_in_value_with_tags};
+use aiwatchdogs_projects::reading::{
+    eci_state_label, reading_page_count, ReadingPageSelection, ECI_SEGMENT_REPORT,
+};
 use aiwatchdogs_projects::SHA256_RE;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::VerificationOutcome;
+mod eci;
 
 pub const DEFAULT_ABS_TOLERANCE: f64 = 0.05;
 pub const DEFAULT_REL_TOLERANCE: f64 = 0.001;
@@ -2375,6 +2380,37 @@ fn build_outcome(
     }
 }
 
+fn check_document_digest(
+    submission: &Map<String, Value>,
+    expected: Option<&str>,
+    checks: &mut Map<String, Value>,
+    errors: &mut Vec<String>,
+) {
+    let digest = submission
+        .get("document_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let valid = if !SHA256_RE.is_match(&digest) {
+        errors.push("document_sha256 must be a valid 64-character hex SHA-256.".into());
+        false
+    } else if let Some(pin) = expected.filter(|&pin| pin != digest) {
+        errors.push(format!(
+            "document_sha256 mismatch (expected {}, got {}).",
+            pin.chars().take(12).collect::<String>(),
+            &digest[..12]
+        ));
+        false
+    } else {
+        true
+    };
+    checks.insert(
+        "document_digest".into(),
+        json!(if valid { "pass" } else { "fail" }),
+    );
+}
+
 fn parse_pos_page(val: Option<&Value>) -> Option<usize> {
     match val {
         Some(Value::Number(n)) => n
@@ -2512,6 +2548,69 @@ pub fn normalize_reading_rows(extraction: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Bind both structured citations and the text used for headings, units and
+/// totals to the assignment. A full PDF may contain many other tables.
+fn assigned_reading_pages<'a>(
+    sub: &Value,
+    pages: &'a BTreeMap<usize, String>,
+    context: &Value,
+) -> Result<Cow<'a, BTreeMap<usize, String>>, String> {
+    let declared = reading_page_count(ctx_get(context, "page_count"))?;
+    let maximum = ctx_get(context, "max_page")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    let limit = declared.into_iter().chain(maximum).min();
+    let selection = ReadingPageSelection::parse(
+        ctx_get(context, "table_pages"),
+        ctx_get(context, "target_pages"),
+        limit,
+    )?;
+    let allowed = |page| selection.contains(page) && limit.is_none_or(|last| page <= last);
+    let check = |value: Option<&Value>, field: &str| {
+        if let Some(page) = parse_pos_page(value) {
+            if !allowed(page) {
+                return Err(format!("{field} ({page}) is outside the assigned pages."));
+            }
+        }
+        Ok(())
+    };
+    for key in ["page", "evidence_page"] {
+        check(sub.get(key), key)?;
+    }
+    if let Some(cited) = sub.get("pages").and_then(Value::as_array) {
+        for (i, page) in cited.iter().enumerate() {
+            check(Some(page), &format!("pages[{i}]"))?;
+        }
+    }
+    if let Some(rows) = sub.get("rows").and_then(Value::as_array) {
+        for (i, row) in rows.iter().enumerate() {
+            check(row.get("page"), &format!("rows[{i}].page"))?;
+        }
+    }
+    if sub.get("no_qualifying_records").and_then(Value::as_bool) == Some(true) {
+        if let Some(count) = selection.selected_count() {
+            if parse_pos_page(sub.get("pages_checked")) != Some(count) {
+                return Err(format!(
+                    "pages_checked must cover the {count} assigned pages."
+                ));
+            }
+        }
+    }
+
+    if pages.keys().all(|&p| allowed(p)) {
+        return Ok(Cow::Borrowed(pages));
+    }
+    let selected: BTreeMap<_, _> = pages
+        .iter()
+        .filter(|(p, _)| allowed(**p))
+        .map(|(&p, text)| (p, text.clone()))
+        .collect();
+    if selected.is_empty() {
+        return Err("No text pages from the document match the assigned pages.".into());
+    }
+    Ok(Cow::Owned(selected))
+}
+
 fn reading_shape_failure(mut checks: Map<String, Value>, message: String) -> VerificationOutcome {
     checks.insert("schema_fields".into(), json!("fail"));
     build_outcome(
@@ -2525,6 +2624,39 @@ fn reading_shape_failure(mut checks: Map<String, Value>, message: String) -> Ver
         None,
         Value::Null,
     )
+}
+
+fn nonzero_total(totals: Option<&Map<String, Value>>) -> bool {
+    totals.is_some_and(|m| m.values().filter_map(to_float).any(|v| v.abs() > 1e-6))
+}
+
+fn has_golden_rows(reference: Option<&Value>) -> bool {
+    reference
+        .and_then(|v| v.get("rows"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty())
+}
+
+/// Offer an empty extraction only for tasks where the verifier permits it.
+/// The hub removes calibration answers before sharing the task.
+pub fn allows_empty_reading(payload: &Map<String, Value>) -> bool {
+    if payload
+        .get("requires_matching_rows")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    let ctx = aiwatchdogs_projects::reading::reading_settings(payload);
+    let doc = ctx
+        .get("document_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    !(doc.eq_ignore_ascii_case("union_budget_sbe")
+        || (doc.eq_ignore_ascii_case(ECI_SEGMENT_REPORT) && ctx.contains_key("eci_state"))
+        || nonzero_total(ctx.get("expected_grand_total").and_then(Value::as_object))
+        || has_golden_rows(ctx.get("golden_expected")))
 }
 
 /// Return `true` when an R1 extraction explicitly declares that the verified document
@@ -2611,6 +2743,11 @@ pub fn verify_budget_extraction(
     if let Err(msg) = normalize_reading_rows(&mut clean_sub) {
         return reading_shape_failure(checks, msg);
     }
+    let assigned = match assigned_reading_pages(&clean_sub, page_texts, context) {
+        Ok(pages) => pages,
+        Err(msg) => return reading_shape_failure(checks, msg),
+    };
+    let page_texts = assigned.as_ref();
     verify_budget_extraction_sanitized(&clean_sub, page_texts, context)
 }
 
@@ -2759,11 +2896,6 @@ fn verify_budget_extraction_sanitized(
     }
 
     // 3. Document digest + page bounds
-    let sub_sha = sub_obj
-        .get("document_sha256")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
     match page_no {
         None => errors.push("'page' must be a positive integer (>= 1).".into()),
         Some(p) => {
@@ -2775,27 +2907,12 @@ fn verify_budget_extraction_sanitized(
         }
     }
 
-    if let Some(exp_sha) = &opts.expected_sha256 {
-        if sub_sha == *exp_sha {
-            checks.insert("document_digest".into(), Value::String("pass".into()));
-        } else {
-            checks.insert("document_digest".into(), Value::String("fail".into()));
-            let exp_pre: String = exp_sha.chars().take(12).collect();
-            let got_pre: String = if sub_sha.is_empty() {
-                "missing".to_string()
-            } else {
-                sub_sha.chars().take(12).collect()
-            };
-            errors.push(format!(
-                "document_sha256 mismatch (expected {exp_pre}, got {got_pre})."
-            ));
-        }
-    } else if SHA256_RE.is_match(&sub_sha) {
-        checks.insert("document_digest".into(), Value::String("pass".into()));
-    } else {
-        checks.insert("document_digest".into(), Value::String("fail".into()));
-        errors.push("Missing valid 64-char hex 'document_sha256'.".into());
-    }
+    check_document_digest(
+        sub_obj,
+        opts.expected_sha256.as_deref(),
+        &mut checks,
+        &mut errors,
+    );
 
     let Some(rows) = sub_obj
         .get("rows")
@@ -3675,7 +3792,13 @@ pub fn verify_document_extraction(
     page_texts: &BTreeMap<usize, String>,
     context: &Value,
 ) -> VerificationOutcome {
-    let opts = parse_options(context);
+    let mut opts = parse_options(context);
+    let assigned_state = (opts.document_type == ECI_SEGMENT_REPORT)
+        .then(|| ctx_get(context, "eci_state"))
+        .flatten();
+    if assigned_state.is_some() {
+        opts.require_text_verification = true;
+    }
 
     let mut checks: Map<String, Value> = Map::new();
     for k in [
@@ -3724,6 +3847,11 @@ pub fn verify_document_extraction(
     if let Err(msg) = normalize_reading_rows(&mut clean_sub) {
         return reading_shape_failure(checks, msg);
     }
+    let assigned = match assigned_reading_pages(&clean_sub, page_texts, context) {
+        Ok(pages) => pages,
+        Err(msg) => return reading_shape_failure(checks, msg),
+    };
+    let page_texts = assigned.as_ref();
 
     if opts.document_type == "union_budget_sbe" {
         let mut res = verify_budget_extraction_sanitized(&clean_sub, page_texts, context);
@@ -4012,31 +4140,12 @@ pub fn verify_document_extraction(
         }
     }
 
-    let sub_sha = sub_obj
-        .get("document_sha256")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if let Some(exp) = &opts.expected_sha256 {
-        if sub_sha != *exp {
-            checks.insert("document_digest".into(), Value::String("fail".into()));
-            let got = if sub_sha.is_empty() {
-                "<missing>"
-            } else {
-                &sub_sha
-            };
-            errors.push(format!(
-                "document_sha256 mismatch: expected {exp}, got {got}."
-            ));
-        } else {
-            checks.insert("document_digest".into(), Value::String("pass".into()));
-        }
-    } else if SHA256_RE.is_match(&sub_sha) {
-        checks.insert("document_digest".into(), Value::String("pass".into()));
-    } else {
-        checks.insert("document_digest".into(), Value::String("fail".into()));
-        errors.push("document_sha256 must be a valid 64-character lowercase hex SHA-256.".into());
-    }
+    check_document_digest(
+        sub_obj,
+        opts.expected_sha256.as_deref(),
+        &mut checks,
+        &mut errors,
+    );
 
     if opts.require_text_verification && !has_text_layer {
         errors.push("No extractable text layer available to verify verbatim quotes.".into());
@@ -4223,9 +4332,11 @@ pub fn verify_document_extraction(
     // grounded on evidence_page (verified against page_texts when text layer exists). Still goes
     // through independent dual-model corroboration on the Hub before clearing the document.
     if is_no_qualifying_sub {
-        let expected_gt_nonzero = opts
-            .expected_grand_total
-            .is_some_and(|m| m.values().filter_map(to_float).any(|v| v.abs() > 1e-6));
+        if assigned_state.is_some() {
+            checks.insert("schema_fields".into(), Value::String("fail".into()));
+            errors.push("A state election assignment requires its printed segments and constituency totals.".into());
+        }
+        let expected_gt_nonzero = nonzero_total(opts.expected_grand_total);
         let printed_gt_nonzero = printed_gt.values().any(|v| v.abs() > 1e-6);
         if expected_gt_nonzero {
             checks.insert("vertical_grand_total".into(), Value::String("fail".into()));
@@ -4240,12 +4351,7 @@ pub fn verify_document_extraction(
                     .into(),
             );
         }
-        let golden_has_rows = opts
-            .golden_expected
-            .and_then(Value::as_object)
-            .and_then(|o| o.get("rows"))
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
+        let golden_has_rows = has_golden_rows(opts.golden_expected);
         let golden_accuracy = evaluate_golden_calibration(
             &[],
             opts.golden_expected,
@@ -4396,7 +4502,8 @@ pub fn verify_document_extraction(
             .is_some_and(|s| s.chars().count() >= 15);
     let is_single_page_doc =
         effective_max_page == Some(1) || (effective_max_page.is_none() && page_texts.len() == 1);
-    let allow_single_row_relaxation = opts.min_rows > 1
+    let allow_single_row_relaxation = assigned_state.is_none()
+        && opts.min_rows > 1
         && !has_gt_or_multi_golden
         && (is_single_page_doc || single_record_declared);
     let min_rows_eff = if allow_single_row_relaxation {
@@ -4450,6 +4557,10 @@ pub fn verify_document_extraction(
     let mut unverified_scan_rows = 0usize;
     let mut seen_col_unit_mults: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let default_page = page_num.unwrap_or(0);
+    let mut eci_report = (opts.document_type == ECI_SEGMENT_REPORT).then(|| {
+        let state = assigned_state.map(|v| eci_state_label(v).unwrap_or_default());
+        eci::Report::index(&page_indices, state)
+    });
 
     for (idx, row_val) in rows_slice.iter().enumerate() {
         let Some(row) = row_val.as_object() else {
@@ -4982,7 +5093,20 @@ pub fn verify_document_extraction(
                             }
                         }
                         let mut row_str_unquoted = false;
+                        if let Some(report) = &mut eci_report {
+                            if let Err(field) = report.check_row(r_page, &norm_q, row) {
+                                grounded_failed += 1;
+                                errors.push(format!(
+                                    "rows[{idx}] {field} must match its printed election row on page {r_page}."
+                                ));
+                            }
+                        }
                         for (fname, fval) in str_fields_to_check {
+                            if eci_report.is_some()
+                                && matches!(fname, "state" | "parliamentary_constituency")
+                            {
+                                continue;
+                            }
                             let nf = norm_text(fval);
                             if nf.is_empty() || norm_quote_matches_text(&nf, &norm_q) {
                                 continue;
@@ -5066,6 +5190,12 @@ pub fn verify_document_extraction(
         }
     }
 
+    if let Some(report) = &eci_report {
+        if let Err(message) = report.check_complete() {
+            checks.insert("schema_fields".into(), Value::String("fail".into()));
+            errors.push(message);
+        }
+    }
     if checks.get("schema_fields").and_then(Value::as_str) != Some("fail") {
         let schema_bad = errors.iter().any(|e| {
             e.contains("missing required field")
@@ -5224,6 +5354,74 @@ mod tests {
     use serde_json::json;
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn selected_pages_apply_to_every_citation_with_or_without_source_text() {
+        let ctx = json!({"document_type":"public_record","page_count":5,
+            "table_pages":[1,5],"target_pages":[2,4],"required_fields":["label"],"numeric_fields":["count"]});
+        let text = "South district registered 14 cases";
+        let pages = BTreeMap::from([
+            (2, text.to_owned()),
+            (3, text.to_owned()),
+            (4, text.to_owned()),
+        ]);
+        let good = json!({"document_sha256":SHA_A,"page":2,"pages":[2,4],
+            "rows":[{"page":4,"label":"South district","count":14,"verbatim_quote":text}]});
+        for source in [&pages, &BTreeMap::new()] {
+            let result = verify_document_extraction(&good, source, &ctx);
+            assert!(result.accepted, "{:?}", result.errors);
+            for location in ["/page", "/pages/1", "/rows/0/page"] {
+                let mut wrong = good.clone();
+                *wrong.pointer_mut(location).unwrap() = json!(3);
+                let result = verify_document_extraction(&wrong, source, &ctx);
+                assert!(!result.accepted, "{location}");
+                assert!(
+                    result.errors.iter().any(|e| e.contains("assigned pages")),
+                    "{:?}",
+                    result.errors
+                );
+            }
+            let mut negative = json!({"document_sha256":SHA_A,"page":2,"pages_checked":2,"rows":[],
+                "no_qualifying_records":true,"no_qualifying_reason":"Only district totals appear in this table.",
+                "evidence_page":2,"evidence_quote":text});
+            assert!(verify_document_extraction(&negative, source, &ctx).accepted);
+            for n in [1, 3] {
+                negative["pages_checked"] = json!(n);
+                assert!(!verify_document_extraction(&negative, source, &ctx).accepted);
+            }
+            negative["pages_checked"] = json!(2);
+            negative["evidence_page"] = json!(3);
+            assert!(!verify_document_extraction(&negative, source, &ctx).accepted);
+        }
+        // More supplied text must never extend a declared document boundary.
+        let shorter = json!({"document_type":"public_record","page_count":3});
+        assert!(!verify_document_extraction(&good, &pages, &shorter).accepted);
+        let nested = json!({"reading":{"document_type":"public_record","table_pages":[2,3]}});
+        assert!(!verify_document_extraction(&good, &pages, &nested).accepted);
+        let invalid = json!({"document_type":"public_record","target_pages":[2,null,4]});
+        assert!(!verify_document_extraction(&good, &pages, &invalid).accepted);
+    }
+
+    #[test]
+    fn selected_budget_tables_require_in_range_rows_and_anchors() {
+        let text = "Budget 2024-25 Total\n1. Road Works 100.00\nGrand Total 100.00";
+        let pages = BTreeMap::from([(1, text.to_string()), (2, text.to_string())]);
+        let ctx = json!({"document_type":"union_budget_sbe","table_pages":[2,2],"expected_grand_total":{"be":100}});
+        let mut sub = json!({"document_sha256":SHA_A,"page":2,"column_headers":["Budget 2024-25"],
+            "printed_grand_total":{"be":100},"rows":[{"page":2,"label":"Road Works","be":100,"verbatim_quote":"1. Road Works 100.00"}]});
+        for verify in [verify_document_extraction, verify_budget_extraction] {
+            let ok = verify(&sub, &pages, &ctx);
+            assert!(ok.accepted, "{:?}", ok.errors);
+            sub["rows"][0]["page"] = json!(1);
+            assert!(!verify(&sub, &pages, &ctx).accepted);
+            sub["rows"][0]["page"] = json!(2);
+            let only_outside = BTreeMap::from([
+                (1, text.to_string()),
+                (2, "1. Road Works 100.00".to_string()),
+            ]);
+            assert!(!verify(&sub, &only_outside, &ctx).accepted);
+        }
+    }
 
     #[test]
     fn reading_shape_rejects_conflicting_empty_and_invalid_page_claims() {
@@ -5501,6 +5699,28 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains("missing required field 'scheme_code'")));
+    }
+
+    #[test]
+    fn reading_digest_rejects_matching_malformed_pins() {
+        let pages = BTreeMap::from([(
+            1,
+            "Budget 2024-25 Total\n1. Road Works 100.00\nGrand Total 100.00\n".to_owned(),
+        )]);
+        for kind in ["union_budget_sbe", "public_record"] {
+            for pin in ["short".to_string(), "z".repeat(64)] {
+                let report = json!({
+                    "document_sha256":pin, "page":1,
+                    "column_headers":["Budget 2024-25"],"printed_grand_total":{"be":100.0},
+                    "rows":[{"page":1,"label":"Road Works","be":100.0,
+                        "verbatim_quote":"1. Road Works 100.00"}]
+                });
+                let ctx = json!({"document_type":kind,"expected_sha256":pin});
+                let result = verify_document_extraction(&report, &pages, &ctx);
+                assert_eq!(result.checks["document_digest"], "fail", "{kind}");
+                assert!(!result.accepted);
+            }
+        }
     }
 
     #[test]

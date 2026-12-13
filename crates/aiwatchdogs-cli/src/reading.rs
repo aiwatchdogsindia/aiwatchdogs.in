@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use aiwatchdogs_core::safety::{scrub_pii, truncate_preserving_redaction_tokens};
 use aiwatchdogs_engines::{verify_document_extraction, VerificationOutcome};
-use aiwatchdogs_projects::reading::reading_settings;
+use aiwatchdogs_projects::reading::{
+    eci_state_label, reading_page_count, reading_settings, ReadingPageSelection, ECI_SEGMENT_REPORT,
+};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -199,6 +201,32 @@ fn is_s1_derived_reading(payload: &Map<String, Value>, reading_ctx: &Map<String,
             .is_some_and(|s| !s.trim().is_empty())
 }
 
+/// A state assignment is reviewed project metadata. Never promote
+/// volunteer discovery prose into the extraction template.
+fn election_state<'a>(
+    payload: &Map<String, Value>,
+    ctx: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    if !ctx
+        .get("document_type")?
+        .as_str()?
+        .trim()
+        .eq_ignore_ascii_case(ECI_SEGMENT_REPORT)
+        || is_s1_derived_reading(payload, ctx)
+    {
+        return None;
+    }
+    ctx.get("eci_state").and_then(eci_state_label)
+}
+
+fn set_election_example(row: &mut Map<String, Value>, state: &str) {
+    row.insert("state".into(), json!(state));
+    row.insert(
+        "assembly_segment".into(),
+        json!("<printed segment name, or null for a PC total>"),
+    );
+}
+
 fn format_untrusted_metadata_block(
     task: &Value,
     payload: &Map<String, Value>,
@@ -248,11 +276,11 @@ pub struct ReadingPagesOutput {
     pub truncated: bool,
 }
 
-fn scope_pages_strict(
-    all_pages: &BTreeMap<usize, String>,
+fn scope_pages_strict<T: Clone>(
+    all_pages: &BTreeMap<usize, T>,
     table_pages: Option<&[usize]>,
     target_pages: Option<&[usize]>,
-) -> Result<BTreeMap<usize, String>, String> {
+) -> Result<BTreeMap<usize, T>, String> {
     if let Some(tp) = target_pages {
         if !tp.is_empty() {
             if tp.contains(&0) {
@@ -274,7 +302,7 @@ fn scope_pages_strict(
                     all_pages.len()
                 ));
             }
-            let scoped: BTreeMap<usize, String> = all_pages
+            let scoped: BTreeMap<usize, T> = all_pages
                 .iter()
                 .filter(|(p, _)| wanted.contains(p))
                 .map(|(&p, t)| (p, t.clone()))
@@ -309,7 +337,7 @@ fn scope_pages_strict(
                         all_pages.len()
                     ));
                 }
-                let scoped: BTreeMap<usize, String> = all_pages
+                let scoped: BTreeMap<usize, T> = all_pages
                     .iter()
                     .filter(|(&p, _)| p >= start_p && p <= end_p)
                     .map(|(&p, t)| (p, t.clone()))
@@ -405,11 +433,26 @@ pub fn extract_records_to_reading_pages(
     let total_records = records.len();
     let limit = max_records.max(1).min(total_records);
     let chunk_size = rows_per_page.max(1);
+    let scoped = has_page_selection(table_pages, target_pages);
+    // Select from the full page index, then materialize just the requested
+    // records. Keep the original page and row numbers in every citation.
+    let indexed: BTreeMap<_, _> = records[..if scoped { total_records } else { limit }]
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(idx, chunk)| (idx + 1, chunk))
+        .collect();
+    let selected = if scoped {
+        scope_pages_strict(&indexed, table_pages, target_pages)?
+    } else {
+        indexed
+    };
+    let included_records: usize = selected.values().map(|chunk| chunk.len()).sum();
+    if included_records > limit {
+        return Err(format!("Requested pages contain {included_records} records, exceeding the {limit}-record reading limit."));
+    }
     let mut pages = BTreeMap::new();
-    let mut page_record_counts: BTreeMap<usize, usize> = BTreeMap::new();
-    for (idx, chunk) in records[..limit].chunks(chunk_size).enumerate() {
-        let page_no = idx + 1;
-        let base_row = idx * chunk_size;
+    for (page_no, chunk) in selected {
+        let base_row = (page_no - 1) * chunk_size;
         let lines: Vec<String> = chunk
             .iter()
             .enumerate()
@@ -419,23 +462,67 @@ pub fn extract_records_to_reading_pages(
                 format!("Row {row_num}: {row_json}")
             })
             .collect();
-        page_record_counts.insert(page_no, chunk.len());
         pages.insert(page_no, lines.join("\n"));
     }
-    let scoped = scope_pages_strict(&pages, table_pages, target_pages)?;
-    let included_records: usize = scoped
-        .keys()
-        .filter_map(|p| page_record_counts.get(p).copied())
-        .sum();
     let omitted_records = total_records.saturating_sub(included_records);
     let truncated = omitted_records > 0;
     Ok(ReadingPagesOutput {
-        pages: scoped,
+        pages,
         total_records,
         included_records,
         omitted_records,
         truncated,
     })
+}
+
+fn has_page_selection(table: Option<&[usize]>, target: Option<&[usize]>) -> bool {
+    table.is_some_and(|pages| !pages.is_empty()) || target.is_some_and(|pages| !pages.is_empty())
+}
+
+/// Use one page selection for manual claims, scan rendering and workers.
+pub fn prepare_reading_pages(
+    payload: &Map<String, Value>,
+    records: &[Map<String, Value>],
+) -> Result<(ReadingPageSelection, ReadingPagesOutput), String> {
+    let ctx = reading_settings(payload);
+    let selection = ReadingPageSelection::parse(
+        ctx.get("table_pages"),
+        ctx.get("target_pages"),
+        reading_page_count(ctx.get("page_count"))?,
+    )?;
+    let (table, target) = selection.hints();
+    let output = extract_records_to_reading_pages(records, table, target, 200, 25)?;
+    Ok((selection, output))
+}
+
+/// Manual bundles expose their omission counts for inspection. An automatic
+/// reader may only submit when it receives the entire requested scope.
+pub(crate) fn automatic_reading_pages(
+    payload: &Map<String, Value>,
+    records: &[Map<String, Value>],
+) -> Result<BTreeMap<usize, String>, String> {
+    let (selection, reading) = prepare_reading_pages(payload, records)?;
+    if reading.truncated && selection == ReadingPageSelection::All {
+        return Err(format!("Only {} of {} rows fit in an automatic reading. Select a smaller page range or inspect the source manually.",reading.included_records,reading.total_records));
+    }
+    Ok(reading.pages)
+}
+
+fn reading_page_block(page: usize, text: &str) -> String {
+    format!("--- PAGE {page} ---\n{text}\n")
+}
+
+fn check_reading_prompt_size(pages: &BTreeMap<usize, String>) -> Result<(), ReadingError> {
+    let mut remaining = MAX_READING_PROMPT_CHARS;
+    for (&number, text) in pages {
+        let length = reading_page_block(number, "")
+            .len()
+            .saturating_add(text.chars().count());
+        remaining = remaining.checked_sub(length).ok_or_else(|| ReadingError::ExtractionFailed(
+            format!("Page {number} would be omitted or truncated at the {MAX_READING_PROMPT_CHARS}-character reading limit. Select a smaller page range or inspect the source manually.")
+        ))?;
+    }
+    Ok(())
 }
 
 fn clean_hex64(raw: &str) -> String {
@@ -491,7 +578,7 @@ pub fn build_budget_reading_prompt(
         if remaining == 0 {
             break;
         }
-        let chunk = format!("--- PAGE {pno} ---\n{txt}\n");
+        let chunk = reading_page_block(pno, txt);
         let taken: String = chunk.chars().take(remaining).collect();
         remaining = remaining.saturating_sub(taken.chars().count());
         if !taken.is_empty() {
@@ -667,7 +754,7 @@ pub fn build_generalized_reading_prompt(
     }
     let mut total_chars = 0usize;
     for (&pno, txt) in page_texts {
-        let block = format!("--- PAGE {pno} ---\n{txt}\n");
+        let block = reading_page_block(pno, txt);
         let b_len = block.chars().count();
         if total_chars + b_len > MAX_READING_PROMPT_CHARS {
             let rem = MAX_READING_PROMPT_CHARS.saturating_sub(total_chars);
@@ -711,6 +798,13 @@ pub fn build_generalized_reading_prompt(
         "verbatim_quote".into(),
         json!("<exact verbatim substring from that page containing the row's label and figures>"),
     );
+
+    let election_rule = if let Some(state) = election_state(payload, reading_ctx) {
+        set_election_example(&mut sample_row, state);
+        "Use the state in the example. Copy every assembly segment and each PC total exactly once. Include PC:- in the total quote and leave assembly_segment null on the total. Exclude other states and state summaries.\n"
+    } else {
+        ""
+    };
 
     let mut schema_example = Map::new();
     schema_example.insert("document_sha256".into(), json!(safe_sha));
@@ -770,7 +864,7 @@ pub fn build_generalized_reading_prompt(
          Required fields per row: {}\n\
          Numeric fields per row: {}\n\
          {gt_line}\
-         Minimum rows expected: {min_rows}\n\
+         {election_rule}Minimum rows expected: {min_rows}\n\
          Required document_sha256: {safe_sha}\n\n\
          RULES:\n\
          1. Extract every matching public-record item into `rows`.\n\
@@ -841,6 +935,10 @@ pub async fn run_llm_budget_extraction<F>(
 where
     F: Fn() -> bool,
 {
+    if abort_check() {
+        return Err(ReadingError::LeaseLost);
+    }
+    check_reading_prompt_size(page_texts)?;
     let empty_map = Map::new();
     let payload = task
         .get("payload")
@@ -856,6 +954,9 @@ where
         .to_string();
 
     let mut verify_ctx = Map::new();
+    if let Some(state) = election_state(payload, reading_ctx) {
+        verify_ctx.insert("eci_state".into(), json!(state));
+    }
     verify_ctx.insert("document_type".into(), Value::String(doc_type));
     verify_ctx.insert(
         "expected_sha256".into(),
@@ -882,13 +983,23 @@ where
         .unwrap_or(1)
         .max(1);
     verify_ctx.insert("min_rows".into(), json!(min_rows));
-    let mut max_page = reading_ctx
+    if let Some(require_text) = reading_ctx
+        .get("require_text_verification")
+        .and_then(Value::as_bool)
+    {
+        verify_ctx.insert("require_text_verification".into(), json!(require_text));
+    }
+    for key in ["table_pages", "target_pages"] {
+        if let Some(value) = reading_ctx.get(key) {
+            verify_ctx.insert(key.into(), value.clone());
+        }
+    }
+    // A bundle can cover just part of a longer assigned document.
+    let max_page = reading_ctx
         .get("page_count")
         .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    if let Some(&last_p) = page_texts.keys().next_back() {
-        max_page = Some(max_page.map_or(last_p, |m| m.max(last_p)));
-    }
+        .and_then(|v| usize::try_from(v).ok())
+        .or_else(|| page_texts.keys().next_back().copied());
     if let Some(mp) = max_page {
         verify_ctx.insert("max_page".into(), json!(mp));
     }
@@ -1844,6 +1955,10 @@ pub fn build_coding_agent_reading_bundle_with_meta(
         json!("<exact verbatim substring copied from page_texts>"),
     );
 
+    let assigned_state = election_state(payload, reading_ctx);
+    if let Some(state) = assigned_state {
+        set_election_example(&mut sample_row, state);
+    }
     let mut extraction_template = Map::new();
     extraction_template.insert("document_sha256".into(), json!(sha256));
     extraction_template.insert("page".into(), json!(first_page));
@@ -1898,6 +2013,7 @@ pub fn build_coding_agent_reading_bundle_with_meta(
         "expected_grand_total",
         "required_fields",
         "numeric_fields",
+        "require_text_verification",
         "page_count",
         "min_rows",
         "periods",
@@ -1920,6 +2036,9 @@ pub fn build_coding_agent_reading_bundle_with_meta(
         "max_records",
     ];
     let mut public_reading_ctx = Map::new();
+    if let Some(state) = assigned_state {
+        public_reading_ctx.insert("eci_state".into(), json!(state));
+    }
     for (k, v) in reading_ctx {
         if !ALLOWED_PUBLIC_READING_KEYS.contains(&k.as_str()) {
             continue;
@@ -2311,22 +2430,24 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
                 "whisper": "<optional short public summary>",
             }),
         );
-        common.insert(
-            "no_qualifying_records_template".into(),
-            json!({
-                "outcome": "reading_extraction",
-                "extraction": {
-                    "document_sha256": eff_sha,
-                    "no_qualifying_records": true,
-                    "rows": [],
-                    "pages_checked": page_texts.len().max(1),
-                    "evidence_page": 1,
-                    "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
-                    "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>",
-                },
-                "whisper": "<optional short public summary>",
-            }),
-        );
+        if aiwatchdogs_engines::reading_verifier::allows_empty_reading(payload) {
+            common.insert(
+                "no_qualifying_records_template".into(),
+                json!({
+                    "outcome": "reading_extraction",
+                    "extraction": {
+                        "document_sha256": eff_sha,
+                        "no_qualifying_records": true,
+                        "rows": [],
+                        "pages_checked": page_texts.len().max(1),
+                        "evidence_page": page_texts.keys().next().copied().unwrap_or(1),
+                        "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
+                        "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>",
+                    },
+                    "whisper": "<optional short public summary>",
+                }),
+            );
+        }
         return Value::Object(common);
     }
 
@@ -2672,13 +2793,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn swarm_templates_only_offer_eligible_negative_readings_on_selected_pages() {
+        let pages = BTreeMap::from([
+            (6, "District statistics".to_owned()),
+            (8, "Additional material".to_owned()),
+        ]);
+        let build = |ctx: Value| {
+            let lease = json!({"task":{"id":"r1-template","methodology_code":"R1","task_type":"extract_data",
+                "payload":{"context":{"reading":ctx}}}});
+            build_coding_agent_swarm_bundle(
+                &lease,
+                &pages,
+                Some(&"a".repeat(64)),
+                &BTreeMap::new(),
+                &[],
+                None,
+            )
+        };
+        let yes =
+            build(json!({"document_type":"public_record","target_pages":[8,6],"page_count":12}));
+        let negative = &yes["no_qualifying_records_template"]["extraction"];
+        assert_eq!(negative["evidence_page"], 6);
+        assert_eq!(negative["pages_checked"], 2);
+        for reading in [
+            json!({"document_type":"union_budget_sbe"}),
+            json!({"document_type":"public_record","expected_grand_total":{"count":"1,200"}}),
+            json!({"document_type":"public_record","golden_expected":{"rows":[{"label":"East"}]}}),
+        ] {
+            assert!(build(reading)
+                .get("no_qualifying_records_template")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn scoped_election_templates_include_the_region_only_for_direct_assignments() {
+        let mut task = json!({"id":"eci-test","methodology_code":"R1","type":"extract_data","payload":{"context":{"reading":{
+            "document_type":ECI_SEGMENT_REPORT, "eci_state":"Dadra & Nagar Haveli and Daman & Diu",
+            "required_fields":["label","state","parliamentary_constituency","total_electors"]
+        }}}});
+        let pages = BTreeMap::from([(266, "Printed election table".to_owned())]);
+        let sha = "a".repeat(64);
+        let bundle_for = |t: &Value| {
+            build_coding_agent_reading_bundle(&json!({"task":t}), &pages, &sha, &BTreeMap::new())
+        };
+        let bundle = bundle_for(&task);
+        let state = "Dadra & Nagar Haveli and Daman & Diu";
+        assert_eq!(bundle["reading_context"]["eci_state"], state);
+        let swarm = build_coding_agent_swarm_bundle(
+            &json!({"task":task}),
+            &pages,
+            Some(&sha),
+            &BTreeMap::new(),
+            &[],
+            None,
+        );
+        assert_eq!(swarm["stage"], "R1_document_reading");
+        assert!(swarm.get("no_qualifying_records_template").is_none());
+        assert_eq!(bundle["extraction_template"]["rows"][0]["state"], state);
+        assert!(bundle["extraction_template"]["rows"][0]
+            .get("assembly_segment")
+            .is_some());
+        let (_, prompt) = build_reading_prompt_for_task(&task, &pages, &sha, None);
+        assert!(prompt.contains(state) && prompt.contains("PC:-"));
+        task["payload"]["discovered_by_task_id"] = json!("volunteer");
+        assert!(bundle_for(&task)["reading_context"]
+            .get("eci_state")
+            .is_none());
+        task["payload"]["discovered_by_task_id"] = Value::Null;
+        task["payload"]["context"]["reading"]["eci_state"] = json!("State\nnot a region");
+        assert!(bundle_for(&task)["reading_context"]
+            .get("eci_state")
+            .is_none());
+    }
+
+    #[test]
     fn reading_schema_dispatch_agrees_for_nested_and_legacy_discoveries() {
         let mut task = json!({
             "id": "r1-1",
             "payload": {
                 "hub_spawned": true,
                 "discovered_by_task_id": "s1-1",
-                "context": {"reading": {"extraction_schema": {
+                "context": {"reading": {"require_text_verification": true, "extraction_schema": {
                     "document_type": "district_roster",
                     "required_fields": ["district"],
                     "numeric_fields": ["count"],
@@ -2697,6 +2893,7 @@ mod tests {
         assert!(prompt.contains("Document type: district_roster"));
         assert!(prompt.contains("Minimum rows expected: 2"));
         let bundle = bundle_for(&task);
+        assert_eq!(bundle["reading_context"]["require_text_verification"], true);
         assert_eq!(
             bundle["reading_context"]["document_type"],
             "district_roster"
@@ -2960,6 +3157,30 @@ mod tests {
             "payload": {"context": {"reading": {"document_type": "union_budget_sbe"}}}
         });
 
+        // A small valid first page must not hide a truncated second page.
+        for kind in ["public_record", "union_budget_sbe"] {
+            let too_long = BTreeMap::from([
+                (1, "Official table with numbers".to_owned()),
+                (2, "न".repeat(MAX_READING_PROMPT_CHARS)),
+            ]);
+            let mut scoped = task.clone();
+            scoped["payload"]["context"]["reading"]["document_type"] = json!(kind);
+            let result = run_llm_budget_extraction(
+                &scoped,
+                &too_long,
+                &"a".repeat(64),
+                &cfg,
+                &tracker,
+                1,
+                Duration::from_secs(5),
+                None,
+                || false,
+            )
+            .await;
+            assert!(matches!(result, Err(ReadingError::ExtractionFailed(_))));
+            assert_eq!(tracker.snapshot().calls_made, 0);
+        }
+
         let res = run_llm_budget_extraction(
             &task,
             &pages,
@@ -3041,6 +3262,100 @@ mod tests {
         let scoped_table =
             extract_pdf_pages_for_reading(&records, Some(&[1, 2]), None).expect("table 1..=2 ok");
         assert_eq!(scoped_table.len(), 2);
+    }
+
+    #[test]
+    fn automatic_reading_size_includes_headers_and_counts_characters() {
+        let room = MAX_READING_PROMPT_CHARS - reading_page_block(13, "").len();
+        let mut pages = BTreeMap::from([(13, "न".repeat(room))]);
+        assert!(check_reading_prompt_size(&pages).is_ok());
+        pages.get_mut(&13).unwrap().push('x');
+        assert!(check_reading_prompt_size(&pages).is_err());
+    }
+
+    fn payload_for_pages(ctx: Value) -> Map<String, Value> {
+        Map::from_iter([("context".into(), json!({"reading":ctx}))])
+    }
+
+    #[test]
+    fn page_hints_do_not_drop_invalid_entries_or_fall_back_to_the_document() {
+        let records: Vec<_> = (1..=3)
+            .map(|p| {
+                Map::from_iter([
+                    ("page".to_string(), json!(p)),
+                    ("raw_text".to_string(), json!(format!("Page {p}"))),
+                ])
+            })
+            .collect();
+        for ctx in [
+            json!({"target_pages":[2,"oops"]}),
+            json!({"target_pages":"bad","table_pages":[2,3]}),
+            json!({"target_pages":[2,4],"page_count":3}),
+            json!({"table_pages":[2,null,3]}),
+            json!({"table_pages":[2,3],"page_count":2}),
+            json!({"table_pages":[3,1]}),
+            json!({"page_count":0}),
+            json!({"target_pages":[1,0]}),
+        ] {
+            let payload = payload_for_pages(ctx.clone());
+            assert!(prepare_reading_pages(&payload, &records).is_err(), "{ctx}");
+            assert!(
+                automatic_reading_pages(&payload, &records).is_err(),
+                "{ctx}"
+            );
+        }
+        for (ctx, expected) in [
+            (
+                json!({"target_pages":[3,1,1],"table_pages":[1,3]}),
+                vec![1, 3],
+            ),
+            (json!({"target_pages":[2],"table_pages":[2]}), vec![2]),
+            (json!({"target_pages":[],"table_pages":[2,3]}), vec![2, 3]),
+            (json!({"target_pages":null}), vec![1, 2, 3]),
+        ] {
+            let payload = payload_for_pages(ctx);
+            let (_, manual) = prepare_reading_pages(&payload, &records).unwrap();
+            let automatic = automatic_reading_pages(&payload, &records).unwrap();
+            assert_eq!(automatic.keys().copied().collect::<Vec<_>>(), expected);
+            assert_eq!(manual.pages, automatic);
+        }
+    }
+
+    #[test]
+    fn scoped_structured_reading_selects_pages_before_limiting_rows() {
+        let records: Vec<_> = (1..=226)
+            .map(|i| Map::from_iter([("value".to_owned(), json!(i))]))
+            .collect();
+        assert!(automatic_reading_pages(&Map::new(), &records).is_err());
+        assert!(
+            automatic_reading_pages(&payload_for_pages(json!({"target_pages":[]})), &records)
+                .is_err()
+        );
+        assert_eq!(
+            automatic_reading_pages(&payload_for_pages(json!({"target_pages":[9,10]})), &records)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            automatic_reading_pages(&Map::new(), &records[..200])
+                .unwrap()
+                .len(),
+            8
+        );
+        let target =
+            extract_records_to_reading_pages(&records, None, Some(&[9, 10]), 200, 25).unwrap();
+        assert_eq!(target.included_records, 26);
+        assert_eq!(target.omitted_records, 200);
+        assert!(target.pages[&9].starts_with("Row 201:"));
+        assert!(target.pages[&10].starts_with("Row 226:"));
+        let table =
+            extract_records_to_reading_pages(&records, Some(&[9, 10]), None, 200, 25).unwrap();
+        assert_eq!(target.pages, table.pages);
+        assert!(extract_records_to_reading_pages(&records, None, Some(&[11]), 200, 25).is_err());
+        // The previous implementation silently returned half a requested page.
+        assert!(extract_records_to_reading_pages(&records, None, Some(&[2]), 23, 25).is_err());
+        assert!(extract_records_to_reading_pages(&records, None, Some(&[1, 2]), 49, 25).is_err());
     }
 
     #[test]

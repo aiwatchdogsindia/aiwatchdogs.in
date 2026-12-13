@@ -77,38 +77,53 @@ fn repo_projects_dir() -> PathBuf {
     repo_root().join("projects")
 }
 
-/// Build a tiny, valid, pure-ASCII PDF 1.4 containing `text` on page 1 so PDF parsers extract it cleanly.
-fn build_minimal_pdf(text: &str) -> Vec<u8> {
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)");
-    let stream_body = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
-    let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
-    let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
-    let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n";
-    let obj4 = format!(
-        "4 0 obj\n<< /Length {} >>\nstream\n{stream_body}\nendstream\nendobj\n",
-        stream_body.len()
-    );
-    let obj5 = "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n";
-
-    let mut pdf = Vec::new();
-    pdf.extend_from_slice(b"%PDF-1.4\n");
-    let mut offsets = Vec::new();
-    for obj in [obj1, obj2, obj3, obj4.as_str(), obj5] {
+/// Build a PDF 1.4 with one text stream per page for native CLI tests.
+fn build_pdf(pages: &[&str]) -> Vec<u8> {
+    let font_id = 3 + 2 * pages.len();
+    let kids = (3..3 + pages.len())
+        .map(|id| format!("{id} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()),
+    ];
+    for idx in 0..pages.len() {
+        let stream_id = 3 + pages.len() + idx;
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {stream_id} 0 R /Resources << /Font << /F1 {font_id} 0 R >> >> >>"));
+    }
+    for text in pages {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let body = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{body}\nendstream",
+            body.len()
+        ));
+    }
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned());
+    let size = objects.len() + 1;
+    let mut pdf = "%PDF-1.4\n".to_owned();
+    let mut offsets = vec![];
+    for (i, body) in objects.iter().enumerate() {
         offsets.push(pdf.len());
-        pdf.extend_from_slice(obj.as_bytes());
+        pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
     }
-    let xref_offset = pdf.len();
-    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
-    for off in offsets {
-        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    let xref = pdf.len();
+    pdf.push_str(&format!("xref\n0 {size}\n0000000000 65535 f \n"));
+    for offset in offsets {
+        pdf.push_str(&format!("{offset:010} 00000 n \n"));
     }
-    pdf.extend_from_slice(
-        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
-    );
-    pdf
+    pdf.push_str(&format!(
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    ));
+    pdf.into_bytes()
+}
+
+fn build_minimal_pdf(text: &str) -> Vec<u8> {
+    build_pdf(&[text])
 }
 
 /// Build an M1 CSV that deterministically triggers a high-confidence single-bidder concentration lead.
@@ -596,6 +611,130 @@ fn verify_reading_enforces_pdf_sha256_and_parses_pdf_strictly() {
     );
     let parsed: Value = serde_json::from_str(&ok_out).expect("json");
     assert_eq!(parsed["accepted"], true);
+
+    // A matching CLI flag and PDF cannot override a different bundled source.
+    let mut bundle: Value = serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
+    bundle["document_sha256"] = json!(wrong_sha);
+    fs::write(&bundle_path, bundle.to_string()).unwrap();
+    let conflict = Command::new(cli_bin())
+        .arg("verify-reading")
+        .arg(&sub_path)
+        .arg("--bundle")
+        .arg(&bundle_path)
+        .arg("--pdf")
+        .arg(&pdf_path)
+        .args(["--sha256", &good_sha])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("SHA-256 mismatch"));
+
+    bundle["document_sha256"] = json!(good_sha.to_ascii_uppercase());
+    let verify = |data: &Value| {
+        fs::write(&bundle_path, data.to_string()).unwrap();
+        Command::new(cli_bin())
+            .arg("verify-reading")
+            .arg(&sub_path)
+            .arg("--bundle")
+            .arg(&bundle_path)
+            .args(["--sha256", &good_sha])
+            .output()
+            .unwrap()
+    };
+    assert!(verify(&bundle).status.success());
+    for invalid in [
+        json!([]),
+        json!({"0":"zero"}),
+        json!({"1":false}),
+        json!({"1":"text","01":"other"}),
+    ] {
+        bundle["page_texts"] = invalid;
+        assert!(!verify(&bundle).status.success(), "{bundle}");
+    }
+    bundle["page_texts"] = json!({});
+    bundle["reading_context"]["require_text_verification"] = json!(true);
+    assert!(!verify(&bundle).status.success());
+    bundle["page_texts"] =
+        json!({"1":"Demand 10 Health Scheme Revenue 100.00 Capital 50.00 Total 150.00"});
+    assert!(verify(&bundle).status.success());
+}
+
+#[test]
+fn verify_reading_checks_evidence_near_the_end_of_a_280_page_pdf() {
+    let tmp = TempDir::new().unwrap();
+    let mut pages = vec!["Public records and administrative notes"; 280];
+    pages[278] = "District A registered 125 entries";
+    let bytes = build_pdf(&pages);
+    let sha = compute_sha256(&bytes);
+    let pdf = tmp.path().join("source.pdf");
+    let bundle = tmp.path().join("bundle.json");
+    let submission = tmp.path().join("rows.json");
+    fs::write(&pdf, bytes).unwrap();
+    fs::write(
+        &bundle,
+        json!({
+            "document_sha256":sha,"reading_context":{
+                "document_type":"public_record","page_count":280,"table_pages":[279,280],
+                "required_fields":["label","entries"],"numeric_fields":["entries"],
+                "require_text_verification":true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &submission,
+        json!({
+            "document_sha256":sha,"page":279,
+            "rows":[{"page":279,"label":"District A","entries":125,"verbatim_quote":pages[278]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = Command::new(cli_bin())
+        .arg("verify-reading")
+        .arg(&submission)
+        .arg("--bundle")
+        .arg(&bundle)
+        .arg("--pdf")
+        .arg(&pdf)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let original: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
+    for (key, value) in [
+        ("target_pages", json!([280])),
+        ("table_pages", json!([280, 280])),
+        ("page_count", json!(278)),
+        ("target_pages", json!([279, "bad"])),
+    ] {
+        let mut data = original.clone();
+        data["reading_context"][key] = value;
+        data["page_texts"] = json!({"279":pages[278]});
+        fs::write(&bundle, data.to_string()).unwrap();
+        let mut command = Command::new(cli_bin());
+        command
+            .arg("verify-reading")
+            .arg(&submission)
+            .arg("--bundle")
+            .arg(&bundle);
+        assert!(!command.output().unwrap().status.success(), "{key}");
+        assert!(
+            !command
+                .arg("--pdf")
+                .arg(&pdf)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "{key} with PDF"
+        );
+    }
 }
 
 #[test]
@@ -1824,48 +1963,6 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
     data_handle.abort();
 }
 
-/// Build a 2-page PDF 1.4 where page 1 contains `p1` and page 2 contains `p2`.
-fn build_two_page_pdf(p1: &str, p2: &str) -> Vec<u8> {
-    let esc = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace('(', "\\(")
-            .replace(')', "\\)")
-    };
-    let s1 = format!("BT /F1 12 Tf 72 720 Td ({}) Tj ET", esc(p1));
-    let s2 = format!("BT /F1 12 Tf 72 720 Td ({}) Tj ET", esc(p2));
-    let o1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string();
-    let o2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n".to_string();
-    let o3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n".to_string();
-    let o4 = "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n".to_string();
-    let o5 = format!(
-        "5 0 obj\n<< /Length {} >>\nstream\n{s1}\nendstream\nendobj\n",
-        s1.len()
-    );
-    let o6 = format!(
-        "6 0 obj\n<< /Length {} >>\nstream\n{s2}\nendstream\nendobj\n",
-        s2.len()
-    );
-    let o7 =
-        "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string();
-
-    let mut pdf = Vec::new();
-    pdf.extend_from_slice(b"%PDF-1.4\n");
-    let mut offsets = Vec::new();
-    for obj in [o1, o2, o3, o4, o5, o6, o7] {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(obj.as_bytes());
-    }
-    let xref_offset = pdf.len();
-    pdf.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
-    for off in offsets {
-        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
-    );
-    pdf
-}
-
 fn valid_w1_observation(domain: &str) -> Value {
     let mut checks = serde_json::Map::new();
     for &(k, _, _, _, _) in aiwatchdogs_engines::gigw_matrix::W1_CHECK_SPECS {
@@ -2143,10 +2240,10 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
     fs::create_dir_all(&fake_home).expect("home");
     fs::create_dir_all(&fake_xdg).expect("xdg");
 
-    let two_page_pdf = build_two_page_pdf(
+    let two_page_pdf = build_pdf(&[
         "Page 1 Cover Letter Unrelated",
         "Page 2 Demand 87 Revenue 10.00 Capital 2.00 Total 12.00",
-    );
+    ]);
     let two_page_sha = compute_sha256(&two_page_pdf);
 
     #[derive(Clone)]

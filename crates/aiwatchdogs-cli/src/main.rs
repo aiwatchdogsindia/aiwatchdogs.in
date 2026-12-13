@@ -44,7 +44,7 @@ use aiwatchdogs_cli::providers::{
 };
 use aiwatchdogs_cli::reading::{
     build_coding_agent_reading_bundle_with_meta, build_coding_agent_swarm_bundle_with_meta,
-    extract_records_to_reading_pages, render_pdf_pages_to_pngs_with_options_cancelable_async,
+    prepare_reading_pages, render_pdf_pages_to_pngs_with_options_cancelable_async,
     resolve_writable_bundle_target, safe_child_path, sanitize_task_id_filename_component,
     write_bundle_safely, ReadingPagesOutput, MAX_SCAN_RENDER_PAGES,
 };
@@ -58,7 +58,9 @@ use aiwatchdogs_cli::runner::{
 };
 use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
 
-use aiwatchdogs_connectors::formats::{extract_pdf_pages_with_fallback, parse_pdf_bytes};
+use aiwatchdogs_connectors::formats::{
+    extract_pdf_pages_with_fallback, PdfPage, DEFAULT_MAX_PDF_PAGES,
+};
 use aiwatchdogs_connectors::http::{fetch_url, fetch_url_with_validator, FetchOptions};
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
@@ -4060,29 +4062,6 @@ fn select_pages_to_render_scans_with_mode(
     ((1..=MAX_SCAN_RENDER_PAGES).collect(), true)
 }
 
-fn extract_reading_page_hints(
-    payload: &Map<String, Value>,
-) -> (Option<Vec<usize>>, Option<Vec<usize>>) {
-    let reading_ctx = payload
-        .get("context")
-        .and_then(|c| c.get("reading"))
-        .and_then(Value::as_object);
-    let extract_pages_vec = |k: &str| -> Option<Vec<usize>> {
-        reading_ctx
-            .and_then(|rc| rc.get(k))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
-                    .collect()
-            })
-    };
-    (
-        extract_pages_vec("table_pages"),
-        extract_pages_vec("target_pages"),
-    )
-}
-
 async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     cmd_read_claim_with_cancel(args, spawn_signal_cancel()).await
 }
@@ -4265,14 +4244,7 @@ async fn cmd_read_claim_with_cancel(
         }
     };
 
-    let (table_pages, target_pages) = extract_reading_page_hints(&payload);
-    let reading_pages: ReadingPagesOutput = match extract_records_to_reading_pages(
-        &dataset.records,
-        table_pages.as_deref(),
-        target_pages.as_deref(),
-        200,
-        25,
-    ) {
+    let (selection, reading_pages) = match prepare_reading_pages(&payload, &dataset.records) {
         Ok(out) => out,
         Err(msg) => {
             let _ = release_claimed_lease_and_disconnect(
@@ -4286,6 +4258,7 @@ async fn cmd_read_claim_with_cancel(
             return ExitCode::from(1);
         }
     };
+    let (table_pages, target_pages) = selection.hints();
     let page_texts = reading_pages.pages.clone();
 
     // CL-01: Sanitize untrusted remote task.id strictly to ^[A-Za-z0-9_-]{1,128}$ before building
@@ -4357,11 +4330,8 @@ async fn cmd_read_claim_with_cancel(
                     return ExitCode::from(1);
                 }
             };
-            let (pages, is_fallback_probe) = select_pages_to_render_scans_with_mode(
-                &page_texts,
-                table_pages.as_deref(),
-                target_pages.as_deref(),
-            );
+            let (pages, is_fallback_probe) =
+                select_pages_to_render_scans_with_mode(&page_texts, table_pages, target_pages);
             let Some(render_res) = run_scan_render_cancellable(
                 pdf_bytes,
                 pages,
@@ -4571,6 +4541,12 @@ async fn cmd_read_submit(args: ReadSubmitArgs) -> ExitCode {
     }
 }
 
+/// Match the task loader's page limit, while retaining the CLI text budget
+/// for quote verification and discovery previews.
+fn read_cli_pdf(bytes: &[u8], source: &str) -> Result<Vec<PdfPage>, ConnectorError> {
+    extract_pdf_pages_with_fallback(bytes, source, DEFAULT_MAX_PDF_PAGES, 2_000_000, Some(true))
+}
+
 fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
     let submission_map = match read_bounded_json_object(
         &args.submission_file,
@@ -4590,11 +4566,19 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         .unwrap_or_else(|| Value::Object(submission_map));
 
     let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
-    let mut exp_sha: Option<String> = args
+    let mut exp_sha = args
         .expected_sha256
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+        .map(|s| s.trim().to_ascii_lowercase());
+    if exp_sha
+        .as_ref()
+        .is_some_and(|pin| !aiwatchdogs_projects::SHA256_RE.is_match(pin))
+    {
+        eprintln!("ERROR: --sha256 must contain 64 hexadecimal characters.");
+        return ExitCode::from(2);
+    }
+    let mut require_text = false;
+    let mut ctx = Map::new();
     let mut doc_type = "union_budget_sbe".to_string();
     let mut exp_gt: Option<Value> = None;
     let mut req_fields: Option<Value> = None;
@@ -4614,22 +4598,58 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        if exp_sha.is_none() {
-            if let Some(s) = bdata.get("document_sha256").and_then(Value::as_str) {
-                let norm = s.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    exp_sha = Some(norm);
+        if let Some(raw) = bdata.get("document_sha256").filter(|v| !v.is_null()) {
+            let pin = raw.as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            if !aiwatchdogs_projects::SHA256_RE.is_match(&pin) {
+                eprintln!("ERROR: Invalid document_sha256 in reading bundle.");
+                return ExitCode::from(2);
+            }
+            if exp_sha.as_ref().is_some_and(|sha| sha != &pin) {
+                eprintln!("ERROR: SHA-256 mismatch between --sha256 and the reading bundle.");
+                return ExitCode::from(1);
+            }
+            exp_sha = Some(pin);
+        }
+        // A supplied PDF replaces the text layer after its digest is checked.
+        if args.pdf.is_none() {
+            if let Some(raw_pages) = bdata.get("page_texts") {
+                let Some(pages) = raw_pages.as_object() else {
+                    eprintln!("ERROR: Reading bundle page_texts must be an object.");
+                    return ExitCode::from(2);
+                };
+                for (key, value) in pages {
+                    let (Some(pno), Some(text)) =
+                        (key.parse::<usize>().ok().filter(|&n| n > 0), value.as_str())
+                    else {
+                        eprintln!(
+                            "ERROR: Expected a positive page number and string in page_texts."
+                        );
+                        return ExitCode::from(2);
+                    };
+                    if page_texts.insert(pno, text.to_string()).is_some() {
+                        eprintln!("ERROR: Duplicate page number {pno} in reading bundle.");
+                        return ExitCode::from(2);
+                    }
                 }
             }
         }
-        if let Some(raw_pages) = bdata.get("page_texts").and_then(Value::as_object) {
-            for (k, v) in raw_pages {
-                if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
-                    page_texts.insert(pno, txt.to_string());
+        if let Some(raw_ctx) = bdata.get("reading_context") {
+            let Some(rctx) = raw_ctx.as_object() else {
+                eprintln!("ERROR: Reading bundle reading_context must be an object.");
+                return ExitCode::from(2);
+            };
+            if let Some(value) = rctx.get("require_text_verification") {
+                let Some(flag) = value.as_bool() else {
+                    eprintln!("ERROR: require_text_verification must be a boolean.");
+                    return ExitCode::from(2);
+                };
+                require_text = flag;
+            }
+            for key in ["eci_state", "table_pages", "target_pages", "page_count"] {
+                if let Some(value) = rctx.get(key) {
+                    ctx.insert(key.into(), value.clone());
                 }
             }
-        }
-        if let Some(rctx) = bdata.get("reading_context").and_then(Value::as_object) {
             if let Some(dt) = rctx.get("document_type").and_then(Value::as_str) {
                 if !dt.trim().is_empty() {
                     doc_type = dt.trim().to_string();
@@ -4649,13 +4669,6 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                 if nf.is_array() {
                     num_fields = Some(nf.clone());
                 }
-            }
-            if let Some(pc) = rctx
-                .get("page_count")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-            {
-                max_page = Some(pc);
             }
             if let Some(mr) = rctx
                 .get("min_rows")
@@ -4693,7 +4706,7 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         }
 
         let pdf_label = pdf_path.to_string_lossy();
-        match extract_pdf_pages_with_fallback(&raw_bytes, &pdf_label, 250, 2_000_000, Some(true)) {
+        match read_cli_pdf(&raw_bytes, &pdf_label) {
             Ok(pages) => {
                 if pages.is_empty() {
                     eprintln!(
@@ -4731,7 +4744,6 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         None
     };
 
-    let mut ctx = Map::new();
     ctx.insert("document_type".to_string(), json!(doc_type));
     if let Some(sha) = exp_sha {
         ctx.insert("expected_sha256".to_string(), json!(sha));
@@ -4746,6 +4758,7 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         ctx.insert("numeric_fields".to_string(), nf);
     }
     ctx.insert("min_rows".to_string(), json!(min_rows));
+    ctx.insert("require_text_verification".to_string(), json!(require_text));
     if let Some(mp) = max_page {
         ctx.insert("max_page".to_string(), json!(mp));
     }
@@ -4851,13 +4864,12 @@ fn fetched_source_summary(bytes: &[u8], final_url: &str, content_type: &str) -> 
     let mut sample_quote = None;
     if ctype == "application/pdf" || looks_like_pdf_bytes(bytes) {
         ctype = "application/pdf".to_string();
-        if let Ok((records, _, _)) = parse_pdf_bytes(bytes, final_url, 250, 2_000_000, Some(true)) {
-            page_count = (!records.is_empty()).then_some(records.len());
-            sample_quote = records
+        if let Ok(pages) = read_cli_pdf(bytes, final_url) {
+            page_count = (!pages.is_empty()).then_some(pages.len());
+            sample_quote = pages
                 .iter()
                 .take(3)
-                .filter_map(|rec| rec.get("raw_text").and_then(Value::as_str))
-                .find_map(discovery_excerpt);
+                .find_map(|page| discovery_excerpt(&page.raw_text));
         }
     } else {
         let prefix = &bytes[..bytes.len().min(32_768)];
@@ -5264,15 +5276,9 @@ async fn cmd_swarm_claim_with_cancel(
                     }
                     Some(Ok(ds)) => {
                         doc_sha = Some(ds.sha256.clone());
-                        let (table_pages, target_pages) = extract_reading_page_hints(&payload);
-                        match extract_records_to_reading_pages(
-                            &ds.records,
-                            table_pages.as_deref(),
-                            target_pages.as_deref(),
-                            200,
-                            25,
-                        ) {
-                            Ok(pages_out) => {
+                        match prepare_reading_pages(&payload, &ds.records) {
+                            Ok((selection, pages_out)) => {
+                                let (table_pages, target_pages) = selection.hints();
                                 if args.render_scans && ds.format.eq_ignore_ascii_case("pdf") {
                                     match run_cancellable(
                                         load_pdf_bytes_for_scan_render(
@@ -5309,8 +5315,8 @@ async fn cmd_swarm_claim_with_cancel(
                                                         let (pnums, is_fallback_probe) =
                                                             select_pages_to_render_scans_with_mode(
                                                                 &pages_out.pages,
-                                                                table_pages.as_deref(),
-                                                                target_pages.as_deref(),
+                                                                table_pages,
+                                                                target_pages,
                                                             );
                                                         match run_scan_render_cancellable(
                                                             pdf_bytes,

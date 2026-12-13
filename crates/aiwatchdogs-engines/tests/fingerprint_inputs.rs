@@ -12,7 +12,12 @@ fn source_digest(krate: &str, names: &[&str]) -> String {
     for &name in names {
         digest.update(name.as_bytes());
         digest.update([0]);
-        digest.update(std::fs::read(dir.join(name)).unwrap());
+        if name == "reading_verifier.sha256" {
+            let reading = source_digest(krate, &["reading_verifier.rs", "reading_verifier/eci.rs"]);
+            digest.update(reading.as_bytes());
+        } else {
+            digest.update(std::fs::read(dir.join(name)).unwrap());
+        }
         digest.update([0]);
     }
     hex::encode(digest.finalize())
@@ -98,14 +103,25 @@ fn verifier_digest_includes_the_directory_loader_and_build_snapshot_rules() {
         &[
             "lib.rs",
             "gigw_matrix.rs",
-            "reading_verifier.rs",
+            "reading_verifier.sha256",
             "swarm_verifier.rs",
             "website_directory.rs",
             "../build.rs",
         ],
     );
-    let manifest = get_engine_fingerprint("W1", &Context::new(), None).unwrap();
-    assert_eq!(manifest["verifiers_sha256"], sources);
+    for code in ["W1", "R1"] {
+        let manifest = get_engine_fingerprint(code, &Context::new(), None).unwrap();
+        assert_eq!(manifest["verifiers_sha256"], sources, "{code}");
+        if code == "R1" {
+            assert_eq!(
+                manifest["engine_module_sha256"],
+                source_digest(
+                    "aiwatchdogs-verifiers",
+                    &["reading_verifier.rs", "reading_verifier/eci.rs"]
+                )
+            );
+        }
+    }
 }
 
 #[test]

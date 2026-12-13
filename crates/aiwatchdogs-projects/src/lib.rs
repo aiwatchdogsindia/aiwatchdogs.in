@@ -396,6 +396,54 @@ mod tests {
     }
 
     #[test]
+    fn catalog_rejects_partial_or_out_of_range_reading_page_lists() {
+        let mut p = make_valid_project("reading-pages", "R1", "active");
+        p["tasks"][0]["payload"]["context"] =
+            json!({"reading":{"document_type":"public_record","page_count":5,"table_pages":[2,5]}});
+        for valid in [json!([2, 5]), json!([3]), json!([]), Value::Null] {
+            p["tasks"][0]["payload"]["context"]["reading"]["target_pages"] = valid;
+            let errors = validate_project(&p, None);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        for invalid in [
+            json!([2, "bad"]),
+            json!([0, 1]),
+            json!([1, null]),
+            json!([1.5]),
+            json!([6]),
+            json!({"page":1}),
+            json!("2"),
+        ] {
+            p["tasks"][0]["payload"]["context"]["reading"]["target_pages"] = invalid.clone();
+            let errors = validate_project(&p, None);
+            assert!(
+                errors.iter().any(|error| error.contains("target_pages")),
+                "{invalid} {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn election_state_must_be_a_bounded_report_label() {
+        let mut p = make_valid_project("eci-label", "R1", "active");
+        p["tasks"][0]["payload"]["context"] = json!({"reading":{"document_type":reading::ECI_SEGMENT_REPORT,"eci_state":"Andaman & Nicobar Islands"}});
+        let errors = validate_project(&p, None);
+        assert!(errors.is_empty(), "{errors:?}");
+        for invalid in [
+            json!(""),
+            json!(" & "),
+            json!(2),
+            json!("A\nB"),
+            json!("x".repeat(65)),
+        ] {
+            p["tasks"][0]["payload"]["context"]["reading"]["eci_state"] = invalid;
+            assert!(validate_project(&p, None)
+                .iter()
+                .any(|error| error.contains("eci_state")));
+        }
+    }
+
+    #[test]
     fn reading_schema_checks_minimum_against_verifier_row_cap() {
         let mut r1 = make_valid_project("read-schema", "R1", "active");
         r1["tasks"][0]["payload"]["context"] = json!({"reading":{"extraction_schema":{

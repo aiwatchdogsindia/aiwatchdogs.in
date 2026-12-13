@@ -61,7 +61,7 @@ use crate::providers::{
     parse_retry_after_header_with_cap, sanitize_fallback_reason_code, try_resolve_provider_config,
     BudgetTracker, ProviderInfo,
 };
-use crate::reading::{extract_records_to_reading_pages, run_llm_budget_extraction, ReadingError};
+use crate::reading::{automatic_reading_pages, run_llm_budget_extraction, ReadingError};
 
 pub const CLI_USER_AGENT: &str = concat!("AIWatchdogs-India-AgentCLI/", env!("CARGO_PKG_VERSION"));
 pub const MAX_HUB_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
@@ -5979,31 +5979,8 @@ impl AgentRunner {
                         .to_string(),
                 ));
             }
-            let reading_ctx = payload
-                .get("context")
-                .and_then(|c| c.get("reading"))
-                .and_then(Value::as_object);
-            let extract_usize_vec = |key: &str| -> Option<Vec<usize>> {
-                reading_ctx
-                    .and_then(|rc| rc.get(key))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
-                            .collect()
-                    })
-            };
-            let table_pages = extract_usize_vec("table_pages");
-            let target_pages = extract_usize_vec("target_pages");
-            let reading_pages = extract_records_to_reading_pages(
-                &dataset.records,
-                table_pages.as_deref(),
-                target_pages.as_deref(),
-                200,
-                25,
-            )
-            .map_err(TaskExecError::ReadingVerificationFailed)?;
-            let page_texts = reading_pages.pages;
+            let page_texts = automatic_reading_pages(&payload, &dataset.records)
+                .map_err(TaskExecError::ReadingVerificationFailed)?;
             if page_texts.is_empty() {
                 return Err(TaskExecError::ReadingVerificationFailed(
                     "No readable PDF pages or structured records were extracted for R1 document reading."
