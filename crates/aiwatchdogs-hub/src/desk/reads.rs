@@ -2052,7 +2052,7 @@ impl DeskService {
 
         // Previously cached W1 summaries included unfiltered legacy keys.
         let projection = if method.eq_ignore_ascii_case("W1") {
-            "w1-public-v1|"
+            "w1-public-v2|"
         } else {
             ""
         };
@@ -2734,56 +2734,71 @@ impl DeskService {
         Ok(Value::Object(summary))
     }
 
-    /// Shared W1 live observation aggregation helper used by both `build_visual_summary` and
-    /// `get_website_matrix` (WV-06 & WV-07). Accepts array and object-shaped observation payloads,
-    /// tallies `reason` on both `observed` and `unassessable` entries, and enriches every check
-    /// with `label`, `section`, `framework`, `description`, and `checkpoint_ids` from `gigw_matrix`.
-    async fn compute_w1_live_summary(
+    /// Batches are tasks, while public coverage and matrix scores count
+    /// each host once. Prefer its most recent eligible completed observation.
+    async fn visit_website_observations(
         read: &crate::db::DbRead<'_>,
         mid: &str,
-    ) -> Result<(usize, i64, i64, BTreeMap<String, i64>, Vec<Value>), DbError> {
+        mut visit: impl FnMut(&gigw_matrix::WebsiteObservation<'_>),
+    ) -> Result<usize, DbError> {
         let w_rows = read
             .query_all(
                 &format!(
                     "SELECT t.output_json FROM tasks t \
-                     WHERE t.mission_id = ? AND t.methodology_code = 'W1' \
+                     WHERE t.mission_id = ? AND UPPER(t.methodology_code) = 'W1' \
                      AND t.task_type != 'peer_verify' AND t.status = 'completed' \
-                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                     ORDER BY COALESCE(t.completed_at, t.updated_at) DESC, t.id DESC"
                 ),
                 &[DbValue::from(mid)],
             )
             .await?;
 
+        let mut seen = HashSet::new();
+        for r in &w_rows {
+            let out = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
+            for obs in gigw_matrix::website_rows(&out["observations"]) {
+                let key = obs.domain.strip_prefix("www.").unwrap_or(&obs.domain);
+                if seen.insert(key.to_owned()) {
+                    visit(&obs);
+                }
+            }
+        }
+        Ok(w_rows.len())
+    }
+
+    async fn compute_w1_live_summary(
+        read: &crate::db::DbRead<'_>,
+        mid: &str,
+    ) -> Result<(usize, i64, i64, BTreeMap<String, i64>, Vec<Value>), DbError> {
         let mut hosts_observed = 0i64;
         let mut hosts_unassessable = 0i64;
         let mut reasons: BTreeMap<String, i64> = BTreeMap::new();
         let mut ck_stats: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
 
-        for r in &w_rows {
-            let out = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
-            for obs in gigw_matrix::website_rows(&out["observations"]) {
-                if obs.outcome == "unassessable" {
-                    hosts_unassessable += 1;
-                    *reasons
-                        .entry(obs.reason.unwrap_or("unreachable").to_owned())
-                        .or_default() += 1;
-                } else {
-                    hosts_observed += 1;
-                    if let Some(reason) = obs.reason {
-                        *reasons.entry(reason.to_owned()).or_default() += 1;
-                    }
-                }
-                for (key, state) in obs.indicators() {
-                    let entry = ck_stats.entry(key.to_owned()).or_default();
-                    match state {
-                        "observed" => entry.0 += 1,
-                        "not_observed" => entry.1 += 1,
-                        "not_applicable" => entry.3 += 1,
-                        _ => entry.2 += 1,
-                    }
+        let batches_done = Self::visit_website_observations(read, mid, |obs| {
+            if obs.outcome == "unassessable" {
+                hosts_unassessable += 1;
+                *reasons
+                    .entry(obs.reason.unwrap_or("unreachable").to_owned())
+                    .or_default() += 1;
+            } else {
+                hosts_observed += 1;
+                if let Some(reason) = obs.reason {
+                    *reasons.entry(reason.to_owned()).or_default() += 1;
                 }
             }
-        }
+            for (key, state) in obs.indicators() {
+                let entry = ck_stats.entry(key.to_owned()).or_default();
+                match state {
+                    "observed" => entry.0 += 1,
+                    "not_observed" => entry.1 += 1,
+                    "not_applicable" => entry.3 += 1,
+                    _ => entry.2 += 1,
+                }
+            }
+        })
+        .await?;
 
         // Load static checkpoint metadata (`w1_checks`) from gigw_matrix for checkpoint_ids enrichment.
         let matrix = gigw_matrix::load_conformity_matrix();
@@ -2911,7 +2926,7 @@ impl DeskService {
             .collect();
 
         Ok((
-            w_rows.len(),
+            batches_done,
             hosts_observed,
             hosts_unassessable,
             reasons,
@@ -7249,77 +7264,12 @@ impl DeskService {
         // WV-06: Join live per-check applicable compliance % onto automated matrix checkpoints and sections.
         let mid = row.get_str("id");
         let mut matrix = gigw_matrix::load_conformity_matrix();
-        let (_, hosts_obs, hosts_unass, _, live_cps) =
-            Self::compute_w1_live_summary(&read, &mid).await?;
-        if hosts_obs + hosts_unass > 0 {
-            let mut live_by_key: HashMap<String, (f64, i64)> = HashMap::new();
-            for cp in &live_cps {
-                if let Some(k) = cp.get("key").and_then(Value::as_str) {
-                    let o = cp.get("observed").and_then(Value::as_i64).unwrap_or(0);
-                    let no = cp.get("not_observed").and_then(Value::as_i64).unwrap_or(0);
-                    let u = cp.get("unassessable").and_then(Value::as_i64).unwrap_or(0);
-                    let applicable = o + no + u;
-                    if applicable > 0 {
-                        let pct = cp
-                            .get("observed_pct")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0);
-                        live_by_key.insert(k.to_string(), (pct, applicable));
-                    }
-                }
-            }
-            if let Some(cps) = matrix.get_mut("checkpoints").and_then(Value::as_array_mut) {
-                for item in cps.iter_mut() {
-                    let keys: Vec<String> = item
-                        .get("w1_check_keys")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let matched: Vec<(f64, i64)> = keys
-                        .iter()
-                        .filter_map(|k| live_by_key.get(k).copied())
-                        .collect();
-                    if !matched.is_empty() {
-                        let avg =
-                            matched.iter().map(|(p, _)| *p).sum::<f64>() / matched.len() as f64;
-                        let max_app = matched.iter().map(|(_, a)| *a).max().unwrap_or(0);
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert("observed_pct".into(), json!(round2(avg)));
-                            obj.insert("applicable_hosts_assessed".into(), json!(max_app));
-                        }
-                    }
-                }
-            }
-            if let Some(secs) = matrix.get_mut("sections").and_then(Value::as_array_mut) {
-                for sec in secs.iter_mut() {
-                    let keys: Vec<String> = sec
-                        .get("w1_check_keys")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let vals: Vec<f64> = keys
-                        .iter()
-                        .filter_map(|k| live_by_key.get(k).map(|(p, _)| *p))
-                        .collect();
-                    if !vals.is_empty() {
-                        let avg = vals.iter().sum::<f64>() / vals.len() as f64;
-                        if let Some(obj) = sec.as_object_mut() {
-                            obj.insert("avg_observed_pct".into(), json!(round2(avg)));
-                        }
-                    }
-                }
-            }
-        }
+        let scopes = read_canonical_project_json(&self.projects_dir, &canon, "host-scopes.json")
+            .await
+            .unwrap_or(Value::Null);
+        let mut scores = website::MatrixScores::new(&matrix, &scopes);
+        Self::visit_website_observations(&read, &mid, |obs| scores.observe(obs)).await?;
+        scores.apply(&mut matrix);
         Ok(matrix)
     }
 
@@ -8008,6 +7958,116 @@ mod tests {
                 .any(|m| m["coding_agent"] == json!("Gemini CLI") && m["agents"] == json!(1)),
             "SQL-aggregated model_breakdown must include registered 0-task agent models: {mb:?}"
         );
+    }
+
+    async fn scoped_website_reports(root: &std::path::Path) -> DeskService {
+        let (db, mut desk) = make_desk().await;
+        desk.projects_dir = root.to_owned();
+        let mut tx = db.tx().await.unwrap();
+        let now = utc_now_iso();
+        tx.execute("INSERT INTO missions (id,slug,title,description,pillar,methodology_code,jurisdiction,ministry_or_authority,status,created_at) VALUES ('m-w','matrix-w','Website','d','disclosure','W1','India','NIC','active',?)",&[DbValue::from(now.as_str())]).await.unwrap();
+        let current = json!({"observations":[
+            {"domain":"alpha.gov.in","outcome":"observed","checks":{"open_data_link":"observed","hindi_english_bilingual":"not_observed","bilingual_unicode":"observed","email":"observed"}},
+            {"domain":"beta.gov.in","outcome":"observed","checks":{"open_data_link":"not_observed","hindi_english_bilingual":"observed","bilingual_unicode":"not_observed","telephone":"observed"}},
+            {"domain":"bsf.gov.in","outcome":"observed","checks":{"open_data_link":"not_observed","bilingual_unicode":"not_observed","rti_link":"observed"}},
+            {"domain":"unavailable.gov.in","outcome":"unassessable","reason":"fetch_failed","checks":{"open_data_link":"unassessable","hindi_english_bilingual":"unassessable","bilingual_unicode":"unassessable","telephone":"unassessable","rti_link":"unassessable"}}
+        ]});
+        let previous = json!({"observations":[{"domain":"www.alpha.gov.in","outcome":"observed","checks":{"open_data_link":"not_observed","bilingual_unicode":"not_observed"}}]});
+        for (id, at, report) in [
+            ("old", "2026-12-01T00:00:00Z", previous),
+            ("new", "2026-12-02T00:00:00Z", current),
+        ] {
+            tx.execute("INSERT INTO tasks (id,mission_id,mission_slug,methodology_code,task_type,title,instructions,status,output_json,created_at,updated_at,completed_at) VALUES (?,'m-w','matrix-w','W1','audit','Website','i','completed',?,?,?,?)",&[DbValue::from(id),DbValue::from(report.to_string()),DbValue::from(at),DbValue::from(at),DbValue::from(at)]).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        desk
+    }
+
+    fn matrix_checkpoint<'a>(matrix: &'a Value, id: &str) -> &'a Value {
+        matrix["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn website_matrix_limits_scoped_checks_to_eligible_assessed_hosts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("matrix-w");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("host-scopes.json"),
+            json!({
+                "total_web_hosts":4,"union_hosts":["beta.gov.in","unavailable.gov.in"],
+                "ministry_dept_hosts":["www.ALPHA.gov.in.","unavailable.gov.in"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let desk = scoped_website_reports(tmp.path()).await;
+        let matrix = desk.get_website_matrix("matrix-w").await.unwrap();
+        for (key, hosts, pct) in [
+            ("NDSAP-01", 1, 100.0),
+            ("OLA-3-3-web", 1, 100.0),
+            ("RTI-4-4", 2, 50.0),
+            ("GIGW-L-10", 3, 33.33),
+            ("GIGW-Q-10", 2, 100.0),
+        ] {
+            let check = matrix_checkpoint(&matrix, key);
+            assert_eq!(check["applicable_hosts_assessed"], hosts, "{key}");
+            assert_eq!(check["observed_pct"], pct, "{key}");
+        }
+        let absent = matrix_checkpoint(&matrix, "DOPT-SM-01");
+        assert!(absent["observed_pct"].is_null());
+        assert_eq!(absent["applicable_hosts_assessed"], 0);
+        let section = matrix["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "dopt_rti")
+            .unwrap();
+        assert!(section["avg_observed_pct"].is_null());
+    }
+
+    #[tokio::test]
+    async fn website_matrix_unknown_scope_keeps_restricted_rows_unmeasured() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let desk = scoped_website_reports(tmp.path()).await;
+        let matrix = desk.get_website_matrix("matrix-w").await.unwrap();
+        for key in ["NDSAP-01", "OLA-3-3-web"] {
+            let check = matrix_checkpoint(&matrix, key);
+            assert!(check["observed_pct"].is_null(), "{key}");
+            assert_eq!(check["applicable_hosts_assessed"], 0);
+        }
+        assert_eq!(
+            matrix_checkpoint(&matrix, "GIGW-L-10")["observed_pct"],
+            33.33
+        );
+    }
+
+    #[tokio::test]
+    async fn website_summary_counts_the_latest_snapshot_for_each_host_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let desk = scoped_website_reports(tmp.path()).await;
+        let sum = desk
+            .get_project_summary("matrix-w", "website_audit")
+            .await
+            .unwrap();
+        let audit = &sum["website_audit"];
+        assert_eq!(audit["batches_done"], 2);
+        assert_eq!(audit["hosts_observed"], 3);
+        assert_eq!(audit["hosts_unassessable"], 1);
+        let open = audit["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["key"] == "open_data_link")
+            .unwrap();
+        assert_eq!(open["observed"], 1);
+        assert_eq!(open["not_observed"], 2);
+        assert_eq!(open["unassessable"], 1);
     }
 
     #[tokio::test]
