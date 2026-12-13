@@ -1151,14 +1151,12 @@ pub fn numbered_lines(doc: &SbeDocument) -> Vec<LineReading> {
         .collect();
     let mut readings: Vec<LineReading> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut ambiguous = HashSet::new();
     let mut heading_names: HashMap<String, String> = HashMap::new();
 
     for (k, &i) in starts.iter().enumerate() {
         let head = rows[i];
         let number = head.number.clone().unwrap_or_default();
-        if seen.contains(&number) {
-            continue;
-        }
         let stop = starts.get(k + 1).copied().unwrap_or(rows.len());
         let block = &rows[i + 1..stop];
         let reading = read_line_block(head, block);
@@ -1168,6 +1166,10 @@ pub fn numbered_lines(doc: &SbeDocument) -> Vec<LineReading> {
             .unwrap_or_else(|| heading_name(head, block));
         heading_names.entry(number.clone()).or_insert(h_name);
         if let Some(mut r) = reading {
+            if !seen.insert(number.clone()) {
+                ambiguous.insert(number);
+                continue;
+            }
             let parts: Vec<&str> = number.split('.').collect();
             let mut parents = Vec::new();
             for depth in 1..parts.len() {
@@ -1180,32 +1182,45 @@ pub fn numbered_lines(doc: &SbeDocument) -> Vec<LineReading> {
             }
             r.parents = parents;
             readings.push(r);
-            seen.insert(number);
         }
     }
+    // Headings can repeat. Two readings with figures for a single locator
+    // are ambiguous even if the task asks for only one of those readings.
+    readings.retain(|r| !ambiguous.contains(&r.number));
     readings
 }
 
-fn pages_by_document(records: &[Record]) -> (BTreeMap<i64, String>, BTreeMap<i64, String>) {
-    let mut primary = BTreeMap::new();
-    let mut secondary = BTreeMap::new();
+#[derive(Default)]
+struct StatementPages {
+    pages: BTreeMap<i64, String>,
+    conflicting_page: bool,
+}
+
+fn pages_by_document(records: &[Record]) -> (StatementPages, StatementPages) {
+    let mut primary = StatementPages::default();
+    let mut secondary = StatementPages::default();
     for rec in records {
         let page = match rec.get("page") {
             Some(Value::Number(n)) => n.as_i64(),
             Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
             _ => None,
         };
-        let Some(pg) = page else {
+        let Some(pg) = page.filter(|&p| (1..=i64::from(u32::MAX)).contains(&p)) else {
             continue;
         };
         let raw_text = first_non_blank_value(rec, &["raw_text", "text"])
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if record_is_secondary(rec) {
-            secondary.insert(pg, raw_text);
+        let statement = if record_is_secondary(rec) {
+            &mut secondary
         } else {
-            primary.insert(pg, raw_text);
+            &mut primary
+        };
+        if let Some(previous) = statement.pages.get(&pg) {
+            statement.conflicting_page |= previous != &raw_text;
+        } else {
+            statement.pages.insert(pg, raw_text);
         }
     }
     (primary, secondary)
@@ -1308,7 +1323,7 @@ fn read_rows<'a>(
         let Some(reading) = lines_by_number.get(&number) else {
             let disp = if number.is_empty() { "?" } else { &number };
             return Err(format!(
-                "line {disp} is not printed with figures in this statement"
+                "line {disp} is missing or ambiguous among the rows with figures in this statement"
             ));
         };
         if let Some(expected) = obj.get("name").and_then(Value::as_str) {
@@ -1697,8 +1712,14 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     }
 
     let (primary_pages, secondary_pages) = pages_by_document(records);
-    let estimates_doc = parse_statement(&primary_pages);
-    let actuals_doc = (!secondary_pages.is_empty()).then(|| parse_statement(&secondary_pages));
+    if primary_pages.conflicting_page {
+        return Ok(skip_all(
+            "the estimates statement has conflicting text for the same page",
+        ));
+    }
+    let estimates_doc = parse_statement(&primary_pages.pages);
+    let actuals_doc = (!secondary_pages.conflicting_page && !secondary_pages.pages.is_empty())
+        .then(|| parse_statement(&secondary_pages.pages));
 
     match &estimates_doc.periods {
         Some(p) if p[1] == year && p[2] == year => {}
@@ -1886,9 +1907,11 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 reading_obj.insert("status".into(), Value::String("unevaluable".into()));
                 reading_obj.insert(
                     "reason".into(),
-                    Value::String(format!(
-                        "the actuals statement does not print actuals for {year}"
-                    )),
+                    Value::String(if secondary_pages.conflicting_page {
+                        "the actuals statement has conflicting text for the same page".to_string()
+                    } else {
+                        format!("the actuals statement does not print actuals for {year}")
+                    }),
                 );
                 readings.push(Value::Object(reading_obj));
                 continue;
@@ -2402,6 +2425,53 @@ mod tests {
 
     fn sample_page(text: &str, document: &str) -> Record {
         serde_json::from_value(json!({"page":1,"raw_text":text,"document":document})).unwrap()
+    }
+
+    #[test]
+    fn budget_page_collisions_are_scoped_to_the_statement_and_order_independent() {
+        let est = sample_page(&sample_est_page(), "primary");
+        let act = sample_page(&sample_act_page(), "secondary");
+        let other = sample_page(&sample_act_page().replace("55.00", "95.00"), "secondary");
+        for pages in [
+            [est.clone(), act.clone(), other.clone()],
+            [other, est.clone(), act.clone()],
+        ] {
+            let out = sample_comparison(&pages);
+            assert_eq!((out.cleared_count, out.unevaluable_count), (1, 1));
+            assert!(out.leads.is_empty());
+            assert_eq!(out.monetary_audited_inr, 12.0 * CRORE);
+            assert!(out.engine_meta["readings"][1]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("page"));
+        }
+        let duplicate = sample_comparison(&[est.clone(), act.clone(), act.clone()]);
+        assert_eq!((duplicate.cleared_count, duplicate.leads.len()), (1, 1));
+        let ambiguous = sample_page(&sample_est_page().replace("100.00", "105.00"), "primary");
+        let out = sample_comparison(&[est.clone(), ambiguous, act.clone()]);
+        assert_eq!(out.unevaluable_count, 2);
+        assert_eq!(out.monetary_audited_inr, 0.0);
+        for pg in [0, -1, i64::from(u32::MAX) + 1] {
+            let mut invalid = act.clone();
+            invalid.insert("page".into(), json!(pg));
+            assert_eq!(
+                sample_comparison(&[est.clone(), invalid]).unevaluable_count,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn budget_numbered_rows_cannot_silently_select_one_of_two_amounts() {
+        let est = sample_page(&sample_est_page(), "primary");
+        for value in ["55.00", "95.00"] {
+            let act = sample_act_page().replace("55.00",value).replace("Grand Total",
+                &format!("2. National AIDS Control Programme {0} ... {0} 120.00 ... 120.00 110.00 ... 110.00 130.00 ... 130.00\nGrand Total", if value=="55.00" {"95.00"} else {"55.00"}));
+            let out = sample_comparison(&[est.clone(), sample_page(&act, "secondary")]);
+            assert_eq!((out.cleared_count, out.unevaluable_count), (1, 1));
+            assert_eq!(out.monetary_audited_inr, 12.0 * CRORE);
+            assert!(out.leads.is_empty());
+        }
     }
 
     #[test]
