@@ -16,6 +16,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::VerificationOutcome;
+mod eci;
 
 pub const DEFAULT_ABS_TOLERANCE: f64 = 0.05;
 pub const DEFAULT_REL_TOLERANCE: f64 = 0.001;
@@ -4372,6 +4373,8 @@ pub fn verify_document_extraction(
     let mut unverified_scan_rows = 0usize;
     let mut seen_col_unit_mults: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let default_page = page_num.unwrap_or(0);
+    let eci_report = (opts.document_type == "eci_assembly_segment_electors")
+        .then(|| eci::Report::index(&page_indices));
 
     for (idx, row_val) in rows_slice.iter().enumerate() {
         let Some(row) = row_val.as_object() else {
@@ -4904,7 +4907,20 @@ pub fn verify_document_extraction(
                             }
                         }
                         let mut row_str_unquoted = false;
+                        if let Some(report) = &eci_report {
+                            if !report.check_headings(r_page, &norm_q, row) {
+                                grounded_failed += 1;
+                                errors.push(format!(
+                                    "rows[{idx}] must match the printed label, state and parliamentary_constituency of its quoted row on page {r_page}."
+                                ));
+                            }
+                        }
                         for (fname, fval) in str_fields_to_check {
+                            if eci_report.is_some()
+                                && matches!(fname, "state" | "parliamentary_constituency")
+                            {
+                                continue;
+                            }
                             let nf = norm_text(fval);
                             if nf.is_empty() || norm_quote_matches_text(&nf, &norm_q) {
                                 continue;

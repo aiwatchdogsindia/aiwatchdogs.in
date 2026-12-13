@@ -272,9 +272,13 @@ fn engine_module_sha256(code: &str) -> Option<&'static str> {
                     .as_str(),
             )
         }
-        "R1" => Some(cached_sha!(include_str!(
-            "../../aiwatchdogs-verifiers/src/reading_verifier.rs"
-        ))),
+        "R1" => {
+            static HASH: OnceLock<String> = OnceLock::new();
+            Some(
+                HASH.get_or_init(|| source_digest(&READING_SOURCES))
+                    .as_str(),
+            )
+        }
         _ => None,
     }
 }
@@ -321,6 +325,17 @@ fn projects_source_sha256() -> &'static str {
     .as_str()
 }
 
+const READING_SOURCES: [(&str, &str); 2] = [
+    (
+        "reading_verifier.rs",
+        include_str!("../../aiwatchdogs-verifiers/src/reading_verifier.rs"),
+    ),
+    (
+        "reading_verifier/eci.rs",
+        include_str!("../../aiwatchdogs-verifiers/src/reading_verifier/eci.rs"),
+    ),
+];
+
 fn verifiers_source_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
@@ -334,8 +349,8 @@ fn verifiers_source_sha256() -> &'static str {
                 include_str!("../../aiwatchdogs-verifiers/src/gigw_matrix.rs"),
             ),
             (
-                "reading_verifier.rs",
-                include_str!("../../aiwatchdogs-verifiers/src/reading_verifier.rs"),
+                "reading_verifier.sha256",
+                engine_module_sha256("R1").expect("R1 module"),
             ),
             (
                 "swarm_verifier.rs",
@@ -2346,13 +2361,14 @@ mod tests {
             );
         }
         let r1_fp = get_engine_fingerprint("R1", &Context::new(), None).expect("R1 fp");
-        let reading_verifier_sha = compute_sha256(
-            include_str!("../../aiwatchdogs-verifiers/src/reading_verifier.rs").as_bytes(),
-        );
         assert_eq!(
-            r1_fp["engine_module_sha256"].as_str(),
-            Some(reading_verifier_sha.as_str()),
-            "R1 engine_module_sha256 must hash reading_verifier.rs, not reproduce_suite.rs"
+            r1_fp["engine_module_sha256"],
+            source_digest(&READING_SOURCES),
+            "R1 must include the ECI table reader"
+        );
+        assert_ne!(
+            r1_fp["engine_module_sha256"],
+            source_digest(&READING_SOURCES[..1])
         );
         let w1_fp = get_engine_fingerprint("W1", &Context::new(), None).expect("W1 fp");
         let gov_pages_only_sha = compute_sha256(include_str!("gov_pages.rs").as_bytes());
