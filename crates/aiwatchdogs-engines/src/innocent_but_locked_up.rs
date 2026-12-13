@@ -424,8 +424,16 @@ fn is_legal_abbrev_before_dot(text: &str, dot_idx: usize) -> bool {
         .map(|i| i + prefix[i..].chars().next().map_or(1, char::len_utf8))
         .unwrap_or(0);
     let word = &prefix[word_start..];
-    if word.is_empty() || word.chars().all(|c| c.is_ascii_digit()) {
+    if word.is_empty() {
         return true;
+    }
+    if word.bytes().all(|b| b.is_ascii_digit()) {
+        // A full year at the end of a date can terminate a sentence. Keep
+        // short numbered paragraphs and abbreviated references intact.
+        return !(word.len() == 4
+            && word
+                .parse::<i32>()
+                .is_ok_and(|y| (1900..=2100).contains(&y)));
     }
     if word.len() <= 2 {
         return true;
@@ -857,6 +865,50 @@ fn mask_dates_and_times_for_duration(text: &str) -> String {
     TIME_SPAN_RE.replace_all(&s4, " ").into_owned()
 }
 
+// Keep the duration adjacent to the asserted overrun in the same sentence.
+// A deadline or a term of imprisonment elsewhere in the judgment is not evidence.
+static DURATION_LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[\s:'-]|\b(?:for|of|by|a|an|the|period|further|additional|extra|lasting|another|more|long|total|in)\b){0,48}$")
+        .expect("valid duration link")
+});
+static DURATION_EXCLUSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:no|not|without|denied|denies|disputed|alleged|about|approximately|nearly|over|under|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\s+(?:(?:an?|the|any|further|additional|extra|such)\s+)?$")
+        .expect("valid duration exclusion")
+});
+
+static PRE_ORDER_DURATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[\s,]*(?:before|prior\s+to|pending|preceding|until)\s+(?:(?:the|his|her|a|an|grant|of|issuance|court|first|order)\s+){0,5}(?:trial|arrest|bail|acquittal|conviction|sentencing|release\s+order)\b")
+        .expect("valid pre-order duration")
+});
+static OTHER_EVENT_DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:filed|filing|submitted|registered|hearing|adjourned|listed|served|petition|application|fir|chargesheet|report|notice|incident)\s+(?:(?:was|is|dated?|on|for|of|as\s+of)\s+){0,3}(?:[0-9]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)")
+        .expect("valid unrelated event date")
+});
+
+fn duration_has_custody_context(text: &str, start: usize, end: usize) -> bool {
+    let before = preceding_sentence(text, start, 180);
+    if NON_OVERRUN_DURATION_PREFIX_RE.is_match(before) || DURATION_EXCLUSION.is_match(before) {
+        return false;
+    }
+    let after = trailing_sentence(text, end, 180);
+    if PRE_ORDER_DURATION.is_match(after) {
+        return false;
+    }
+    let before_start = start - before.len();
+    STAGE_2_PASSAGE_RE.find_iter(before).any(|m| {
+        DURATION_LINK.is_match(&before[m.end()..])
+            && !is_stage_2_match_disqualified(
+                text,
+                before_start + m.start(),
+                before_start + m.end(),
+            )
+            && !DURATION_EXCLUSION.is_match(&before[..m.start()])
+    }) || STAGE_2_PASSAGE_RE.find_iter(after).any(|m| {
+        DURATION_LINK.is_match(&after[..m.start()])
+            && !is_stage_2_match_disqualified(text, end + m.start(), end + m.end())
+    })
+}
+
 fn number_near_unit(norm_text: &str, number_str: &str, units: &[&str]) -> bool {
     if number_str.is_empty() {
         return false;
@@ -873,7 +925,7 @@ fn number_near_unit(norm_text: &str, number_str: &str, units: &[&str]) -> bool {
         let prev_prev_char = norm_text[..abs_start].chars().rev().nth(1);
         let prev_sep = match prev_char {
             Some('.' | '/') => true,
-            Some(':') => prev_prev_char.is_some_and(|c| c.is_ascii_digit()),
+            Some(':' | ',') => prev_prev_char.is_some_and(|c| c.is_ascii_digit()),
             Some('-') => prev_prev_char.is_some_and(|c| c.is_alphanumeric()),
             _ => false,
         };
@@ -893,19 +945,13 @@ fn number_near_unit(norm_text: &str, number_str: &str, units: &[&str]) -> bool {
                 .map(|(i, _)| i)
                 .unwrap_or(tail.len());
             let after = &tail[..win_end];
-            let directly_followed = units.iter().any(|u| {
-                match_token_in_norm(u, after).is_some_and(|(u_start, _)| {
+            if units.iter().any(|u| {
+                match_token_in_norm(u, after).is_some_and(|(u_start, u_end)| {
                     OVERRUN_NUM_TO_UNIT_GAP_RE.is_match(&after[..u_start])
+                        && duration_has_custody_context(norm_text, abs_start, end + u_end)
                 })
-            });
-            if directly_followed {
-                let mut prefix_start = abs_start.saturating_sub(64);
-                while prefix_start < abs_start && !norm_text.is_char_boundary(prefix_start) {
-                    prefix_start += 1;
-                }
-                if !NON_OVERRUN_DURATION_PREFIX_RE.is_match(&norm_text[prefix_start..abs_start]) {
-                    return true;
-                }
+            }) {
+                return true;
             }
         }
         let step = norm_text[abs_start..]
@@ -917,134 +963,64 @@ fn number_near_unit(norm_text: &str, number_str: &str, units: &[&str]) -> bool {
     false
 }
 
-fn extract_order_anchored_dates(
-    segments: &[TextSegment],
-    acq_dt: Option<NaiveDate>,
-) -> Vec<NaiveDate> {
-    let mut order_dates = Vec::new();
-    let mut push_unique = |dt: NaiveDate| {
-        if order_dates.len() < 32 && !order_dates.contains(&dt) {
-            order_dates.push(dt);
-        }
-    };
-    for seg in segments {
+fn order_date_is_documented(segments: &[TextSegment], date: NaiveDate) -> bool {
+    segments.iter().any(|seg| {
         let folded = strip_invisible_and_nfkc(&seg.raw_text);
-        if let Some(a) = acq_dt {
-            if extract_all_dates(&folded).contains(&a) {
-                push_unique(a);
-            }
-        }
-        for m in STAGE_1_PASSAGE_RE.find_iter(&folded) {
+        STAGE_1_PASSAGE_RE.find_iter(&folded).any(|m| {
             if is_stage_1_match_disqualified(&folded, m.start(), m.end()) {
-                continue;
+                return false;
             }
             let before = preceding_sentence(&folded, m.start(), 140);
             let after = trailing_sentence(&folded, m.end(), 140);
-            let local = format!("{before}{}{after}", &folded[m.start()..m.end()]);
-            for dt in extract_all_dates(&local) {
-                push_unique(dt);
-            }
-        }
-    }
-    order_dates
+            let local = &folded[m.start() - before.len()..m.end() + after.len()];
+            // If the passage mentions several dates, do not guess which belongs to the order.
+            !OTHER_EVENT_DATE.is_match(local) && extract_all_dates(local).as_slice() == [date]
+        })
+    })
 }
 
 fn verify_overrun_days_in_segments(
     days: i64,
     segments: &[TextSegment],
-    acq_dt: Option<NaiveDate>,
+    documented_interval: Option<(NaiveDate, NaiveDate)>,
 ) -> bool {
-    if days <= 0 {
-        return true;
+    if let Some((order, release)) = documented_interval {
+        let span = (release - order).num_days();
+        // Keep the existing one-day convention for inclusive counting. Both
+        // endpoints must be independently established in their respective roles.
+        return if days == 0 {
+            span == 0
+        } else {
+            span > 0 && (span - days).abs() <= 1
+        };
     }
-    if segments.is_empty() {
+    if days <= 0 {
         return false;
     }
-    let combined_norm = segments
-        .iter()
-        .map(|s| {
-            let src = if s.raw_text.is_empty() {
-                s.norm_text.as_str()
-            } else {
-                s.raw_text.as_str()
-            };
-            norm_search(&mask_dates_and_times_for_duration(src))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let day_units = ["day", "days", "day's"];
-    let plain = days.to_string();
+    let mut forms = vec![days.to_string()];
     let comma = format_commas_u64(days as u64);
-    if number_near_unit(&combined_norm, &plain, &day_units)
-        || (comma != plain && number_near_unit(&combined_norm, &comma, &day_units))
-    {
-        return true;
+    if comma != forms[0] {
+        forms.push(comma);
     }
     if let Some(word) = small_number_word(days) {
-        if number_near_unit(&combined_norm, word, &day_units) {
-            return true;
-        }
-        let spaced = word.replace('-', " ");
-        if spaced != word && number_near_unit(&combined_norm, &spaced, &day_units) {
-            return true;
+        forms.push(word.to_string());
+        if word.contains('-') {
+            forms.push(word.replace('-', " "));
         }
     }
-    if days >= 335 {
-        let yrs = ((days as f64) / 365.25).round() as i64;
-        if yrs > 0 && (days - yrs * 365).abs() <= 30 {
-            let yr_units = ["year", "years"];
-            let yrs_s = yrs.to_string();
-            if number_near_unit(&combined_norm, &yrs_s, &yr_units)
-                || small_number_word(yrs)
-                    .is_some_and(|w| number_near_unit(&combined_norm, w, &yr_units))
-            {
-                return true;
-            }
-        }
-    }
-    if (60..=730).contains(&days) {
-        let months = (days as f64 / 30.4375).round() as i64;
-        let mo_units = ["month", "months"];
-        for cand in [months, days / 30] {
-            if cand > 0
-                && ((days as f64) - (cand as f64) * 30.4375).abs() <= 16.0
-                && (number_near_unit(&combined_norm, &cand.to_string(), &mo_units)
-                    || small_number_word(cand)
-                        .is_some_and(|w| number_near_unit(&combined_norm, w, &mo_units)))
-            {
-                return true;
-            }
-        }
-    }
-    // Restrict date-pair duration verification strictly to role-anchored (order_date -> release_date) pairs,
-    // never arbitrary O(D^2) unrelated date pairs across the judgment.
-    let order_dates = extract_order_anchored_dates(segments, acq_dt);
-    let mut release_dates = extract_explicit_release_dates(segments, None);
-    for seg in segments {
-        let folded = strip_invisible_and_nfkc(&seg.raw_text);
-        for m in STAGE_2_PASSAGE_RE.find_iter(&folded) {
-            if is_stage_2_match_disqualified(&folded, m.start(), m.end()) {
-                continue;
-            }
-            let after = trailing_sentence(&folded, m.end(), 120);
-            for dt in extract_all_dates(after) {
-                if !release_dates.contains(&dt) {
-                    release_dates.push(dt);
-                }
-            }
-        }
-    }
-    for &ord in &order_dates {
-        for &rel in &release_dates {
-            if rel >= ord {
-                let span = (rel - ord).num_days();
-                if (span - days).abs() <= 1 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    // Never convert approximate years or calendar months to an exact day count.
+    // Never join a number at a page boundary with a unit in another segment.
+    segments.iter().any(|seg| {
+        let source = if seg.raw_text.is_empty() {
+            &seg.norm_text
+        } else {
+            &seg.raw_text
+        };
+        let normalized = norm_search(&mask_dates_and_times_for_duration(source));
+        forms
+            .iter()
+            .any(|form| number_near_unit(&normalized, form, &["day", "days", "day's"]))
+    })
 }
 
 fn unit_multiplier(unit: Option<&str>) -> f64 {
@@ -3097,6 +3073,37 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             "matched_cue": s4_ev.matched_cue,
         },
     });
+    let verified_order_dt =
+        acq_dt.filter(|&date| stage_1 && order_date_is_documented(custody_segments, date));
+    let claimed_release_date_iso = release_dt.map(|d| d.format("%Y-%m-%d").to_string());
+    let observed_release_dates = if release_verified {
+        extract_explicit_release_dates(&all_stage_segments, acq_dt)
+    } else {
+        Vec::new()
+    };
+    let (release_date_iso, release_date_verified, unverified_release_date_claimed) =
+        if !release_verified {
+            (None, false, claimed_release_date_iso)
+        } else if let Some(spec_rel) = release_dt {
+            if acq_dt.is_some_and(|a| spec_rel < a) {
+                (None, false, claimed_release_date_iso)
+            } else if observed_release_dates.contains(&spec_rel) {
+                (claimed_release_date_iso, true, None)
+            } else {
+                // F001: when extract_explicit_release_dates is empty (or omits spec_rel),
+                // never infer verified_in_doc = true from `Some(spec_rel) != doc_dt`.
+                (None, false, claimed_release_date_iso)
+            }
+        } else {
+            (None, false, claimed_release_date_iso)
+        };
+    let effective_release_dt = if release_date_iso.is_some() {
+        release_dt
+    } else {
+        None
+    };
+    let documented_interval = verified_order_dt.zip(effective_release_dt);
+
     // Never emit or synthesize an overrun day count unless continued detention (Stage 2) was
     // grounded in document bytes and the claimed duration is itself grounded in verified bytes.
     // Note: checking `explicit_overrun_days` (not `spec.get("overrun_days").is_none()`) also
@@ -3104,16 +3111,22 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let (overrun_days, overrun_days_verified, unverified_overrun_days_claimed) =
         match explicit_overrun_days {
             Some(0) => {
-                if derived_overrun_days.is_some_and(|d| d > 1) {
-                    (None, false, Some(0))
-                } else {
+                if !stage_2
+                    && verify_overrun_days_in_segments(0, &all_stage_segments, documented_interval)
+                {
                     (Some(0), true, None)
+                } else {
+                    (None, false, Some(0))
                 }
             }
             Some(d) if stage_2 => {
                 if derived_overrun_days.is_some_and(|derived| (d - derived).abs() > 1) {
                     (None, false, Some(d))
-                } else if verify_overrun_days_in_segments(d, &all_stage_segments, acq_dt) {
+                } else if verify_overrun_days_in_segments(
+                    d,
+                    &all_stage_segments,
+                    documented_interval,
+                ) {
                     (Some(d), true, None)
                 } else {
                     (None, false, Some(d))
@@ -3176,7 +3189,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
     };
 
-    let acquittal_order_date_iso = acq_dt.map(|d| d.format("%Y-%m-%d").to_string());
+    let acquittal_order_date_iso = verified_order_dt.map(|d| d.format("%Y-%m-%d").to_string());
     let acquittal_court = {
         let s = clean_custody_text(spec.get("acquittal_court"), Some(200));
         if s.is_empty() {
@@ -3253,56 +3266,11 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
     };
 
-    let claimed_release_date_iso = release_dt.map(|d| d.format("%Y-%m-%d").to_string());
-    let observed_release_dates = if release_verified {
-        extract_explicit_release_dates(&all_stage_segments, acq_dt)
-    } else {
-        Vec::new()
-    };
-    let (release_date_iso, release_date_verified, unverified_release_date_claimed) =
-        if !release_verified {
-            (None, false, claimed_release_date_iso)
-        } else if let Some(spec_rel) = release_dt {
-            if acq_dt.is_some_and(|a| spec_rel < a) {
-                (None, false, claimed_release_date_iso)
-            } else if observed_release_dates.contains(&spec_rel) {
-                (claimed_release_date_iso, true, None)
-            } else {
-                // F001: when extract_explicit_release_dates is empty (or omits spec_rel),
-                // never infer verified_in_doc = true from `Some(spec_rel) != doc_dt`.
-                (None, false, claimed_release_date_iso)
-            }
-        } else {
-            (None, false, claimed_release_date_iso)
-        };
-    let effective_release_dt = if release_date_iso.is_some() {
-        release_dt
-    } else {
-        None
-    };
-    let overrun_window = if stage_2 && overrun_days_verified {
-        let raw_win = clean_custody_text(spec.get("overrun_window"), Some(160));
-        let leaks_unverified_rel = !release_date_verified
-            && unverified_release_date_claimed
-                .as_deref()
-                .is_some_and(|u| !u.is_empty() && raw_win.contains(u));
-        if !raw_win.is_empty() && !leaks_unverified_rel {
-            raw_win
-        } else {
-            match (
-                &acquittal_order_date_iso,
-                effective_release_dt,
-                overrun_days,
-            ) {
-                (Some(a_iso), Some(r_dt), Some(d)) => {
-                    format!("{a_iso} to {} ({d} days)", r_dt.format("%Y-%m-%d"))
-                }
-                (_, _, Some(d)) => format!("{d} days documented"),
-                _ => format!("CY {year} compliance record"),
-            }
-        }
-    } else {
-        format!("CY {year} compliance record")
+    // Construct the public interval only from the evidence used above.
+    let overrun_window = match (stage_2, overrun_days, documented_interval) {
+        (true, Some(days), Some((order, release))) => format!("{order} to {release} ({days} days)"),
+        (true, Some(days), None) => format!("{days} days documented"),
+        _ => format!("CY {year} compliance record"),
     };
     let observed_release_dates_iso: Vec<String> = observed_release_dates
         .iter()
@@ -3675,10 +3643,10 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         doc_dt
             .or(contempt_order_dt)
             .or(effective_release_dt)
-            .or(acq_dt),
+            .or(verified_order_dt),
         Some(year),
     );
-    let fy_start = indian_fy_from_date(acq_dt.or(doc_dt), Some(year));
+    let fy_start = indian_fy_from_date(verified_order_dt.or(doc_dt), Some(year));
     let fy_end = indian_fy_from_date(
         effective_release_dt.or(contempt_order_dt).or(doc_dt),
         Some(year),
@@ -3791,6 +3759,16 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         json!(unverified_claimed_stages),
     );
     anomaly_metrics.insert("stage_1_acquittal_verified".into(), json!(stage_1));
+    anomaly_metrics.insert(
+        "acquittal_order_date_verified".into(),
+        json!(verified_order_dt.is_some()),
+    );
+    if let Some(claimed) = acq_dt.filter(|_| verified_order_dt.is_none()) {
+        anomaly_metrics.insert(
+            "unverified_acquittal_order_date_claimed".into(),
+            json!(claimed.to_string()),
+        );
+    }
     anomaly_metrics.insert(
         "acquittal_order_date".into(),
         json!(acquittal_order_date_iso),
@@ -5628,6 +5606,124 @@ mod tests {
                 "Court awarded interim relief of five lakh rupees to the petitioner."
             )]
         ));
+    }
+
+    fn duration_segment(text: &str) -> TextSegment {
+        TextSegment {
+            doc_role: "primary",
+            locator: "p.1".into(),
+            page: Some(1),
+            raw_text: text.to_string(),
+            norm_text: norm_search(text),
+        }
+    }
+
+    #[test]
+    fn custody_duration_rejects_unrelated_deadlines_and_sentence_lengths() {
+        for text in [
+            "The court recorded continued detention. The state sought 28 days to file a reply.",
+            "Despite the delayed release, the hearing was postponed by 28 days.",
+            "The prisoner had served 28 days before bail was granted. Continued detention was alleged.",
+            "The prisoner remained in custody for 28 days before bail was granted.",
+            "The prisoner was kept in jail for 28 days pending trial.",
+            "The court reported a delay of almost 28 days in release.",
+            "Counsel denied a 28-day custody overrun.",
+            "No delay in release for 28 days was found.",
+            "The custody overrun concerned another matter. A 28-day appeal period applied.",
+        ] {
+            assert!(!verify_overrun_days_in_segments(28, &[duration_segment(text)], None), "{text}");
+        }
+        let pages = [
+            duration_segment("The court found continued detention for 28"),
+            duration_segment("days to file an appeal."),
+        ];
+        assert!(!verify_overrun_days_in_segments(28, &pages, None));
+    }
+
+    #[test]
+    fn custody_duration_never_turns_approximate_units_into_exact_days() {
+        for (days, text) in [
+            (350, "The prisoner remained in custody for one year."),
+            (75, "The court found continued detention for two months."),
+            (234, "Delayed release for 1,234 days was recorded."),
+            (2, "A twenty two day custody overrun was recorded."),
+        ] {
+            assert!(
+                !verify_overrun_days_in_segments(days, &[duration_segment(text)], None),
+                "{text}"
+            );
+        }
+        for text in [
+            "Continued detention for 28 days was recorded.",
+            "The release was delayed. The court confirmed a 28-day custody overrun.",
+            "The court recorded twenty-eight days of continued detention.",
+            "The district jail delayed release by 28 calendar days.",
+            "The prisoner remained in custody for a further 28 days after the order.",
+        ] {
+            assert!(
+                verify_overrun_days_in_segments(28, &[duration_segment(text)], None),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn custody_duration_rejects_an_unrelated_start_or_end_date() {
+        let order = NaiveDate::from_ymd_opt(2025, 5, 1).unwrap();
+        let check = |segment: TextSegment| {
+            let segs = [segment];
+            let release = extract_explicit_release_dates(&segs, Some(order));
+            let pair = release
+                .first()
+                .filter(|_| order_date_is_documented(&segs, order))
+                .map(|&d| (order, d));
+            verify_overrun_days_in_segments(28, &segs, pair)
+        };
+        for text in [
+            "Petition filed on 01.05.2025. The prisoner was released on 29.05.2025.",
+            "The petition filed on 01.05.2025 challenges an earlier bail order. The prisoner was released on 29.05.2025.",
+            "The petition was filed on 01.05.2025. The earlier bail order had been stayed. The prisoner was released on 29.05.2025.",
+            "Bail granted on 01.05.2025. The continued detention was reviewed at a hearing on 29.05.2025.",
+            "Bail order dated 01.05.2025. Continued detention was challenged by a petition filed on 29.05.2025.",
+        ] {
+            assert!(!check(duration_segment(text)), "{text}");
+        }
+        let good = duration_segment("The bail order dated 01.05.2025 directed immediate release. The prisoner remained in custody and was released on 29.05.2025.");
+        assert!(check(good));
+        assert!(check(duration_segment(
+            "The court granted bail on 01.05.2025. The prisoner was released on 29.05.2025."
+        )));
+        assert!(!verify_overrun_days_in_segments(0, &[], None));
+        assert!(verify_overrun_days_in_segments(
+            0,
+            &[],
+            Some((order, order))
+        ));
+        assert!(!verify_overrun_days_in_segments(
+            1,
+            &[],
+            Some((order, order))
+        ));
+    }
+
+    #[test]
+    fn custody_duration_does_not_copy_an_unverified_window_or_order_date() {
+        let mut spec = base_spec("post_acquittal_contempt_overrun");
+        spec.insert(
+            "overrun_window".into(),
+            json!("1990-01-01 to 1991-01-01 (365 days)"),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+        let records=[make_rec("primary",
+            "Order in Crl.A. 1234/2025 directed the prisoner to be released forthwith. District Jail Ghaziabad delayed release for 28 days. The court ordered Rs 5 lakh compensation. The prisoner was released on 2025-06-24.", None,None)];
+        let out = run_p10(&records, &ctx).unwrap();
+        let lead = &out.leads[0];
+        assert_eq!(lead.anomaly_metrics["overrun_days"], 28);
+        assert_eq!(lead.anomaly_metrics["overrun_window"], "28 days documented");
+        assert_eq!(lead.anomaly_metrics["acquittal_order_date"], Value::Null);
+        assert_eq!(lead.anomaly_metrics["acquittal_order_date_verified"], false);
+        assert!(!lead.summary.contains("365 days"));
     }
 
     #[test]
