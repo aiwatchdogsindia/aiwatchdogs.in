@@ -3090,6 +3090,150 @@ fn build_package_meta(
     m
 }
 
+/// A record is one procurement with a compiled version or a history. A
+/// release package can contain many procurements, so only interpret a
+/// history as such in a record slot or when the parent supplies an OCID.
+fn record_snapshot(record: &Map<String, Value>, record_slot: bool) -> Option<&Map<String, Value>> {
+    if let Some(compiled) = record.get("compiledRelease").and_then(Value::as_object) {
+        return Some(compiled);
+    }
+    if !record_slot && val_to_str(record.get("ocid")).is_empty() {
+        return None;
+    }
+    let history = record.get("releases")?.as_array()?;
+    // Preserve the record package's final-entry fallback for undated
+    // histories. Use the actual latest release when every entry has a date.
+    let versions = history.iter().filter_map(Value::as_object);
+    let last = versions.clone().next_back()?;
+    let mut latest = None;
+    for version in versions {
+        let Some(date) = version
+            .get("date")
+            .and_then(Value::as_str)
+            .and_then(parse_datetime_flex)
+        else {
+            return Some(last);
+        };
+        if latest.is_none_or(|(prior, _)| date >= prior) {
+            latest = Some((date, version));
+        }
+    }
+    latest.map(|(_, version)| version)
+}
+
+fn flatten_record_snapshot(
+    record: &Map<String, Value>,
+    snapshot: &Map<String, Value>,
+    meta: &Map<String, Value>,
+    index: usize,
+) -> Result<Map<String, Value>, ConnectorError> {
+    let outer = val_to_str(record.get("ocid"));
+    let inner = val_to_str(snapshot.get("ocid"));
+    if !outer.is_empty() && !inner.is_empty() && outer != inner {
+        return Err(ConnectorError::Parse(format!(
+            "OCDS record at row {index} has a conflicting release ocid."
+        )));
+    }
+    let mut release = snapshot.clone();
+    for key in [
+        "ocid",
+        "jurisdiction",
+        "fiscal_year",
+        "source_url",
+        "assume_currency_inr",
+    ] {
+        if val_to_str(release.get(key)).is_empty() {
+            if let Some(v) = record.get(key) {
+                release.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Ok(flatten_ocds_release(&release, meta, index))
+}
+
+/// Return false for ordinary tabular containers. Mixed record packages keep
+/// their ordinary rows as well as one normalized row per OCDS record.
+fn append_ocds_records(
+    rows: &[Value],
+    record_slots: bool,
+    meta: &Map<String, Value>,
+    source_ref: &str,
+    limit: usize,
+    out: &mut Vec<Map<String, Value>>,
+) -> Result<bool, ConnectorError> {
+    if !rows
+        .iter()
+        .filter_map(Value::as_object)
+        .any(|item| looks_like_ocds_release(item) || record_snapshot(item, record_slots).is_some())
+    {
+        return Ok(false);
+    }
+    let offset = out.len();
+    if rows.len() > limit.saturating_sub(offset) {
+        return Err(ConnectorError::RowLimitExceeded(format!(
+            "OCDS record package exceeds maximum allowed row cap ({limit})."
+        )));
+    }
+    for (i, value) in rows.iter().enumerate() {
+        let Some(item) = value.as_object() else {
+            continue;
+        };
+        let index = offset + i + 1;
+        let row = if let Some(snapshot) = record_snapshot(item, record_slots) {
+            flatten_record_snapshot(item, snapshot, meta, index)?
+        } else if looks_like_ocds_release(item) {
+            flatten_ocds_release(item, meta, index)
+        } else {
+            let mut row = item.clone();
+            row.entry("source_row_index".to_string())
+                .or_insert_with(|| Value::from(index));
+            if is_http_url(source_ref) {
+                row.entry("source_url".to_string())
+                    .or_insert_with(|| Value::String(source_ref.to_string()));
+            }
+            row
+        };
+        out.push(row);
+    }
+    Ok(true)
+}
+
+fn ocds_package_metadata(
+    obj: &Map<String, Value>,
+    source_ref: &str,
+    assume_currency_inr: bool,
+) -> Map<String, Value> {
+    let uri = val_to_str(obj.get("uri"));
+    let su = val_to_str(obj.get("source_url"));
+    let meta_url = if !uri.is_empty() {
+        Some(uri)
+    } else if !su.is_empty() {
+        Some(su)
+    } else {
+        None
+    };
+    let explicit_jur = val_to_str(obj.get("jurisdiction"));
+    let jur = if !explicit_jur.is_empty() {
+        explicit_jur
+    } else {
+        let from_source = infer_ocds_jurisdiction(source_ref, None);
+        if from_source != "Union of India" {
+            from_source
+        } else if let Some(ref mu) = meta_url {
+            infer_ocds_jurisdiction(mu, None)
+        } else {
+            from_source
+        }
+    };
+    build_package_meta(
+        source_ref,
+        Some(jur),
+        Some(val_to_str(obj.get("fiscal_year"))),
+        meta_url,
+        assume_currency_inr || obj.get("assume_currency_inr") == Some(&Value::Bool(true)),
+    )
+}
+
 /// Parse newline-delimited JSON (`.jsonl` / `.ndjson`), flattening OCDS releases automatically.
 pub fn parse_jsonl_bytes(
     raw_bytes: &[u8],
@@ -3133,37 +3277,27 @@ pub(crate) fn parse_jsonl_bytes_with_opts(
             continue;
         };
 
+        if let Some(snapshot) = record_snapshot(obj, false) {
+            if records.len() >= max_parse_rows {
+                return Err(ConnectorError::RowLimitExceeded(format!(
+                    "JSONL dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows})."
+                )));
+            }
+            detected_format = "ocds_jsonl".into();
+            let meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
+            records.push(flatten_record_snapshot(obj, snapshot, &meta, line_no)?);
+            continue;
+        }
+        if let Some(Value::Array(rows)) = obj.get("records") {
+            let meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
+            if append_ocds_records(rows, true, &meta, source_ref, max_parse_rows, &mut records)? {
+                detected_format = "ocds_jsonl".into();
+                continue;
+            }
+        }
         if let Some(Value::Array(releases)) = obj.get("releases") {
             detected_format = "ocds_jsonl".to_string();
-            let uri = val_to_str(obj.get("uri"));
-            let su = val_to_str(obj.get("source_url"));
-            let meta_url = if !uri.is_empty() {
-                Some(uri)
-            } else if !su.is_empty() {
-                Some(su)
-            } else {
-                None
-            };
-            let explicit_jur = val_to_str(obj.get("jurisdiction"));
-            let jur = if !explicit_jur.is_empty() {
-                explicit_jur
-            } else {
-                let from_source = infer_ocds_jurisdiction(source_ref, None);
-                if from_source != "Union of India" {
-                    from_source
-                } else if let Some(ref mu) = meta_url {
-                    infer_ocds_jurisdiction(mu, None)
-                } else {
-                    from_source
-                }
-            };
-            let pkg_meta = build_package_meta(
-                source_ref,
-                Some(jur),
-                Some(val_to_str(obj.get("fiscal_year"))),
-                meta_url,
-                assume_currency_inr || obj.get("assume_currency_inr") == Some(&Value::Bool(true)),
-            );
+            let pkg_meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
             for rel in releases {
                 let Some(rel_obj) = rel.as_object() else {
                     continue;
@@ -3184,16 +3318,7 @@ pub(crate) fn parse_jsonl_bytes_with_opts(
             )));
         }
 
-        if let Some(Value::Object(compiled)) = obj.get("compiledRelease") {
-            detected_format = "ocds_jsonl".to_string();
-            let mut rel_obj = compiled.clone();
-            if val_to_str(rel_obj.get("ocid")).is_empty() {
-                if let Some(ocid) = obj.get("ocid") {
-                    rel_obj.insert("ocid".into(), ocid.clone());
-                }
-            }
-            records.push(flatten_ocds_release(&rel_obj, &default_meta, line_no));
-        } else if looks_like_ocds_release(obj) {
+        if looks_like_ocds_release(obj) {
             detected_format = "ocds_jsonl".to_string();
             records.push(flatten_ocds_release(obj, &default_meta, line_no));
         } else {
@@ -3270,43 +3395,22 @@ pub(crate) fn parse_json_bytes_with_opts(
                 "JSON array exceeds maximum allowed row cap ({max_parse_rows})."
             )));
         }
-        let dict_rows: Vec<&Map<String, Value>> = arr.iter().filter_map(Value::as_object).collect();
-        let has_any_ocds = dict_rows.iter().any(|item| {
-            item.get("compiledRelease").is_some_and(Value::is_object)
-                || looks_like_ocds_release(item)
-        });
-        if has_any_ocds {
-            let pkg_meta = build_package_meta(
-                source_ref,
-                Some(infer_ocds_jurisdiction(source_ref, None)),
-                None,
-                None,
-                assume_currency_inr,
-            );
-            let mut flattened = Vec::with_capacity(dict_rows.len());
-            for (i, item) in dict_rows.into_iter().enumerate() {
-                let row_idx = i + 1;
-                if let Some(Value::Object(compiled)) = item.get("compiledRelease") {
-                    let mut rel_obj = compiled.clone();
-                    if val_to_str(rel_obj.get("ocid")).is_empty() {
-                        if let Some(ocid) = item.get("ocid") {
-                            rel_obj.insert("ocid".into(), ocid.clone());
-                        }
-                    }
-                    flattened.push(flatten_ocds_release(&rel_obj, &pkg_meta, row_idx));
-                } else if looks_like_ocds_release(item) {
-                    flattened.push(flatten_ocds_release(item, &pkg_meta, row_idx));
-                } else {
-                    let mut row = item.clone();
-                    row.entry("source_row_index".to_string())
-                        .or_insert_with(|| Value::Number((row_idx as u64).into()));
-                    if is_http_url(source_ref) {
-                        row.entry("source_url".to_string())
-                            .or_insert_with(|| Value::String(source_ref.to_string()));
-                    }
-                    flattened.push(row);
-                }
-            }
+        let pkg_meta = build_package_meta(
+            source_ref,
+            Some(infer_ocds_jurisdiction(source_ref, None)),
+            None,
+            None,
+            assume_currency_inr,
+        );
+        let mut flattened = Vec::new();
+        if append_ocds_records(
+            arr,
+            false,
+            &pkg_meta,
+            source_ref,
+            max_parse_rows,
+            &mut flattened,
+        )? {
             return Ok(ParsedJson {
                 records: flattened,
                 preview,
@@ -3314,14 +3418,15 @@ pub(crate) fn parse_json_bytes_with_opts(
                 format: "ocds_json".to_string(),
             });
         }
-        let records: Vec<Map<String, Value>> = dict_rows
-            .into_iter()
+        let records: Vec<Map<String, Value>> = arr
+            .iter()
             .enumerate()
-            .map(|(i, item)| {
+            .filter_map(|(i, raw)| {
+                let item = raw.as_object()?;
                 let mut row = item.clone();
                 row.entry("source_row_index".to_string())
                     .or_insert_with(|| Value::Number(((i + 1) as u64).into()));
-                row
+                Some(row)
             })
             .collect();
         return Ok(ParsedJson {
@@ -3336,6 +3441,22 @@ pub(crate) fn parse_json_bytes_with_opts(
         let obj_assume_inr =
             assume_currency_inr || obj.get("assume_currency_inr") == Some(&Value::Bool(true));
 
+        if let Some(snapshot) = record_snapshot(obj, false) {
+            if max_parse_rows == 0 {
+                return Err(ConnectorError::RowLimitExceeded(
+                    "OCDS record exceeds row cap (0).".into(),
+                ));
+            }
+            let meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
+            let row = flatten_record_snapshot(obj, snapshot, &meta, 1)?;
+            return Ok(ParsedJson {
+                records: vec![row],
+                preview,
+                payload: Some(payload),
+                format: "ocds_json".into(),
+            });
+        }
+
         // OCDS release package
         if let Some(Value::Array(releases)) = obj.get("releases") {
             if releases.len() > max_parse_rows {
@@ -3343,35 +3464,7 @@ pub(crate) fn parse_json_bytes_with_opts(
                     "OCDS release package exceeds maximum allowed row cap ({max_parse_rows})."
                 )));
             }
-            let uri = val_to_str(obj.get("uri"));
-            let su = val_to_str(obj.get("source_url"));
-            let meta_url = if !uri.is_empty() {
-                Some(uri)
-            } else if !su.is_empty() {
-                Some(su)
-            } else {
-                None
-            };
-            let explicit_jur = val_to_str(obj.get("jurisdiction"));
-            let jur = if !explicit_jur.is_empty() {
-                explicit_jur
-            } else {
-                let from_source = infer_ocds_jurisdiction(source_ref, None);
-                if from_source != "Union of India" {
-                    from_source
-                } else if let Some(ref mu) = meta_url {
-                    infer_ocds_jurisdiction(mu, None)
-                } else {
-                    from_source
-                }
-            };
-            let package_meta = build_package_meta(
-                source_ref,
-                Some(jur),
-                Some(val_to_str(obj.get("fiscal_year"))),
-                meta_url,
-                obj_assume_inr,
-            );
+            let package_meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
             let records: Vec<Map<String, Value>> = releases
                 .iter()
                 .enumerate()
@@ -3390,87 +3483,16 @@ pub(crate) fn parse_json_bytes_with_opts(
 
         // OCDS record package (scan ALL elements in `records`, supporting mixed OCDS/plain entries)
         if let Some(Value::Array(ocds_records)) = obj.get("records") {
-            let has_any_ocds = ocds_records.iter().filter_map(Value::as_object).any(|r| {
-                r.get("compiledRelease").is_some_and(Value::is_object)
-                    || r.get("releases")
-                        .and_then(Value::as_array)
-                        .is_some_and(|arr| arr.iter().any(Value::is_object))
-                    || looks_like_ocds_release(r)
-            });
-            if has_any_ocds {
-                if ocds_records.len() > max_parse_rows {
-                    return Err(ConnectorError::RowLimitExceeded(format!(
-                        "OCDS record package exceeds maximum allowed row cap ({max_parse_rows})."
-                    )));
-                }
-                let uri = val_to_str(obj.get("uri"));
-                let su = val_to_str(obj.get("source_url"));
-                let meta_url = if !uri.is_empty() {
-                    Some(uri)
-                } else if !su.is_empty() {
-                    Some(su)
-                } else {
-                    None
-                };
-                let explicit_jur = val_to_str(obj.get("jurisdiction"));
-                let jur = if !explicit_jur.is_empty() {
-                    explicit_jur
-                } else {
-                    let from_source = infer_ocds_jurisdiction(source_ref, None);
-                    if from_source != "Union of India" {
-                        from_source
-                    } else if let Some(ref mu) = meta_url {
-                        infer_ocds_jurisdiction(mu, None)
-                    } else {
-                        from_source
-                    }
-                };
-                let package_meta = build_package_meta(
-                    source_ref,
-                    Some(jur),
-                    Some(val_to_str(obj.get("fiscal_year"))),
-                    meta_url,
-                    obj_assume_inr,
-                );
-                let mut records = Vec::new();
-                for (i, rec_val) in ocds_records.iter().enumerate() {
-                    let Some(rec_obj) = rec_val.as_object() else {
-                        continue;
-                    };
-                    let row_idx = i + 1;
-                    if let Some(Value::Object(compiled)) = rec_obj.get("compiledRelease") {
-                        let mut rel_obj = compiled.clone();
-                        if val_to_str(rel_obj.get("ocid")).is_empty() {
-                            if let Some(ocid) = rec_obj.get("ocid") {
-                                rel_obj.insert("ocid".into(), ocid.clone());
-                            }
-                        }
-                        records.push(flatten_ocds_release(&rel_obj, &package_meta, row_idx));
-                    } else if let Some(latest_rel) = rec_obj
-                        .get("releases")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.iter().filter_map(Value::as_object).next_back())
-                    {
-                        let mut rel_obj = latest_rel.clone();
-                        if val_to_str(rel_obj.get("ocid")).is_empty() {
-                            if let Some(ocid) = rec_obj.get("ocid") {
-                                rel_obj.insert("ocid".into(), ocid.clone());
-                            }
-                        }
-                        records.push(flatten_ocds_release(&rel_obj, &package_meta, row_idx));
-                    } else if looks_like_ocds_release(rec_obj) {
-                        records.push(flatten_ocds_release(rec_obj, &package_meta, row_idx));
-                    } else {
-                        let mut row = rec_obj.clone();
-                        row.entry("source_row_index".to_string())
-                            .or_insert_with(|| Value::Number((row_idx as u64).into()));
-                        if is_http_url(source_ref) {
-                            row.entry("source_url".to_string())
-                                .or_insert_with(|| Value::String(source_ref.to_string()));
-                        }
-                        records.push(row);
-                    }
-                }
+            let meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
+            let mut records = Vec::new();
+            if append_ocds_records(
+                ocds_records,
+                true,
+                &meta,
+                source_ref,
+                max_parse_rows,
+                &mut records,
+            )? {
                 return Ok(ParsedJson {
                     records,
                     preview,
@@ -10019,6 +10041,114 @@ mod tests {
         assert_eq!(recs2[0].get("fiscal_year"), Some(&json!("FY 2025-26")));
         assert_eq!(recs2[0].get("report_period"), Some(&Value::Null));
         assert_eq!(recs2[0].get("months_elapsed_fy"), Some(&Value::Null));
+    }
+
+    fn record_with_compiled_and_history() -> Value {
+        json!({"ocid":"ocds-awd-one","jurisdiction":"Kerala","fiscal_year":"2025-26",
+        "compiledRelease":{"tender":{"id":"current","numberOfTenderers":4}},
+        "releases":[
+            {"tender":{"id":"old","numberOfTenderers":1}},
+            {"tender":{"id":"interim","numberOfTenderers":2}}
+        ]})
+    }
+
+    fn assert_current_record(rows: &[Map<String, Value>]) {
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r["ocid"], "ocds-awd-one");
+        assert_eq!(r["tender_id"], "current");
+        assert_eq!(r["bid_count"], 4);
+        assert_eq!(r["jurisdiction"], "Kerala");
+        assert_eq!(r["fiscal_year"], "FY 2025-26");
+    }
+
+    #[test]
+    fn ocds_record_json_uses_one_compiled_tender_in_all_containers() {
+        let rec = record_with_compiled_and_history();
+        for doc in [rec.clone(), json!([rec]), json!({"records":[rec]})] {
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            let parsed = parse_json_bytes(&bytes, "test.json", 1).unwrap();
+            assert_current_record(&parsed.records);
+            assert_eq!(parsed.payload, Some(doc));
+        }
+        let mut no_history = rec.clone();
+        no_history.as_object_mut().unwrap().remove("releases");
+        assert_current_record(
+            &parse_json_bytes(&serde_json::to_vec(&no_history).unwrap(), "test.json", 1)
+                .unwrap()
+                .records,
+        );
+    }
+
+    #[test]
+    fn ocds_record_dated_history_and_mixed_packages_preserve_counts() {
+        let record = json!({"ocid":"ocds-awd-dated","releases":[
+            {"date":"2025-09-01T09:30:00Z","tender":{"id":"latest"}},
+            {"date":"2025-09-01T11:30:00+05:30","tender":{"id":"older"}}
+        ]});
+        let doc = json!({"records":[{"id":"plain"},record]});
+        let raw = serde_json::to_vec(&doc).unwrap();
+        let (rows, _, _) = parse_jsonl_bytes(&raw, "data.ndjson", 2).unwrap();
+        let parsed = parse_json_bytes(&raw, "data.json", 2).unwrap();
+        assert_eq!(rows, parsed.records);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "plain");
+        assert_eq!(rows[1]["source_row_index"], 2);
+        assert_eq!(rows[1]["tender_id"], "latest");
+        let twice = [raw.as_slice(), b"\n", raw.as_slice()].concat();
+        assert!(matches!(
+            parse_jsonl_bytes(&twice, "data.ndjson", 3),
+            Err(ConnectorError::RowLimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn ocds_record_jsonl_does_not_double_count_prior_versions() {
+        let rec = record_with_compiled_and_history();
+        for doc in [rec.clone(), json!({"records":[rec]})] {
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            let (rows, _, fmt) = parse_jsonl_bytes(&bytes, "data.ndjson", 1).unwrap();
+            assert_current_record(&rows);
+            assert_eq!(fmt, "ocds_jsonl");
+        }
+        let mut conflicting = rec.clone();
+        conflicting["compiledRelease"]["ocid"] = json!("ocds-awd-two");
+        let raw = serde_json::to_vec(&conflicting).unwrap();
+        assert!(matches!(
+            parse_jsonl_bytes(&raw, "data.jsonl", 10),
+            Err(ConnectorError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_json_bytes(&raw, "data.json", 10),
+            Err(ConnectorError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn ocds_record_history_is_distinct_from_a_release_package() {
+        let mut rec = record_with_compiled_and_history();
+        rec.as_object_mut().unwrap().remove("compiledRelease");
+        for doc in [rec.clone(), json!([rec]), json!({"records":[rec]})] {
+            let parsed =
+                parse_json_bytes(&serde_json::to_vec(&doc).unwrap(), "test.json", 2).unwrap();
+            assert_eq!(parsed.records.len(), 1);
+            assert_eq!(parsed.records[0]["tender_id"], "interim");
+            assert_eq!(parsed.records[0]["ocid"], "ocds-awd-one");
+        }
+        let releases = json!({"releases":[
+            {"ocid":"ocds-a","tender":{"id":"A"}},
+            {"ocid":"ocds-b","tender":{"id":"B"}}
+        ]});
+        let raw = serde_json::to_vec(&releases).unwrap();
+        assert_eq!(
+            parse_json_bytes(&raw, "p.json", 2).unwrap().records.len(),
+            2
+        );
+        assert_eq!(parse_jsonl_bytes(&raw, "p.jsonl", 2).unwrap().0.len(), 2);
+        assert!(matches!(
+            parse_jsonl_bytes(&raw, "p.jsonl", 1),
+            Err(ConnectorError::RowLimitExceeded(_))
+        ));
     }
 
     #[test]
