@@ -331,7 +331,25 @@ fn has_ascii_digit(s: &str) -> bool {
     s.bytes().any(|b| b.is_ascii_digit())
 }
 
-/// Merge multi-line wrapped State/UT names (up to 5 lines total) terminating on a data row.
+/// When counts are vertically centered in a PDF cell, extraction can put
+/// the last line of a wrapped name *after* the numbers. Only move that line
+/// when it completes a recognized name and has no counts of its own.
+fn complete_centered_row(row: &str, suffix: &str, cols: usize) -> Option<String> {
+    if has_ascii_digit(suffix) || !has_trailing_int_cols(row, cols) {
+        return None;
+    }
+    let prefix = leading_name_before_int_cols(row, cols);
+    if prefix.is_empty() || is_known_state_or_ut_key(&canonical_state_key(&prefix)) {
+        return None;
+    }
+    let name = format!("{prefix} {suffix}");
+    if !is_known_state_or_ut_key(&canonical_state_key(&name)) {
+        return None;
+    }
+    Some(format!("{name}{}", &row[prefix.len()..]))
+}
+
+/// Merge multi-line wrapped State/UT names (up to 5 lines total).
 pub fn merge_wrapped_table_lines(text: &str, min_cols: usize) -> Vec<String> {
     let lines: Vec<String> = text
         .lines()
@@ -344,9 +362,10 @@ pub fn merge_wrapped_table_lines(text: &str, min_cols: usize) -> Vec<String> {
     let mut i = 0usize;
     while i < lines.len() {
         let cur = &lines[i];
+        let max_j = lines.len().min(i + 5);
+        let mut row = cur.clone();
         if !is_skippable_header(cur) && !has_ascii_digit(cur) {
             let mut j = i + 1;
-            let max_j = lines.len().min(i + 5);
             while j < max_j && !is_skippable_header(&lines[j]) && !has_ascii_digit(&lines[j]) {
                 j += 1;
             }
@@ -363,14 +382,19 @@ pub fn merge_wrapped_table_lines(text: &str, min_cols: usize) -> Vec<String> {
                 let merged_known = !merged_name.is_empty()
                     && is_known_state_or_ut_key(&canonical_state_key(&merged_name));
                 if !(standalone_known && !merged_known) {
-                    merged.push(candidate);
-                    i = j + 1;
-                    continue;
+                    row = candidate;
+                    i = j;
                 }
             }
         }
-        merged.push(cur.clone());
         i += 1;
+        if i < max_j {
+            if let Some(completed) = complete_centered_row(&row, &lines[i], min_cols) {
+                row = completed;
+                i += 1;
+            }
+        }
+        merged.push(row);
     }
     merged
 }
@@ -1194,6 +1218,48 @@ mod tests {
             original.replace("Jharkhand", "NCT of Delhi")
         ));
         assert!(extract_state_metrics_from_pages(&rows, "2025-26", "Delhi", None, None).is_some());
+    }
+
+    #[test]
+    fn rejoins_territory_labels_that_straddle_centered_counts() {
+        // Layouts from the three pinned UDISE+ booklets. The final line of
+        // the name follows the counts in text extracted from the PDF.
+        for (cols, row, total) in [
+            (
+                10,
+                "Dadra and Nagar Haveli and Daman and\n433 146825 5288 28 12 339 0 0 0 0\nDiu",
+                433,
+            ),
+            (
+                11,
+                "Daman & Diu and Dadra &\n353 145 143 3 7 3 15 2 4 31 0\nNagar Haveli",
+                353,
+            ),
+            (
+                7,
+                "Dadra and Nagar Haveli and 93333 6557 39476 24842 64318 15449 7009\nDaman and Diu",
+                93333,
+            ),
+        ] {
+            let text = format!("{row}\nDelhi {}", vec!["9"; cols].join(" "));
+            let rows = extract_udise_table_rows(&text, cols);
+            assert_eq!(rows["dadra-nagar-haveli-daman-diu"].1[0], total);
+            assert_eq!(rows["delhi"].1, vec![9; cols]);
+            assert_eq!(rows.len(), 2);
+        }
+    }
+
+    #[test]
+    fn does_not_guess_a_territory_from_an_incomplete_label() {
+        for text in [
+            "Daman & Diu and Dadra &\n353 145\nDelhi 17 9",
+            "Daman & Diu and Dadra &\n353 145\nGovernment\nNagar Haveli\nDelhi 17 9",
+            "Daman & Diu and Dadra &\n353 145\nNagar Haveli 51 22\nDelhi 17 9",
+        ] {
+            let rows = extract_udise_table_rows(text, 2);
+            assert!(!rows.contains_key("dadra-nagar-haveli-daman-diu"));
+            assert_eq!(rows["delhi"].1, vec![17, 9]);
+        }
     }
 
     #[test]
