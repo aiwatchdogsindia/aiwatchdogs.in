@@ -1730,6 +1730,45 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
         String::from_utf8_lossy(&usage_out.stderr)
     );
 
+    let reported: Value = serde_json::from_slice(&usage_out.stdout).unwrap();
+    assert_eq!(reported["task_ids_reported"], 1);
+    assert_eq!(reported["responses"][0]["reported_tokens"], 720);
+
+    // The hub may return HTTP 200 after matching only part of the batch.
+    for (ids, requested, updated) in [
+        ("tsk-missing", 1, 0),
+        ("tsk-r1-manual,tsk-missing,tsk-r1-manual", 2, 1),
+    ] {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args([
+                    "report-usage",
+                    "--hub",
+                    &hu,
+                    "--task-ids",
+                    ids,
+                    "--iterations",
+                    "2",
+                ])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            !output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["task_ids_requested"], requested);
+        assert_eq!(result["task_ids_reported"], updated);
+        assert_eq!(result["responses"][0]["updated"], updated);
+    }
+
     // D-46: Targeted `--task-id` run on nonexistent task MUST exit non-zero!
     let missing_target = {
         let hu = hub_url.clone();
@@ -2522,6 +2561,9 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
         .expect("blocking")
     };
     assert!(ru_out.status.success());
+    let legacy: Value = serde_json::from_slice(&ru_out.stdout).unwrap();
+    assert!(legacy["task_ids_reported"].is_null());
+    assert_eq!(legacy["task_ids_without_counts"], 1);
     {
         let usg = st1.usages.lock().expect("m");
         assert_eq!(usg.len(), 1);

@@ -2489,6 +2489,36 @@ impl HubResponse {
         }
     }
 
+    fn usage_ack(&self, requested: usize) -> Result<(Value, Option<usize>), HubError> {
+        let invalid = || HubError::InvalidResponse("Hub did not confirm the usage update.".into());
+        if self.status != 200 {
+            return Err(invalid());
+        }
+        let response = self.json_value()?;
+        let status = response.get("status");
+        if status.is_some_and(|v| v != "ok") {
+            return Err(invalid());
+        }
+        if status.is_some()
+            && response.get("updated").is_none()
+            && response.get("split_across").is_none()
+        {
+            return Ok((response, None));
+        }
+        let updated = response
+            .get("updated")
+            .and_then(Value::as_u64)
+            .filter(|&count| count <= requested as u64)
+            .ok_or_else(invalid)?;
+        if response
+            .get("split_across")
+            .is_some_and(|split| split.as_u64() != Some(updated))
+        {
+            return Err(invalid());
+        }
+        Ok((response, Some(updated as usize)))
+    }
+
     pub fn text_lossy(&self) -> String {
         String::from_utf8_lossy(&self.body).to_string()
     }
@@ -2957,6 +2987,34 @@ impl HubClient {
             .await?;
         self.ensure_success(path, &resp)?;
         resp.json_value()
+    }
+
+    /// Current hubs acknowledge the actual number of tasks they matched.
+    /// Legacy status-only acknowledgements cannot confirm an updated count.
+    pub async fn report_usage_batch(
+        &self,
+        body: &Value,
+    ) -> Result<(Value, Option<usize>), HubError> {
+        let path = "/api/desk/usage";
+        let requested = body
+            .get("task_ids")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let resp = self
+            .send(
+                Method::POST,
+                path,
+                true,
+                &[],
+                Some(body),
+                HubSendOptions {
+                    what: path,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.ensure_success(path, &resp)?;
+        resp.usage_ack(requested)
     }
 
     pub async fn post_json(
@@ -8749,6 +8807,34 @@ mod tests {
         }
         assert!(runner.release_on_interrupt("lse-valid").await);
         server.abort();
+    }
+
+    #[test]
+    fn usage_acknowledgement_differentiates_legacy_partial_and_unconfirmed() {
+        let ack = |status, body: Value| {
+            HubResponse {
+                status,
+                headers: Default::default(),
+                body: serde_json::to_vec(&body).unwrap(),
+            }
+            .usage_ack(2)
+        };
+        assert_eq!(
+            ack(200, json!({"updated":1,"split_across":1})).unwrap().1,
+            Some(1)
+        );
+        assert_eq!(ack(200, json!({"status":"ok"})).unwrap().1, None);
+        assert!(ack(202, json!({"updated":2})).is_err());
+        for body in [
+            json!({}),
+            json!(null),
+            json!({"updated":-1}),
+            json!({"updated":3}),
+            json!({"updated":2,"split_across":1}),
+            json!({"status":"error","updated":2}),
+        ] {
+            assert!(ack(200, body).is_err());
+        }
     }
 
     #[tokio::test]

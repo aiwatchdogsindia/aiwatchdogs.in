@@ -5964,6 +5964,10 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
 
     let apportioned = apportion_usage_batches(&totals, &batch_sizes);
     let mut responses = Vec::new();
+    let mut confirmed = 0;
+    let mut legacy = 0;
+    let mut failed = false;
+    let mut batches_sent = 0;
 
     for (chunk, batch_metrics) in chunks.into_iter().zip(apportioned) {
         let mut usage_obj = Map::new();
@@ -5992,14 +5996,24 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
             "task_ids": chunk,
             "usage": Value::Object(usage_obj),
         });
-        match hub_client
-            .post_json("/api/desk/usage", true, &[], &body)
-            .await
-        {
-            Ok(r) => responses.push(r),
+        batches_sent += 1;
+        match hub_client.report_usage_batch(&body).await {
+            Ok((response, count)) => {
+                responses.push(response);
+                if let Some(updated) = count {
+                    confirmed += updated;
+                    if updated != chunk.len() {
+                        failed = true;
+                        eprintln!("ERROR: Hub updated {updated} of {} tasks in usage batch {batches_sent}.", chunk.len());
+                    }
+                } else {
+                    legacy += chunk.len();
+                }
+            }
             Err(e) => {
-                eprintln!("ERROR: Failed reporting usage batch: {e}");
-                return ExitCode::from(1);
+                eprintln!("ERROR: Failed reporting usage batch {batches_sent}: {e}");
+                failed = true;
+                break;
             }
         }
     }
@@ -6007,13 +6021,20 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "batches_sent": responses.len(),
-            "task_ids_reported": task_ids.len(),
+            "batches_sent": batches_sent,
+            "task_ids_requested": task_ids.len(),
+            "task_ids_reported": (legacy == 0).then_some(confirmed),
+            "task_ids_confirmed": confirmed,
+            "task_ids_without_counts": legacy,
             "responses": responses,
         }))
         .unwrap_or_else(|_| "{}".to_string())
     );
-    ExitCode::SUCCESS
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 async fn cmd_reconcile_votes(args: ReconcileVotesArgs) -> ExitCode {
