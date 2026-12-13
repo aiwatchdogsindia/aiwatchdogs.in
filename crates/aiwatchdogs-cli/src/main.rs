@@ -3466,6 +3466,9 @@ async fn cmd_heartbeat(args: HeartbeatArgs) -> ExitCode {
     let runner = match AgentRunner::new(
         cfg,
         AgentRunnerOptions {
+            // A one-shot heartbeat can extend a manual or another process's
+            // lease. Its own PID must never become the recovery owner.
+            record_lease_note: false,
             config_path,
             instance_id: explicit_iid.clone(),
             allow_insecure_http: args.allow_insecure_http,

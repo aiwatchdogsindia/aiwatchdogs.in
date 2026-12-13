@@ -1631,6 +1631,36 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
         "D-47 bare --out bundle.json must be written into CWD"
     );
 
+    // A one-shot heartbeat exits immediately. It must not register itself
+    // as a daemon owner whose death would cause recovery to release this lease.
+    let bundle: serde_json::Value = serde_json::from_slice(
+        &fs::read(work_cwd.join("bundle.json")).expect("manual reading bundle"),
+    )
+    .unwrap();
+    let lid = bundle["lease_id"].as_str().expect("lease ID").to_owned();
+    let heartbeat = {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args(["heartbeat", &lid, "--hub", &hu, "--progress", "10"])
+                .output()
+                .expect("one-shot heartbeat")
+        })
+        .await
+        .expect("heartbeat blocking")
+    };
+    assert!(
+        heartbeat.status.success(),
+        "heartbeat failed: {}",
+        String::from_utf8_lossy(&heartbeat.stderr)
+    );
+
+    assert!(!cfg_file.with_extension("json.lease").exists());
+    let lease_dir = cfg_file.parent().unwrap().join(".leases");
+    assert!(!lease_dir.exists() || fs::read_dir(&lease_dir).unwrap().next().is_none());
+
     // D-18: Starting `aiwatchdogs run` MUST NOT auto-release the manual `read-claim` lease!
     let run_out = {
         let hu = hub_url.clone();
