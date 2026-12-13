@@ -755,6 +755,91 @@ mod tests {
     }
 
     #[test]
+    fn ub1_rejects_reused_rows_and_keys_across_assignments() {
+        let mut project = make_valid_project("budget-overlap", "UB1", "active");
+        project["tasks"][0]["payload"]["context"] = json!({"union_budget":{
+            "financial_year":"2024-25",
+            "estimates_document":{"budget":"2025-26","demand_no":42},
+            "lines":[{"key":"a","estimates":[{"number":"1","name":"Secretariat"}]}]
+        }});
+        let mut next = project["tasks"][0].clone();
+        next["id"] = json!("second");
+        next["dataset_key"] = json!("second");
+        next["payload"]["context"]["union_budget"]["lines"][0]["key"] = json!("b");
+        project["tasks"].as_array_mut().unwrap().push(next);
+        let errors = validate_project(&project, None);
+        assert!(
+            errors.iter().any(|e| e.contains("estimates row 1")),
+            "{errors:?}"
+        );
+        let target = &mut project["tasks"][1]["payload"]["context"]["union_budget"]["lines"][0];
+        target["estimates"][0]["number"] = json!("2");
+        target["key"] = json!(" a ");
+        let errors = validate_project(&project, None);
+        assert!(
+            errors.iter().any(|e| e.contains("line key 'a'")),
+            "{errors:?}"
+        );
+        project["tasks"][1]["payload"]["context"]["union_budget"]["estimates_document"]
+            ["demand_no"] = json!(43);
+        assert_eq!(validate_project(&project, None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ub1_scopes_actuals_rows_by_their_own_demand_and_stage() {
+        let mut project = make_valid_project("budget-editions", "UB1", "active");
+        project["tasks"][0]["payload"]["context"] = json!({"union_budget":{
+            "financial_year":"2024-25",
+            "estimates_document":{"budget":"2025-26","demand_no":42},
+            "lines":[{"key":"a","estimates":[{"number":"1","name":"Secretariat"}]}]
+        }});
+        let mut actual = project["tasks"][0].clone();
+        actual["id"] = json!("actual");
+        actual["dataset_key"] = json!("actual");
+        let payload = &mut actual["payload"];
+        payload["secondary_url"] = json!(format!(
+            "https://raw.githubusercontent.com/org/repo/{COMMIT_40}/data/actuals.csv"
+        ));
+        payload["secondary_expected_sha256"] = json!(SHA_B);
+        payload["context"]["secondary_document"] = json!("pages");
+        let spec = &mut payload["context"]["union_budget"];
+        spec["actuals_document"] = json!({"budget":"2026-27","demand_no":44});
+        spec["lines"][0]["actuals"] = json!([{"number":"3","name":"Secretariat"}]);
+        project["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .push(actual.clone());
+        // Same allocation, different comparison.
+        assert_eq!(validate_project(&project, None), Vec::<String>::new());
+        actual["id"] = json!("next");
+        actual["dataset_key"] = json!("next");
+        actual["payload"]["context"]["union_budget"]["estimates_document"]["demand_no"] = json!(43);
+        project["tasks"].as_array_mut().unwrap().push(actual);
+        let errors = validate_project(&project, None);
+        assert!(
+            errors.iter().any(|e| e.contains("actuals row 3")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn ub1_keeps_upgrade_eligible_even_with_an_old_stage_label() {
+        let before = json!({"context":{"union_budget":{
+            "financial_year":"2024-25",
+            "estimates_document":{"budget":"2025-26","demand_no":42},
+            "lines":[{"key":"a","estimates":[{"number":"1","name":"Secretariat"}]}]
+        }}});
+        let done = ub_line_keys(&before).into_iter().collect();
+        let mut upgraded = before.clone();
+        let spec = &mut upgraded["context"]["union_budget"];
+        spec["stage"] = json!("revised_vs_budget_estimate");
+        spec["actuals_document"] = json!({"budget":"2026-27","demand_no":43});
+        spec["lines"][0]["actuals"] = json!([{"number":"3","name":"Secretariat"}]);
+        assert!(filter_completed_ub_payload(&upgraded, &done).1);
+        assert_eq!(ub_line_keys(&upgraded)[0].3, "actual_vs_budget_estimate");
+    }
+
+    #[test]
     fn ub1_thresholds_must_be_positive_like_the_engine() {
         let mut project = make_valid_project("budget-thresholds", "UB1", "active");
         project["tasks"][0]["payload"]["context"] = json!({"union_budget":{

@@ -865,10 +865,15 @@ fn scalar_to_trimmed_string(val: Option<&Value>) -> String {
 
 /// Distinguish BE-vs-RE (`revised_vs_budget_estimate`) from Actuals-vs-BE (`actual_vs_budget_estimate`).
 pub fn ub_line_stage(ub: &Map<String, Value>, line: &Map<String, Value>) -> String {
-    for candidate in [line.get("stage"), ub.get("stage"), ub.get("comparison")] {
-        let explicit = scalar_to_trimmed_string(candidate).to_ascii_lowercase();
-        if !explicit.is_empty() {
-            return explicit;
+    // The engine chooses from the row locators. A stale stage label
+    // cannot turn an actuals upgrade into an already completed RE check.
+    // Legacy keys without row locators still use their explicit stage.
+    if !line.contains_key("estimates") && !line.contains_key("actuals") {
+        for candidate in [line.get("stage"), ub.get("stage"), ub.get("comparison")] {
+            let explicit = scalar_to_trimmed_string(candidate).to_ascii_lowercase();
+            if !explicit.is_empty() {
+                return explicit;
+            }
         }
     }
     let has_actuals_doc = ub.get("actuals_document").is_some_and(|v| !v.is_null());
@@ -2097,6 +2102,64 @@ fn validate_x1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
         errors.push(format!(
             "{where_}.payload.context.cross_check.audit_question must be <= 600 characters."
         ));
+    }
+}
+
+/// The hub filters completed lines by year, demand, key and stage. A second
+/// assignment at the same stage cannot claim the same key or printed row.
+#[derive(PartialEq, Eq, Hash)]
+enum BudgetItem<'a> {
+    Key(&'a str),
+    Estimate(&'a str),
+    Actual(&'a str),
+}
+
+#[derive(Default)]
+struct BudgetAssignments<'a> {
+    seen: HashSet<(&'a str, i64, bool, BudgetItem<'a>)>,
+}
+
+impl<'a> BudgetAssignments<'a> {
+    fn check(&mut self, spec: &'a Map<String, Value>, task: &str, errors: &mut Vec<String>) {
+        let demand = |doc: &str| spec.get(doc)?.get("demand_no")?.as_i64();
+        let (Some(fy), Some(estimates), Some(lines)) = (
+            spec.get("financial_year").and_then(Value::as_str),
+            demand("estimates_document"),
+            spec.get("lines").and_then(Value::as_array),
+        ) else {
+            return;
+        };
+        for (i, line) in lines.iter().enumerate() {
+            let actuals = demand("actuals_document");
+            let with_actuals =
+                actuals.is_some() && line.get("actuals").is_some_and(|v| !v.is_null());
+            if let Some(key) = line["key"].as_str().map(str::trim) {
+                if !self
+                    .seen
+                    .insert((fy, estimates, with_actuals, BudgetItem::Key(key)))
+                {
+                    errors.push(format!("{task}.payload.context.union_budget.lines[{i}] repeats line key '{key}' for this demand and stage."));
+                }
+            }
+            for (side, source) in [("estimates", Some(estimates)), ("actuals", actuals)] {
+                let (Some(rows), Some(source)) = (line[side].as_array(), source) else {
+                    continue;
+                };
+                for row in rows {
+                    let Some(number) = row["number"].as_str() else {
+                        continue;
+                    };
+                    let item = if side == "estimates" {
+                        BudgetItem::Estimate(number)
+                    } else {
+                        BudgetItem::Actual(number)
+                    };
+                    if !self.seen.insert((fy, source, with_actuals, item)) {
+                        errors.push(format!("{task}.payload.context.union_budget.lines[{i}] repeats {side} row {number} for this demand and stage."));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4588,6 +4651,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         errors.push("A project with no tasks yet must use \"status\": \"needs_data\".".to_string());
     }
 
+    let mut budget_assignments = BudgetAssignments::default();
     let mut seen_task_ids: HashSet<&str> = HashSet::new();
     let mut seen_p6_assurance_keys: HashSet<String> = HashSet::new();
     let mut seen_p7_case_keys: HashSet<String> = HashSet::new();
@@ -5270,6 +5334,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 .and_then(|c| c.get("union_budget"))
                 .and_then(Value::as_object)
             {
+                budget_assignments.check(spec, &where_, &mut errors);
                 let has_act = spec.get("actuals_document").is_some_and(|v| !v.is_null());
                 if has_act != !is_null_or_empty_str(sec_url) {
                     errors.push(format!(
