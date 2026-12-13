@@ -5870,3 +5870,131 @@ async fn w3_awd_m01_public_coding_agent_model_and_new_handle_guardrails() {
         .expect("clean claim must return a leased task");
     assert!(ok_claim["lease_id"].as_str().is_some());
 }
+
+async fn revise_completed_assignment(changes: Value, transfer: bool) {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&tmp).await;
+    let task = sample_task("pinned", "Original", "M5", json!({"context":{"pages":[1]}}));
+    write_manifest(&pdir, "original", "M5", vec![task.clone()]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'completed', output_json = '{\"outcome\":\"cleared\"}', \
+             completed_at = '2026-12-01T12:00:00Z' WHERE id = 'prj-pinned'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut new_task = task.clone();
+    new_task["title"] = json!("Different work");
+    new_task["payload"]
+        .as_object_mut()
+        .unwrap()
+        .extend(changes.as_object().unwrap().clone());
+    if transfer {
+        write_manifest(
+            &pdir,
+            "original",
+            "M5",
+            vec![sample_task("other", "Other", "M5", json!({}))],
+        );
+        write_manifest(&pdir, "new-project", "M5", vec![new_task]);
+    } else {
+        write_manifest(&pdir, "original", "M5", vec![new_task]);
+    }
+    let sync = desk.sync_projects_from_dir(&pdir).await.unwrap();
+    assert_eq!(sync["invalid"], 0);
+    let read = desk.db.read().await;
+    let saved=read.query_opt(
+        "SELECT mission_slug, payload_json, output_json, title, status, completed_at FROM tasks WHERE id = 'prj-pinned'",
+        &[]
+    ).await.unwrap().unwrap();
+    let stored_payload: Value = serde_json::from_str(&saved.get_str("payload_json")).unwrap();
+    assert_eq!(saved.get_str("mission_slug"), "original");
+    assert_eq!(stored_payload, task["payload"]);
+    assert_eq!(saved.get_str("title"), "Original");
+    assert_eq!(saved.get_str("status"), "completed");
+    assert_eq!(saved.get_str("completed_at"), "2026-12-01T12:00:00Z");
+    assert_eq!(saved.get_str("output_json"), r#"{"outcome":"cleared"}"#);
+    assert_eq!(sync["completed_revisions_skipped"], 1);
+}
+
+#[tokio::test]
+async fn completed_assignment_keeps_pinned_document() {
+    revise_completed_assignment(
+        json!({
+            "retrieval_url":"https://www.indiabudget.gov.in/doc/eb/sbe2.pdf",
+            "expected_sha256":"b".repeat(64)
+        }),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn completed_assignment_keeps_source_selection_on_same_document() {
+    revise_completed_assignment(json!({"context":{"pages":[2]}}), false).await;
+}
+
+#[tokio::test]
+async fn completed_assignment_stays_with_original_project_on_id_reuse() {
+    revise_completed_assignment(json!({}), true).await;
+}
+
+#[tokio::test]
+async fn completed_assignment_accepts_nested_exam_dashboard_corrections() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&tmp).await;
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/auditing-government-exams.json");
+    let mut project: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut task = project["tasks"][0].take();
+    let task_id = aiwatchdogs_projects::project_task_id(task["id"].as_str().unwrap());
+    let save = |project: &mut Value, task: &Value| {
+        project["tasks"] = json!([task]);
+        std::fs::write(
+            pdir.join("auditing-government-exams.json"),
+            serde_json::to_vec(project).unwrap(),
+        )
+        .unwrap();
+    };
+    save(&mut project, &task);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'completed' WHERE id = ?",
+            &[DbValue::from(task_id.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let spec = &mut task["payload"]["context"]["auditing_government_exams"];
+    spec["affected_candidates_count"] = Value::Null;
+    spec["cohort_dedup_key"] = json!("same-cycle");
+    task["title"] = json!("Corrected");
+    save(&mut project, &task);
+    let sync = desk.sync_projects_from_dir(&pdir).await.unwrap();
+    assert_eq!(sync["completed_revisions_skipped"], 0);
+    let row = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT status, payload_json, title FROM tasks WHERE id = ?",
+            &[DbValue::from(task_id.as_str())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("status"), "completed");
+    assert_eq!(row.get_str("title"), "Corrected");
+    assert_eq!(
+        serde_json::from_str::<Value>(&row.get_str("payload_json")).unwrap(),
+        task["payload"]
+    );
+}

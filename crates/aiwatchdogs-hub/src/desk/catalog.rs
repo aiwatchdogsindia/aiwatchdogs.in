@@ -1,5 +1,61 @@
 use super::*;
 
+/// Completed work may be relabelled, but the bytes, selection and project
+/// behind an existing result must remain available for review. Slug renames
+/// keep their mission ID. A new assignment needs a new ID.
+fn changes_completed_assignment(
+    current: &DbRow,
+    mission_id: &str,
+    method: &str,
+    task_type: &str,
+    payload: &str,
+) -> bool {
+    if current.get_str("mission_id") != mission_id
+        || current.get_str("methodology_code") != method
+        || current.get_str("task_type") != task_type
+    {
+        return true;
+    }
+    let original = current.get_str("payload_json");
+    if original == payload {
+        return false;
+    }
+    let (Ok(mut old), Ok(mut new)) = (
+        serde_json::from_str::<Value>(&original),
+        serde_json::from_str::<Value>(payload),
+    ) else {
+        return true;
+    };
+    // Preserve the explicit exam dashboard correction contract (including
+    // a withdrawn count) on both legacy flat and nested P9 manifests.
+    let clear_exam_metadata = |obj: &mut Map<String, Value>| {
+        for key in [
+            "affected_candidates_count",
+            "affected_candidates_basis",
+            "cohort_dedup_key",
+        ] {
+            obj.remove(key);
+        }
+    };
+    for value in [&mut old, &mut new] {
+        if let Some(obj) = value.as_object_mut() {
+            for key in ["cohort", "description", "known_caveats"] {
+                obj.remove(key);
+            }
+            clear_exam_metadata(obj);
+        }
+        if let Some(spec) = value
+            .pointer_mut("/context/auditing_government_exams")
+            .and_then(Value::as_object_mut)
+        {
+            clear_exam_metadata(spec);
+        }
+    }
+    // Includes UB1 stage/line identity, primary and secondary pins, page
+    // ranges, filters and selectors from all other methodologies.
+    old != new
+}
+
 impl DeskService {
     // -----------------------------------------------------------------------
     // Project Catalog Sync
@@ -415,7 +471,6 @@ impl DeskService {
             UpdateDefinition {
                 tid: String,
                 pending: Value,
-                completed_payload_str: String,
                 inputs_changed: bool,
                 recheck: bool,
             },
@@ -424,6 +479,7 @@ impl DeskService {
         let mut synced_mission_ids: HashSet<String> = HashSet::new();
         let mut touched_mission_ids: HashSet<String> = HashSet::new();
         let mut total_tasks_upserted = 0usize;
+        let mut skipped_completed = Vec::new();
         let mut deferred_missions: Vec<DeferredMissionMeta> =
             Vec::with_capacity(loaded.valid.len());
         let mut renamed_missions: Vec<(String, String)> = Vec::new();
@@ -861,18 +917,17 @@ impl DeskService {
                     let ex_status = ex.get_str("status");
                     let ex_mid = ex.get_str("mission_id");
                     let ex_payload_str = ex.get_str("payload_json");
-                    let sync_completed_payload = if t_method.eq_ignore_ascii_case("UB1") {
-                        let ex_pj = loads_json(Some(&ex_payload_str), json!({}));
-                        ub_line_keys(&ex_pj) == ub_line_keys(&t_payload)
-                    } else {
-                        true
-                    };
-                    let completed_payload_str = if sync_completed_payload {
-                        payload_str.clone()
-                    } else {
-                        ex_payload_str.clone()
-                    };
                     if ex_status == "completed" {
+                        if changes_completed_assignment(
+                            ex,
+                            &actual_mid,
+                            t_method,
+                            t_type,
+                            &payload_str,
+                        ) {
+                            skipped_completed.push(full_tid);
+                            continue;
+                        }
                         // VB2-AWD-C02: Sync updated manifest metadata & payload definition onto
                         // already-completed manifest tasks while preserving execution/completion state.
                         let completed_meta_changed = ex_mid != actual_mid
@@ -881,7 +936,7 @@ impl DeskService {
                             || ex.get_str("dataset_key") != dataset_key
                             || ex.get_str("financial_quantity_type") != fq_type
                             || ex.get_str("work_type") != work_type
-                            || ex_payload_str != completed_payload_str;
+                            || ex_payload_str != payload_str;
                         if completed_meta_changed {
                             planned_task_ops.push(PlannedTaskOp::UpdateCompleted {
                                 tid: full_tid,
@@ -891,7 +946,7 @@ impl DeskService {
                                 dataset_key: dataset_key.to_string(),
                                 fq_type: fq_type.to_string(),
                                 work_type: work_type.to_string(),
-                                payload_str: completed_payload_str,
+                                payload_str,
                             });
                         }
                     } else {
@@ -931,7 +986,6 @@ impl DeskService {
                             planned_task_ops.push(PlannedTaskOp::UpdateDefinition {
                                 tid: full_tid,
                                 pending,
-                                completed_payload_str,
                                 inputs_changed,
                                 recheck: has_pending || ex_status == "claimed",
                             });
@@ -1109,7 +1163,6 @@ impl DeskService {
                 PlannedTaskOp::UpdateDefinition {
                     tid,
                     pending,
-                    completed_payload_str,
                     inputs_changed,
                     recheck,
                 } => {
@@ -1160,6 +1213,20 @@ impl DeskService {
                             .await?;
                         }
                         "completed" => {
+                            // This lease finished during sync. Use the locked
+                            // row, which may have applied a prior revision.
+                            let field = |key: &str| pending[key].as_str().unwrap_or_default();
+                            if changes_completed_assignment(
+                                &current,
+                                field("mission_id"),
+                                field("methodology_code"),
+                                field("task_type"),
+                                field("payload_json"),
+                            ) {
+                                skipped_completed.push(tid);
+                                total_tasks_upserted -= 1;
+                                continue;
+                            }
                             let text =
                                 |key: &str| DbValue::from(pending.get(key).and_then(Value::as_str));
                             tx.execute(
@@ -1174,7 +1241,7 @@ impl DeskService {
                                     text("dataset_key"),
                                     text("financial_quantity_type"),
                                     text("work_type"),
-                                    DbValue::from(completed_payload_str),
+                                    text("payload_json"),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(tid.as_str()),
                                 ],
@@ -1558,10 +1625,18 @@ impl DeskService {
                 None
             };
         }
+        if !skipped_completed.is_empty() {
+            tracing::warn!(
+                count = skipped_completed.len(),
+                example_task_ids = ?&skipped_completed[..skipped_completed.len().min(10)],
+                "Kept original completed assignments. Use distinct task IDs for new work."
+            );
+        }
         Ok(json!({
             "synced": loaded.valid.len(),
             "invalid": loaded.invalid.len(),
             "tasks_upserted": total_tasks_upserted,
+            "completed_revisions_skipped": skipped_completed.len(),
         }))
     }
 
