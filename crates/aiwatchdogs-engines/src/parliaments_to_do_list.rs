@@ -674,15 +674,16 @@ fn norm_qtype(val: Option<&Value>) -> String {
     if s.is_empty() {
         return String::new();
     }
-    if matches!(s.as_str(), "SQ" | "STARRED" | "STARRED QUESTION" | "S") || s.starts_with("STARRED")
-    {
+    if matches!(
+        s.as_str(),
+        "SQ" | "STARRED" | "STARRED QUESTION" | "STARRED QUESTIONS" | "S"
+    ) {
         return "SQ".to_string();
     }
     if matches!(
         s.as_str(),
-        "USQ" | "UNSTARRED" | "UNSTARRED QUESTION" | "U" | "US"
-    ) || s.starts_with("UNSTARRED")
-    {
+        "USQ" | "UNSTARRED" | "UNSTARRED QUESTION" | "UNSTARRED QUESTIONS" | "U" | "US"
+    ) {
         return "USQ".to_string();
     }
     s
@@ -711,31 +712,9 @@ fn is_placeholder_extension_text(s: &str) -> bool {
 }
 
 fn extract_int_opt(val: Option<&Value>) -> i64 {
-    let Some(v) = val else {
-        return 0;
-    };
-    if matches!(
-        v,
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)
-    ) {
-        return 0;
-    }
-    let parsed_opt = match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                trimmed.parse::<f64>().ok()
-            }
-        }
-        _ => None,
-    };
-    match parsed_opt {
-        Some(f) if f.is_finite() && f >= 0.0 && f <= (i64::MAX as f64) => f as i64,
-        _ => 0,
-    }
+    aiwatchdogs_core::numbers::to_int_opt(val)
+        .filter(|&n| n >= 0)
+        .unwrap_or_default()
 }
 
 fn extract_positive_int_opt(val: Option<&Value>) -> Option<i64> {
@@ -749,6 +728,49 @@ enum RowMatchOutcome<'a> {
     NotFound,
 }
 
+// The two registers use different identifiers. Infer the chamber only
+// when all available evidence agrees, including on fallback matches.
+fn assurance_house(spec: &Context, row: &Record) -> Option<&'static str> {
+    let reference = norm_ref(spec.get("assurance_ref"));
+    let mut rs = reference.starts_with("RS-")
+        || !norm_ref(spec.get("oassu_no")).is_empty()
+        || !norm_ref(row.get("oassuNo")).is_empty();
+    let mut ls = ["LS-", "SQ-", "USQ-"]
+        .iter()
+        .any(|prefix| reference.starts_with(prefix))
+        || !norm_ref(row.get("assuNo")).is_empty();
+    for fields in [spec, row] {
+        ls |= extract_int_opt(fields.get("loksabha")) > 0;
+        for field in ["house_code", "house"] {
+            match norm_ref(fields.get(field)).as_str() {
+                "LS" | "LOKSABHA" => ls = true,
+                "RS" | "RAJYASABHA" => rs = true,
+                _ => {}
+            }
+        }
+    }
+    match (rs, ls) {
+        (true, true) => None,
+        (true, false) => Some("RS"),
+        _ => Some("LS"),
+    }
+}
+
+fn question_number(value: Option<&Value>) -> String {
+    let raw = val_to_str(value);
+    let s = raw.trim();
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        let n = s.trim_start_matches('0');
+        if n.is_empty() {
+            "0".into()
+        } else {
+            n.into()
+        }
+    } else {
+        s.to_owned()
+    }
+}
+
 fn select_matching_assurance_rows<'a>(
     primary_rows: &'a [Record],
     spec: &Map<String, Value>,
@@ -757,26 +779,15 @@ fn select_matching_assurance_rows<'a>(
         return RowMatchOutcome::NotFound;
     }
 
-    let house_code = val_to_str(spec.get("house_code")).trim().to_uppercase();
     let target_ref = norm_ref(spec.get("assurance_ref"));
-    let target_oassu = {
-        let explicit = norm_ref(spec.get("oassu_no"));
-        if !explicit.is_empty() {
-            explicit
-        } else {
-            target_ref
-                .strip_prefix("RS-")
-                .unwrap_or(&target_ref)
-                .to_string()
-        }
-    };
-    let target_ls = if house_code != "RS" {
-        extract_int_opt(spec.get("loksabha"))
-    } else {
-        0
-    };
-    let target_session = val_to_str(spec.get("session")).trim().to_string();
-    let target_qno = val_to_str(spec.get("question_no")).trim().to_string();
+    let target_oassu = target_ref.strip_prefix("RS-").unwrap_or(&target_ref);
+    let explicit = norm_ref(spec.get("oassu_no"));
+    if !explicit.is_empty() && explicit.strip_prefix("RS-").unwrap_or(&explicit) != target_oassu {
+        return RowMatchOutcome::NotFound;
+    }
+    let target_ls = extract_int_opt(spec.get("loksabha"));
+    let target_session = question_number(spec.get("session"));
+    let target_qno = question_number(spec.get("question_no"));
     let target_qtype = norm_qtype(spec.get("question_type"));
     let target_member = MULTI_SPACE_RE
         .replace_all(&val_to_str(spec.get("member")), " ")
@@ -787,77 +798,48 @@ fn select_matching_assurance_rows<'a>(
     let mut fallback_matches: Vec<&'a Record> = Vec::new();
 
     for row in primary_rows {
-        let has_oassu = !norm_ref(row.get("oassuNo")).is_empty();
-        let has_assu = !norm_ref(row.get("assuNo")).is_empty();
-        let row_ls_num = extract_int_opt(row.get("loksabha"));
-        let row_house_raw = val_to_str(first_non_empty_val(row, &["house", "house_code"]))
-            .trim()
-            .to_uppercase();
-        let is_rs_row =
-            (has_oassu && !has_assu) || matches!(row_house_raw.as_str(), "RS" | "RAJYA SABHA");
-        let is_ls_row = (has_assu && !has_oassu)
-            || matches!(row_house_raw.as_str(), "LS" | "LOK SABHA")
-            || (!has_oassu && row_ls_num > 0);
+        let Some(house) = assurance_house(spec, row) else {
+            continue;
+        };
+        let row_ls = extract_int_opt(row.get("loksabha"));
+        let row_session = question_number(row.get("session"));
+        let row_qno = question_number(first_non_empty_val(row, &["qno", "qNo", "questionNo"]));
+        let row_qtype = norm_qtype(first_non_empty_val(
+            row,
+            &["qtype", "qType", "questionType"],
+        ));
 
-        if house_code == "RS" || (house_code.is_empty() && is_rs_row) {
-            if is_ls_row {
-                continue;
-            }
-            let row_oassu = norm_ref(row.get("oassuNo"));
-            let row_sess = val_to_str(row.get("session")).trim().to_string();
-            let row_qno = val_to_str(row.get("qno")).trim().to_string();
-            let row_qtype = norm_qtype(first_non_empty_val(row, &["qtype", "questionType"]));
-
-            if (!target_oassu.is_empty() && !row_oassu.is_empty() && row_oassu == target_oassu)
-                || (!target_ref.is_empty()
-                    && !row_oassu.is_empty()
-                    && (row_oassu == target_ref || format!("RS-{row_oassu}") == target_ref))
-            {
-                exact_matches.push(row);
-                continue;
-            }
-
-            let has_conflicting_id =
-                !row_oassu.is_empty() && (!target_oassu.is_empty() || !target_ref.is_empty());
-            if !has_conflicting_id
-                && !target_session.is_empty()
-                && !target_qno.is_empty()
-                && row_sess == target_session
-                && row_qno == target_qno
-                && (target_qtype.is_empty() || (!row_qtype.is_empty() && row_qtype == target_qtype))
-            {
-                fallback_matches.push(row);
-            }
+        // Exact references can stand alone, but cannot override contrary
+        // details from a different question or parliamentary session.
+        let conflicts = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
+        if (target_ls > 0 && row_ls > 0 && row_ls != target_ls)
+            || conflicts(&target_session, &row_session)
+            || conflicts(&target_qno, &row_qno)
+            || conflicts(&target_qtype, &row_qtype)
+        {
+            continue;
+        }
+        let (id, target) = if house == "RS" {
+            (norm_ref(row.get("oassuNo")), target_oassu)
         } else {
-            if is_rs_row {
-                continue;
-            }
-            let row_assu = norm_ref(row.get("assuNo"));
-            let row_ls = extract_int_opt(row.get("loksabha"));
-            let row_sess = val_to_str(row.get("session")).trim().to_string();
-            let row_qno = val_to_str(row.get("qno")).trim().to_string();
-            let row_qtype = norm_qtype(first_non_empty_val(row, &["qtype", "questionType"]));
-
-            if target_ls > 0 && row_ls > 0 && row_ls != target_ls {
-                continue;
-            }
-
-            if !target_ref.is_empty() && !row_assu.is_empty() && row_assu == target_ref {
+            (norm_ref(row.get("assuNo")), target_ref.as_str())
+        };
+        let row_ref = if house == "RS" {
+            id.strip_prefix("RS-").unwrap_or(&id)
+        } else {
+            &id
+        };
+        if !row_ref.is_empty() {
+            if row_ref == target {
                 exact_matches.push(row);
-                continue;
             }
-
-            let has_conflicting_id = !row_assu.is_empty() && !target_ref.is_empty();
-            if !has_conflicting_id
-                && !target_session.is_empty()
-                && !target_qno.is_empty()
-                && row_sess == target_session
-                && row_qno == target_qno
-                && (target_ls == 0 || row_ls == 0 || row_ls == target_ls)
-                && (target_qtype.is_empty() || (!row_qtype.is_empty() && row_qtype == target_qtype))
-            {
-                fallback_matches.push(row);
-            }
+        } else if !target_session.is_empty()
+            && row_session == target_session
+            && !target_qno.is_empty()
+            && row_qno == target_qno
+            && (target_qtype.is_empty() || row_qtype == target_qtype)
+        {
+            fallback_matches.push(row);
         }
     }
 
@@ -1237,22 +1219,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     };
 
-    let house_code = {
-        let s = val_to_str(spec.get("house_code")).trim().to_uppercase();
-        let has_oassu = !norm_ref(row.get("oassuNo")).is_empty();
-        let has_assu = !norm_ref(row.get("assuNo")).is_empty();
-        let row_house_raw = val_to_str(first_non_empty_val(row, &["house", "house_code"]))
-            .trim()
-            .to_uppercase();
-        if !s.is_empty() {
-            s
-        } else if (has_oassu && !has_assu) || matches!(row_house_raw.as_str(), "RS" | "RAJYA SABHA")
-        {
-            "RS".to_string()
-        } else {
-            "LS".to_string()
-        }
-    };
+    let house_code = assurance_house(spec, row).unwrap_or("LS").to_string();
     let house = if house_code == "RS" {
         "Rajya Sabha"
     } else {
@@ -1277,9 +1244,12 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         && scan_forbidden_terms(&secondary_url).is_empty())
     .then(|| secondary_url.clone());
     let question_type = {
-        let r = val_to_str(first_non_empty_val(row, &["qtype", "questionType"]))
-            .trim()
-            .to_string();
+        let r = val_to_str(first_non_empty_val(
+            row,
+            &["qtype", "qType", "questionType"],
+        ))
+        .trim()
+        .to_string();
         if !r.is_empty() {
             r
         } else {
@@ -1287,7 +1257,9 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     };
     let question_no = {
-        let r = val_to_str(row.get("qno")).trim().to_string();
+        let r = val_to_str(first_non_empty_val(row, &["qno", "qNo", "questionNo"]))
+            .trim()
+            .to_string();
         if !r.is_empty() {
             r
         } else {
@@ -2249,6 +2221,108 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn exact_assurance_ids_do_not_override_conflicting_question_details() {
+        for (house, id_key, reference, id) in [
+            ("RS", "oassuNo", "RS-260/84", "260/84"),
+            ("LS", "assuNo", "SQ-18/07/544", "SQ-18/07/544"),
+        ] {
+            let spec = rec(
+                json!({"house_code":house,"assurance_ref":reference,"session":"7","question_no":"544","question_type":"SQ"}),
+            );
+            for (field, wrong) in [
+                ("session", "8"),
+                ("qno", "543"),
+                ("qtype", "USQ"),
+                ("questionType", "Starredness"),
+            ] {
+                let mut row = rec(json!({id_key:id,"status":"PENDING"}));
+                row.insert(field.into(), json!(wrong));
+                assert!(
+                    matches!(
+                        select_matching_assurance_rows(&[row], &spec),
+                        RowMatchOutcome::NotFound
+                    ),
+                    "{house} {field}"
+                );
+            }
+            let row = rec(json!({id_key:id,"session":"07","qno":544,"qtype":"Starred Question"}));
+            assert!(matches!(
+                select_matching_assurance_rows(&[row], &spec),
+                RowMatchOutcome::Matched(..)
+            ));
+        }
+    }
+
+    #[test]
+    fn house_and_register_columns_must_resolve_to_the_same_chamber() {
+        let rs = rec(json!({"assurance_ref":"RS-260/84","session":"260","question_no":"1718"}));
+        for row in [
+            json!({"house":"LS","qno":"1718","session":260}),
+            json!({"oassuNo":"260/84","assuNo":"LS-123"}),
+            json!({"oassuNo":"260/84","house":"Rajya Sabha","house_code":"LS"}),
+        ] {
+            assert!(matches!(
+                select_matching_assurance_rows(&[rec(row)], &rs),
+                RowMatchOutcome::NotFound
+            ));
+        }
+        let bad = rec(json!({"house_code":"RS","assurance_ref":"RS-260/84","oassu_no":"260/99"}));
+        assert!(matches!(
+            select_matching_assurance_rows(&[rec(json!({"oassuNo":"260/99"}))], &bad),
+            RowMatchOutcome::NotFound
+        ));
+    }
+
+    #[test]
+    fn extension_counts_and_lok_sabha_numbers_require_exact_integers() {
+        for v in [
+            json!(2.9),
+            json!("3.2"),
+            json!("9223372036854775808"),
+            json!(-2),
+        ] {
+            assert_eq!(extract_int_opt(Some(&v)), 0);
+        }
+        assert_eq!(extract_int_opt(Some(&json!("02"))), 2);
+        assert_eq!(extract_int_opt(Some(&json!(2.0))), 2);
+    }
+
+    #[test]
+    fn pinned_register_queries_match_their_catalog_questions() {
+        // Build the lookup row from the URL independently of the task's
+        // identity. No primary response or follow-up PDF is requested.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/parliaments-to-do-list.json");
+        let project: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let tasks = project["tasks"].as_array().unwrap();
+        assert!(!tasks.is_empty());
+        for task in tasks {
+            let p = &task["payload"];
+            let spec = p["context"]["parliaments_to_do_list"].as_object().unwrap();
+            let url = url::Url::parse(p["retrieval_url"].as_str().unwrap()).unwrap();
+            let mut row = Record::new();
+            for (key, value) in url.query_pairs() {
+                let field = match key.as_ref() {
+                    "qNo" | "qType" | "loksabha" | "session" => key.as_ref(),
+                    "sessionFrom" | "sessionTo" => "session",
+                    _ => continue,
+                };
+                if let Some(previous) = row.insert(field.to_owned(), json!(value)) {
+                    assert_eq!(previous, json!(value));
+                }
+            }
+            assert!(
+                matches!(
+                    select_matching_assurance_rows(&[row], spec),
+                    RowMatchOutcome::Matched(..)
+                ),
+                "{}",
+                task["id"]
+            );
+        }
     }
 
     #[test]
