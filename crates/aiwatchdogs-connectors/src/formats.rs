@@ -1934,6 +1934,29 @@ fn excel_serial_to_iso_date(serial: f64, date_1904: bool) -> Option<String> {
     Some(d.format("%Y-%m-%d").to_string())
 }
 
+fn xlsx_row_number(raw: &str, sheet: &str) -> Result<usize, ConnectorError> {
+    let raw = raw.trim();
+    raw.parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0 && raw.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| ConnectorError::Parse(format!("Invalid XLSX row number in '{sheet}'.")))
+}
+
+/// Resolve both coordinates together. Collecting all letters would turn
+/// malformed references like B2C into an unrelated column BC.
+fn xlsx_cell_position(raw: &str, sheet: &str) -> Result<(usize, usize), ConnectorError> {
+    let reference = raw.trim().strip_prefix('$').unwrap_or(raw.trim());
+    let len = reference
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    let (letters, number) = reference.split_at(len);
+    Ok((
+        col_letters_to_index(letters)?,
+        xlsx_row_number(number.strip_prefix('$').unwrap_or(number), sheet)?,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
@@ -1954,12 +1977,16 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
     let xml_str = check_xml_safe(&xml_bytes, sheet_path)?;
 
     let mut reader = XmlReader::from_str(&xml_str);
+    // Process <row/> and <c/> through the same coordinate checks as
+    // explicit start/end pairs. Empty rows still advance the sheet position.
+    reader.config_mut().expand_empty_elements = true;
     let mut headers_by_col: BTreeMap<usize, String> = BTreeMap::new();
-    let mut pending_single_rows: Vec<(usize, String, Option<usize>)> = Vec::new();
+    let mut pending_single_rows: Vec<(usize, String, usize)> = Vec::new();
     let mut records: Vec<Map<String, Value>> = Vec::new();
 
     let mut in_row = false;
     let mut excel_row_num: Option<usize> = None;
+    let mut previous_row = 0usize;
     let mut row_vals: BTreeMap<usize, String> = BTreeMap::new();
     let mut next_col_idx: usize = 0;
 
@@ -1986,19 +2013,28 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                          cell_is: &str,
                          materialized_bytes: &mut usize|
      -> Result<(), ConnectorError> {
-        if row_vals.len() >= MAX_XLSX_COLS_PER_ROW && !row_vals.contains_key(&cell_col_idx) {
+        if row_vals.contains_key(&cell_col_idx) {
+            return Err(ConnectorError::Parse(format!(
+                "XLSX sheet '{sheet_path}' has duplicate cells at the same position."
+            )));
+        }
+        if row_vals.len() >= MAX_XLSX_COLS_PER_ROW {
             return Err(ConnectorError::SizeLimitExceeded(format!(
                 "XLSX sheet '{sheet_path}' row exceeds maximum column cap ({MAX_XLSX_COLS_PER_ROW} columns)."
             )));
         }
-        let mut val = if cell_type == "s" && has_v {
+        let mut val = if cell_type == "s" && has_v && !cell_v.trim().is_empty() {
             cell_v
                 .trim()
                 .parse::<usize>()
                 .ok()
                 .and_then(|idx| shared_strings.get(idx))
                 .cloned()
-                .unwrap_or_else(|| cell_v.to_string())
+                .ok_or_else(|| {
+                    ConnectorError::Parse(format!(
+                        "XLSX sheet '{sheet_path}' refers to an unavailable shared string."
+                    ))
+                })?
         } else if cell_type == "b" && has_v {
             match cell_v.trim() {
                 "1" | "true" | "TRUE" => "true".to_string(),
@@ -2046,6 +2082,11 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 let qname = e.name();
                 let name = local_xml_name(qname.as_ref());
                 if name == b"row" {
+                    if in_row {
+                        return Err(ConnectorError::Parse(format!(
+                            "Nested rows in XLSX sheet '{sheet_path}'."
+                        )));
+                    }
                     in_row = true;
                     excel_row_num = None;
                     row_vals.clear();
@@ -2054,7 +2095,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                         if local_xml_name(attr.key.as_ref()) == b"r" {
                             if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             {
-                                excel_row_num = v.trim().parse::<usize>().ok();
+                                excel_row_num = Some(xlsx_row_number(&v, sheet_path)?);
                             }
                         }
                     }
@@ -2071,14 +2112,14 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     in_t = false;
                     in_rph = false;
 
-                    let mut ref_attr = String::new();
+                    let mut ref_attr = None;
                     for attr in e.attributes().flatten() {
                         match local_xml_name(attr.key.as_ref()) {
                             b"r" => {
                                 if let Ok(v) =
                                     attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 {
-                                    ref_attr = v.into_owned();
+                                    ref_attr = Some(v.into_owned());
                                 }
                             }
                             b"t" => {
@@ -2098,13 +2139,14 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                             _ => {}
                         }
                     }
-                    let col: String = ref_attr
-                        .chars()
-                        .filter(|c| c.is_ascii_alphabetic())
-                        .map(|c| c.to_ascii_uppercase())
-                        .collect();
-                    if !col.is_empty() {
-                        let idx = col_letters_to_index(&col)?;
+                    if let Some(reference) = ref_attr {
+                        let (idx, row) = xlsx_cell_position(&reference, sheet_path)?;
+                        if excel_row_num.is_some_and(|expected| expected != row) {
+                            return Err(ConnectorError::Parse(format!(
+                                "XLSX cell is assigned to a different row in '{sheet_path}'."
+                            )));
+                        }
+                        excel_row_num = Some(row);
                         next_col_idx = idx.saturating_add(1);
                         cell_col_idx = idx;
                     } else {
@@ -2126,48 +2168,6 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     in_rph = true;
                 } else if in_cell && in_is && !in_rph && name == b"t" {
                     in_t = true;
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                let qname = e.name();
-                let name = local_xml_name(qname.as_ref());
-                if in_row && name == b"c" {
-                    let mut ref_attr = String::new();
-                    for attr in e.attributes().flatten() {
-                        if local_xml_name(attr.key.as_ref()) == b"r" {
-                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                            {
-                                ref_attr = v.into_owned();
-                            }
-                        }
-                    }
-                    let col: String = ref_attr
-                        .chars()
-                        .filter(|c| c.is_ascii_alphabetic())
-                        .map(|c| c.to_ascii_uppercase())
-                        .collect();
-                    let assigned_idx = if !col.is_empty() {
-                        let idx = col_letters_to_index(&col)?;
-                        next_col_idx = idx.saturating_add(1);
-                        idx
-                    } else {
-                        if next_col_idx > MAX_XLSX_COL_INDEX {
-                            return Err(ConnectorError::Parse(format!(
-                                "XLSX sheet '{sheet_path}' sequential column index exceeds maximum OOXML column cap."
-                            )));
-                        }
-                        let idx = next_col_idx;
-                        next_col_idx = next_col_idx.saturating_add(1);
-                        idx
-                    };
-                    if row_vals.len() >= MAX_XLSX_COLS_PER_ROW
-                        && !row_vals.contains_key(&assigned_idx)
-                    {
-                        return Err(ConnectorError::SizeLimitExceeded(format!(
-                            "XLSX sheet '{sheet_path}' row exceeds maximum column cap ({MAX_XLSX_COLS_PER_ROW} columns)."
-                        )));
-                    }
-                    row_vals.insert(assigned_idx, String::new());
                 }
             }
             Ok(Event::Text(e)) if in_cell => {
@@ -2232,6 +2232,15 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     in_cell = false;
                 } else if name == b"row" && in_row {
                     in_row = false;
+                    let row_num = excel_row_num
+                        .or_else(|| previous_row.checked_add(1))
+                        .filter(|row| *row > previous_row)
+                        .ok_or_else(|| {
+                            ConnectorError::Parse(format!(
+                                "Non-increasing or invalid row in XLSX sheet '{sheet_path}'."
+                            ))
+                        })?;
+                    previous_row = row_num;
                     let non_empty: Vec<(usize, String)> = row_vals
                         .iter()
                         .filter(|(_, v)| !v.is_empty())
@@ -2256,17 +2265,17 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                                 // table subtitle, unit notes) until a multi-column header arrives
                                 // or lookahead is exhausted.
                                 let (col, val) = non_empty.into_iter().next().unwrap();
-                                pending_single_rows.push((col, val, excel_row_num));
+                                pending_single_rows.push((col, val, row_num));
                             } else {
                                 // Bounded lookahead exhausted with only single-cell rows:
                                 // promote the first buffered row as a single-column header and
                                 // flush the remaining buffered rows plus the current row.
                                 let (cur_col, cur_val) = non_empty.into_iter().next().unwrap();
-                                pending_single_rows.push((cur_col, cur_val, excel_row_num));
+                                pending_single_rows.push((cur_col, cur_val, row_num));
                                 let mut drained = pending_single_rows.drain(..);
                                 if let Some((bcol, bhdr, _)) = drained.next() {
                                     headers_by_col.insert(bcol, bhdr.clone());
-                                    for (rcol, rval, rnum) in drained {
+                                    for (rcol, rval, row_num) in drained {
                                         if rcol != bcol || rval.is_empty() {
                                             continue;
                                         }
@@ -2292,7 +2301,6 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                                         }
                                         let mut rec = Map::new();
                                         rec.insert(bhdr.clone(), Value::String(rval));
-                                        let row_num = rnum.unwrap_or(records.len() + 2);
                                         rec.insert(
                                             "source_row_index".into(),
                                             Value::Number((row_num as u64).into()),
@@ -2332,7 +2340,6 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                                 }
                                 rec.insert(hdr.clone(), Value::String(val));
                             }
-                            let row_num = excel_row_num.unwrap_or(records.len() + 2);
                             rec.insert(
                                 "source_row_index".into(),
                                 Value::Number((row_num as u64).into()),
@@ -2342,6 +2349,11 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     }
                     row_vals.clear();
                 }
+            }
+            Ok(Event::Eof) if in_row => {
+                return Err(ConnectorError::Parse(format!(
+                    "Incomplete row in XLSX sheet '{sheet_path}'."
+                )))
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -2356,7 +2368,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
     if headers_by_col.is_empty() && pending_single_rows.len() >= 2 {
         let mut drained = pending_single_rows.into_iter();
         if let Some((bcol, bhdr, _)) = drained.next() {
-            for (rcol, rval, rnum) in drained {
+            for (rcol, rval, row_num) in drained {
                 if rcol != bcol || rval.is_empty() {
                     continue;
                 }
@@ -2382,7 +2394,6 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 }
                 let mut rec = Map::new();
                 rec.insert(bhdr.clone(), Value::String(rval));
-                let row_num = rnum.unwrap_or(records.len() + 2);
                 rec.insert(
                     "source_row_index".into(),
                     Value::Number((row_num as u64).into()),
@@ -9741,6 +9752,82 @@ mod tests {
         assert_eq!(r5.len(), 1);
         assert_eq!(r5[0].get("Dept"), Some(&json!("Health")));
         assert_eq!(r5[0].get("Amount"), Some(&json!("500")));
+    }
+
+    fn parse_position_sheet(rows: &str) -> Result<ParsedXlsx, ConnectorError> {
+        let sheet = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+        );
+        let xlsx = make_xlsx(&[("Data", &sheet)], "worksheets/");
+        parse_xlsx_bytes(
+            &xlsx,
+            "source.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+    }
+
+    const POSITION_HEADER: &str = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Buyer</t></is></c><c r="B1" t="inlineStr"><is><t>bid_count</t></is></c></row>"#;
+
+    #[test]
+    fn spreadsheet_cells_never_invent_numbers_from_shared_string_references() {
+        let bad = format!(
+            r#"{POSITION_HEADER}<row r="2"><c r="A2" t="inlineStr"><is><t>Health</t></is></c><c r="B2" t="s"><v>1</v></c></row>"#
+        );
+        assert!(matches!(
+            parse_position_sheet(&bad),
+            Err(ConnectorError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn spreadsheet_cells_keep_physical_rows_for_banner_and_gaps() {
+        let data = r#"<row><c t="inlineStr"><is><t>Budget</t></is></c></row>
+          <row><c t="inlineStr"><is><t>Buyer</t></is></c><c t="inlineStr"><is><t>Count</t></is></c></row>
+          <row/><row><c/><c><v>4</v></c></row>
+          <row><c r="B10"><v>5</v></c></row>
+          <row r="15"/><row><c/><c><v>6</v></c></row>"#;
+        let parsed = parse_position_sheet(data).unwrap();
+        assert_eq!(parsed.records.len(), 3);
+        for (i, n) in [4, 10, 16].into_iter().enumerate() {
+            assert_eq!(parsed.records[i]["source_row_index"], n);
+            assert_eq!(parsed.records[i]["Count"], (i + 4).to_string());
+        }
+    }
+
+    #[test]
+    fn spreadsheet_cells_reject_conflicting_or_duplicate_coordinates() {
+        for extra in [
+            r#"<c r="B2"><v>1</v></c>"#,
+            r#"<c r="B2"/>"#,
+            r#"<c r="C8"><v>1</v></c>"#,
+            r#"<c r="B2C"><v>1</v></c>"#,
+            r#"<c r="0"/>"#,
+        ] {
+            let bad = format!(r#"{POSITION_HEADER}<row r="2"><c r="B2"><v>4</v></c>{extra}</row>"#);
+            assert!(
+                matches!(parse_position_sheet(&bad), Err(ConnectorError::Parse(_))),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn spreadsheet_cells_reject_zero_and_repeated_row_numbers() {
+        for malformed in [
+            r#"<row r="0"/>"#,
+            r#"<row r="1"/>"#,
+            r#"<row r="3"/><row r="2"/>"#,
+        ] {
+            let xml = format!("{POSITION_HEADER}{malformed}");
+            assert!(matches!(
+                parse_position_sheet(&xml),
+                Err(ConnectorError::Parse(_))
+            ));
+        }
     }
 
     #[test]
