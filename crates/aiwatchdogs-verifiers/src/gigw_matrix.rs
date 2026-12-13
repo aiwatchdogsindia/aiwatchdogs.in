@@ -592,6 +592,26 @@ pub fn public_evidence_url(url: &str, domain: &str) -> Result<String, &'static s
     }
 }
 
+/// Compare public pages already checked against one assigned host. Keep the
+/// original URL for publication. Language and index routes in the directory
+/// are landing pages, never additional contact or disclosure evidence.
+pub fn evidence_path_key(page: &str) -> Option<String> {
+    static LANDING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:/(?:en(?:-in|-us)?|eng|english|hi|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur))?",
+            r"(?:/(?:home(?:page)?|index|default|welcome|main|portal)(?:\.(?:html?|aspx?|php|jsp))?)?\z",
+        ))
+        .expect("valid landing paths")
+    });
+    let parsed = Url::parse(page).ok()?;
+    let path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+    Some(if LANDING.is_match(&path) {
+        "/".to_string()
+    } else {
+        path
+    })
+}
+
 fn candidate_matrix_paths() -> Vec<PathBuf> {
     candidate_gov_info_dirs()
         .into_iter()
@@ -763,27 +783,14 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
         if !validate_evidence_url(page, &domain) {
             return Err("Invalid evidence URL".to_string());
         }
-        let canon_key = Url::parse(page)
-            .ok()
-            .and_then(|u| {
-                let host = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-                let bare_host = host.strip_prefix("www.").unwrap_or(&host);
-                let low_path = u.path().to_ascii_lowercase();
-                let canon_path = if low_path == "/" {
-                    has_homepage = true;
-                    "/"
-                } else {
-                    low_path.trim_end_matches('/')
-                };
-                Some(format!("{}://{}{}", u.scheme(), bare_host, canon_path))
-            })
-            .unwrap_or_else(|| page.to_string());
+        let canon_key = evidence_path_key(page).ok_or("Invalid evidence URL")?;
+        has_homepage |= canon_key == "/";
         if !distinct_pages.insert(canon_key) {
             return Err("Sampled evidence pages must be distinct".to_string());
         }
     }
     if !has_homepage {
-        return Err("Observed sites must include the homepage '/' in pages".to_string());
+        return Err("Observed sites must include a homepage in pages".to_string());
     }
 
     let get_state = |k: &str| checks.get(k).and_then(Value::as_str).unwrap_or("");
@@ -936,6 +943,49 @@ mod tests {
         row.insert("pages".into(), json!([format!("https://{domain}/")]));
         row.insert("checks".into(), Value::Object(checks));
         row
+    }
+
+    #[test]
+    fn landing_aliases_neither_replace_other_pages_nor_inflate_the_evidence() {
+        let mut row = valid_observed_row("dept.gov.in");
+        for landing in [
+            "/home/",
+            "/eng",
+            "/en-us",
+            "/Welcome.aspx",
+            "/index.htm",
+            "/English/index.html",
+        ] {
+            let url = format!("https://www.dept.gov.in{landing}");
+            row.insert("pages".into(), json!([url, "https://dept.gov.in/contact"]));
+            assert_eq!(
+                validate_website_report(&Value::Object(row.clone())),
+                Ok(()),
+                "{landing}"
+            );
+            row.insert("pages".into(), json!(["https://dept.gov.in/", url]));
+            assert!(
+                validate_website_report(&Value::Object(row.clone())).is_err(),
+                "{landing}"
+            );
+        }
+        for path in [
+            "/contact",
+            "/en/rti",
+            "/index/contact",
+            "/home/about",
+            "/help",
+            "/pages",
+        ] {
+            row.insert(
+                "pages".into(),
+                json!([format!("https://dept.gov.in{path}")]),
+            );
+            assert!(
+                validate_website_report(&Value::Object(row.clone())).is_err(),
+                "{path}"
+            );
+        }
     }
 
     #[test]

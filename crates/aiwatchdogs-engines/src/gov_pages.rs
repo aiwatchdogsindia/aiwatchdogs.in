@@ -33,8 +33,8 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::gigw_matrix::{
-    is_non_union_domain, is_rti_sec24_exempt, is_valid_gov_domain, page_url, public_evidence_url,
-    CONTACT_FIELDS, W1_CHECKS,
+    evidence_path_key, is_non_union_domain, is_rti_sec24_exempt, is_valid_gov_domain, page_url,
+    public_evidence_url, CONTACT_FIELDS, W1_CHECKS,
 };
 
 pub const SITE_TIMEOUT_SECONDS: f64 = 15.0;
@@ -1543,6 +1543,23 @@ fn has_unsupported_content_type(headers: &HashMap<String, String>) -> bool {
             .all(|m| matches!(m.as_str(), "text/html" | "application/xhtml+xml"))
 }
 
+// Network and snapshot lookups preserve path case and trailing slashes.
+// Public evidence has a stricter, shared identity after URL redaction.
+fn record_evidence(pages: &mut Vec<String>, url: &str, domain: &str) -> Result<(), &'static str> {
+    let public = public_evidence_url(url, domain)?;
+    let key = evidence_path_key(&public).ok_or("unsupported_page")?;
+    if pages.is_empty() && key != "/" {
+        return Err("unsupported_page");
+    }
+    if !pages
+        .iter()
+        .any(|prior| evidence_path_key(prior).as_ref() == Some(&key))
+    {
+        pages.push(public);
+    }
+    Ok(())
+}
+
 fn canonical_page_key(url: &str) -> String {
     Url::parse(url)
         .ok()
@@ -2260,12 +2277,9 @@ pub fn observe_html_pages_with_observed_at(
     };
 
     let mut state = EvalState::from_homepage(&norm_domain, &home_url, &home, &home_headers);
-    let mut evidence_pages: Vec<String> = Vec::new();
-    let mut evidence_keys: HashSet<String> = HashSet::new();
-    if let Ok(ev) = public_evidence_url(&home_url, &norm_domain) {
-        if evidence_keys.insert(canonical_page_key(&ev)) {
-            evidence_pages.push(ev);
-        }
+    let mut evidence_pages = Vec::new();
+    if let Err(reason) = record_evidence(&mut evidence_pages, &home_url, &norm_domain) {
+        return unassessable_result_with_observed_at(&norm_domain, reason, observed_at);
     }
 
     // Index supplied subpages by normalized URL and canonical bare-host key.
@@ -2303,12 +2317,11 @@ pub fn observe_html_pages_with_observed_at(
                     {
                         contact_failed = true;
                     } else if let Ok(sub) = ParsedPage::parse(html) {
-                        if let Ok(ev) = public_evidence_url(&cu, &norm_domain) {
-                            if evidence_keys.insert(canonical_page_key(&ev)) {
-                                evidence_pages.push(ev);
-                            }
+                        if record_evidence(&mut evidence_pages, &cu, &norm_domain).is_ok() {
+                            state.merge_subpage(&sub, &cu);
+                        } else {
+                            contact_failed = true;
                         }
-                        state.merge_subpage(&sub, &cu);
                     } else {
                         contact_failed = true;
                     }
@@ -2345,12 +2358,11 @@ pub fn observe_html_pages_with_observed_at(
                     {
                         rti_failed = true;
                     } else if let Ok(sub) = ParsedPage::parse(html) {
-                        if let Ok(ev) = public_evidence_url(&ru, &norm_domain) {
-                            if evidence_keys.insert(canonical_page_key(&ev)) {
-                                evidence_pages.push(ev);
-                            }
+                        if record_evidence(&mut evidence_pages, &ru, &norm_domain).is_ok() {
+                            state.merge_subpage(&sub, &ru);
+                        } else {
+                            rti_failed = true;
                         }
-                        state.merge_subpage(&sub, &ru);
                     } else {
                         rti_failed = true;
                     }
@@ -2705,10 +2717,8 @@ async fn observe_live(
         .cloned()
         .unwrap_or_default();
     let mut state = EvalState::from_homepage(domain, &home_url, &home, &home_headers);
-    let home_ev = public_evidence_url(&home_url, domain)?;
-    let mut evidence_keys: HashSet<String> = HashSet::new();
-    evidence_keys.insert(canonical_page_key(&home_ev));
-    let mut evidence_pages = vec![home_ev];
+    let mut evidence_pages = Vec::new();
+    record_evidence(&mut evidence_pages, &home_url, domain)?;
 
     let home_key = canonical_page_key(&home_url);
     let contact_key = state.contact_url.as_deref().map(canonical_page_key);
@@ -2738,11 +2748,7 @@ async fn observe_live(
                 } else {
                     match tokio::time::timeout(budget, reader.fetch_page(&cu)).await {
                         Ok(Ok((resolved_contact, contact_page))) => {
-                            if let Ok(ev) = public_evidence_url(&resolved_contact, domain) {
-                                if evidence_keys.insert(canonical_page_key(&ev)) {
-                                    evidence_pages.push(ev);
-                                }
-                            }
+                            record_evidence(&mut evidence_pages, &resolved_contact, domain)?;
                             state.merge_subpage(&contact_page, &cu);
                         }
                         _ => contact_failed = true,
@@ -2773,11 +2779,7 @@ async fn observe_live(
                 } else {
                     match tokio::time::timeout(rem, reader.fetch_page(&ru)).await {
                         Ok(Ok((resolved_rti, rti_page))) => {
-                            if let Ok(ev) = public_evidence_url(&resolved_rti, domain) {
-                                if evidence_keys.insert(canonical_page_key(&ev)) {
-                                    evidence_pages.push(ev);
-                                }
-                            }
+                            record_evidence(&mut evidence_pages, &resolved_rti, domain)?;
                             state.merge_subpage(&rti_page, &ru);
                         }
                         _ => rti_failed = true,
@@ -2878,6 +2880,56 @@ mod tests {
         assert_eq!(report["outcome"], "observed");
         validate_website_report(&report).unwrap();
         report
+    }
+
+    #[test]
+    fn assigned_landing_paths_remain_visible_and_verify_as_homepages() {
+        let html =
+            "<main>Official Department of Public Works information and public services.</main>";
+        for path in [
+            "/en",
+            "/english",
+            "/index.php",
+            "/en/home",
+            "/Index.aspx",
+            "/en-in/",
+            "/ta",
+            "/English/index.html",
+        ] {
+            let url = format!("https://dept.gov.in{path}");
+            let report =
+                observe_html_pages("dept.gov.in", &[(url.clone(), html.into(), utf8_hdrs())]);
+            assert_eq!(report["outcome"], "observed");
+            assert_eq!(report["pages"], json!([url]));
+            assert_eq!(validate_website_report(&report), Ok(()), "{path}");
+        }
+    }
+
+    #[test]
+    fn evidence_dedup_preserves_distinct_case_sensitive_sample_results() {
+        let report = observe_fixture(
+            "<a href='/Contact'>Contact</a> <a href='/contact/'>RTI</a>",
+            &[
+                ("/Contact", "Office telephone: +91 11 23061234"),
+                ("/contact/", "First appellate authority contact details."),
+            ],
+        );
+        assert_eq!(
+            report["pages"],
+            json!(["https://dept.gov.in/", "https://dept.gov.in/Contact"])
+        );
+        assert_eq!(report["checks"]["telephone"], "observed");
+        assert_eq!(report["checks"]["pio_faa_disclosure"], "observed");
+    }
+
+    #[test]
+    fn contact_page_alone_cannot_supply_the_landing_observation() {
+        let input=("https://dept.gov.in/contact/".into(),
+            "<main>Public department contact directory with citizen services and useful information.</main>".into(), utf8_hdrs());
+        let report = observe_html_pages("dept.gov.in", &[input]);
+        assert_eq!(report["outcome"], "unassessable");
+        assert_eq!(report["reason"], "unsupported_page");
+        validate_website_report(&report).unwrap();
     }
 
     #[test]
