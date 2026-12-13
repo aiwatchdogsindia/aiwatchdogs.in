@@ -2115,7 +2115,7 @@ impl DeskService {
         } else if method.eq_ignore_ascii_case("P6") {
             "p6-reviewed-v1|"
         } else if method.eq_ignore_ascii_case("P1") || method.eq_ignore_ascii_case("M5") {
-            "budget-groups-v1|"
+            "budget-chart-v2|"
         } else {
             ""
         };
@@ -2227,7 +2227,7 @@ impl DeskService {
                         &format!("SELECT id, entity_name, title, status, severity, fiscal_year, rule_triggered, \
                          monetary_exposure_inr, anomaly_metrics_json \
                          FROM findings f WHERE mission_id = ? AND {PROJECT_RESULT_SQL} \
-                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC"),
+                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC, f.id ASC"),
                         &[DbValue::from(mid)],
                     )
                     .await?;
@@ -2251,7 +2251,10 @@ impl DeskService {
                     let mut top_divergences = Vec::new();
                     for r in &f_rows {
                         let st = r.get_str("status");
-                        let exp = r.get_f64("monetary_exposure_inr").max(0.0);
+                        let exp = r
+                            .get_opt_f64("monetary_exposure_inr")
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or_default();
                         match st.as_str() {
                             "verified" | "rti_filed" | "corrected" | "official_response_logged" => {
                                 verified_count += 1;
@@ -2282,13 +2285,21 @@ impl DeskService {
                                 r.get_opt_str("anomaly_metrics_json").as_deref(),
                                 json!({}),
                             );
-                            let pct_diff = json_val_f64_finite(&am, "pct_difference")
-                                .or_else(|| json_val_f64_finite(&am, "unspent_pct"));
+                            let mut pct_diff = json_val_f64_finite(&am, "pct_difference");
+                            if method == "M5" && pct_diff.is_none() {
+                                pct_diff = json_val_f64_finite(&am, "unspent_pct");
+                            }
+                            let threshold = pct_diff
+                                .and_then(|_| json_val_f64_finite(&am, "threshold_pct"))
+                                .filter(|v| *v >= 0.0);
                             top_divergences.push(json!({
                                 "finding_id": r.get_str("id"),
                                 "entity_name": r.get_str("entity_name"),
                                 "title": r.get_str("title"),
                                 "pct_difference": pct_diff,
+                                "threshold_pct": threshold,
+                                "compare": json_val_str_nonempty(&am,"compare"),
+                                "monetary_exposure_inr": exp,
                                 "monetary_exposure_inr_cr": round2(exp / 10_000_000.0),
                                 "status": st,
                                 "severity": r.get_str("severity"),
@@ -2338,6 +2349,8 @@ impl DeskService {
                             "peer_review_count": peer_review_count,
                             "cleared_count": cleared_from_rows,
                             "disputed_count": disputed_count,
+                            "verified_exposure_inr": verified_exposure_inr,
+                            "total_exposure_inr": total_exposure_inr,
                             "verified_exposure_inr_cr": round2(verified_exposure_inr / 10_000_000.0),
                             "total_exposure_inr_cr": round2(total_exposure_inr / 10_000_000.0),
                             "top_divergences": top_divergences,

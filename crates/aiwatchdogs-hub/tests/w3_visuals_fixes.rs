@@ -1877,3 +1877,59 @@ async fn budget_groups_use_fiscal_departments_and_respect_explicit_police_groups
     let result = featured_reports("police-finances", "P1", "budget_audit", task, &[], None).await;
     assert_eq!(result["groups"][0]["label"], "City Police");
 }
+
+#[tokio::test]
+async fn budget_chart_retains_each_threshold_and_small_rupee_difference() {
+    let summary = featured_reports(
+        "police-finances",
+        "P1",
+        "budget_audit",
+        json!({}),
+        &[
+            (
+                "f-b",
+                "peer_review",
+                25000,
+                json!({"pct_difference":-18.5,"threshold_pct":15,"compare":"be_next_vs_re"}),
+            ),
+            (
+                "f-a",
+                "verified",
+                25000,
+                json!({"pct_difference":12.55,"threshold_pct":10,"compare":"re_vs_be"}),
+            ),
+            (
+                "f-c",
+                "verified",
+                250,
+                json!({"threshold_pct":20,"unspent_pct":75}),
+            ),
+            (
+                "f-d",
+                "verified",
+                100,
+                json!({"pct_difference":99,"threshold_pct":-2}),
+            ),
+            (
+                "f-e",
+                "disputed",
+                100000000,
+                json!({"pct_difference":11,"threshold_pct":10}),
+            ),
+        ],
+        None,
+    )
+    .await;
+    let top = summary["top_divergences"].as_array().unwrap();
+    assert_eq!(top.len(), 4);
+    assert_eq!(top[0]["finding_id"], "f-a");
+    assert_eq!(top[0]["threshold_pct"], 10.0);
+    assert_eq!(top[1]["threshold_pct"], 15.0);
+    assert_eq!(top[1]["compare"], "be_next_vs_re");
+    assert_eq!(top[1]["monetary_exposure_inr"], 25000.0);
+    assert_eq!(summary["verified_exposure_inr"], 25350.0);
+    assert_eq!(summary["total_exposure_inr"], 50350.0);
+    assert!(top[2]["pct_difference"].is_null());
+    assert!(top[2]["threshold_pct"].is_null());
+    assert!(top[3]["threshold_pct"].is_null());
+}
