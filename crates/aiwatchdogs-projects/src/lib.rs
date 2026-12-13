@@ -914,6 +914,30 @@ mod tests {
     }
 
     #[test]
+    fn p8_catalog_events_respect_the_reporting_cutoff() {
+        let mut project: Value = serde_json::from_str(
+            &fs::read_to_string(repo_projects_dir().join("sovereign-lies.json")).unwrap(),
+        )
+        .unwrap();
+        project["tasks"].as_array_mut().unwrap().truncate(1);
+        let cutoff =
+            project["tasks"][0]["payload"]["context"]["sovereign_lies"]["walkback_date"].clone();
+        project["tasks"][0]["payload"]["context"]["as_of_date"] = cutoff;
+        assert_eq!(
+            validate_project(&project, Some("sovereign-lies")),
+            Vec::<String>::new()
+        );
+        project["tasks"][0]["payload"]["context"]["as_of_date"] = json!("2026-01-31");
+        let errors = validate_project(&project, Some("sovereign-lies"));
+        assert!(
+            errors
+                .iter()
+                .any(|s| s.contains("walkback_date") && s.contains("as_of_date")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn exam_delay_does_not_measure_an_unrelated_compliance_or_review_period() {
         let pdir = repo_projects_dir();
         let manifest: Value = serde_json::from_str(

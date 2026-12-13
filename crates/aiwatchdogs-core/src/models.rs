@@ -9,6 +9,13 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+/// The P8 catalog window for a launch or revision event. Promised
+/// future expiry dates are separate from these observed events.
+pub fn valid_p8_event_date(date: &chrono::NaiveDate) -> bool {
+    use chrono::Datelike;
+    ((1947, 8, 15)..=(2027, 12, 31)).contains(&(date.year(), date.month(), date.day()))
+}
+
 /// Top-level audit task fields that supplement its nested engine/loader context.
 pub const AUDIT_CONTEXT_FIELDS: &[&str] = &[
     "retrieval_url",

@@ -3038,16 +3038,35 @@ fn validate_p8_context<'a>(
         }
     }
 
-    let min_date = NaiveDate::from_ymd_opt(1947, 8, 15);
-    let max_date = NaiveDate::from_ymd_opt(2027, 12, 31);
+    let cutoff = as_of
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date)
+        .or_else(|| {
+            spec.get("as_of_date")
+                .and_then(Value::as_str)
+                .and_then(parse_iso_date)
+        });
+    for key in [
+        "promise_date",
+        "walkback_date",
+        "actual_end_date",
+        "discontinuation_date",
+    ] {
+        let event = spec
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(parse_iso_date);
+        if event.zip(cutoff).is_some_and(|(day, limit)| day > limit) {
+            errors.push(format!("{base}.{key} must not be after as_of_date."));
+        }
+    }
     let pdt = spec
         .get("promise_date")
         .and_then(Value::as_str)
         .and_then(parse_iso_date);
     let pdt_valid = pdt
-        .zip(min_date)
-        .zip(max_date)
-        .is_some_and(|((d, lo), hi)| d >= lo && d <= hi);
+        .as_ref()
+        .is_some_and(aiwatchdogs_core::models::valid_p8_event_date);
     if !pdt_valid {
         errors.push(format!(
             "{base}.promise_date must be a valid YYYY-MM-DD date (1947-08-15 to 2027-12-31)."
@@ -3064,9 +3083,8 @@ fn validate_p8_context<'a>(
     } else {
         let wdt = wdate_val.and_then(Value::as_str).and_then(parse_iso_date);
         let wdt_valid = wdt
-            .zip(min_date)
-            .zip(max_date)
-            .is_some_and(|((d, lo), hi)| d >= lo && d <= hi);
+            .as_ref()
+            .is_some_and(aiwatchdogs_core::models::valid_p8_event_date);
         if !wdt_valid {
             errors.push(format!(
                 "{base}.walkback_date must be a valid YYYY-MM-DD date."

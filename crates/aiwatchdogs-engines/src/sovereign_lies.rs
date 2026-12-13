@@ -2532,8 +2532,9 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let empty_map = Map::new();
     let spec = spec_opt.unwrap_or(&empty_map);
 
-    let as_of_dt =
-        parse_iso_date(ctx.get("as_of_date")).or_else(|| parse_iso_date(spec.get("as_of_date")));
+    let as_of_raw = first_non_blank_val(ctx, &["as_of_date"])
+        .or_else(|| first_non_blank_val(spec, &["as_of_date"]));
+    let as_of_dt = parse_iso_date(as_of_raw);
     let as_of_iso = as_of_dt.map(|d| d.format("%Y-%m-%d").to_string());
 
     let mut meta = Map::new();
@@ -3060,40 +3061,51 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         &val_to_str(spec.get("government_era_or_launch_year")),
         Some(64),
     );
-    let promise_dt = parse_iso_date(spec.get("promise_date"));
-    let walkback_dt = parse_iso_date(spec.get("walkback_date"));
-    if let (Some(pdt), Some(wdt)) = (promise_dt, walkback_dt) {
-        if wdt < pdt {
-            return uneval(
-                meta,
-                "walkback_precedes_promise",
-                format!(
-                    "P8 unevaluable ({case_key}): walkback_date ({}) precedes promise_date ({}).",
-                    wdt.format("%Y-%m-%d"),
-                    pdt.format("%Y-%m-%d")
-                ),
-            );
-        }
+    if as_of_raw.is_some() && as_of_dt.is_none() {
+        return uneval(
+            meta,
+            "invalid_as_of_date",
+            format!("P8 unevaluable ({case_key}): invalid reporting cutoff."),
+        );
     }
-
-    let promise_date_iso = promise_dt
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| val_to_str(spec.get("promise_date")).trim().to_string());
-    let walkback_date_iso = walkback_dt
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .or_else(|| {
-            let s = val_to_str(spec.get("walkback_date")).trim().to_string();
-            (!s.is_empty()).then_some(s)
-        });
-
-    let launch_year: Option<i64> = promise_dt
-        .map(|d| d.year() as i64)
-        .or_else(|| spec.get("launch_year").and_then(Value::as_i64));
-    let walkback_year = walkback_dt.map(|d| d.year() as i64);
-    let days_between = match (promise_dt, walkback_dt) {
-        (Some(pdt), Some(wdt)) if wdt >= pdt => Some((wdt - pdt).num_days().max(0)),
-        _ => None,
+    let event_date =
+        |key| parse_iso_date(spec.get(key)).filter(aiwatchdogs_core::models::valid_p8_event_date);
+    let Some(promise) = event_date("promise_date") else {
+        return uneval(
+            meta,
+            "invalid_promise_date",
+            format!("P8 unevaluable ({case_key}): a valid launch date is required."),
+        );
     };
+    let walkback_dt = event_date("walkback_date");
+    if walkback_dt.is_none()
+        && (walkback_mechanism != "grandfathered_or_honored"
+            || spec.get("walkback_date").is_some_and(is_non_blank_val))
+    {
+        return uneval(
+            meta,
+            "invalid_walkback_date",
+            format!("P8 unevaluable ({case_key}): missing or invalid revision date."),
+        );
+    }
+    if as_of_dt.is_some_and(|limit| promise > limit || walkback_dt.is_some_and(|day| day > limit)) {
+        return uneval(
+            meta,
+            "event_after_as_of_date",
+            format!(
+                "P8 unevaluable ({case_key}): the launch or revision follows the reporting cutoff."
+            ),
+        );
+    }
+    if let Some(wdt) = walkback_dt.filter(|date| *date < promise) {
+        return uneval(meta,"walkback_precedes_promise",format!("P8 unevaluable ({case_key}): walkback_date ({wdt}) precedes promise_date ({promise})."));
+    }
+    let promise_dt = Some(promise);
+    let promise_date_iso = promise.to_string();
+    let walkback_date_iso = walkback_dt.map(|d| d.to_string());
+    let launch_year = Some(promise.year() as i64);
+    let walkback_year = walkback_dt.map(|d| d.year() as i64);
+    let days_between = walkback_dt.map(|d| (d - promise).num_days());
 
     let resolved_state_for_binding: Option<String> = state_or_ut.clone().or_else(|| {
         let s = extract_state_from_jurisdiction(&jurisdiction);
@@ -3178,6 +3190,9 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             );
         }
         if let (Some(ann), Some(act)) = (ann_dt, act_dt) {
+            if as_of_dt.is_some_and(|limit| act > limit) {
+                return uneval(meta,"actual_end_after_as_of_date",format!("P8 unevaluable ({case_key}): actual discontinuation follows the reporting cutoff."));
+            }
             if ann.year() == act.year() && ann.month() == act.month() {
                 let all_text = all_verified_segments
                     .iter()
@@ -3718,6 +3733,59 @@ mod tests {
         val.as_object().cloned().unwrap_or_default()
     }
 
+    fn dated_scheme_case() -> (Vec<Record>, Context) {
+        let records = vec![rec(json!({"document":"primary","page":1,
+            "raw_text":"The scheme promised tax relief for registered subscribers. The amendment narrowed eligibility to new subscribers."}))];
+        let mut ctx = Context::new();
+        ctx.insert("as_of_date".into(), json!("2025-03-31"));
+        ctx.insert("sovereign_lies".into(),json!({
+            "case_key":"tax-relief","scheme_name":"Tax relief scheme",
+            "walkback_mechanism":"eligibility_narrowing","retroactive_impact":"eligibility_narrowing",
+            "promise_date":"2020-02-29","walkback_date":"2025-03-31",
+            "promise_evidence_tokens":["tax relief","registered subscribers"],
+            "walkback_evidence_tokens":["amendment","narrowed eligibility"]
+        }));
+        (records, ctx)
+    }
+
+    #[test]
+    fn p8_missing_invalid_and_future_events_cannot_produce_a_verdict() {
+        let (records, base) = dated_scheme_case();
+        assert_eq!(run_p8(&records, &base).unwrap().leads.len(), 1);
+        for (key, value) in [
+            ("promise_date", Value::Null),
+            ("promise_date", json!("2021-02-29")),
+            ("promise_date", json!("1900-01-01")),
+            ("walkback_date", Value::Null),
+            ("walkback_date", json!("2025-13-01")),
+            ("walkback_date", json!("2025-04-01")),
+        ] {
+            let mut ctx = base.clone();
+            ctx["sovereign_lies"][key] = value.clone();
+            let out = run_p8(&records, &ctx).unwrap();
+            assert_eq!(out.unevaluable_count, 1, "{key} {value}");
+            assert_eq!(out.cleared_count, 0);
+            assert!(out.leads.is_empty());
+        }
+        let mut ctx = base;
+        ctx.insert("as_of_date".into(), json!("not a date"));
+        assert_eq!(run_p8(&records, &ctx).unwrap().unevaluable_count, 1);
+    }
+
+    #[test]
+    fn p8_honored_promise_can_omit_revision_but_must_exist_by_cutoff() {
+        let (records, mut ctx) = dated_scheme_case();
+        for key in ["walkback_mechanism", "retroactive_impact"] {
+            ctx["sovereign_lies"][key] = json!("grandfathered_or_honored");
+        }
+        ctx["sovereign_lies"]["walkback_date"] = Value::Null;
+        assert_eq!(run_p8(&records, &ctx).unwrap().cleared_count, 1);
+        ctx["sovereign_lies"]["promise_date"] = json!("2025-04-01");
+        let out = run_p8(&records, &ctx).unwrap();
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 1);
+    }
+
     #[test]
     fn premature_discontinuation_requires_both_announced_and_earlier_actual_end_dates() {
         let records = vec![
@@ -3792,6 +3860,15 @@ mod tests {
             out_early.leads[0].anomaly_metrics.get("actual_end_date"),
             Some(&json!("2024-09-15"))
         );
+
+        // An announced future sunset is fine, but an actual closure
+        // after the reporting date is not yet an observed event.
+        ctx_early["sovereign_lies"]["walkback_date"] = json!("2024-09-01");
+        ctx_early.insert("as_of_date".into(), json!("2024-09-14"));
+        let before = run_p8(&early_records, &ctx_early).unwrap();
+        assert_eq!(before.engine_meta["reason"], "actual_end_after_as_of_date");
+        ctx_early.insert("as_of_date".into(), json!("2024-09-15"));
+        assert_eq!(run_p8(&early_records, &ctx_early).unwrap().leads.len(), 1);
     }
 
     #[test]
