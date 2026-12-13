@@ -516,47 +516,39 @@ fn count_record_delims(bytes: &[u8], start: usize) -> (usize, usize, usize, usiz
     (comma, semi, tab, i)
 }
 
-/// Detect `,`, `;`, or `\t` delimiter across the first logical CSV record, ignoring quoted fields
-/// (and validating 2-column semicolon-delimited CSVs against subsequent rows when present).
+/// Choose among separators in the header by matching the number of
+/// unquoted fields in following records. Grouping commas in a rupee amount
+/// are common and do not turn a two-column semicolon file into comma CSV.
 pub fn sniff_csv_delimiter_from_sample(sample: &str) -> u8 {
     let bytes = sample.as_bytes();
-    let (comma, semi, tab, mut next_idx) = count_record_delims(bytes, 0);
-
-    if semi >= 2 && semi > comma && semi >= tab {
-        return b';';
-    }
-    if tab >= 1 && tab > comma && tab > semi {
-        return b'\t';
-    }
-    if semi == 1 && comma == 0 && tab == 0 {
-        let mut saw_subsequent = false;
-        let mut subsequent_semi = 0usize;
-        for _ in 0..4 {
-            while next_idx < bytes.len() && matches!(bytes[next_idx], b'\r' | b'\n') {
-                next_idx += 1;
-            }
-            if next_idx >= bytes.len() {
-                break;
-            }
-            let rec_start = next_idx;
-            let (c2, s2, _t2, end_idx) = count_record_delims(bytes, rec_start);
-            next_idx = end_idx;
-            if bytes[rec_start..end_idx]
-                .iter()
-                .all(|b| b.is_ascii_whitespace())
-            {
-                continue;
-            }
-            saw_subsequent = true;
-            if s2 >= 1 && s2 >= c2 {
-                subsequent_semi += 1;
+    let (comma, semi, tab, mut start) = count_record_delims(bytes, 0);
+    let header = [comma, semi, tab];
+    let mut matches = [0usize; 3];
+    for _ in 0..4 {
+        if start >= bytes.len() {
+            break;
+        }
+        let (c, s, t, end) = count_record_delims(bytes, start);
+        if end <= start {
+            break;
+        }
+        start = end;
+        for (i, count) in [c, s, t].into_iter().enumerate() {
+            if count == header[i] {
+                matches[i] += 1;
             }
         }
-        if !saw_subsequent || subsequent_semi > 0 {
-            return b';';
+    }
+    // Preserve comma on ties, followed by semicolon and tab.
+    let mut best = 0;
+    for i in 1..3 {
+        if header[i] > 0
+            && (header[best] == 0 || (matches[i], header[i]) > (matches[best], header[best]))
+        {
+            best = i;
         }
     }
-    b','
+    b",;\t"[best]
 }
 
 /// Return `true` for leading `#` metadata banner/comment lines, and `false` for real CSV headers
@@ -924,6 +916,19 @@ pub(crate) fn parse_csv_bytes_with_opts(
             )));
         }
 
+        // Short rows and trailing empty cells are common in exports. Extra
+        // populated fields can mean every value after an unquoted grouping
+        // comma has shifted one or more columns. Never audit a truncated row.
+        if rec
+            .iter()
+            .skip(header_names.len())
+            .any(|v| !v.trim().is_empty())
+        {
+            return Err(ConnectorError::Parse(format!(
+                "CSV dataset {source_ref} row {row_idx} has data beyond the {} header columns.",
+                header_names.len()
+            )));
+        }
         let has_non_empty_val = header_names.iter().enumerate().any(|(col_idx, hdr)| {
             !hdr.is_empty() && !rec.get(col_idx).unwrap_or("").trim().is_empty()
         });
@@ -9525,6 +9530,33 @@ mod tests {
             zw.finish().expect("finish xlsx");
         }
         cursor.into_inner()
+    }
+
+    #[test]
+    fn csv_grouped_amounts_do_not_select_the_wrong_delimiter() {
+        let data = b"buyer;amount_inr\nAssam PWD;1,23,456.00\nKerala;1,23,45,678\n";
+        assert!(looks_like_csv_bytes(data));
+        let (rows, _) = parse_csv_bytes(data, "source", 2).unwrap();
+        assert_eq!(rows[0]["amount_inr"], "1,23,456.00");
+        assert_eq!(rows[1]["amount_inr"], "1,23,45,678");
+        let mixed = b"Department, State\tamount_inr\nDelhi\t100\nKerala\t200\n";
+        let (rows, _) = parse_csv_bytes(mixed, "source", 2).unwrap();
+        assert_eq!(rows[1]["Department, State"], "Kerala");
+        assert_eq!(rows[1]["amount_inr"], "200");
+    }
+
+    #[test]
+    fn csv_overflow_columns_cannot_shift_award_values_and_bid_counts() {
+        // Without quotes around the amount this would read as INR 1, 23 bidders.
+        let data = b"buyer,amount_inr,bid_count\nOffice,1,23,456,2\n";
+        let err = parse_csv_bytes(data, "awards.csv", 10).unwrap_err();
+        assert!(matches!(err, ConnectorError::Parse(_)));
+        assert!(err.to_string().contains("row 1"));
+        let good = b"buyer,amount_inr,bid_count\nOffice,\"1,23,456\",2, ,\nDept,1000\n";
+        let (rows, _) = parse_csv_bytes(good, "awards.csv", 10).unwrap();
+        assert_eq!(rows[0]["amount_inr"], "1,23,456");
+        assert_eq!(rows[0]["bid_count"], "2");
+        assert_eq!(rows[1]["bid_count"], "");
     }
 
     #[test]
