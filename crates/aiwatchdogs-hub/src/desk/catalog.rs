@@ -26,6 +26,13 @@ fn changes_completed_assignment(
     ) else {
         return true;
     };
+    // Allow withdrawing a P9 delay without replacing completed evidence.
+    // A different non-null duration, a new date or a changed source is still
+    // a revision and must pass the normal completed-assignment guard.
+    let withdrawn_delay = method == "P9"
+        && new
+            .pointer("/context/auditing_government_exams/delay_days")
+            .is_some_and(Value::is_null);
     // Preserve the explicit exam dashboard correction contract (including
     // a withdrawn count) on both legacy flat and nested P9 manifests.
     let clear_exam_metadata = |obj: &mut Map<String, Value>| {
@@ -49,6 +56,9 @@ fn changes_completed_assignment(
             .and_then(Value::as_object_mut)
         {
             clear_exam_metadata(spec);
+            if withdrawn_delay {
+                spec.remove("delay_days");
+            }
         }
     }
     // Includes UB1 stage/line identity, primary and secondary pins, page

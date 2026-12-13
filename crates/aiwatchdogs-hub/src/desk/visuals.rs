@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 const MAX_SAFE_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53 exact integer range
 const MAX_MONETARY_INR: f64 = 1e14; // ₹1 crore crore (100 lakh crore) hard domain cap
 const MAX_SCHOOLS_OR_ENROLMENT: i64 = 500_000_000;
-const MAX_EXAM_CANDIDATES: i64 = 500_000_000;
+const MAX_EXAM_CANDIDATES: i64 = 100_000_000;
+const MAX_EXAM_DELAY_DAYS: i64 = 1_500;
 const MAX_OVERRUN_DAYS: i64 = 36_500;
 const MAX_RELATED_TENDERS_PER_WINNER: usize = 25;
 const PROTECTED_ANCHOR_KEYS: &[&str] = &[
@@ -2988,6 +2989,77 @@ impl P9Agg {
     }
 }
 
+fn reviewed_findings_by_task(c: &LoadedVisualCorpus) -> HashMap<&str, &FindingRecord> {
+    // A pending submission can have a higher exposure than the verified finding.
+    // Do not let sort order put it in charge of the task or its curated anchor.
+    let mut reviewed = HashMap::new();
+    for f in &c.active_findings {
+        if !f.task_id.is_empty() && is_verified_finding_status(&f.status) {
+            reviewed.entry(f.task_id.as_str()).or_insert(f);
+        }
+    }
+    reviewed
+}
+
+struct ExamMeasures {
+    candidates: Option<i64>,
+    basis: Option<String>,
+    delay: Option<i64>,
+    notice_date: Option<String>,
+}
+
+impl ExamMeasures {
+    fn read(spec: &Value, finding: Option<&FindingRecord>, cleared: bool) -> Self {
+        // Explicit catalog withdrawals beat stale findings. Only reviewed
+        // figures may fill an omitted field. A failed documentary count
+        // check also vetoes the original claim and its descriptive text.
+        let metrics = finding
+            .filter(|f| is_verified_finding_status(&f.status))
+            .map(|f| &f.metrics)
+            .unwrap_or(&Value::Null);
+        let integer = |key: &str, max| {
+            aiwatchdogs_core::numbers::to_int_opt(spec.get(key).or_else(|| metrics.get(key)))
+                .filter(|n| (0..=max).contains(n))
+        };
+        let rejected = finding.is_some_and(|f| {
+            f.metrics
+                .get("affected_candidates_count_verified")
+                .is_some_and(|v| v.as_bool() != Some(true))
+        }) || metrics
+            .get("affected_candidates_count")
+            .is_some_and(Value::is_null);
+        let candidates = if cleared || rejected {
+            None
+        } else {
+            integer("affected_candidates_count", MAX_EXAM_CANDIDATES)
+        };
+        let basis = candidates.and_then(|_| {
+            if spec.get("affected_candidates_count").is_some() {
+                jopt_str(spec, "affected_candidates_basis")
+            } else {
+                jopt_str(metrics, "affected_candidates_basis")
+            }
+        });
+        let delay = if cleared {
+            None
+        } else {
+            integer("delay_days", MAX_EXAM_DELAY_DAYS)
+        };
+        let notice_date = spec
+            .get("notice_date")
+            .or_else(|| metrics.get("notice_date"))
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .map(|d| d.to_string());
+        Self {
+            candidates,
+            basis,
+            delay,
+            notice_date,
+        }
+    }
+}
+
 fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
     let mut exams_set = HashSet::new();
     let mut auth_set = HashSet::new();
@@ -3041,6 +3113,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             canon
         };
 
+    let reviewed = reviewed_findings_by_task(c);
     for t in &c.tasks {
         let spec = extract_task_ctx(&t.payload, "auditing_government_exams");
         let eslug = jopt_str(spec, "exam_slug").unwrap_or_else(|| jstr(spec, "exam_name"));
@@ -3075,11 +3148,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
         // when the finding is verified (or cleared) AND uses a canonical bucket key, so unverified
         // `peer_review`/`raw_lead` findings cannot distort headline disruption metrics or inject
         // arbitrary breakdown buckets.
-        let active_f = c
-            .by_task_id
-            .get(&t.id)
-            .and_then(|&idx| c.active_findings.get(idx));
-        let verified_active_f = active_f.filter(|f| is_verified_finding_status(&f.status));
+        let verified_active_f = reviewed.get(t.id.as_str()).copied();
         let cleared_f = c
             .cleared_by_task_id
             .get(&t.id)
@@ -3117,27 +3186,13 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 .or_else(|| jopt_str(spec, "actual_or_event_date"))
                 .and_then(|d| d.get(0..4).and_then(|s| s.parse::<i64>().ok()))
         });
-        // VB2-AWD-C02 & VB2-AWD-M14 (HR-12): Honor explicit manifest `affected_candidates_count: null`
-        // (never letting stale pre-correction finding metrics override a cleared manifest figure),
-        // prefer curated manifest counts, and only fall back to verified finding metrics when the
-        // manifest omits the key entirely (never accepting unverified `peer_review`/`raw_lead` counts).
-        let spec_explicitly_clears_cand = spec
-            .as_object()
-            .and_then(|m| m.get("affected_candidates_count"))
-            .is_some_and(Value::is_null);
-        let cand = if spec_explicitly_clears_cand {
-            0
-        } else {
-            jopt_i64(spec, "affected_candidates_count")
-                .filter(|&n| n >= 0)
-                .or_else(|| {
-                    verified_active_f
-                        .and_then(|f| jopt_i64(&f.metrics, "affected_candidates_count"))
-                        .filter(|&n| (1..=MAX_EXAM_CANDIDATES).contains(&n))
-                })
-                .unwrap_or(0)
-        }
-        .clamp(0, MAX_EXAM_CANDIDATES);
+        let is_cleared = cleared_f.is_some();
+        let measures = ExamMeasures::read(
+            spec,
+            verified_active_f,
+            is_cleared || dtype == "flawless_conduct",
+        );
+        let cand = measures.candidates.unwrap_or(0);
         let cohort_key = p9_cohort_dedup_key(spec, &t.id, eyear);
         if cand > 0 {
             let rank = p9_disruption_severity_rank(&dtype);
@@ -3168,7 +3223,6 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             }
         }
 
-        let is_cleared = cleared_f.is_some();
         headline.record_task(&t.status, &dtype, &cohort_key, cand);
         if is_cleared {
             headline.cleared += 1;
@@ -3260,7 +3314,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             let card = json!({
                 "task_id": t.id,
                 "case_key": jstr(spec, "case_key"),
-                "finding_id": active_f.map(|f| f.id.as_str()),
+                "finding_id": cleared_f.or(verified_active_f).map(|f| f.id.as_str()),
                 "exam_name": jstr(spec, "exam_name"),
                 "exam_slug": jopt_str(spec, "exam_slug"),
                 "cycle_or_stage": jopt_str(spec, "cycle_or_stage"),
@@ -3274,7 +3328,8 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 "exam_category": ecat,
                 "scheduled_date": jopt_str(spec, "scheduled_date"),
                 "actual_or_event_date": jopt_str(spec, "actual_or_event_date"),
-                "delay_days": jopt_i64(spec, "delay_days").map(|d| d.clamp(0, 36_500)),
+                "delay_days": measures.delay,
+                "notice_date": measures.notice_date,
                 "disruption_type": dtype,
                 "disruption_reason_category": rcat,
                 "students_took_exam_before_cancellation": jbool(spec, "students_took_exam_before_cancellation"),
@@ -3282,12 +3337,12 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 "schedule_document_ref": jopt_str(spec, "schedule_document_ref"),
                 "outcome_summary": jstr(spec, "outcome_summary"),
                 "outcome_document_ref": jopt_str(spec, "outcome_document_ref"),
-                "affected_candidates_count": jopt_i64(spec, "affected_candidates_count").map(|n| n.clamp(0, MAX_EXAM_CANDIDATES)),
-                "affected_candidates_basis": jopt_str(spec, "affected_candidates_basis"),
+                "affected_candidates_count": measures.candidates,
+                "affected_candidates_basis": measures.basis,
                 "statutory_anchor": jopt_str(spec, "statutory_anchor"),
                 "source_url": jopt_str(&t.payload, "retrieval_url"),
                 "secondary_url": jopt_str(&t.payload, "secondary_url"),
-                "severity": active_f.map(|f| f.severity.as_str()),
+                "severity": verified_active_f.filter(|_| !is_cleared).map(|f| f.severity.as_str()),
             });
             anchor_candidates.push(P9AnchorCandidate {
                 severity_rank: p9_disruption_severity_rank(&dtype),
@@ -3414,29 +3469,11 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             a.agg.leads += 1;
         }
 
-        let lead_delay_days = jopt_i64(&f.metrics, "delay_days")
-            .filter(|&d| (0..=36_500).contains(&d))
-            .or_else(|| jopt_i64(t_spec, "delay_days"))
-            .or_else(|| jopt_i64(&f.metrics, "delay_days"))
-            .map(|d| d.clamp(0, 36_500));
-        let lead_spec_explicitly_null = t_spec
-            .as_object()
-            .and_then(|m| m.get("affected_candidates_count"))
-            .is_some_and(Value::is_null);
-        let lead_affected = if lead_spec_explicitly_null {
-            None
-        } else {
-            jopt_i64(t_spec, "affected_candidates_count")
-                .filter(|&n| (0..=MAX_EXAM_CANDIDATES).contains(&n))
-                .or_else(|| {
-                    is_verified_f
-                        .then(|| jopt_i64(&f.metrics, "affected_candidates_count"))
-                        .flatten()
-                        .filter(|&n| (0..=MAX_EXAM_CANDIDATES).contains(&n))
-                })
-                .map(|n| n.clamp(0, MAX_EXAM_CANDIDATES))
-        };
-
+        let measures = ExamMeasures::read(
+            t_spec,
+            Some(f),
+            c.cleared_by_task_id.contains_key(&f.task_id) || dtype == "flawless_conduct",
+        );
         leads.push(json!({
             "finding_id": f.id,
             "task_id": f.task_id,
@@ -3455,7 +3492,8 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             "exam_category": ecat,
             "scheduled_date": jopt_str(&f.metrics, "scheduled_date").or_else(|| jopt_str(t_spec, "scheduled_date")),
             "actual_or_event_date": jopt_str(&f.metrics, "actual_or_event_date").or_else(|| jopt_str(t_spec, "actual_or_event_date")),
-            "delay_days": lead_delay_days,
+            "delay_days": measures.delay,
+            "notice_date": measures.notice_date,
             "disruption_type": dtype,
             "disruption_reason_category": rcat,
             "signal_category": jstr(&f.metrics, "signal_category"),
@@ -3470,8 +3508,8 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
             "schedule_document_ref": jopt_str(&f.metrics, "schedule_document_ref").or_else(|| jopt_str(t_spec, "schedule_document_ref")),
             "outcome_summary": jopt_str(&f.metrics, "outcome_summary").or_else(|| jopt_str(t_spec, "outcome_summary")),
             "outcome_document_ref": jopt_str(&f.metrics, "outcome_document_ref").or_else(|| jopt_str(t_spec, "outcome_document_ref")),
-            "affected_candidates_count": lead_affected,
-            "affected_candidates_basis": jopt_str(&f.metrics, "affected_candidates_basis").or_else(|| jopt_str(t_spec, "affected_candidates_basis")),
+            "affected_candidates_count": measures.candidates,
+            "affected_candidates_basis": measures.basis,
             "statutory_anchor": jopt_str(&f.metrics, "statutory_anchor").or_else(|| jopt_str(t_spec, "statutory_anchor")),
             "source_url": src_url,
             "secondary_url": sec_url,
@@ -3981,14 +4019,7 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
     let mut min_yr: Option<i64> = None;
     let mut max_yr: Option<i64> = None;
 
-    // A pending submission can have a higher exposure than the verified finding.
-    // Do not let sort order put it in charge of the task or its curated anchor.
-    let mut reviewed = HashMap::new();
-    for f in &c.active_findings {
-        if !f.task_id.is_empty() && is_verified_finding_status(&f.status) {
-            reviewed.entry(f.task_id.as_str()).or_insert(f);
-        }
-    }
+    let reviewed = reviewed_findings_by_task(c);
     for t in &c.tasks {
         let spec = extract_task_ctx(&t.payload, "innocent_but_locked_up");
         let pcat = jopt_str(spec, "portal_category").unwrap_or_else(|| "court_portal".to_string());

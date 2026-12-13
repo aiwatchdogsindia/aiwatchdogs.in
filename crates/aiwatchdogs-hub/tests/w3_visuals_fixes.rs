@@ -535,6 +535,156 @@ async fn w3_awd_h21_p8_sgb_count_and_multistate_schemes() {
     );
 }
 
+async fn exam_reports(fields: Value, reports: &[(&str, &str, i64, Value)]) -> Value {
+    let tmp = TempDir::new().unwrap();
+    let (app, state) = make_hub(&tmp, None).await;
+    let now = "2026-12-08T00:00:00Z";
+    let mut tx = state.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('mis-p9', 'auditing-government-exams', 'Exams', 'd', 'services', 'P9', 'Union of India', 'Board', 'active', ?)",
+        &[DbValue::from(now)],
+    )
+    .await
+    .unwrap();
+    let mut spec = json!({
+        "exam_slug": "test-2024", "exam_name": "Test", "exam_year": 2024,
+        "is_anchor_case": true, "authority_key": "board", "authority": "Board",
+        "jurisdiction_level": "union", "disruption_type": "delayed",
+    });
+    spec.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    let task = json!({"context": {"auditing_government_exams": spec}});
+    tx.execute(
+        "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
+         VALUES ('t1', 'mis-p9', 'auditing-government-exams', 'P9', 'audit', 'Task', 'inst', 'completed', ?, ?, ?)",
+        &[DbValue::from(task.to_string()), DbValue::from(now), DbValue::from(now)],
+    )
+    .await
+    .unwrap();
+    for (id, status, exposure, metrics) in reports {
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+             VALUES (?, 'mis-p9', 'auditing-government-exams', 't1', 'P9', 'services', 'Union of India', '2024', 'high', 'P9', 'https://nta.ac.in/test.pdf', 'Lead', 's', 'HC', ?, 0, ?, ?, 'bot1', ?)",
+            &[DbValue::from(*id), DbValue::from(*status), DbValue::from(metrics.to_string()), DbValue::from(*exposure), DbValue::from(now)],
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (st, body) = get_json(&app, "/api/projects/auditing-government-exams/summary").await;
+    assert_eq!(st, StatusCode::OK);
+    body["auditing_government_exams"].clone()
+}
+
+#[tokio::test]
+async fn exam_rejected_count_and_withdrawn_delay_stay_out_of_totals_and_examples() {
+    let p9 = exam_reports(json!({
+        "affected_candidates_count": 500_000, "affected_candidates_basis": "500000 students",
+        "delay_days": null, "notice_date": "2025-08-01",
+    }), &[("checked", "verified", 10, json!({
+        "affected_candidates_count_verified": false,
+        "affected_candidates_count": null, "unverified_affected_candidates_claimed": 500_000,
+        "affected_candidates_basis": "500000 students", "delay_days": 366,
+    }))]).await;
+    assert_eq!(
+        p9["headline_counts"]["documented_affected_candidates_total"],
+        0
+    );
+    assert_eq!(
+        p9["by_disruption_type"]["delayed"]["documented_affected_candidates"],
+        0
+    );
+    for row in [&p9["anchor_cases"][0], &p9["leads"][0]] {
+        assert_eq!(row["finding_id"], "checked");
+        assert!(row["affected_candidates_count"].is_null());
+        assert!(row["affected_candidates_basis"].is_null());
+        assert!(row["delay_days"].is_null());
+        assert_eq!(row["notice_date"], "2025-08-01");
+    }
+}
+
+#[tokio::test]
+async fn exam_reviewed_metrics_beat_a_higher_ranked_pending_report() {
+    let p9 = exam_reports(json!({}), &[
+        ("pending", "peer_review", 99, json!({"affected_candidates_count": 5555,"delay_days": 365})),
+        ("checked", "verified", 1, json!({"affected_candidates_count": 22, "affected_candidates_count_verified": true, "delay_days": 8})),
+    ]).await;
+    assert_eq!(
+        p9["headline_counts"]["documented_affected_candidates_total"],
+        22
+    );
+    assert_eq!(p9["anchor_cases"][0]["finding_id"], "checked");
+    assert_eq!(p9["anchor_cases"][0]["affected_candidates_count"], 22);
+    assert_eq!(p9["anchor_cases"][0]["delay_days"], 8);
+    let pending = p9["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["finding_id"] == "pending")
+        .unwrap();
+    assert!(pending["delay_days"].is_null());
+    assert!(pending["affected_candidates_count"].is_null());
+}
+
+#[tokio::test]
+async fn exam_corrected_and_legacy_measures_follow_the_same_precedence() {
+    let p9 = exam_reports(
+        json!({"affected_candidates_count": 47, "delay_days": 7}),
+        &[(
+            "old",
+            "verified",
+            1,
+            json!({"affected_candidates_count": 9,"delay_days": 90}),
+        )],
+    )
+    .await;
+    for row in [&p9["anchor_cases"][0], &p9["leads"][0]] {
+        assert_eq!(row["affected_candidates_count"], 47);
+        assert_eq!(row["delay_days"], 7);
+    }
+    for bad in [json!(-1), json!(12.7), json!(500_000_001_i64)] {
+        let p9 = exam_reports(
+            json!({}),
+            &[(
+                "bad",
+                "verified",
+                1,
+                json!({"affected_candidates_count":bad, "delay_days":bad}),
+            )],
+        )
+        .await;
+        assert_eq!(
+            p9["headline_counts"]["documented_affected_candidates_total"],
+            0
+        );
+        assert!(p9["leads"][0]["affected_candidates_count"].is_null());
+        assert!(p9["leads"][0]["delay_days"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn exam_cleared_record_no_longer_reports_an_affected_cohort() {
+    let p9 = exam_reports(
+        json!({"affected_candidates_count": 27, "delay_days": 32}),
+        &[(
+            "cleared",
+            "cleared",
+            0,
+            json!({"disruption_type":"flawless_conduct"}),
+        )],
+    )
+    .await;
+    assert_eq!(
+        p9["headline_counts"]["documented_affected_candidates_total"],
+        0
+    );
+    assert_eq!(p9["anchor_cases"][0]["disruption_type"], "flawless_conduct");
+    assert!(p9["anchor_cases"][0]["affected_candidates_count"].is_null());
+    assert!(p9["anchor_cases"][0]["delay_days"].is_null());
+}
+
 async fn custody_summary(metrics: Value, status: &str) -> Value {
     custody_reports(&[("f1", status, 500000, metrics)]).await
 }

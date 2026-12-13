@@ -5974,6 +5974,7 @@ async fn completed_assignment_accepts_nested_exam_dashboard_corrections() {
         tx.commit().await.unwrap();
     }
     let spec = &mut task["payload"]["context"]["auditing_government_exams"];
+    spec["delay_days"] = Value::Null;
     spec["affected_candidates_count"] = Value::Null;
     spec["cohort_dedup_key"] = json!("same-cycle");
     task["title"] = json!("Corrected");
@@ -5997,6 +5998,11 @@ async fn completed_assignment_accepts_nested_exam_dashboard_corrections() {
         serde_json::from_str::<Value>(&row.get_str("payload_json")).unwrap(),
         task["payload"]
     );
+
+    task["payload"]["context"]["auditing_government_exams"]["delay_days"] = json!(65);
+    save(&mut project, &task);
+    let sync = desk.sync_projects_from_dir(&pdir).await.unwrap();
+    assert_eq!(sync["completed_revisions_skipped"], 1);
 }
 
 async fn claim_dual_document_task(tmp: &TempDir) -> (DeskService, String, Value) {
