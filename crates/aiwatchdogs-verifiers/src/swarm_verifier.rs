@@ -19,12 +19,14 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use url::Url;
 
+#[cfg(test)]
+use crate::reading_verifier::MAX_EXTRACTION_ROWS;
 use crate::reading_verifier::{
     collapse_valid_digit_commas, extract_numeric_token_spans, extract_numeric_tokens,
     extract_scale_multipliers_in_text, first_nonempty_str, norm_quote_matches_text, norm_text,
-    round2, round4, sanitize_nul_chars_checked, to_float, try_unit_to_inr_multiplier,
-    unwrap_extraction_wrapper, within_tol, DEFAULT_ABS_TOLERANCE, DEFAULT_REL_TOLERANCE,
-    MAX_EXTRACTION_ROWS, MAX_FORBIDDEN_TERM_SCAN_DEPTH,
+    normalize_reading_rows, round2, round4, sanitize_nul_chars_checked, to_float,
+    try_unit_to_inr_multiplier, unwrap_extraction_wrapper, within_tol, DEFAULT_ABS_TOLERANCE,
+    DEFAULT_REL_TOLERANCE, MAX_FORBIDDEN_TERM_SCAN_DEPTH,
 };
 use crate::VerificationOutcome;
 
@@ -1688,7 +1690,11 @@ fn extract_col_sums(val: Option<&Value>) -> BTreeMap<String, f64> {
 }
 
 fn row_page_opt(row: &Map<String, Value>, sub: &Value) -> Option<i64> {
-    let raw = row.get("page").or_else(|| sub.get("page"))?;
+    let raw = row
+        .get("page")
+        .or_else(|| sub.get("page"))
+        .or_else(|| sub.get("evidence_page"))
+        .or_else(|| sub.get("pages")?.as_array()?.first())?;
     if raw.is_boolean() {
         return None;
     }
@@ -1831,6 +1837,8 @@ fn compute_row_column_sums(rows: &[&Map<String, Value>]) -> BTreeMap<String, f64
 fn is_blank_or_null_val(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => true,
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Object(o)) => o.is_empty(),
         Some(Value::String(s)) => s.trim().is_empty(),
         _ => false,
     }
@@ -1929,8 +1937,16 @@ pub fn verify_generalized_reading_agreement(
         Err(msg) => return fail_quorum(vec![format!("reader2: {msg}")], [0, 0]),
     };
 
-    let r1_unwrapped = unwrap_extraction_wrapper(&r1_sanitized);
-    let r2_unwrapped = unwrap_extraction_wrapper(&r2_sanitized);
+    let mut r1_unwrapped = unwrap_extraction_wrapper(&r1_sanitized).clone();
+    let mut r2_unwrapped = unwrap_extraction_wrapper(&r2_sanitized).clone();
+    for (reader, extraction) in [
+        ("reader1", &mut r1_unwrapped),
+        ("reader2", &mut r2_unwrapped),
+    ] {
+        if let Err(err) = normalize_reading_rows(extraction) {
+            return fail_quorum(vec![format!("{reader}: {err}")], [0, 0]);
+        }
+    }
     let r1 = &r1_unwrapped;
     let r2 = &r2_unwrapped;
 
@@ -1963,37 +1979,28 @@ pub fn verify_generalized_reading_agreement(
         _ => {}
     }
 
-    let clean_type = context
-        .get("document_type")
+    let setting = |key: &str| {
+        context
+            .get(key)
+            .or_else(|| context.get("reading").and_then(|r| r.get(key)))
+    };
+    let clean_type = setting("document_type")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "public_record".to_string());
-    let abs_tol = context
-        .get("abs_tolerance")
+    let abs_tol = setting("abs_tolerance")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(DEFAULT_ABS_TOLERANCE);
-    let rel_tol = context
-        .get("rel_tolerance")
+    let rel_tol = setting("rel_tolerance")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(DEFAULT_REL_TOLERANCE);
 
-    // Check raw `rows` array length BEFORE filtering/allocating (`VB-H42`).
+    // Type, size and every element have been checked before matching.
     let raw_rows_1 = r1.get("rows").and_then(Value::as_array);
     let raw_rows_2 = r2.get("rows").and_then(Value::as_array);
-    let raw_n1 = raw_rows_1.map_or(0, Vec::len);
-    let raw_n2 = raw_rows_2.map_or(0, Vec::len);
-    if raw_n1 > MAX_EXTRACTION_ROWS || raw_n2 > MAX_EXTRACTION_ROWS {
-        return fail_quorum(
-            vec![format!(
-                "Row count exceeds maximum {MAX_EXTRACTION_ROWS} rows per document ({raw_n1} vs {raw_n2})."
-            )],
-            [raw_n1, raw_n2],
-        );
-    }
-
     let rows_1: Vec<&Map<String, Value>> = raw_rows_1
         .map(|a| a.iter().filter_map(Value::as_object).collect())
         .unwrap_or_default();
@@ -2043,9 +2050,7 @@ pub fn verify_generalized_reading_agreement(
     }
 
     let parse_ctx_fields = |key: &str| -> BTreeSet<String> {
-        context
-            .get(key)
-            .or_else(|| context.get("reading").and_then(|r| r.get(key)))
+        setting(key)
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -2058,16 +2063,56 @@ pub fn verify_generalized_reading_agreement(
     };
     let ctx_required_fields = parse_ctx_fields("required_fields");
     let ctx_numeric_fields = parse_ctx_fields("numeric_fields");
-    let ctx_expected_gt: BTreeSet<String> = context
-        .get("expected_grand_total")
-        .or_else(|| {
-            context
-                .get("reading")
-                .and_then(|r| r.get("expected_grand_total"))
-        })
+    let ctx_expected_gt: BTreeSet<String> = setting("expected_grand_total")
         .and_then(Value::as_object)
         .map(|m| m.keys().map(|k| k.trim().to_string()).collect())
         .unwrap_or_default();
+    // Absence on both sides is not affirmative evidence. Null is allowed
+    // for a genuinely unprinted, non-monetary column beside a printed one.
+    for (reader, rows) in [("reader1", &rows_1), ("reader2", &rows_2)] {
+        for (idx, row) in rows.iter().enumerate() {
+            let nullable = |key: &str| {
+                row.get(key) == Some(&Value::Null)
+                    && ctx_numeric_fields.contains(key)
+                    && !matches!(key, "amount_printed" | "amount_inr")
+                    && !ctx_expected_gt.contains(key)
+            };
+            if let Some(key) = ctx_required_fields
+                .iter()
+                .find(|key| is_blank_or_null_val(row.get(*key)) && !nullable(key))
+            {
+                return fail_quorum(
+                    vec![format!(
+                        "{reader} rows[{idx}] missing required field '{key}'."
+                    )],
+                    [n1, n2],
+                );
+            }
+            let mut printed = false;
+            for key in &ctx_numeric_fields {
+                if nullable(key) {
+                    continue;
+                }
+                if row.get(key).and_then(to_float).is_none() {
+                    return fail_quorum(
+                        vec![format!(
+                            "{reader} rows[{idx}] missing valid numeric field '{key}'."
+                        )],
+                        [n1, n2],
+                    );
+                }
+                printed = true;
+            }
+            if !ctx_numeric_fields.is_empty() && !printed {
+                return fail_quorum(
+                    vec![format!(
+                        "{reader} rows[{idx}] has no declared numeric value."
+                    )],
+                    [n1, n2],
+                );
+            }
+        }
+    }
     let has_explicit_schema = !ctx_required_fields.is_empty() || !ctx_numeric_fields.is_empty();
     let schema_has_monetary = ctx_required_fields.contains("amount_printed")
         || ctx_required_fields.contains("amount_inr")
@@ -2179,7 +2224,7 @@ pub fn verify_generalized_reading_agreement(
     }
 
     let max_n = n1.max(n2);
-    let min_required = ((0.75 * max_n as f64) as usize).max(1);
+    let min_required = (3 * max_n).div_ceil(4);
     if n1.min(n2) < min_required {
         mismatches.push(format!("row counts diverge: {n1} vs {n2}"));
     }
@@ -4812,6 +4857,8 @@ fn index_verified_readings(verified_readings: &[Value]) -> BTreeMap<String, Inde
             .to_string();
         let default_page = extraction
             .get("page")
+            .or_else(|| extraction.get("evidence_page"))
+            .or_else(|| extraction.get("pages")?.as_array()?.first())
             .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
             .filter(|&p| p >= 1)
             .unwrap_or(1);
@@ -6566,6 +6613,44 @@ mod tests {
         );
         assert!(dedup.accepted, "errors: {:?}", dedup.errors);
         assert_eq!(dedup.sanitized.as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn reading_agreement_rejects_malformed_rows_and_missing_shared_fields() {
+        let good = json!({"label": "District A", "count": 11, "verbatim_quote": "District A 11"});
+        for malformed in [json!(null), json!("extra"), json!({}), json!(false)] {
+            let first = json!({"rows": [good, malformed]});
+            let second = json!({"rows": [good]});
+            for (a, b) in [(&first, &second), (&second, &first)] {
+                assert!(
+                    !verify_generalized_reading_agreement(a, b, &json!({})).accepted,
+                    "{a} vs {b}"
+                );
+            }
+        }
+        let ctx = json!({"required_fields":["label", "district"], "numeric_fields":["count"]});
+        let missing = json!({"rows":[good]});
+        assert!(!verify_generalized_reading_agreement(&missing, &missing, &ctx).accepted);
+        let null =
+            json!({"rows":[{"label":"District A","district":"A","count":null,"unrelated":14}]});
+        assert!(!verify_generalized_reading_agreement(&null, &null, &ctx).accepted);
+    }
+
+    #[test]
+    fn reading_agreement_resolves_pages_and_refuses_hidden_records() {
+        let a = json!({"pages":[3], "rows":[{"label":"District A","count":11}]});
+        let b = json!({"pages":[4], "rows":[{"label":"District A","count":11}]});
+        assert!(!verify_generalized_reading_agreement(&a, &b, &json!({})).accepted);
+        let mut both = b.clone();
+        both["rows"][0]["page"] = json!(3);
+        assert!(verify_generalized_reading_agreement(&a, &both, &json!({})).accepted);
+        for bad in [json!([null]), json!("none"), json!({"label":"District A"})] {
+            let neg = json!({"no_qualifying_records":true,"rows":bad});
+            assert!(!verify_generalized_reading_agreement(&neg, &neg, &json!({})).accepted);
+        }
+        let hidden =
+            json!({"no_qualifying_records":true, "rows":[], "records":[{"label":"District A"}]});
+        assert!(!verify_generalized_reading_agreement(&hidden, &hidden, &json!({})).accepted);
     }
 
     #[test]

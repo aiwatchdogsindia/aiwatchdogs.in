@@ -2660,6 +2660,57 @@ async fn m5_fp3_f006_f121_f060_correction_stale_quorum_ub1_recalc_secondary_urls
 }
 
 #[tokio::test]
+async fn reading_shape_structural_submissions_honor_project_fields_and_page_bounds() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _) = make_test_desk(&tmp).await;
+    let task = json!({"expected_sha256":TEST_SHA,"context":{"reading":{
+        "document_type":"district_roster", "page_count":2,
+        "required_fields":["label","district"], "numeric_fields":["count","vacant"]
+    }}});
+    let row = json!({"label":"South","district":"South","count":14,"vacant":null,
+        "page":2,"verbatim_quote":"South district posts 14"});
+    let validate =
+        |ext: &Value| desk.validate_r1_extraction_completeness(&task, ext, &json!({}), None);
+    for (key, bad) in [
+        ("district", json!("")),
+        ("count", json!("not printed")),
+        ("count", Value::Null),
+        ("page", json!(3)),
+        ("verbatim_quote", json!(null)),
+    ] {
+        let mut ext = json!({"document_sha256":TEST_SHA,"page":2,"rows":[row]});
+        ext["rows"][0][key] = bad;
+        assert!(validate(&ext).is_err(), "accepted {ext}");
+    }
+    let legacy = json!({"artifact_sha256":TEST_SHA,"records":[row]});
+    let (mode, clean) = validate(&legacy).unwrap();
+    assert_eq!(mode, "structural_only");
+    assert_eq!(clean["document_sha256"], TEST_SHA);
+    assert_eq!(clean["rows"], json!([row]));
+    assert!(clean.get("records").is_none());
+    let empty = json!({"document_sha256":TEST_SHA,"rows":[],"pages_checked":1,
+        "no_qualifying_records":true,"evidence_page":1,"evidence_quote":"District workshop programme",
+        "no_qualifying_reason":"The document contains no district-level vacancy figures."});
+    assert_eq!(validate(&empty).unwrap().0, "structural_only");
+    for (key, bad) in [
+        ("evidence_page", json!(3)),
+        ("pages_checked", json!(3)),
+        ("records", json!([row])),
+        ("rows", json!("none")),
+        ("printed_grand_total", json!({"count":14})),
+    ] {
+        let mut ext = empty.clone();
+        ext[key] = bad;
+        assert!(validate(&ext).is_err(), "accepted {ext}");
+    }
+    let mut totals_task = task.clone();
+    totals_task["context"]["reading"]["expected_grand_total"] = json!({"count":14});
+    assert!(desk
+        .validate_r1_extraction_completeness(&totals_task, &empty, &json!({}), None)
+        .is_err());
+}
+
+#[tokio::test]
 async fn m5_f003_r1_disagreement_spawns_r3_and_f018_structural_only_no_bonus() {
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_test_desk(&tmp).await;

@@ -3837,12 +3837,10 @@ impl DeskService {
         submit_payload: &Value,
         preloaded_pages: Option<&Result<BTreeMap<usize, String>, HubError>>,
     ) -> Result<(&'static str, Value), HubError> {
-        let Some(ext_obj) = ext.as_object() else {
-            return Err(HubError::unprocessable(
-                "outcome='reading_extraction' requires a non-empty JSON object in 'extraction'.",
-            ));
-        };
-        if ext_obj.is_empty() {
+        let mut canonical = ext.clone();
+        reading_verifier::normalize_reading_rows(&mut canonical)
+            .map_err(HubError::unprocessable)?;
+        if canonical.as_object().is_none_or(Map::is_empty) {
             return Err(HubError::unprocessable(
                 "Empty reading extraction cannot be marked complete.",
             ));
@@ -3855,10 +3853,10 @@ impl DeskService {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
         {
-            let obs_sha = ext_obj
+            let obs_sha = canonical
                 .get("document_sha256")
-                .or_else(|| ext_obj.get("artifact_sha256"))
-                .or_else(|| ext_obj.get("source_sha256"))
+                .or_else(|| canonical.get("artifact_sha256"))
+                .or_else(|| canonical.get("source_sha256"))
                 .or_else(|| submit_payload.get("artifact_sha256"))
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
@@ -3874,11 +3872,13 @@ impl DeskService {
                         "Reading extraction document_sha256 ('{got}') does not match expected_sha256 ('{exp_sha}')."
                     )));
                 }
-                _ => {}
+                _ => canonical["document_sha256"] = json!(exp_sha),
             }
         }
 
-        let reading_ctx = Value::Object(
+        let ext = &canonical;
+        let ext_obj = ext.as_object().expect("normalized reading object");
+        let mut reading_ctx = Value::Object(
             task_payload
                 .as_object()
                 .map(aiwatchdogs_projects::reading::reading_settings)
@@ -3926,155 +3926,111 @@ impl DeskService {
             }
         }
 
-        // Evidence-backed negative extraction (`no_qualifying_records: true`) for R1 tasks
-        // without local pinned page_texts: enforce empty rows, pages_checked >= 1, neutral
-        // explanation >= 20 chars, and a verbatim evidence_quote (>= 12 chars) with positive page.
-        // Dual-model corroboration on the Hub still requires an independent 2nd reader before clearing.
-        if reading_verifier::is_no_qualifying_records_extraction(ext) {
-            if ext_obj
-                .get("rows")
-                .or_else(|| ext_obj.get("records"))
-                .or_else(|| ext_obj.get("sections"))
-                .or_else(|| ext_obj.get("findings"))
+        // Never upgrade a structural result to verified credit. When a
+        // project defines a schema, the same verifier can still check the
+        // digest, fields, pages, totals and arithmetic without page text.
+        let has_schema = ["numeric_fields", "required_fields"].iter().any(|key| {
+            reading_ctx
+                .get(key)
                 .and_then(Value::as_array)
-                .is_some_and(|arr| !arr.is_empty())
-            {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true cannot be combined with non-empty extracted rows.",
-                ));
-            }
-            let pages_checked = ext_obj
-                .get("pages_checked")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if pages_checked == 0 {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true requires a positive integer 'pages_checked' (>= 1).",
-                ));
-            }
-            let reason_txt = ext_obj
-                .get("no_qualifying_reason")
-                .or_else(|| ext_obj.get("reason"))
-                .or_else(|| ext_obj.get("notes"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if reason_txt.chars().count() < 20 {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true requires a factual 'no_qualifying_reason' (>= 20 chars) describing what the document actually contains.",
-                ));
-            }
-            let ev_quote = ext_obj
-                .get("evidence_quote")
-                .or_else(|| ext_obj.get("verbatim_quote"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if ev_quote.chars().count() < 12 {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true requires a verbatim 'evidence_quote' (>= 12 chars) from the inspected document.",
-                ));
-            }
-            let ev_page = ext_obj
-                .get("evidence_page")
-                .or_else(|| ext_obj.get("page"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if ev_page == 0 {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true requires a positive integer 'evidence_page' (or 'page').",
-                ));
-            }
-            return Ok(("structural_only", ext.clone()));
-        }
-
-        // Structural completeness guard for R1 tasks without local pinned page_texts:
-        // require non-empty extracted rows/records/sections meeting min_rows (>= 1).
-        // Mirror `reading_verifier.rs` exactly: allow 1 row ONLY when no grand total or
-        // multi-row golden exists AND either the document itself has 1 page (`max_page`/`page_count`
-        // == 1 — never `pages_checked`, which can be a 1-page slice of a multi-page PDF) OR
-        // `single_record_document: true` is paired with a factual reason/notes (>= 15 chars).
-        let raw_min_rows = reading_ctx
-            .get("min_rows")
-            .or_else(|| reading_ctx.pointer("/extraction_schema/min_rows"))
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1) as usize;
-        let has_printed_grand_total = ext_obj
-            .get("printed_grand_total")
-            .or_else(|| ext_obj.get("grand_total"))
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
-        let has_expected_grand_total = reading_ctx
-            .get("expected_grand_total")
-            .or_else(|| reading_ctx.pointer("/extraction_schema/expected_grand_total"))
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
-        let has_multi_row_golden = reading_ctx
-            .get("golden_expected")
-            .and_then(Value::as_object)
-            .and_then(|o| o.get("rows"))
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.len() >= 2);
-        let has_gt_or_multi_golden =
-            has_printed_grand_total || has_expected_grand_total || has_multi_row_golden;
-        let single_record_declared = ext_obj
-            .get("single_record_document")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            && ext_obj
-                .get("single_record_reason")
-                .or_else(|| ext_obj.get("reason"))
-                .or_else(|| ext_obj.get("notes"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.trim().chars().count() >= 15);
-        let ctx_max_page = reading_ctx
+                .is_some_and(|fields| !fields.is_empty())
+        }) || ["expected_grand_total", "golden_expected"]
+            .iter()
+            .any(|key| reading_ctx.get(key).is_some_and(|v| !v.is_null()))
+            || reading_ctx
+                .get("require_text_verification")
+                .and_then(Value::as_bool)
+                == Some(true);
+        let negative = reading_verifier::is_no_qualifying_records_extraction(ext);
+        let page_count = reading_ctx
             .get("max_page")
             .or_else(|| reading_ctx.get("page_count"))
             .or_else(|| task_payload.get("page_count"))
+            .or_else(|| ext_obj.get("page_count"))
             .and_then(Value::as_u64);
-        let ext_page_count = ext_obj.get("page_count").and_then(Value::as_u64);
-        let is_single_page_doc =
-            ctx_max_page == Some(1) || (ctx_max_page.is_none() && ext_page_count == Some(1));
-        let min_rows = if raw_min_rows > 1
-            && !has_gt_or_multi_golden
-            && (is_single_page_doc || single_record_declared)
-        {
+
+        if has_schema || negative {
+            if reading_ctx
+                .get("document_type")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                reading_ctx["document_type"] = json!("public_record");
+            }
+            if let Some(max) = page_count {
+                reading_ctx["max_page"] = json!(max);
+            }
+            if let Some(rows) = canonical.get_mut("rows").and_then(Value::as_array_mut) {
+                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                    if !row.contains_key("verbatim_quote") {
+                        if let Some(quote) = row.remove("quote") {
+                            row.insert("verbatim_quote".into(), quote);
+                        }
+                    }
+                }
+            }
+            // Legacy clients sent the page only on the individual rows.
+            if !negative && canonical.get("page").is_none() && canonical.get("pages").is_none() {
+                if let Some(rows) = canonical.get("rows").and_then(Value::as_array) {
+                    if !rows.is_empty() && rows.iter().all(|row| row.get("page").is_some()) {
+                        canonical["page"] = rows[0]["page"].clone();
+                    }
+                }
+            }
+            let outcome = reading_verifier::verify_document_extraction(
+                &canonical,
+                &BTreeMap::new(),
+                &reading_ctx,
+            );
+            if !outcome.accepted {
+                return Err(HubError::unprocessable(format!(
+                    "Reading extraction failed structural verification: {}",
+                    outcome.errors.join("; ")
+                )));
+            }
+            return Ok(("structural_only", outcome.sanitized));
+        }
+
+        // Legacy tasks without an extraction schema need not have quotes
+        // or document-level pages. Retain the minimum and existing exception
+        // for a single record with an explanation or a one-page document.
+        let minimum = reading_ctx
+            .get("min_rows")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let has_total = ["printed_grand_total", "grand_total"].iter().any(|key| {
+            ext_obj
+                .get(*key)
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        });
+        let single_record = ext_obj
+            .get("single_record_document")
+            .and_then(Value::as_bool)
+            == Some(true)
+            && ["single_record_reason", "reason", "notes"]
+                .iter()
+                .any(|key| {
+                    ext_obj
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().chars().count() >= 15)
+                });
+        let required = if !has_total && (page_count == Some(1) || single_record) {
             1
         } else {
-            raw_min_rows
+            minimum
         };
-        let items_opt = ext_obj
+        let count = ext_obj
             .get("rows")
-            .or_else(|| ext_obj.get("records"))
-            .or_else(|| ext_obj.get("sections"))
-            .or_else(|| ext_obj.get("findings"))
-            .and_then(Value::as_array);
-        let Some(items) = items_opt else {
-            return Err(HubError::unprocessable(
-                "Reading extraction must include a non-empty 'rows' (or 'records'/'sections') array.",
-            ));
-        };
-        if items.len() < min_rows {
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if (count as u64) < required {
             return Err(HubError::unprocessable(format!(
-                "Incomplete reading extraction: got {} extracted item(s), expected at least {min_rows}.",
-                items.len()
-            )));
+                "Incomplete reading extraction: got {count} extracted item(s), expected at least {required}.")));
         }
-        let non_empty_items = items
-            .iter()
-            .filter(|it| match it {
-                Value::Object(m) => !m.is_empty(),
-                Value::String(s) => !s.trim().is_empty(),
-                _ => false,
-            })
-            .count();
-        if non_empty_items < min_rows {
-            return Err(HubError::unprocessable(format!(
-                "Reading extraction contains empty items ({non_empty_items} valid of {min_rows} required)."
-            )));
-        }
-        Ok(("structural_only", ext.clone()))
+        Ok(("structural_only", canonical))
     }
 
     /// D-7: Spawn two independent Stage 2 (`R1`) reading tasks per verified source discovered in

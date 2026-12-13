@@ -2335,7 +2335,7 @@ fn build_outcome(
 fn parse_pos_page(val: Option<&Value>) -> Option<usize> {
     match val {
         Some(Value::Number(n)) => n
-            .as_u64()
+            .as_i64()
             .filter(|&v| v >= 1)
             .and_then(|v| usize::try_from(v).ok()),
         _ => None,
@@ -2386,6 +2386,78 @@ fn is_percent_or_ratio_col(col_key: &str) -> bool {
         || kl.ends_with("_rate")
 }
 
+/// Resolve the legacy names for the row list once, without silently
+/// discarding any part of a submission before computing reader agreement.
+pub fn normalize_reading_rows(extraction: &mut Value) -> Result<(), String> {
+    let obj = extraction
+        .as_object_mut()
+        .ok_or("Reading extraction must be a JSON object.")?;
+    if obj
+        .get("no_qualifying_records")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err("'no_qualifying_records' must be a boolean.".into());
+    }
+    for key in ["page", "evidence_page"] {
+        if obj.contains_key(key) && parse_pos_page(obj.get(key)).is_none() {
+            return Err(format!("'{key}' must be a positive integer."));
+        }
+    }
+    let mut errors = Vec::new();
+    validate_pages_array(obj, None, &mut errors);
+    if let Some(error) = errors.into_iter().next() {
+        return Err(error);
+    }
+    for key in ["records", "sections", "findings"] {
+        if let Some(rows) = obj.remove(key) {
+            if obj.contains_key("rows") {
+                return Err(format!(
+                    "Ambiguous reading extraction: supply 'rows' or '{key}', not both."
+                ));
+            }
+            obj.insert("rows".into(), rows);
+        }
+    }
+    let Some(raw) = obj.get("rows") else {
+        return Ok(());
+    };
+    let rows = raw.as_array().ok_or("'rows' must be an array.")?;
+    if rows.len() > MAX_EXTRACTION_ROWS {
+        return Err(format!(
+            "Submission exceeds maximum {MAX_EXTRACTION_ROWS} rows per document."
+        ));
+    }
+    if !rows.is_empty() && obj.get("no_qualifying_records").and_then(Value::as_bool) == Some(true) {
+        return Err("no_qualifying_records=true cannot be combined with non-empty 'rows'.".into());
+    }
+    for (idx, row) in rows.iter().enumerate() {
+        if row.as_object().is_none_or(Map::is_empty) {
+            return Err(format!("rows[{idx}] must be a non-empty object."));
+        }
+        if row.get("page").is_some() && parse_pos_page(row.get("page")).is_none() {
+            return Err(format!(
+                "rows[{idx}].page must be a positive integer (>= 1)."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reading_shape_failure(mut checks: Map<String, Value>, message: String) -> VerificationOutcome {
+    checks.insert("schema_fields".into(), json!("fail"));
+    build_outcome(
+        false,
+        "rejected",
+        checks,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        vec![message],
+        Vec::new(),
+        None,
+        Value::Null,
+    )
+}
+
 /// Return `true` when an R1 extraction explicitly declares that the verified document
 /// contains no rows matching the project's extraction schema (`no_qualifying_records: true`).
 pub fn is_no_qualifying_records_extraction(submission: &Value) -> bool {
@@ -2397,7 +2469,7 @@ pub fn is_no_qualifying_records_extraction(submission: &Value) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn unwrap_extraction_wrapper(submission: &Value) -> Value {
+pub(crate) fn unwrap_extraction_wrapper(submission: &Value) -> &Value {
     if let Some(obj) = submission.as_object() {
         let has_payload_keys = obj.contains_key("rows")
             || obj.contains_key("sections")
@@ -2407,11 +2479,11 @@ pub(crate) fn unwrap_extraction_wrapper(submission: &Value) -> Value {
             || obj.contains_key("no_qualifying_records");
         if !has_payload_keys {
             if let Some(inner) = obj.get("extraction").filter(|v| v.is_object()) {
-                return inner.clone();
+                return inner;
             }
         }
     }
-    submission.clone()
+    submission
 }
 
 /// Deterministically verify an AI-extracted Union Budget SBE table submission.
@@ -2466,7 +2538,10 @@ pub fn verify_budget_extraction(
             );
         }
     };
-    let clean_sub = unwrap_extraction_wrapper(&sanitized);
+    let mut clean_sub = unwrap_extraction_wrapper(&sanitized).clone();
+    if let Err(msg) = normalize_reading_rows(&mut clean_sub) {
+        return reading_shape_failure(checks, msg);
+    }
     verify_budget_extraction_sanitized(&clean_sub, page_texts, context)
 }
 
@@ -3576,7 +3651,10 @@ pub fn verify_document_extraction(
             );
         }
     };
-    let clean_sub = unwrap_extraction_wrapper(&sanitized);
+    let mut clean_sub = unwrap_extraction_wrapper(&sanitized).clone();
+    if let Err(msg) = normalize_reading_rows(&mut clean_sub) {
+        return reading_shape_failure(checks, msg);
+    }
 
     if opts.document_type == "union_budget_sbe" {
         let mut res = verify_budget_extraction_sanitized(&clean_sub, page_texts, context);
@@ -3625,6 +3703,8 @@ pub fn verify_document_extraction(
                 for req in &opts.required_fields {
                     let missing = match row.get(req) {
                         None | Some(Value::Null) => true,
+                        Some(Value::Array(a)) => a.is_empty(),
+                        Some(Value::Object(o)) => o.is_empty(),
                         Some(Value::String(s)) => s.trim().is_empty(),
                         _ => false,
                     };
@@ -4074,16 +4154,6 @@ pub fn verify_document_extraction(
     // grounded on evidence_page (verified against page_texts when text layer exists). Still goes
     // through independent dual-model corroboration on the Hub before clearing the document.
     if is_no_qualifying_sub {
-        if sub_obj
-            .get("rows")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-        {
-            checks.insert("schema_fields".into(), Value::String("fail".into()));
-            errors.push(
-                "no_qualifying_records=true cannot be combined with non-empty 'rows'.".into(),
-            );
-        }
         let expected_gt_nonzero = opts
             .expected_grand_total
             .is_some_and(|m| m.values().filter_map(to_float).any(|v| v.abs() > 1e-6));
@@ -4369,14 +4439,14 @@ pub fn verify_document_extraction(
                 && !printed_gt.contains_key(field)
                 && !expected_gt_keys.contains(field)
         };
-        let mut explicit_null_num_fields = 0usize;
         for rf in &opts.required_fields {
             if is_explicit_null_omitted_numeric(rf) {
-                explicit_null_num_fields += 1;
                 continue;
             }
             let missing = match row.get(rf) {
                 None | Some(Value::Null) => true,
+                Some(Value::Array(a)) => a.is_empty(),
+                Some(Value::Object(o)) => o.is_empty(),
                 Some(Value::String(s)) => s.trim().is_empty(),
                 _ => false,
             };
@@ -4469,7 +4539,11 @@ pub fn verify_document_extraction(
                 }
             }
         }
-        if explicit_null_num_fields > 0 && row_nums.is_empty() {
+        if !num_fields_set.is_empty()
+            && num_fields_set
+                .iter()
+                .all(|key| row.get(*key) == Some(&Value::Null))
+        {
             errors.push(format!(
                 "rows[{idx}] cannot set all numeric fields to null; at least one printed numeric field is required."
             ));
@@ -5081,6 +5155,41 @@ mod tests {
     use serde_json::json;
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn reading_shape_rejects_conflicting_empty_and_invalid_page_claims() {
+        let ctx = json!({"document_type":"public_record","expected_sha256":SHA_A});
+        let good = json!({"document_sha256":SHA_A, "no_qualifying_records":true,
+            "rows":[], "pages_checked":1,"page":1,"evidence_page":1,
+            "evidence_quote":"Roster of workshop attendees",
+            "no_qualifying_reason":"The document lists a training schedule only."});
+        assert!(verify_document_extraction(&good, &BTreeMap::new(), &ctx).accepted);
+        for (field, bad) in [
+            ("records", json!([{"label":"District A"}])),
+            ("rows", json!("empty")),
+            ("page", json!(0)),
+            ("evidence_page", json!("1")),
+        ] {
+            let mut sub = good.clone();
+            sub[field] = bad;
+            assert!(
+                !verify_document_extraction(&sub, &BTreeMap::new(), &ctx).accepted,
+                "{sub}"
+            );
+        }
+    }
+
+    #[test]
+    fn reading_shape_requires_an_actual_declared_number() {
+        let ctx = json!({"document_type":"public_record", "numeric_fields":["count","vacancies"]});
+        let mut sub = json!({"document_sha256":SHA_A,"page":1,"rows":[{
+            "label":"District A", "count":null, "vacancies":null, "extra":123,
+            "verbatim_quote":"District A totals table"
+        }]});
+        assert!(!verify_document_extraction(&sub, &BTreeMap::new(), &ctx).accepted);
+        sub["rows"][0]["count"] = json!(0);
+        assert!(verify_document_extraction(&sub, &BTreeMap::new(), &ctx).accepted);
+    }
 
     #[test]
     fn unit_multipliers_cover_all_indian_scales_and_compound_headers() {
