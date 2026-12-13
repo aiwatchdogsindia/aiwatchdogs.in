@@ -29,41 +29,117 @@ const VISIBLE_COVERAGE_SQL: &str = "\
         OR fc.editorial_status IN ('retracted', 'under_review')\
     ))";
 
-// Portable SQLite + PostgreSQL 16 expression matching `public_exposure_inr` so
-// rejected/withdrawn P8 and undisclosed OR1 findings never outrank verified exposures.
-const PUBLIC_EXPOSURE_SORT_SQL: &str = "\
-    CASE \
-      WHEN UPPER(TRIM(COALESCE(f.methodology_code, ''))) = 'P8' \
-        AND ( \
-          f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\":false%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\": false%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\":null%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\": null%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr\":null%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr\": null%' \
-          OR ( \
-            f.anomaly_metrics_json LIKE '%\"unverified_estimated_exposure_claimed\"%' \
-            AND f.anomaly_metrics_json NOT LIKE '%\"unverified_estimated_exposure_claimed\":null%' \
-            AND f.anomaly_metrics_json NOT LIKE '%\"unverified_estimated_exposure_claimed\": null%' \
-          ) \
-        ) \
-      THEN 0.0 \
-      WHEN UPPER(TRIM(COALESCE(f.methodology_code, ''))) = 'OR1' \
-        AND ( \
-          f.anomaly_metrics_json LIKE '%\"amount_disclosed\":false%' \
-          OR f.anomaly_metrics_json LIKE '%\"amount_disclosed\": false%' \
-          OR f.anomaly_metrics_json LIKE '%\"amount_disclosed\":null%' \
-          OR f.anomaly_metrics_json LIKE '%\"amount_disclosed\": null%' \
-        ) \
-      THEN 0.0 \
-      WHEN COALESCE(f.monetary_exposure_inr, 0.0) > 0.0 THEN f.monetary_exposure_inr \
-      ELSE 0.0 \
-    END";
-
 const FINDING_LIST_ENRICH_SQL: &str = "\
     EXISTS(SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = f.id AND COALESCE(pv.stale, 0) = 1) AS has_stale_pv, \
     EXISTS(SELECT 1 FROM rti_drafts rd WHERE rd.finding_id = f.id AND rd.status NOT IN ('quarantined', 'editorial_hold')) AS has_rti_draft, \
     (SELECT COUNT(*) FROM finding_corrections fc WHERE fc.finding_id = f.id) AS corr_count";
+
+// Older PostgreSQL servers cannot validate a TEXT column before casting it to
+// JSONB. Resolve disclosure in bounded batches there so a single bad legacy row
+// cannot break the whole page. Only IDs, never the JSON, return to the database.
+async fn legacy_withheld_ids(
+    read: &crate::db::DbRead<'_>,
+    where_sql: &str,
+    filters: &[DbValue],
+) -> Result<DbValue, HubError> {
+    const BATCH: usize = 256;
+    let mut ids = Vec::new();
+    let mut params = filters.to_vec();
+    loop {
+        let next = if params.len() == filters.len() {
+            ""
+        } else {
+            "AND f.id > ?"
+        };
+        let rows = read
+            .query_all(
+                &format!(
+                    "SELECT f.id, f.methodology_code, f.anomaly_metrics_json FROM findings f \
+                      WHERE {where_sql} AND UPPER(TRIM(f.methodology_code)) IN ('P8','OR1') \
+                      AND f.monetary_exposure_inr > 0 {next} ORDER BY f.id LIMIT {BATCH}"
+                ),
+                &params,
+            )
+            .await?;
+        for row in &rows {
+            let metrics = loads_json(
+                row.get_opt_str("anomaly_metrics_json").as_deref(),
+                json!({}),
+            );
+            if exposure_withheld(&row.get_str("methodology_code"), &metrics) {
+                ids.push(row.get_str("id"));
+            }
+        }
+        if rows.len() < BATCH {
+            break;
+        }
+        params.truncate(filters.len());
+        params.push(DbValue::from(rows[BATCH - 1].get_str("id")));
+    }
+    Ok(DbValue::from(dumps_json(&json!(ids))))
+}
+
+// Keep these predicates in sync with public_exposure_inr. Only this sort needs
+// metrics. Rank the narrow keys before applying the page boundary, then enrich
+// the selected IDs. In particular, keep large JSON values out of the window.
+fn largest_findings_sql(
+    pg_json_validation: Option<bool>,
+    mix_projects: bool,
+    where_sql: &str,
+) -> String {
+    let (metrics, road_ok, scheme_ok) = if pg_json_validation == Some(false) {
+        // The legacy path binds the withheld IDs before the list filters.
+        (
+            "f.id NOT IN (SELECT json_array_elements_text(CAST(CAST(? AS TEXT) AS JSON)))",
+            "m",
+            "m",
+        )
+    } else if pg_json_validation == Some(true) {
+        (
+            "CASE WHEN pg_input_is_valid(f.anomaly_metrics_json, 'jsonb') \
+             THEN f.anomaly_metrics_json::jsonb ELSE '{}'::jsonb END",
+            "COALESCE(m->'amount_disclosed', 'true'::jsonb) = 'true'::jsonb",
+            "COALESCE(m->'estimated_exposure_inr_verified', 'true'::jsonb) = 'true'::jsonb \
+             AND COALESCE(m->'unverified_estimated_exposure_claimed', 'null'::jsonb) = 'null'::jsonb \
+             AND (m->'estimated_exposure_inr' IS NULL OR (\
+                 jsonb_typeof(m->'estimated_exposure_inr') = 'number' \
+                 AND m->'estimated_exposure_inr' > '0'::jsonb))",
+        )
+    } else {
+        (
+            "CASE WHEN json_valid(f.anomaly_metrics_json) THEN f.anomaly_metrics_json ELSE '{}' END",
+            "COALESCE(json_type(m, '$.amount_disclosed'), 'true') = 'true'",
+            "COALESCE(json_type(m, '$.estimated_exposure_inr_verified'), 'true') = 'true' \
+             AND COALESCE(json_type(m, '$.unverified_estimated_exposure_claimed'), 'null') = 'null' \
+             AND (json_type(m, '$.estimated_exposure_inr') IS NULL OR (\
+                 json_type(m, '$.estimated_exposure_inr') IN ('integer', 'real') \
+                 AND json_extract(m, '$.estimated_exposure_inr') > 0))",
+        )
+    };
+    let mix_rank = if mix_projects {
+        "ROW_NUMBER() OVER (PARTITION BY mission_slug ORDER BY amount DESC, created_at DESC, id DESC)"
+    } else {
+        "0"
+    };
+    format!(
+        "WITH candidates AS (\
+             SELECT f.id, f.created_at, f.mission_slug, UPPER(TRIM(f.methodology_code)) AS methodology_code, f.monetary_exposure_inr, \
+                    CASE WHEN UPPER(TRIM(f.methodology_code)) IN ('P8','OR1') AND f.monetary_exposure_inr > 0 \
+                         THEN {metrics} END AS m \
+             FROM findings f WHERE {where_sql}\
+         ), amounts AS (\
+             SELECT id, created_at, mission_slug, \
+                    CASE WHEN monetary_exposure_inr <= 0 THEN 0 \
+                         WHEN methodology_code = 'OR1' AND NOT ({road_ok}) THEN 0 \
+                         WHEN methodology_code = 'P8' AND NOT ({scheme_ok}) THEN 0 \
+                         ELSE COALESCE(monetary_exposure_inr, 0) END AS amount FROM candidates\
+         ), paged AS (\
+             SELECT id, amount, created_at, {mix_rank} AS mix_rn FROM amounts \
+             ORDER BY mix_rn ASC, amount DESC, created_at DESC, id DESC LIMIT ? OFFSET ?\
+         ) SELECT f.*, {FINDING_LIST_ENRICH_SQL} FROM paged JOIN findings f ON f.id = paged.id \
+         ORDER BY paged.mix_rn ASC, paged.amount DESC, paged.created_at DESC, paged.id DESC"
+    )
+}
 
 async fn read_canonical_project_json(
     projects_dir: &std::path::Path,
@@ -4531,12 +4607,9 @@ impl DeskService {
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "latest".to_string());
-        let largest_order_sql =
-            format!("({PUBLIC_EXPOSURE_SORT_SQL}) DESC, f.created_at DESC, f.id DESC");
         let order_sql: &str = match norm_sort.as_str() {
             "oldest" => "f.created_at ASC, f.id ASC",
             "most_read" => "COALESCE(f.view_count, 0) DESC, f.created_at DESC, f.id DESC",
-            "largest" => largest_order_sql.as_str(),
             "top" => {
                 "COALESCE(f.vote_score, 0) DESC, COALESCE(f.upvotes, 0) DESC, f.created_at DESC, f.id DESC"
             }
@@ -4545,36 +4618,51 @@ impl DeskService {
         let where_sql = clauses.join(" AND ");
 
         let read = self.db.read().await;
-        let total = read
+        // Detect PostgreSQL's optional input validator without an extra round trip.
+        let pg_largest = read.is_postgres() && norm_sort == "largest";
+        let capability = if pg_largest {
+            ", to_regprocedure('pg_catalog.pg_input_is_valid(text,text)') IS NOT NULL AS can_validate"
+        } else {
+            ""
+        };
+        let (total, pg_json_validation) = read
             .query_opt(
-                &format!("SELECT COUNT(*) AS c FROM findings f WHERE {where_sql}"),
+                &format!("SELECT COUNT(*) AS c{capability} FROM findings f WHERE {where_sql}"),
                 &qparams,
             )
             .await?
-            .map(|r| r.get_i64("c"))
-            .unwrap_or(0);
+            .map(|r| {
+                (
+                    r.get_i64("c"),
+                    pg_largest.then(|| r.get_bool("can_validate")),
+                )
+            })
+            .unwrap_or((0, None));
 
         let mut page_params = qparams;
+        if pg_json_validation == Some(false) {
+            let withheld = legacy_withheld_ids(&read, &where_sql, &page_params).await?;
+            page_params.insert(0, withheld);
+        }
         page_params.push(DbValue::Int(eff_limit));
         page_params.push(DbValue::Int(eff_offset));
         let mix_projects = params
             .mix
             .as_deref()
             .is_some_and(|m| m.trim().eq_ignore_ascii_case("projects"));
-        let rows = if mix_projects {
-            let outer_order_sql = if norm_sort == "largest" {
-                "ranked.eff_exposure_inr DESC, ranked.created_at DESC, ranked.id DESC".to_string()
-            } else {
-                order_sql.replace("f.", "ranked.")
-            };
+        let rows = if norm_sort == "largest" {
+            read.query_all(
+                &largest_findings_sql(pg_json_validation, mix_projects, &where_sql),
+                &page_params,
+            )
+            .await?
+        } else if mix_projects {
+            let outer_order_sql = order_sql.replace("f.", "ranked.");
             // Select only minimal sort-key columns in the window subquery so `mix=projects`
             // never buffers 57 full `f.*` columns across 20k+ rows (and stays index-only for
             // default `latest`/`oldest` via `idx_findings_mission_slug_mix_v45`).
-            let largest_mix_cols =
-                format!("f.id, f.created_at, ({PUBLIC_EXPOSURE_SORT_SQL}) AS eff_exposure_inr");
             let mix_key_cols: &str = match norm_sort.as_str() {
                 "most_read" => "f.id, f.created_at, f.view_count",
-                "largest" => largest_mix_cols.as_str(),
                 "top" => "f.id, f.created_at, f.vote_score, f.upvotes",
                 _ => "f.id, f.created_at",
             };
@@ -5062,7 +5150,13 @@ impl DeskService {
                 (Some(p_dt), Some(e_dt)) => (e_dt - p_dt).num_seconds().max(0),
                 _ => 0,
             };
-            let exp_cr = round2(r.get_f64("monetary_exposure_inr").max(0.0) / 10_000_000.0);
+            let metrics = loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
+            let exposure = public_exposure_inr(
+                &r.get_str("methodology_code"),
+                r.get_f64("monetary_exposure_inr"),
+                &metrics,
+            );
+            let exp_cr = round2(exposure / 10_000_000.0);
             let rti_on_hold = matches!(
                 r.get_opt_str("rti_status").as_deref(),
                 Some("editorial_hold") | Some("quarantined")

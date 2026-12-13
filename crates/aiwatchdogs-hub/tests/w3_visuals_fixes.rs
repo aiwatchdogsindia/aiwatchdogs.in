@@ -2069,3 +2069,200 @@ async fn union_budget_keeps_printed_nil_distinct_from_estimated_zero_and_legacy_
     assert!(rows[2]["compare"].is_null());
     assert_eq!(s["other_shortfall_cr"], 1.0);
 }
+
+async fn exposure_archive(tmp: &TempDir) -> (Router, aiwatchdogs_hub::HubState) {
+    let (app, state) = make_hub(tmp, None).await;
+    let now = "2026-12-08T00:00:00Z";
+    let mut tx = state.db.tx().await.unwrap();
+    for code in ["P8", "OR1"] {
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+             VALUES (?, ?, 'Project', 'd', 'services', ?, 'Union of India', 'Board', 'active', ?)",
+            &[DbValue::from(code),DbValue::from(code),DbValue::from(code),DbValue::from(now)],
+        ).await.unwrap();
+    }
+    for (id, code, cr, metrics) in [
+        (
+            "a-undisclosed",
+            "OR1",
+            100,
+            json!({"amount_disclosed":false}),
+        ),
+        (
+            "b-rejected",
+            "P8",
+            99,
+            json!({"estimated_exposure_inr_verified":false}),
+        ),
+        (
+            "c-claim",
+            "P8",
+            98,
+            json!({"unverified_estimated_exposure_claimed":980000000}),
+        ),
+        ("d-null", "P8", 97, json!({"estimated_exposure_inr":null})),
+        ("e-legacy", "P8", 4, json!({})),
+        (
+            "f-verified",
+            "P8",
+            5,
+            json!({"estimated_exposure_inr_verified":true, "estimated_exposure_inr":50000000}),
+        ),
+        ("g-legacy", "OR1", 6, json!({})),
+        ("h-disclosed", "OR1", 7, json!({"amount_disclosed":true})),
+    ] {
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+             VALUES (?, ?, ?, ?, 'services', 'Union of India', '2024-25', 'high', 'sample', 'https://example.org/test.pdf', 'Lead', 's', 'HC', 'disputed', 0, ?, ?, 'bot1', ?)",
+            &[DbValue::from(id),DbValue::from(code),DbValue::from(code),DbValue::from(code),DbValue::from(metrics.to_string()), DbValue::from(cr * 10_000_000i64), DbValue::from(now)],
+        ).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    (app, state)
+}
+
+#[tokio::test]
+async fn public_exposure_in_the_graveyard_matches_the_finding_detail() {
+    let tmp = TempDir::new().unwrap();
+    let (app, _) = exposure_archive(&tmp).await;
+    let (status, body) = get_json(&app, "/api/graveyard").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 8);
+    let mut sum = 0.0;
+    for entry in body["entries"].as_array().unwrap() {
+        let id = entry["id"].as_str().unwrap();
+        let (status, detail) = get_json(&app, &format!("/api/findings/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            entry["monetary_exposure_inr_cr"], detail["monetary_exposure_inr_cr"],
+            "{id}"
+        );
+        sum += entry["monetary_exposure_inr_cr"].as_f64().unwrap();
+    }
+    assert_eq!(sum, 22.0);
+}
+
+#[tokio::test]
+async fn public_exposure_sort_uses_visible_amounts_before_pagination_and_mixing() {
+    let tmp = TempDir::new().unwrap();
+    let (app, _) = exposure_archive(&tmp).await;
+    for (extra, expected) in [
+        (
+            "",
+            vec![
+                "h-disclosed",
+                "g-legacy",
+                "f-verified",
+                "e-legacy",
+                "d-null",
+                "c-claim",
+                "b-rejected",
+                "a-undisclosed",
+            ],
+        ),
+        (
+            "&mix=projects",
+            vec![
+                "h-disclosed",
+                "f-verified",
+                "g-legacy",
+                "e-legacy",
+                "d-null",
+                "a-undisclosed",
+                "c-claim",
+                "b-rejected",
+            ],
+        ),
+        (
+            "&methodology=p8",
+            vec!["f-verified", "e-legacy", "d-null", "c-claim", "b-rejected"],
+        ),
+    ] {
+        let mut seen = Vec::new();
+        for offset in (0..expected.len()).step_by(3) {
+            let url = format!("/api/findings?sort=largest&limit=3&offset={offset}{extra}");
+            let (status, page) = get_json(&app, &url).await;
+            assert_eq!(status, StatusCode::OK, "{url}: {page}");
+            assert_eq!(page["total"], expected.len());
+            assert_eq!(page["has_more"], offset + 3 < expected.len());
+            for entry in page["findings"].as_array().unwrap() {
+                seen.push(entry["id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(seen, expected, "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn public_exposure_sort_preserves_json_types_and_legacy_amounts() {
+    let tmp = TempDir::new().unwrap();
+    let (app, state) = exposure_archive(&tmp).await;
+    let mut tx = state.db.tx().await.unwrap();
+    for (id, raw) in [
+        ("a-undisclosed", r#"{"amount_disclosed":1}"#),
+        (
+            "b-rejected",
+            r#"{"estimated_exposure_inr_verified":"true"}"#,
+        ),
+        ("c-claim", r#"{"estimated_exposure_inr":"980000000"}"#),
+        ("d-null", r#"{"estimated_exposure_inr":0}"#),
+        ("e-legacy", "legacy non-JSON"),
+        (
+            "f-verified",
+            r#"{"unverified_estimated_exposure_claimed":null,"estimated_exposure_inr":0.5}"#,
+        ),
+        ("g-legacy", r#"{"amount_disclosed":null}"#),
+    ] {
+        tx.execute(
+            "UPDATE findings SET anomaly_metrics_json=? WHERE id=?",
+            &[DbValue::from(raw), DbValue::from(id)],
+        )
+        .await
+        .unwrap();
+    }
+    // Legacy imports can include whitespace and mixed case. The
+    // presentation helper already normalizes both before disclosure.
+    tx.execute(
+        "UPDATE findings SET methodology_code=' ' || lower(methodology_code) || ' '",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let (status, body) = get_json(&app, "/api/findings?sort=largest").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let amounts: Vec<_> = body["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["monetary_exposure_inr_cr"].as_f64().unwrap())
+        .collect();
+    assert_eq!(amounts, [7.0, 5.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+}
+
+#[tokio::test]
+async fn public_exposure_sort_covers_later_batches_without_losing_filters() {
+    let tmp = TempDir::new().unwrap();
+    let (app, state) = exposure_archive(&tmp).await;
+    let mut tx = state.db.tx().await.unwrap();
+    for i in 0..260 {
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+             SELECT ?, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at FROM findings WHERE id='b-rejected'",
+            &[DbValue::from(format!("z-{i:03}"))],
+        ).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (status, body) = get_json(
+        &app,
+        "/api/findings?sort=largest&methodology=p8&status=disputed&limit=3",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 265);
+    let rows = body["findings"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], "f-verified");
+    assert_eq!(rows[1]["id"], "e-legacy");
+    assert_eq!(rows[2]["id"], "z-259");
+    assert_eq!(rows[2]["monetary_exposure_inr_cr"], 0.0);
+}
