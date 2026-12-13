@@ -5024,6 +5024,186 @@ async fn lease_input_moving_a_task_does_not_credit_the_new_mission() {
 }
 
 #[tokio::test]
+async fn retry_history_repaired_source_is_eligible_without_releasing_quarantine() {
+    let dir = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&dir).await;
+    let build = |fixed: bool| {
+        ["broken", "metadata", "held"]
+            .into_iter()
+            .map(|id| {
+                let mut task = sample_task(id, "Catalog task", "M5", json!({}));
+                if fixed {
+                    task["title"] = json!("Edited task");
+                    if id != "metadata" {
+                        task["payload"]["expected_sha256"] = json!("b".repeat(64));
+                    }
+                }
+                task
+            })
+            .collect()
+    };
+    write_manifest(&pdir, "retry-history", "M5", build(false));
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE tasks SET attempt_count = 8, retry_count = 2, progress_pct = 80,
+        handle_cooldowns_json = '{\"prior\":\"2099-01-01T00:00:00Z\"}',
+        permanent_fail_handles_json = '[{\"handle\":\"prior\"}]',
+        available_at = '2099-01-01T00:00:00Z', last_release_note = 'failure for original bytes'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "UPDATE tasks SET status = 'quarantined' WHERE id = 'prj-held'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    write_manifest(&pdir, "retry-history", "M5", build(true));
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    {
+        let read = desk.db.read().await;
+        let repaired = read
+            .query_opt("SELECT * FROM tasks WHERE id = 'prj-broken'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.get_str("status"), "queued");
+        for field in ["attempt_count", "retry_count", "progress_pct"] {
+            assert_eq!(repaired.get_i64(field), 0, "{field}");
+        }
+        assert!(repaired.get_opt_str("available_at").is_none());
+        assert_eq!(repaired.get_str("handle_cooldowns_json"), "{}");
+        assert_eq!(repaired.get_str("permanent_fail_handles_json"), "[]");
+        assert!(repaired.get_str("last_release_note").is_empty());
+        let edited = read
+            .query_opt("SELECT * FROM tasks WHERE id = 'prj-metadata'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.get_i64("attempt_count"), 8);
+        assert!(edited.get_opt_str("available_at").is_some());
+        let held = read
+            .query_opt("SELECT * FROM tasks WHERE id = 'prj-held'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.get_str("status"), "quarantined");
+        assert_eq!(
+            held.get_str("last_release_note"),
+            "failure for original bytes"
+        );
+    }
+    let (_, token) = register_agent(
+        &desk,
+        "prior",
+        "Codex",
+        "gpt-5.4",
+        "203.0.113.21",
+        Some("gh-prior"),
+    )
+    .await;
+    assert!(desk
+        .claim_next_task(ClaimParams {
+            token: Some(token),
+            task_id: Some("prj-broken".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn retry_history_title_update_keeps_failure_reports_and_cooldown() {
+    let dir = TempDir::new().unwrap();
+    let (desk, token, claim) = claim_before_catalog_update(
+        &dir,
+        sample_task("leased", "Title edit", "M5", json!({"cohort":"new"})),
+        false,
+    )
+    .await;
+    desk.release_task(
+        claim["lease_id"].as_str().unwrap(),
+        "digest_mismatch",
+        None,
+        Some(&token),
+    )
+    .await
+    .unwrap();
+    let read = desk.db.read().await;
+    let row = read
+        .query_opt("SELECT * FROM tasks WHERE id = 'prj-leased'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("title"), "Title edit");
+    assert_eq!(row.get_i64("attempt_count"), 1);
+    assert!(row.get_opt_str("available_at").is_some());
+    assert!(row
+        .get_str("handle_cooldowns_json")
+        .contains("lease_worker"));
+    assert!(row
+        .get_str("permanent_fail_handles_json")
+        .contains("lease_worker"));
+}
+
+#[tokio::test]
+async fn retry_history_title_edit_does_not_prevent_source_review() {
+    let dir = TempDir::new().unwrap();
+    let (desk, token, claim) = claim_before_catalog_update(
+        &dir,
+        sample_task("leased", "Title edit", "M5", json!({})),
+        false,
+    )
+    .await;
+    let mut tx = desk.db.tx().await.unwrap();
+    let prior = json!([
+        {"handle":"first","github_verified":true,"github_user_id":"gh-first","ip_hash":"h1","reason":"digest_mismatch"},
+        {"handle":"second","github_verified":true,"github_user_id":"gh-second","ip_hash":"h2","reason":"digest_mismatch"},
+    ]);
+    tx.execute(
+        "UPDATE tasks SET permanent_fail_handles_json = ? WHERE id = 'prj-leased'",
+        &[DbValue::from(prior.to_string())],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let result = desk
+        .release_task(
+            claim["lease_id"].as_str().unwrap(),
+            "digest_mismatch",
+            None,
+            Some(&token),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["independent_fail_reporters"], 3);
+    assert_eq!(result["auto_quarantined"], true);
+    let read = desk.db.read().await;
+    let row = read
+        .query_opt("SELECT * FROM tasks WHERE id = 'prj-leased'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("title"), "Title edit");
+    assert_eq!(row.get_str("status"), "quarantined");
+    assert!(row.get_opt_str("pending_sync_json").is_none());
+    let mission = read
+        .query_opt(
+            "SELECT total_tasks FROM missions WHERE slug = 'initial'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mission.get_i64("total_tasks"), 0);
+}
+
+#[tokio::test]
 async fn w3_awd_h05_submit_honors_pending_sync_retire_and_update() {
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;

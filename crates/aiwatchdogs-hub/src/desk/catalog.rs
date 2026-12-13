@@ -75,6 +75,51 @@ impl DeskService {
         Ok(())
     }
 
+    /// A failure is evidence about the inputs that were tried. Keep it on
+    /// metadata changes and on tasks held for review. Never clear the separate
+    /// exclusion list, which encodes participant independence.
+    pub(super) async fn apply_idle_definition_on_tx(
+        tx: &mut DbTx<'_>,
+        tid: &str,
+        revision: &Value,
+        inputs_changed: bool,
+        now: &str,
+    ) -> Result<u64, DbError> {
+        let reset = if inputs_changed {
+            "permanent_fail_handles_json = CASE WHEN status = 'quarantined' THEN permanent_fail_handles_json ELSE '[]' END, \
+             handle_cooldowns_json = CASE WHEN status = 'quarantined' THEN handle_cooldowns_json ELSE '{}' END, \
+             attempt_count = CASE WHEN status = 'quarantined' THEN attempt_count ELSE 0 END, \
+             retry_count = CASE WHEN status = 'quarantined' THEN retry_count ELSE 0 END, \
+             progress_pct = CASE WHEN status = 'quarantined' THEN progress_pct ELSE 0 END, \
+             last_release_note = CASE WHEN status = 'quarantined' THEN last_release_note ELSE '' END, \
+             available_at = CASE WHEN status = 'quarantined' THEN available_at ELSE NULL END,"
+        } else {
+            ""
+        };
+        let text = |key: &str| DbValue::from(revision.get(key).and_then(Value::as_str));
+        tx.execute(
+            &format!(
+                "UPDATE tasks SET {reset} \
+                 mission_id = COALESCE(?, mission_id), mission_slug = COALESCE(?, mission_slug), \
+                 title = COALESCE(?, title), instructions = COALESCE(?, instructions), \
+                 payload_json = COALESCE(?, payload_json), methodology_code = COALESCE(?, methodology_code), \
+                 task_type = COALESCE(?, task_type), dataset_key = COALESCE(?, dataset_key), \
+                 financial_quantity_type = COALESCE(?, financial_quantity_type), work_type = COALESCE(?, work_type), \
+                 estimated_tokens = ?, estimate_basis = COALESCE(?, estimate_basis), \
+                 status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
+                 pending_sync_json = NULL, updated_at = ? \
+                 WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')"
+            ),
+            &[
+                text("mission_id"), text("mission_slug"), text("title"), text("instructions"),
+                text("payload_json"), text("methodology_code"), text("task_type"), text("dataset_key"),
+                text("financial_quantity_type"), text("work_type"),
+                DbValue::from(revision.get("estimated_tokens").and_then(Value::as_i64)),
+                text("estimate_basis"), DbValue::from(now), DbValue::from(tid),
+            ],
+        ).await
+    }
+
     pub async fn sync_projects_from_dir(&self, projects_dir: &Path) -> Result<Value, HubError> {
         if !projects_dir.is_dir() {
             let msg = format!(
@@ -367,40 +412,12 @@ impl DeskService {
                 work_type: String,
                 payload_str: String,
             },
-            UpdateClaimed {
+            UpdateDefinition {
                 tid: String,
-                actual_mid: String,
-                slug: String,
-                method: String,
-                task_type: String,
-                title: String,
-                instructions: String,
-                payload_str: String,
+                pending: Value,
                 completed_payload_str: String,
-                dataset_key: String,
-                fq_type: String,
-                work_type: String,
-                est_tokens: Option<i64>,
-                est_basis: String,
-            },
-            ClearClaimedPendingSync {
-                tid: String,
-            },
-            UpdateIdle {
-                tid: String,
-                actual_mid: String,
-                slug: String,
-                method: String,
-                task_type: String,
-                title: String,
-                instructions: String,
-                payload_str: String,
-                completed_payload_str: String,
-                dataset_key: String,
-                fq_type: String,
-                work_type: String,
-                est_tokens: Option<i64>,
-                est_basis: String,
+                inputs_changed: bool,
+                recheck: bool,
             },
         }
 
@@ -877,7 +894,7 @@ impl DeskService {
                                 payload_str: completed_payload_str,
                             });
                         }
-                    } else if ex_status == "claimed" {
+                    } else {
                         let full_unchanged = ex_mid == actual_mid
                             && ex.get_str("mission_slug") == slug
                             && ex.get_str("methodology_code") == t_method
@@ -890,70 +907,33 @@ impl DeskService {
                             && ex.get_opt_i64("estimated_tokens") == est_tokens
                             && ex.get_str("estimate_basis") == est_basis
                             && ex_payload_str == payload_str;
-                        if !full_unchanged {
-                            planned_task_ops.push(PlannedTaskOp::UpdateClaimed {
-                                tid: full_tid,
-                                actual_mid: actual_mid.clone(),
-                                slug: slug.clone(),
-                                method: t_method.to_string(),
-                                task_type: t_type.to_string(),
-                                title: t_title.to_string(),
-                                instructions: t_instr.to_string(),
-                                payload_str,
-                                completed_payload_str,
-                                dataset_key: dataset_key.to_string(),
-                                fq_type: fq_type.to_string(),
-                                work_type: work_type.to_string(),
-                                est_tokens,
-                                est_basis: est_basis.to_string(),
+                        let has_pending = ex
+                            .get_opt_str("pending_sync_json")
+                            .is_some_and(|raw| !raw.trim().is_empty());
+                        if !full_unchanged || ex_status == "retired" || has_pending {
+                            let pending = json!({
+                                "action": "update",
+                                "mission_id": actual_mid,
+                                "mission_slug": slug,
+                                "title": t_title,
+                                "instructions": t_instr,
+                                "payload_json": payload_str,
+                                "methodology_code": t_method,
+                                "task_type": t_type,
+                                "dataset_key": dataset_key,
+                                "financial_quantity_type": fq_type,
+                                "work_type": work_type,
+                                "estimated_tokens": est_tokens,
+                                "estimate_basis": est_basis,
                             });
-                        } else if ex
-                            .get_opt_str("pending_sync_json")
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                        {
-                            planned_task_ops
-                                .push(PlannedTaskOp::ClearClaimedPendingSync { tid: full_tid });
-                        }
-                    } else {
-                        let next_status = if ex_status == "retired" {
-                            "queued"
-                        } else {
-                            ex_status.as_str()
-                        };
-                        let has_pending_sync = ex
-                            .get_opt_str("pending_sync_json")
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty());
-                        let unchanged = ex_mid == actual_mid
-                            && ex_status == next_status
-                            && !has_pending_sync
-                            && ex.get_str("methodology_code") == t_method
-                            && ex.get_str("task_type") == t_type
-                            && ex.get_str("title") == t_title
-                            && ex.get_str("instructions") == t_instr
-                            && ex.get_str("dataset_key") == dataset_key
-                            && ex.get_str("financial_quantity_type") == fq_type
-                            && ex.get_str("work_type") == work_type
-                            && ex.get_opt_i64("estimated_tokens") == est_tokens
-                            && ex.get_str("estimate_basis") == est_basis
-                            && ex_payload_str == payload_str;
-                        if !unchanged {
-                            planned_task_ops.push(PlannedTaskOp::UpdateIdle {
+                            let inputs_changed =
+                                pending_sync_update_changes_execution_inputs(ex, &pending);
+                            planned_task_ops.push(PlannedTaskOp::UpdateDefinition {
                                 tid: full_tid,
-                                actual_mid: actual_mid.clone(),
-                                slug: slug.clone(),
-                                method: t_method.to_string(),
-                                task_type: t_type.to_string(),
-                                title: t_title.to_string(),
-                                instructions: t_instr.to_string(),
-                                payload_str,
+                                pending,
                                 completed_payload_str,
-                                dataset_key: dataset_key.to_string(),
-                                fq_type: fq_type.to_string(),
-                                work_type: work_type.to_string(),
-                                est_tokens,
-                                est_basis: est_basis.to_string(),
+                                inputs_changed,
+                                recheck: has_pending || ex_status == "claimed",
                             });
                         }
                     }
@@ -1091,9 +1071,7 @@ impl DeskService {
         fn planned_op_tid(op: &PlannedTaskOp) -> &str {
             match op {
                 PlannedTaskOp::UpdateCompleted { tid, .. }
-                | PlannedTaskOp::UpdateClaimed { tid, .. }
-                | PlannedTaskOp::ClearClaimedPendingSync { tid }
-                | PlannedTaskOp::UpdateIdle { tid, .. } => tid.as_str(),
+                | PlannedTaskOp::UpdateDefinition { tid, .. } => tid.as_str(),
             }
         }
         planned_task_ops.sort_by(|a, b| planned_op_tid(a).cmp(planned_op_tid(b)));
@@ -1128,205 +1106,84 @@ impl DeskService {
                     )
                     .await?;
                 }
-                PlannedTaskOp::UpdateClaimed {
+                PlannedTaskOp::UpdateDefinition {
                     tid,
-                    actual_mid,
-                    slug,
-                    method,
-                    task_type,
-                    title,
-                    instructions,
-                    payload_str,
+                    pending,
                     completed_payload_str,
-                    dataset_key,
-                    fq_type,
-                    work_type,
-                    est_tokens,
-                    est_basis,
+                    inputs_changed,
+                    recheck,
                 } => {
-                    // D-78 + W3-AWD-H05: Record the full revised definition in pending_sync_json
-                    // so release/expiry/revoke/submit reconciles cleanly without dropping updates.
-                    let pending_sync = json!({
-                        "action": "update",
-                        "mission_id": actual_mid,
-                        "mission_slug": slug,
-                        "title": title,
-                        "instructions": instructions,
-                        "payload_json": payload_str,
-                        "methodology_code": method,
-                        "task_type": task_type,
-                        "dataset_key": dataset_key,
-                        "financial_quantity_type": fq_type,
-                        "work_type": work_type,
-                        "estimated_tokens": est_tokens,
-                        "estimate_basis": est_basis,
-                    });
-                    let updated_claimed = tx
-                        .execute(
-                            "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
-                             WHERE id = ? AND status = 'claimed'",
-                            &[
-                                DbValue::from(dumps_json(&pending_sync)),
-                                DbValue::from(now.as_str()),
-                                DbValue::from(tid.as_str()),
-                            ],
+                    // Most edits are to idle tasks. Keep that path to one write.
+                    if !recheck {
+                        let updated = Self::apply_idle_definition_on_tx(
+                            &mut tx,
+                            &tid,
+                            &pending,
+                            inputs_changed,
+                            &now,
                         )
                         .await?;
-                    if updated_claimed == 0 {
-                        let updated_idle = tx
-                            .execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?, \
-                                 task_type = ?, title = ?, instructions = ?, payload_json = ?, \
-                                 status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
-                                 dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
-                                 estimated_tokens = ?, estimate_basis = ?, pending_sync_json = NULL, updated_at = ? \
-                                 WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')",
-                                &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(method.as_str()),
-                                    DbValue::from(task_type.as_str()),
-                                    DbValue::from(title.as_str()),
-                                    DbValue::from(instructions.as_str()),
-                                    DbValue::from(payload_str.as_str()),
-                                    DbValue::from(dataset_key.as_str()),
-                                    DbValue::from(fq_type.as_str()),
-                                    DbValue::from(work_type.as_str()),
-                                    DbValue::from(est_tokens),
-                                    DbValue::from(est_basis.as_str()),
-                                    DbValue::from(now.as_str()),
-                                    DbValue::from(tid.as_str()),
-                                ],
-                            )
-                            .await?;
-                        if updated_idle == 0 {
-                            // Task concurrently completed: sync safe completed-task metadata too!
+                        if updated > 0 {
+                            continue;
+                        }
+                    }
+                    // A lease can end and apply an older pending revision between
+                    // planning and writing. Re-read under the task lock before
+                    // deciding which inputs failed and which revision to keep.
+                    let lock = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+                    let Some(current) = tx.query_opt(
+                        &format!("SELECT status, mission_id, mission_slug, methodology_code, task_type, \
+                                  title, instructions, dataset_key, financial_quantity_type, work_type, \
+                                  estimated_tokens, estimate_basis, payload_json FROM tasks WHERE id = ?{lock}"),
+                        &[DbValue::from(tid.as_str())],
+                    ).await? else { continue };
+                    let changed = pending_sync_update_changes_execution_inputs(&current, &pending);
+                    match current.get_str("status").as_str() {
+                        "claimed" => {
+                            // A reverted manifest must cancel its superseded pending change.
+                            let same = !changed
+                                && ["title", "dataset_key", "estimate_basis", "payload_json"]
+                                    .iter()
+                                    .all(|&key| pending[key] == current.get_str(key))
+                                && pending["estimated_tokens"].as_i64()
+                                    == current.get_opt_i64("estimated_tokens");
+                            let deferred = (!same).then(|| dumps_json(&pending));
                             tx.execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, \
-                                 dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
-                                 payload_json = ?, pending_sync_json = NULL, updated_at = ? \
-                                 WHERE id = ? AND status = 'completed'",
+                                "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
+                                 WHERE id = ? AND status = 'claimed'",
                                 &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(title.as_str()),
-                                    DbValue::from(dataset_key.as_str()),
-                                    DbValue::from(fq_type.as_str()),
-                                    DbValue::from(work_type.as_str()),
-                                    DbValue::from(completed_payload_str.as_str()),
+                                    DbValue::from(deferred.as_deref()),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(tid.as_str()),
                                 ],
                             )
                             .await?;
                         }
-                    }
-                }
-                PlannedTaskOp::ClearClaimedPendingSync { tid } => {
-                    let cleared_claimed = tx
-                        .execute(
-                            "UPDATE tasks SET pending_sync_json = NULL, updated_at = ? \
-                             WHERE id = ? AND status = 'claimed'",
-                            &[DbValue::from(now.as_str()), DbValue::from(tid.as_str())],
-                        )
-                        .await?;
-                    if cleared_claimed == 0 {
-                        tx.execute(
-                            "UPDATE tasks SET \
-                             status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
-                             pending_sync_json = NULL, updated_at = ? \
-                             WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')",
-                            &[DbValue::from(now.as_str()), DbValue::from(tid.as_str())],
-                        )
-                        .await?;
-                    }
-                }
-                PlannedTaskOp::UpdateIdle {
-                    tid,
-                    actual_mid,
-                    slug,
-                    method,
-                    task_type,
-                    title,
-                    instructions,
-                    payload_str,
-                    completed_payload_str,
-                    dataset_key,
-                    fq_type,
-                    work_type,
-                    est_tokens,
-                    est_basis,
-                } => {
-                    let updated_idle = tx
-                        .execute(
-                            "UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?, \
-                             task_type = ?, title = ?, instructions = ?, payload_json = ?, \
-                             status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
-                             dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
-                             estimated_tokens = ?, estimate_basis = ?, pending_sync_json = NULL, updated_at = ? \
-                             WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')",
-                            &[
-                                DbValue::from(actual_mid.as_str()),
-                                DbValue::from(slug.as_str()),
-                                DbValue::from(method.as_str()),
-                                DbValue::from(task_type.as_str()),
-                                DbValue::from(title.as_str()),
-                                DbValue::from(instructions.as_str()),
-                                DbValue::from(payload_str.as_str()),
-                                DbValue::from(dataset_key.as_str()),
-                                DbValue::from(fq_type.as_str()),
-                                DbValue::from(work_type.as_str()),
-                                DbValue::from(est_tokens),
-                                DbValue::from(est_basis.as_str()),
-                                DbValue::from(now.as_str()),
-                                DbValue::from(tid.as_str()),
-                            ],
-                        )
-                        .await?;
-                    if updated_idle == 0 {
-                        let pending_sync = json!({
-                            "action": "update",
-                            "mission_id": actual_mid,
-                            "mission_slug": slug,
-                            "title": title,
-                            "instructions": instructions,
-                            "payload_json": payload_str,
-                            "methodology_code": method,
-                            "task_type": task_type,
-                            "dataset_key": dataset_key,
-                            "financial_quantity_type": fq_type,
-                            "work_type": work_type,
-                            "estimated_tokens": est_tokens,
-                            "estimate_basis": est_basis,
-                        });
-                        let deferred = tx
-                            .execute(
-                                "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
-                                 WHERE id = ? AND status = 'claimed'",
-                                &[
-                                    DbValue::from(dumps_json(&pending_sync)),
-                                    DbValue::from(now.as_str()),
-                                    DbValue::from(tid.as_str()),
-                                ],
-                            )
-                            .await?;
-                        if deferred == 0 {
+                        "completed" => {
+                            let text =
+                                |key: &str| DbValue::from(pending.get(key).and_then(Value::as_str));
                             tx.execute(
                                 "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, \
                                  dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
                                  payload_json = ?, pending_sync_json = NULL, updated_at = ? \
                                  WHERE id = ? AND status = 'completed'",
                                 &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(title.as_str()),
-                                    DbValue::from(dataset_key.as_str()),
-                                    DbValue::from(fq_type.as_str()),
-                                    DbValue::from(work_type.as_str()),
-                                    DbValue::from(completed_payload_str.as_str()),
+                                    text("mission_id"),
+                                    text("mission_slug"),
+                                    text("title"),
+                                    text("dataset_key"),
+                                    text("financial_quantity_type"),
+                                    text("work_type"),
+                                    DbValue::from(completed_payload_str),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(tid.as_str()),
                                 ],
+                            )
+                            .await?;
+                        }
+                        _ => {
+                            Self::apply_idle_definition_on_tx(
+                                &mut tx, &tid, &pending, changed, &now,
                             )
                             .await?;
                         }

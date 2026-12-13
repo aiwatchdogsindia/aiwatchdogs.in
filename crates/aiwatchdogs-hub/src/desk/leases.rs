@@ -1068,16 +1068,15 @@ impl DeskService {
     ) -> Result<(), DbError> {
         let Some(row) = tx
             .query_opt(
-                "SELECT status, pending_sync_json, mission_id, task_type FROM tasks WHERE id = ? LIMIT 1",
+                "SELECT status, pending_sync_json, mission_id, mission_slug, methodology_code, task_type, \
+                 financial_quantity_type, work_type, instructions, payload_json FROM tasks \
+                 WHERE id = ? AND pending_sync_json IS NOT NULL AND status IN ('queued', 'quarantined')",
                 &[DbValue::from(task_id)],
             )
             .await?
         else {
             return Ok(());
         };
-        if row.get_str("status") != "queued" {
-            return Ok(());
-        }
         let Some(raw) = row
             .get_opt_str("pending_sync_json")
             .filter(|s| !s.trim().is_empty())
@@ -1086,7 +1085,7 @@ impl DeskService {
         };
         let pending = loads_json(Some(&raw), Value::Null);
         let action = pending.get("action").and_then(Value::as_str).unwrap_or("");
-        if action == "retire" {
+        if action == "retire" && row.get_str("status") == "queued" {
             if row.get_str("task_type") != "peer_verify" {
                 totals.0.insert(row.get_str("mission_id"));
             }
@@ -1097,19 +1096,6 @@ impl DeskService {
             )
             .await?;
         } else if action == "update" {
-            let title = pending.get("title").and_then(Value::as_str).unwrap_or("");
-            let instructions = pending
-                .get("instructions")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let payload_json = pending
-                .get("payload_json")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let method = pending
-                .get("methodology_code")
-                .and_then(Value::as_str)
-                .unwrap_or("");
             let task_type = pending
                 .get("task_type")
                 .and_then(Value::as_str)
@@ -1125,50 +1111,8 @@ impl DeskService {
                 totals.0.insert(old_mid.clone());
                 totals.0.insert(new_mid.to_string());
             }
-            let dataset_key = pending
-                .get("dataset_key")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let qty_type = pending
-                .get("financial_quantity_type")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let work_type = pending
-                .get("work_type")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let est_tokens = pending.get("estimated_tokens").and_then(Value::as_i64);
-            let est_basis = pending
-                .get("estimate_basis")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            tx.execute(
-                "UPDATE tasks SET mission_id = COALESCE(?, mission_id), mission_slug = COALESCE(?, mission_slug), \
-                 title = ?, instructions = ?, payload_json = ?, methodology_code = ?, \
-                 task_type = ?, dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
-                 estimated_tokens = ?, estimate_basis = ?, \
-                 permanent_fail_handles_json = '[]', handle_cooldowns_json = '{}', \
-                 retry_count = 0, attempt_count = 0, available_at = NULL, \
-                 pending_sync_json = NULL, updated_at = ? \
-                 WHERE id = ? AND status = 'queued'",
-                &[
-                    DbValue::from(pending.get("mission_id").and_then(Value::as_str)),
-                    DbValue::from(pending.get("mission_slug").and_then(Value::as_str)),
-                    DbValue::from(title),
-                    DbValue::from(instructions),
-                    DbValue::from(payload_json),
-                    DbValue::from(method),
-                    DbValue::from(task_type),
-                    DbValue::from(dataset_key),
-                    DbValue::from(qty_type),
-                    DbValue::from(work_type),
-                    DbValue::from(est_tokens),
-                    DbValue::from(est_basis),
-                    DbValue::from(now),
-                    DbValue::from(task_id),
-                ],
-            )
-            .await?;
+            let inputs_changed = pending_sync_update_changes_execution_inputs(&row, &pending);
+            Self::apply_idle_definition_on_tx(tx, task_id, &pending, inputs_changed, now).await?;
         } else {
             tx.execute(
                 "UPDATE tasks SET pending_sync_json = NULL WHERE id = ?",
@@ -6147,21 +6091,16 @@ impl DeskService {
             50,
         );
 
-        // W2-LA-06 (VB2-AWD-M08): If a manifest `"update"` or `"retire"` is already queued in
-        // `pending_sync_json`, the failure occurred against an obsolete payload; suppress
-        // auto-quarantine (and sibling cascade) so `apply_pending_sync_on_tx` cleanly applies
-        // the repaired definition (resetting poison-pill counters) or retires the task.
-        let pending_sync_action: Option<String> = task
-            .get_opt_str("pending_sync_json")
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|raw| {
-                loads_json(Some(&raw), Value::Null)
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-            })
-            .filter(|a| matches!(a.as_str(), "update" | "retire"));
-        let has_pending_manifest_sync = pending_sync_action.is_some();
+        // Retiring or repairing an assignment supersedes a failed attempt.
+        // A title or cohort edit leaves the same source and its reports in force.
+        let pending = loads_json(
+            task.get_opt_str("pending_sync_json").as_deref(),
+            Value::Null,
+        );
+        let pending_sync_action = pending.get("action").and_then(Value::as_str);
+        let superseded = pending_sync_action == Some("retire")
+            || (pending_sync_action == Some("update")
+                && pending_sync_update_changes_execution_inputs(&task, &pending));
 
         // Only 3 pairwise-independent identifiable contributors reporting an objective, task-intrinsic
         // broken-source defect may quarantine a primary task (reversible for admin review; never auto-retired).
@@ -6169,7 +6108,7 @@ impl DeskService {
         // `dispute` with `source_changed`) so findings are never stranded short of 3-of-3 quorum.
         // Single contributors or transient/geo-block outages can NEVER retire or quarantine a task.
         let auto_quarantined = !is_peer_verify
-            && !has_pending_manifest_sync
+            && !superseded
             && is_poison
             && indep_fail_reporters >= POISON_PILL_INDEPENDENT_REPORTERS;
 
@@ -6250,7 +6189,7 @@ impl DeskService {
         // to queued sibling primary tasks in the same mission pointing to the EXACT same broken
         // source URL (e.g. R1-a / R1-b / -r2 pairs) so sibling tasks never ping-pong.
         if !is_peer_verify
-            && !has_pending_manifest_sync
+            && !superseded
             && (auto_quarantined || (is_host_or_source && applied_cooldown_until.is_some()))
         {
             let task_payload_val =
@@ -6357,9 +6296,10 @@ impl DeskService {
         )
         .await?;
         let mut totals = MissionTaskTotals::default();
-        if !auto_quarantined {
-            Self::apply_pending_sync_on_tx(&mut tx, &tid, &now, &mut totals).await?;
+        if auto_quarantined {
+            totals.0.insert(task.get_str("mission_id"));
         }
+        Self::apply_pending_sync_on_tx(&mut tx, &tid, &now, &mut totals).await?;
         Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;
         totals.refresh(&mut tx).await?;
 
@@ -6399,7 +6339,7 @@ impl DeskService {
 
         let final_status = if auto_quarantined {
             "quarantined"
-        } else if pending_sync_action.as_deref() == Some("retire") {
+        } else if pending_sync_action == Some("retire") {
             "retired"
         } else {
             "released"
