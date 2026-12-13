@@ -1,11 +1,28 @@
 //! ECI statistical report 15 prints state and PC headings once per block.
 //! Detail quotes should stay limited to a single printed row.
 
-use super::{norm_quote_matches_text, norm_text, IndexedPageLines};
+use super::{norm_quote_matches_text, norm_text, to_float, IndexedPageLines};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-const DATA_COLUMNS: usize = 13;
+// Left to right in the printed header. A figure may occur in several cells.
+const COLUMNS: [&str; 13] = [
+    "general_electors_men",
+    "general_electors_women",
+    "general_electors_third_gender",
+    "general_electors_total",
+    "nri_electors_men",
+    "nri_electors_women",
+    "nri_electors_third_gender",
+    "nri_electors_total",
+    "service_electors_men",
+    "service_electors_women",
+    "service_electors_total",
+    "total_electors",
+    "evm_votes_polled",
+];
+
+type Counts = [u32; COLUMNS.len()];
 
 struct PrintedRow {
     state: String,
@@ -13,6 +30,7 @@ struct PrintedRow {
     label: String,
     is_pc_total: bool,
     text: String,
+    counts: Counts,
 }
 
 #[derive(Default)]
@@ -20,16 +38,18 @@ pub(super) struct Report(BTreeMap<usize, Vec<PrintedRow>>);
 
 // The label may contain numbers. Only the last 13 cells, ending in
 // total electors and EVM votes, form the numeric part of a printed row.
-fn row_label(line: &str) -> Option<&str> {
+fn printed_cells(line: &str) -> Option<(&str, Counts)> {
     let mut rest = line.trim();
-    for _ in 0..DATA_COLUMNS {
+    let mut cells = Counts::default();
+    for cell in cells.iter_mut().rev() {
         let (before, number) = rest.rsplit_once(char::is_whitespace).unwrap_or(("", rest));
         if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
+        *cell = number.parse().ok()?;
         rest = before.trim_end();
     }
-    Some(rest)
+    Some((rest, cells))
 }
 
 fn continued_name(line: &str) -> bool {
@@ -59,9 +79,9 @@ impl Report {
             while let Some(line) = lines.next() {
                 // With a long name, Poppler emits a half-name above a bare
                 // numeric line and its continuation below it.
-                let (label, text) = if let Some(label) = row_label(line) {
-                    (label.to_owned(), norm_text(line))
-                } else if lines.peek().is_some_and(|s| row_label(s) == Some("")) {
+                let (label, text, counts) = if let Some((label, counts)) = printed_cells(line) {
+                    (label.to_owned(), norm_text(line), counts)
+                } else if let Some(("", counts)) = lines.peek().and_then(|s| printed_cells(s)) {
                     let Some(numbers) = lines.next() else { break };
                     let Some(tail) = lines.next_if(|s| continued_name(s)) else {
                         continue;
@@ -69,6 +89,7 @@ impl Report {
                     (
                         format!("{line} {tail}"),
                         norm_text(&format!("{line} {numbers} {tail}")),
+                        counts,
                     )
                 } else {
                     let mut heading = |start: &str| {
@@ -77,7 +98,7 @@ impl Report {
                         if lines
                             .clone()
                             .nth(1)
-                            .is_some_and(|s| row_label(s) == Some(""))
+                            .is_some_and(|s| matches!(printed_cells(s), Some(("", _))))
                         {
                             return name(start);
                         }
@@ -112,39 +133,74 @@ impl Report {
                     label: name(&label),
                     is_pc_total: label.starts_with("PC:-"),
                     text,
+                    counts,
                 });
             }
         }
         report
     }
 
-    pub(super) fn check_headings(
+    pub(super) fn check_row(
         &self,
         page: usize,
         quote: &str,
         row: &Map<String, Value>,
-    ) -> bool {
-        let Some(label) = row.get("label").and_then(Value::as_str).map(name) else {
-            return false;
-        };
-        let mut candidates = self
-            .0
-            .get(&page)
-            .into_iter()
-            .flatten()
-            .filter(|line| {
-                (label == line.label || (label == line.pc && line.is_pc_total))
-                    && norm_quote_matches_text(quote, &line.text)
-            })
-            .peekable();
+    ) -> Result<(), &'static str> {
+        let label = row
+            .get("label")
+            .and_then(Value::as_str)
+            .map(name)
+            .ok_or("label")?;
         let state = row.get("state").and_then(Value::as_str).map(name);
         let pc = row
             .get("parliamentary_constituency")
             .and_then(Value::as_str)
             .map(name);
-        candidates.peek().is_some()
-            && candidates
-                .all(|line| state.as_ref() == Some(&line.state) && pc.as_ref() == Some(&line.pc))
+        let mut found = false;
+        for line in self.0.get(&page).into_iter().flatten() {
+            // Some territories print identical numbers and names on the
+            // segment and PC lines. Keep the PC marker in the total quote.
+            if line.is_pc_total != quote.starts_with("pc -")
+                || !(label == line.label || (line.is_pc_total && label == line.pc))
+                || !norm_quote_matches_text(quote, &line.text)
+            {
+                continue;
+            }
+            if state.as_ref() != Some(&line.state) {
+                return Err("state");
+            }
+            if pc.as_ref() != Some(&line.pc) {
+                return Err("parliamentary_constituency");
+            }
+            if let Some(segment) = row.get("assembly_segment") {
+                let matches = if line.is_pc_total {
+                    segment.is_null() || segment.as_str().is_some_and(|s| s.trim().is_empty())
+                } else {
+                    segment.as_str().is_some_and(|s| name(s) == line.label)
+                };
+                if !matches {
+                    return Err("assembly_segment");
+                }
+            }
+            for (field, printed) in COLUMNS.iter().zip(line.counts) {
+                if let Some(value) = row.get(*field) {
+                    // The general reader also understands currency and nil
+                    // markers. These columns contain printed integer counts.
+                    let count_text = value
+                        .as_str()
+                        .is_none_or(|s| s.trim().bytes().all(|b| b.is_ascii_digit() || b == b','));
+                    if !count_text || to_float(value) != Some(f64::from(printed)) {
+                        return Err(field);
+                    }
+                }
+            }
+            found = true;
+        }
+        if found {
+            Ok(())
+        } else {
+            Err("label or PC marker")
+        }
     }
 }
 
@@ -227,5 +283,45 @@ mod tests {
         assert!(check(ECI, &pages, &row));
         row["parliamentary_constituency"] = json!("New");
         assert!(!check(ECI, &pages, &row));
+    }
+
+    #[test]
+    fn reject_eci_column_swaps_and_nulls_despite_figures_in_the_quote() {
+        let heading = "State: NCT OF Delhi\nPC:- New Delhi";
+        let pages = [(1, heading), (2, SEGMENT)];
+        let mut good = segment();
+        good["general_electors_men"] = json!(100);
+        good["general_electors_women"] = json!(110);
+        good["general_electors_third_gender"] = json!(0);
+        good["general_electors_total"] = json!("210");
+        good["nri_electors_total"] = json!(1);
+        good["service_electors_total"] = json!(2);
+        good["assembly_segment"] = json!("East");
+        assert!(check(ECI, &pages, &good));
+        for (field, bad) in [
+            ("general_electors_men", json!(110)),
+            ("general_electors_men", json!("₹100")),
+            ("general_electors_third_gender", json!("nil")),
+            ("general_electors_women", json!(100)),
+            ("general_electors_third_gender", json!(1)),
+            ("general_electors_total", json!(213)),
+            ("nri_electors_total", json!(2)),
+            ("service_electors_total", json!(1)),
+            ("total_electors", json!(150)),
+            ("total_electors", Value::Null),
+            ("nri_electors_total", Value::Null),
+            ("assembly_segment", json!("New Delhi")),
+            ("assembly_segment", Value::Null),
+        ] {
+            let mut wrong = good.clone();
+            wrong[field] = bad;
+            assert!(!check(ECI, &pages, &wrong), "{field} {}", wrong[field]);
+        }
+        good["label"] = json!("PC:- New Delhi");
+        good["verbatim_quote"] = json!(PC);
+        let pages = [(1, heading), (2, PC)];
+        assert!(!check(ECI, &pages, &good));
+        good["assembly_segment"] = Value::Null;
+        assert!(check(ECI, &pages, &good));
     }
 }

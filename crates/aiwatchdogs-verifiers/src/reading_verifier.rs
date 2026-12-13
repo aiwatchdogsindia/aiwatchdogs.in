@@ -4908,10 +4908,10 @@ pub fn verify_document_extraction(
                         }
                         let mut row_str_unquoted = false;
                         if let Some(report) = &eci_report {
-                            if !report.check_headings(r_page, &norm_q, row) {
+                            if let Err(field) = report.check_row(r_page, &norm_q, row) {
                                 grounded_failed += 1;
                                 errors.push(format!(
-                                    "rows[{idx}] must match the printed label, state and parliamentary_constituency of its quoted row on page {r_page}."
+                                    "rows[{idx}] {field} must match its printed election row on page {r_page}."
                                 ));
                             }
                         }
