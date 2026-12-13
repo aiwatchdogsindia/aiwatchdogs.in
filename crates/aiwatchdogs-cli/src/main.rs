@@ -68,6 +68,7 @@ use aiwatchdogs_core::coding_agents::{
     detect_coding_agent, detect_coding_agent_model_for, normalize_coding_agent,
     normalize_coding_agent_model,
 };
+use aiwatchdogs_core::metrics::{normalize_clearance_metrics, reported_audited_inr};
 use aiwatchdogs_core::rti::{format_inr, generate_rti_draft};
 use aiwatchdogs_core::safety::{
     compute_sha256, contains_pii_in_value, scan_forbidden_terms, scrub_pii,
@@ -3216,7 +3217,23 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
             );
         }
     }
-    let eff_outcome = arg_outcome.or(sub_outcome).unwrap_or_default();
+    let artifact_outcome = artifact_val
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let declared = arg_outcome.or(sub_outcome);
+    if let (Some(outer), Some(inner)) = (declared.as_deref(), artifact_outcome.as_deref()) {
+        // Other outcomes have protocol aliases. A clearance is always explicit.
+        if (outer == "cleared") != (inner == "cleared") {
+            return emit_verifier_verdict(
+                "rejected",
+                "Artifact and submission disagree on clearance.",
+                1,
+            );
+        }
+    }
+    let eff_outcome = declared.or(artifact_outcome).unwrap_or_default();
 
     let method = unit_val
         .as_ref()
@@ -3329,20 +3346,24 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
     }
 
     if eff_outcome == "cleared" {
-        let records_scanned_val = artifact_val
-            .get("records_scanned")
-            .or_else(|| artifact_val.pointer("/metrics/records_scanned"))
-            .or_else(|| {
-                submission_val
-                    .as_ref()
-                    .and_then(|s| s.pointer("/metrics/records_scanned"))
-            });
-        if records_scanned_val.is_some_and(json_value_is_zero_number) {
-            return emit_verifier_verdict(
-                "rejected",
-                "Refusing 'cleared' submission with records_scanned == 0.",
-                1,
-            );
+        // Merge only validated counters. Every supplied copy must agree,
+        // whether it appears in the artifact or the submission envelope.
+        let mut canonical = json!({});
+        for record in std::iter::once(&artifact_val).chain(submission_val.as_ref()) {
+            for source in
+                std::iter::once(record).chain(record.get("metrics").filter(|v| !v.is_null()))
+            {
+                if !source.is_object() {
+                    return emit_verifier_verdict(
+                        "rejected",
+                        "Clearance data and metrics must be objects.",
+                        1,
+                    );
+                }
+                if let Err(err) = normalize_clearance_metrics(&mut canonical, source) {
+                    return emit_verifier_verdict("rejected", &err, 1);
+                }
+            }
         }
     }
 
@@ -3845,12 +3866,6 @@ async fn load_pdf_bytes_for_scan_render(
     })
     .await
     .map_err(|e| format!("Scan render PDF validation task failed: {e}"))?
-}
-
-fn json_value_is_zero_number(v: &Value) -> bool {
-    v.as_u64() == Some(0)
-        || v.as_i64() == Some(0)
-        || v.as_f64().is_some_and(|f| f.is_finite() && f == 0.0)
 }
 
 async fn run_cancellable<T, F: std::future::Future<Output = T>>(
@@ -5672,7 +5687,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         MAX_PROTOCOL_UNIT_BYTES,
         "swarm payload JSON",
     ) {
-        Ok(o) => o,
+        Ok(o) => Value::Object(o),
         Err(e) => {
             eprintln!("ERROR: {e}");
             return ExitCode::from(2);
@@ -5770,7 +5785,11 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
     let mut discovered_sources = None;
     let mut seed_outcomes = None;
     let mut verification = None;
-    let mut metrics = raw_obj.get("metrics").filter(|v| v.is_object()).cloned();
+    let mut metrics = raw_obj.get("metrics").filter(|v| !v.is_null()).cloned();
+    if metrics.as_ref().is_some_and(|v| !v.is_object()) {
+        eprintln!("ERROR: Submission metrics must be an object.");
+        return ExitCode::from(2);
+    }
 
     match outcome.as_str() {
         "source_discovery" => {
@@ -5790,7 +5809,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
                     .get("extraction")
                     .and_then(Value::as_object)
                     .map(|m| Value::Object(m.clone()))
-                    .unwrap_or_else(|| Value::Object(raw_obj.clone())),
+                    .unwrap_or_else(|| raw_obj.clone()),
             );
         }
         "observations" => {
@@ -5811,13 +5830,23 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
             observations = Some(obs);
         }
         "finding" => {
+            match reported_audited_inr(&raw_obj["metrics"], &raw_obj) {
+                Ok(Some(amount)) => {
+                    metrics.get_or_insert_with(|| json!({}))["monetary_audited_inr"] = json!(amount)
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("ERROR: {err}");
+                    return ExitCode::from(2);
+                }
+            }
             finding = raw_obj
                 .get("finding")
                 .filter(|v| v.is_object())
                 .cloned()
                 .or_else(|| {
                     if looks_like_flat_finding {
-                        Some(Value::Object(raw_obj.clone()))
+                        Some(raw_obj.clone())
                     } else {
                         None
                     }
@@ -5829,18 +5858,12 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
                 .get("verification")
                 .filter(|v| v.is_object())
                 .cloned()
-                .or_else(|| Some(Value::Object(raw_obj.clone())));
+                .or_else(|| Some(raw_obj.clone()));
         }
         "cleared" => {
-            if metrics.is_none() {
-                metrics = Some(Value::Object(raw_obj.clone()));
-            }
-            if metrics
-                .as_ref()
-                .and_then(|m| m.get("records_scanned"))
-                .is_some_and(json_value_is_zero_number)
-            {
-                eprintln!("ERROR: Refusing 'cleared' submission with records_scanned == 0.");
+            let report = metrics.get_or_insert_with(|| raw_obj.clone());
+            if let Err(err) = normalize_clearance_metrics(report, &raw_obj) {
+                eprintln!("ERROR: {err}");
                 return ExitCode::from(2);
             }
         }
@@ -5848,6 +5871,12 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
             eprintln!("ERROR: Unsupported swarm outcome '{other}'.");
             return ExitCode::from(2);
         }
+    }
+
+    // AgentRunner submits only the metrics object for task-level totals.
+    // Preserve a true sample flag even if the nested flag says otherwise.
+    if matches!(outcome.as_str(), "cleared" | "finding") && raw_obj["is_demo_sample"] == true {
+        metrics.get_or_insert_with(|| json!({}))["is_demo_sample"] = json!(true);
     }
 
     match runner
@@ -6953,6 +6982,72 @@ mod tests {
     }
 
     #[test]
+    fn clearance_checks_every_declared_counter_before_accepting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let art = tmp.path().join("artifact.json");
+        let sub = tmp.path().join("submission.json");
+        let verify = |artifact: Value, submission: Value, outcome: Option<&str>| {
+            fs::write(&art, artifact.to_string()).unwrap();
+            fs::write(&sub, submission.to_string()).unwrap();
+            cmd_verify_submission(VerifySubmissionArgs {
+                artifact_path: Some(art.clone()),
+                submission_path: Some(sub.clone()),
+                unit_path: None,
+                outcome: outcome.map(str::to_owned),
+                project_slug: None,
+                base_dir: None,
+            })
+        };
+        for bad in [
+            json!({"outcome":"cleared","records_scanned":0}),
+            json!({"outcome":"cleared","records_scanned":2,"metrics":{"records_scanned":1}}),
+            json!({"outcome":"cleared","records_scanned":null,"metrics":{"records_scanned":"0"}}),
+            json!({"outcome":"cleared","records_checked":0.5}),
+            json!({"outcome":"cleared","metrics":{"unevaluable_count":1}}),
+            json!({"outcome":"cleared","metrics":false}),
+            json!({"outcome":"cleared","monetary_audited_inr":-1}),
+            json!({"outcome":"cleared","cleared_count":100001}),
+        ] {
+            assert_eq!(
+                verify(bad.clone(), json!({}), None),
+                ExitCode::from(1),
+                "{bad}"
+            );
+            assert_eq!(verify(bad, json!({}), Some("cleared")), ExitCode::from(1));
+        }
+        let artifact =
+            json!({"outcome":"cleared","records_scanned":2,"metrics":{"records_scanned":null}});
+        assert_eq!(
+            verify(
+                artifact.clone(),
+                json!({"metrics":{"records_scanned":3}}),
+                Some("cleared")
+            ),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            verify(
+                artifact.clone(),
+                json!({"records_scanned":0}),
+                Some("cleared")
+            ),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            verify(
+                artifact.clone(),
+                json!({"metrics":{"records_scanned":"2"}}),
+                None
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            verify(artifact, json!({}), Some("finding")),
+            ExitCode::from(1)
+        );
+    }
+
+    #[test]
     fn audit18_verify_submission_rejects_nested_zero_records_scanned() {
         let tmp = tempfile::TempDir::new().expect("tmp");
 
@@ -7276,6 +7371,48 @@ mod tests {
         }));
         assert_eq!(c3, ExitCode::SUCCESS);
 
+        // A nested object must not hide a contradictory flat count.
+        let check = |body: Value| {
+            let file = tmp.path().join("clearance.json");
+            fs::write(&file, body.to_string()).unwrap();
+            rt.block_on(cmd_swarm_submit(SwarmSubmitArgs {
+                lease_id: "lse-null-4".to_string(),
+                payload_file: file,
+                outcome: None,
+                whisper: None,
+                handle: Some("null_tester".to_string()),
+                hub: Some(format!("http://{addr}")),
+                allow_insecure_http: true,
+            }))
+        };
+        for bad in [
+            json!({"outcome":"cleared","metrics":{"records_scanned":2},"records_scanned":1}),
+            json!({"outcome":"cleared","metrics":{},"unevaluable_count":1}),
+            json!({"outcome":"cleared","metrics":[]}),
+        ] {
+            assert_eq!(check(bad), ExitCode::from(2));
+        }
+        assert_eq!(
+            check(
+                json!({"outcome":"cleared","metrics":{"records_scanned":null,"memo":"test"},
+            "records_scanned":"7","cleared_count":3,"monetary_audited_inr":12.5})
+            ),
+            ExitCode::SUCCESS
+        );
+
+        for artifact in [
+            json!({"outcome":"finding","finding":{"title":"Example"},"metrics":{"is_demo_sample":false},
+            "monetary_audited_inr":10.25,"is_demo_sample":true}),
+            json!({"outcome":"cleared","metrics":{"is_demo_sample":false},"is_demo_sample":true}),
+        ] {
+            assert_eq!(check(artifact), ExitCode::SUCCESS);
+        }
+        assert_eq!(
+            check(json!({"outcome":"finding","finding":{"title":"Conflict"},
+            "metrics":{"monetary_audited_inr":5},"monetary_audited_inr":6})),
+            ExitCode::from(2)
+        );
+
         match prev_cfg_env {
             Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
             None => std::env::remove_var(ENV_CONFIG_PATH),
@@ -7283,10 +7420,15 @@ mod tests {
         srv.abort();
 
         let subs = submitted.lock();
+        assert_eq!(subs.len(), 5);
         assert_eq!(
-            subs.len(),
-            2,
-            "only finding and verification should have been submitted"
+            subs[3]["metrics"],
+            json!({"is_demo_sample":true,"monetary_audited_inr":10.25})
+        );
+        assert_eq!(subs[4]["metrics"]["is_demo_sample"], true);
+        assert_eq!(
+            subs[2]["metrics"],
+            json!({"memo":"test","records_scanned":7,"cleared_count":3,"monetary_audited_inr":12.5})
         );
         assert!(subs[0]["finding"].is_object());
         assert_eq!(subs[0]["finding"]["title"], "Neutral observation title");

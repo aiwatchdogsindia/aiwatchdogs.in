@@ -1,5 +1,6 @@
 use super::*;
 use crate::evidence::Digests;
+use aiwatchdogs_core::metrics::{normalize_clearance_metrics, reported_audited_inr};
 
 #[derive(Default)]
 pub(super) struct ReadingPipelineAdvance {
@@ -22,31 +23,6 @@ struct X1SpawnSpec<'a> {
     financial_quantity_type: &'a str,
     source_release_task_id: Option<&'a str>,
     now: &'a str,
-}
-
-/// Scan workload is a task metric. A task can emit many leads with overlapping
-/// exposures, or carry no financial information at all.
-fn reported_audited_inr(metrics: &Value, payload: &Value) -> Result<Option<f64>, HubError> {
-    const MAX_AUDITED_INR: f64 = 1e14;
-    let mut canonical = None;
-    for raw in [metrics, payload]
-        .into_iter()
-        .filter_map(|src| src.get("monetary_audited_inr"))
-        .filter(|v| !v.is_null())
-    {
-        let amount = raw.as_f64()
-            .filter(|n| (0.0..=MAX_AUDITED_INR).contains(n))
-            .ok_or_else(|| HubError::unprocessable(format!(
-                "metrics.monetary_audited_inr must be a finite number within [0, {MAX_AUDITED_INR:.0}]."
-            )))?;
-        if canonical.is_some_and(|prior| prior != amount) {
-            return Err(HubError::unprocessable(
-                "Conflicting values for monetary_audited_inr and metrics.monetary_audited_inr.",
-            ));
-        }
-        canonical = Some(amount);
-    }
-    Ok(canonical)
 }
 
 fn is_sample(src: &Value) -> bool {
@@ -78,80 +54,6 @@ async fn record_audit_totals(
     )
     .await?;
     Ok(())
-}
-
-/// Legacy clients send totals at the top level, newer clients in metrics.
-/// Validate both representations and persist the same values used to
-/// increment counters. Catalog refreshes rebuild counts from these metrics.
-fn normalize_clearance_metrics(
-    metrics: &mut Value,
-    payload: &Value,
-) -> Result<(i64, f64), HubError> {
-    // VB-M24: Bound unverified clearance totals per task.
-    const MAX_CLEARED_COUNT: i64 = 100_000;
-    let audited = reported_audited_inr(metrics, payload)?;
-    let fields = metrics
-        .as_object_mut()
-        .ok_or_else(|| HubError::unprocessable("A clearance requires an object for metrics."))?;
-    if let Some(amount) = audited {
-        fields.insert("monetary_audited_inr".into(), json!(amount));
-    }
-    for key in [
-        "records_scanned",
-        "records_checked",
-        "unevaluable_count",
-        "cleared_count",
-    ] {
-        let mut canonical = None;
-        for raw in [fields.get(key), payload.get(key)]
-            .into_iter()
-            .flatten()
-            .filter(|v| !v.is_null())
-        {
-            let normalized = match key {
-                "cleared_count" => {
-                    let count = raw.as_i64()
-                        .filter(|v| (1..=MAX_CLEARED_COUNT).contains(v))
-                        .ok_or_else(|| HubError::unprocessable(format!(
-                            "metrics.cleared_count must be a positive integer within [1, {MAX_CLEARED_COUNT}]."
-                        )))?;
-                    json!(count)
-                }
-                "unevaluable_count" => {
-                    if aiwatchdogs_core::numbers::to_int_opt(Some(raw)) != Some(0) {
-                        return Err(HubError::unprocessable(
-                            "metrics.unevaluable_count must be 0 for a clearance. Release unevaluable records as unevaluable_source.",
-                        ));
-                    }
-                    json!(0)
-                }
-                _ => {
-                    let count = aiwatchdogs_core::numbers::to_int_opt(Some(raw))
-                        .filter(|n| *n > 0)
-                        .ok_or_else(|| HubError::unprocessable(format!(
-                            "metrics.{key} must be a positive integer. Release empty records as content_not_found or unevaluable_source."
-                        )))?;
-                    json!(count)
-                }
-            };
-            if canonical.as_ref().is_some_and(|prior| prior != &normalized) {
-                return Err(HubError::unprocessable(format!(
-                    "Conflicting values for {key} and metrics.{key}."
-                )));
-            }
-            canonical = Some(normalized);
-        }
-        if let Some(value) = canonical {
-            fields.insert(key.to_owned(), value);
-        }
-    }
-    Ok((
-        fields
-            .get("cleared_count")
-            .and_then(Value::as_i64)
-            .unwrap_or(1),
-        audited.unwrap_or(0.0),
-    ))
 }
 
 fn settlement_key(header: Option<&str>, payload: &Value) -> Result<Option<String>, HubError> {
@@ -1748,7 +1650,8 @@ impl DeskService {
                 let audited = if method_up == "X1" {
                     None
                 } else {
-                    reported_audited_inr(&payload["metrics"], payload)?
+                    reported_audited_inr(&payload["metrics"], payload)
+                        .map_err(HubError::unprocessable)?
                 };
                 let demo_scan = is_sample(&parent_task_payload)
                     || is_sample(payload)
@@ -2159,8 +2062,8 @@ impl DeskService {
                         metrics = x1_outcome.sanitized.clone();
                     }
                 }
-                let (cleared_cnt, audited_inr) =
-                    normalize_clearance_metrics(&mut metrics, payload)?;
+                let (cleared_cnt, audited_inr) = normalize_clearance_metrics(&mut metrics, payload)
+                    .map_err(HubError::unprocessable)?;
 
                 // Persist a public cleared finding record so readers can inspect clearance evidence (D-23).
                 let cleared_fid = format!("fnd-clr-{}", rand_hex(6));

@@ -2791,8 +2791,12 @@ fn build_protocol_submit_payload(
         }
         "result" | "finding" => {
             submit_payload.insert("outcome".into(), json!("finding"));
-            if let Some(m) = art.get("metrics").cloned() {
-                submit_payload.insert("metrics".into(), m);
+            // Keep duplicate declarations visible to the same checks as a
+            // direct desk submission, including an outer demo marker.
+            for key in ["metrics", "monetary_audited_inr", "is_demo_sample"] {
+                if let Some(value) = art.get(key) {
+                    submit_payload.insert(key.into(), value.clone());
+                }
             }
             if let Some(arr) = art.get("findings").and_then(Value::as_array) {
                 submit_payload.insert("findings".into(), Value::Array(arr.clone()));
@@ -4816,7 +4820,8 @@ mod tests {
         // 5. finding preserves sibling metrics
         let fnd_art = json!({
             "finding": {"title": "Lead"},
-            "metrics": {"is_demo_sample": true, "rows_checked": 5}
+            "metrics": {"is_demo_sample": false, "rows_checked": 5},
+            "is_demo_sample":true,"monetary_audited_inr":160.5
         });
         let p_fnd = build_protocol_submit_payload(
             "lease-4",
@@ -4827,7 +4832,9 @@ mod tests {
             None,
         )
         .expect("finding payload");
-        assert_eq!(p_fnd["metrics"]["is_demo_sample"], json!(true));
+        assert_eq!(p_fnd["metrics"]["is_demo_sample"], json!(false));
+        assert_eq!(p_fnd["is_demo_sample"], json!(true));
+        assert_eq!(p_fnd["monetary_audited_inr"], json!(160.5));
 
         // 6. reading_extraction with nested extraction preserves sibling artifact_sha256
         let ext_art = json!({
