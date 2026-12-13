@@ -2467,6 +2467,13 @@ fn validate_p5_context<'a>(
             "{base}.state_key must match [a-z0-9-] (<= 49 chars)."
         ));
     }
+    if sname_ok && skey_ok {
+        let name = spec["state_name"].as_str().unwrap_or_default();
+        let key = spec["state_key"].as_str().unwrap_or_default();
+        if crate::udise::canonical_state_key(name) != crate::udise::canonical_state_key(key) {
+            errors.push(format!("{base}.state_key does not identify state_name."));
+        }
+    }
     match spec.get("table_pages").and_then(Value::as_object) {
         None => errors.push(format!("{base}.table_pages must be an object.")),
         Some(tp) => {

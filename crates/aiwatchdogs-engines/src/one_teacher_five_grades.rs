@@ -5,11 +5,12 @@
 //! multi-line wrapped State/UT rows up to 5 lines, safely parses `table_pages`, and applies
 //! RTE Act 2009 Schedule staffing thresholds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
 use aiwatchdogs_core::safety::{sanitize_external_neutrality_text, scrub_pii};
+pub use aiwatchdogs_projects::udise::canonical_state_key;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -28,8 +29,6 @@ pub const MIN_SINGLE_TEACHER_SCHOOLS_FOR_PTR: i64 = 500;
 pub const GOV_PRIMARY_MIN_AVG_TEACHERS: f64 = 2.0;
 pub const MIN_GOV_PRIMARY_SCHOOLS: i64 = 100;
 
-static NON_ALNUM_SPACE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[^a-z0-9\s]+").expect("valid NON_ALNUM_SPACE_RE"));
 static HEADER_OR_FOOTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(?:\d{1,3}|Table\s+\d+\.\d+.*|India/State.*|Total\s+number.*|Number\s+of\s+.*|Enrolment\s+of\s+.*|Schools\s+with\s+.*|Teachers\s+in\s+.*|Enrolments\s+in\s+.*|Source:.*|\(1\).*)$",
@@ -122,22 +121,6 @@ fn format_int_commas(value: i64) -> String {
         format!("-{grouped}")
     } else {
         grouped
-    }
-}
-
-pub fn canonical_state_key(name: &str) -> String {
-    let replaced = name.replace('&', " and ").to_lowercase();
-    let collapsed = collapse_ws(&replaced);
-    let cleaned = collapse_ws(&NON_ALNUM_SPACE_RE.replace_all(&collapsed, " "));
-    match cleaned.as_str() {
-        "daman and diu and dadra and nagar haveli"
-        | "dadra and nagar haveli and daman and diu"
-        | "daman and diu"
-        | "dadra and nagar haveli" => "dadra-nagar-haveli-daman-diu".to_string(),
-        "andaman and nicobar islands" => "andaman-nicobar-islands".to_string(),
-        "jammu and kashmir" => "jammu-kashmir".to_string(),
-        "nct of delhi" => "delhi".to_string(),
-        other => other.replace(' ', "-"),
     }
 }
 
@@ -396,7 +379,8 @@ pub fn extract_udise_table_rows(
     page_text: &str,
     expected_cols: usize,
 ) -> HashMap<String, (String, Vec<i64>)> {
-    let mut out = HashMap::new();
+    let mut out = UdiseTableRows::new();
+    let mut conflicts = HashSet::new();
     if expected_cols == 0 {
         return out;
     }
@@ -423,8 +407,17 @@ pub fn extract_udise_table_rows(
         }
         let vals: Option<Vec<i64>> = num_tokens.iter().map(|t| t.parse::<i64>().ok()).collect();
         if let Some(v) = vals {
-            if v.len() == expected_cols {
-                out.insert(canonical_state_key(&name), (name, v));
+            let key = canonical_state_key(&name);
+            if conflicts.contains(&key) {
+                continue;
+            }
+            if let Some((_, previous)) = out.get(&key) {
+                if previous != &v {
+                    out.remove(&key);
+                    conflicts.insert(key);
+                }
+            } else {
+                out.insert(key, (name, v));
             }
         }
     }
@@ -440,7 +433,6 @@ fn find_table_page_and_rows(
     required_phrase: Option<&str>,
     expected_cols: usize,
     key: &str,
-    fallback_key: &str,
 ) -> Option<(i64, UdiseTableRows)> {
     let prefix_low = table_prefix.to_lowercase();
     let req_low = required_phrase.map(str::to_lowercase);
@@ -459,36 +451,18 @@ fn find_table_page_and_rows(
                 .is_none_or(|phrase| norm.contains(phrase))
     };
 
-    // Prefer the hinted page only when it matches the table heading AND yields parsed table rows
-    // containing the requested state/UT (skipping TOC / narrative pages with matching headings).
-    let mut fallback_nonempty: Option<(i64, UdiseTableRows)> = None;
-    if let Some(pref_txt) = pages.get(&preferred_page) {
-        if matches_page(pref_txt) {
-            let rows = extract_udise_table_rows(pref_txt, expected_cols);
-            if rows.contains_key(key) || rows.contains_key(fallback_key) {
-                return Some((preferred_page, rows));
+    // Try the hint first, then skip contents and narrative pages with no row.
+    pages
+        .get_key_value(&preferred_page)
+        .into_iter()
+        .chain(pages.iter().filter(|(pg, _)| **pg != preferred_page))
+        .find_map(|(&pg, txt)| {
+            if !matches_page(txt) {
+                return None;
             }
-            if !rows.is_empty() {
-                fallback_nonempty = Some((preferred_page, rows));
-            }
-        }
-    }
-    for (&pg, txt) in pages {
-        if pg == preferred_page || !matches_page(txt) {
-            continue;
-        }
-        let rows = extract_udise_table_rows(txt, expected_cols);
-        if rows.is_empty() {
-            continue;
-        }
-        if rows.contains_key(key) || rows.contains_key(fallback_key) {
-            return Some((pg, rows));
-        }
-        if fallback_nonempty.is_none() {
-            fallback_nonempty = Some((pg, rows));
-        }
-    }
-    fallback_nonempty
+            let rows = extract_udise_table_rows(txt, expected_cols);
+            rows.contains_key(key).then_some((pg, rows))
+        })
 }
 
 fn safe_https_url(val: Option<&Value>) -> Option<String> {
@@ -559,11 +533,17 @@ pub fn extract_state_metrics_from_pages(
     table_pages: Option<&Map<String, Value>>,
     state_key: Option<&str>,
 ) -> Option<UdiseStateMetrics> {
+    let named_key = canonical_state_key(state_name);
     let key = state_key
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| canonical_state_key(state_name));
-    let fallback_key = canonical_state_key(state_name);
+        .map(canonical_state_key)
+        .unwrap_or_else(|| named_key.clone());
+    // Legacy labels can carry extra text. In that case use only the explicit
+    // key and the source's printed name, never a different recognized state.
+    if key.is_empty() || (is_known_state_or_ut_key(&named_key) && named_key != key) {
+        return None;
+    }
 
     let (p22, rows22) = find_table_page_and_rows(
         pages,
@@ -572,7 +552,6 @@ pub fn extract_state_metrics_from_pages(
         Some("Single Teacher"),
         10,
         &key,
-        &fallback_key,
     )?;
     let (p33, rows33) = find_table_page_and_rows(
         pages,
@@ -581,7 +560,6 @@ pub fn extract_state_metrics_from_pages(
         Some("Government"),
         11,
         &key,
-        &fallback_key,
     )?;
     let (p43, rows43) = find_table_page_and_rows(
         pages,
@@ -590,7 +568,6 @@ pub fn extract_state_metrics_from_pages(
         Some("Government"),
         11,
         &key,
-        &fallback_key,
     )?;
     let (p52, rows52) = find_table_page_and_rows(
         pages,
@@ -599,17 +576,16 @@ pub fn extract_state_metrics_from_pages(
         Some("Government"),
         7,
         &key,
-        &fallback_key,
     )?;
 
-    let (printed_name, v22) = rows22.get(&key).or_else(|| rows22.get(&fallback_key))?;
-    let (_, v33) = rows33.get(&key).or_else(|| rows33.get(&fallback_key))?;
-    let (_, v43) = rows43.get(&key).or_else(|| rows43.get(&fallback_key))?;
-    let (_, v52) = rows52.get(&key).or_else(|| rows52.get(&fallback_key))?;
+    let (printed_name, v22) = rows22.get(&key)?;
+    let (_, v33) = rows33.get(&key)?;
+    let (_, v43) = rows43.get(&key)?;
+    let (_, v52) = rows52.get(&key)?;
 
     Some(UdiseStateMetrics {
         academic_year: academic_year.to_string(),
-        state_name: if key == "india" {
+        state_name: if key == "india" || named_key != key {
             printed_name.clone()
         } else {
             state_name.to_string()
@@ -739,7 +715,6 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let is_ut = spec.get("is_ut").and_then(Value::as_bool).unwrap_or(false);
     let safe_academic_year = sanitize_external_neutrality_text(&scrub_pii(&academic_year));
     let safe_state_name = sanitize_external_neutrality_text(&scrub_pii(&state_name));
-    let safe_state_key = sanitize_external_neutrality_text(&scrub_pii(&state_key));
     let default_doc_title = format!("UDISE+ {safe_academic_year} Booklet (Existing Structure)");
     let raw_doc_title = spec
         .get("source_document_title")
@@ -846,6 +821,8 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
     };
 
+    let safe_state_name = sanitize_external_neutrality_text(&scrub_pii(&m.state_name));
+    let safe_state_key = sanitize_external_neutrality_text(&scrub_pii(&m.state_key));
     if let Err(bounds_err) = m.validate_metric_bounds() {
         meta.insert("bounds_error".into(), json!(bounds_err));
         return make_uneval(
@@ -1158,6 +1135,66 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn school_pages(name: &str) -> BTreeMap<i64, String> {
+        BTreeMap::from([
+            (32, format!("Table 2.2: Single Teacher\n{name} 44378 7505425 209586 36 5 169 125 43 9827 440346")),
+            (42, format!("Table 3.3: Government\n{name} 35788 21261 11426 17 1484 74 223 407 479 350 67")),
+            (54, format!("Table 4.3: Government\n{name} 116372 35945 45088 100 14379 516 1427 7530 5216 5630 541")),
+            (86, format!("Table 5.2: Government\n{name} 4811600 41435 2220821 1349141 3569962 731469 468734")),
+        ])
+    }
+
+    #[test]
+    fn a_state_key_cannot_mix_rows_or_relabel_a_different_state() {
+        let mut pages = school_pages("Jharkhand");
+        pages.insert(54, school_pages("Assam")[&54].clone());
+        assert!(extract_state_metrics_from_pages(
+            &pages,
+            "2025-26",
+            "Assam",
+            None,
+            Some("jharkhand")
+        )
+        .is_none());
+        assert!(extract_state_metrics_from_pages(
+            &school_pages("Jharkhand"),
+            "2025-26",
+            "Assam",
+            None,
+            Some("jharkhand")
+        )
+        .is_none());
+        let named = extract_state_metrics_from_pages(
+            &school_pages("NCT of Delhi"),
+            "2025-26",
+            "Delhi",
+            None,
+            Some("delhi"),
+        )
+        .unwrap();
+        assert_eq!(named.state_key, "delhi");
+    }
+
+    #[test]
+    fn conflicting_rows_for_one_state_do_not_displace_each_other() {
+        let mut pages = school_pages("Jharkhand");
+        let entry = pages.get_mut(&32).unwrap();
+        let original = entry.lines().last().unwrap().to_string();
+        entry.push_str(&format!(
+            "\n{}\n{original}",
+            original.replace("9827", "1234")
+        ));
+        assert!(
+            extract_state_metrics_from_pages(&pages, "2025-26", "Jharkhand", None, None).is_none()
+        );
+        let mut rows = school_pages("Delhi");
+        rows.get_mut(&32).unwrap().push_str(&format!(
+            "\n{}",
+            original.replace("Jharkhand", "NCT of Delhi")
+        ));
+        assert!(extract_state_metrics_from_pages(&rows, "2025-26", "Delhi", None, None).is_some());
+    }
 
     #[test]
     fn merges_five_line_wrapped_state_ut_row() {
@@ -1772,7 +1809,6 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
             "Table 2.2",
             Some("Single Teacher"),
             6,
-            "jharkhand",
             "jharkhand",
         )
         .expect("must find Table 2.2 on page 2, not Table 2.20 on page 1");

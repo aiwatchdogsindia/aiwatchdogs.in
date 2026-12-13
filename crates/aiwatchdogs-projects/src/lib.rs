@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod reading;
 pub mod redos;
 pub mod schema;
+pub mod udise;
 
 pub use catalog::{
     canonical_project_code, default_projects_dir, export_csc_manifest,
@@ -798,6 +799,21 @@ mod tests {
             !errs_empty.is_empty(),
             "empty tasks without planned_tasks must fail"
         );
+    }
+
+    #[test]
+    fn p5_requires_consistent_state_and_key() {
+        let mut project = make_valid_project("p5-state", "P5", "active");
+        project["tasks"][0]["financial_quantity_type"] = json!("school_staffing_and_enrolment");
+        project["tasks"][0]["payload"]["context"] = json!({
+            "one_teacher_five_grades": {
+                "academic_year":"2025-26", "state_name":"Assam", "state_key":"jharkhand",
+                "table_pages":{"table_2_2":32,"table_3_3":42,"table_4_3":54,"table_5_2":86},
+                "source_document_title":"UDISE+ 2025-26"
+            }
+        });
+        let errors = validate_project(&project, Some("p5-state"));
+        assert!(errors.iter().any(|e| e.contains("state_key")), "{errors:?}");
     }
 
     #[test]
