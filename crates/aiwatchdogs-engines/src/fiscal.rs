@@ -667,7 +667,7 @@ fn state_or_ut_label(raw: &str) -> String {
     raw.to_string()
 }
 
-fn treasury_jurisdiction(rec: &Record, hint: Option<&str>) -> String {
+fn fiscal_jurisdiction(rec: &Record, hint: Option<&str>) -> String {
     let explicit = norm_str(rec.get("jurisdiction"), "");
     if !explicit.is_empty() {
         return state_or_ut_label(&explicit);
@@ -688,13 +688,15 @@ fn treasury_jurisdiction(rec: &Record, hint: Option<&str>) -> String {
             Some("treasury.ap.gov.in" | "apfinance.gov.in") => {
                 return "State:Andhra Pradesh".to_string()
             }
-            Some("raw.githubusercontent.com" | "github.com" | "www.github.com")
-                if url
-                    .path()
-                    .to_ascii_lowercase()
-                    .starts_with("/civicdatalab/child-budget-tracker/") =>
-            {
-                return "State:Andhra Pradesh".to_string()
+            Some("finance.assam.gov.in") => return "State:Assam".to_string(),
+            Some("raw.githubusercontent.com" | "github.com" | "www.github.com") => {
+                let path = url.path().to_ascii_lowercase();
+                if path.starts_with("/civicdatalab/child-budget-tracker/") {
+                    return "State:Andhra Pradesh".to_string();
+                }
+                if path.starts_with("/civicdatalab/assam-budget-obds/") {
+                    return "State:Assam".to_string();
+                }
             }
             _ => {}
         }
@@ -834,7 +836,7 @@ fn rollup_monthly_treasury(
             &["Major Head Description", "major_head_description"],
             &default_desc,
         );
-        let jurisdiction = treasury_jurisdiction(rec, jurisdiction_hint);
+        let jurisdiction = fiscal_jurisdiction(rec, jurisdiction_hint);
         let subhead_key = treasury_subhead(rec);
         let key = (
             jurisdiction.clone(),
@@ -952,7 +954,10 @@ fn rollup_monthly_treasury(
     (rolled, skipped_unevaluable)
 }
 
-fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
+fn rollup_obds_demands(
+    records: &[Record],
+    jurisdiction_hint: Option<&str>,
+) -> (Vec<Record>, usize) {
     let mut agencies_per_demand: HashMap<(String, String, String), HashSet<String>> =
         HashMap::new();
     for rec in records {
@@ -960,7 +965,7 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
         if demand_no.is_empty() {
             continue;
         }
-        let state = norm_str(rec.get("state_ut_name_eng"), "Assam");
+        let state = fiscal_jurisdiction(rec, jurisdiction_hint);
         let Some(year) = obds_book_year(rec) else {
             continue;
         };
@@ -999,8 +1004,10 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
         be_inr: Option<f64>,
         re_inr: Option<f64>,
         actual_inr: Option<f64>,
-        prior_audited_actuals_inr: f64,
-        has_same_year_actual: bool,
+        prior_audited_actuals_inr: Option<f64>,
+        partial: bool,
+        pac_note: Option<bool>,
+        conflicting_pac_notes: bool,
         row_indices: Vec<i64>,
         source_url: String,
         overflowed: bool,
@@ -1018,7 +1025,7 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
         }
         let default_desc = format!("Demand {demand_no}");
         let demand_desc = norm_str(rec.get("demand_grant_desc_en"), &default_desc);
-        let state = norm_str(rec.get("state_ut_name_eng"), "Assam");
+        let state = fiscal_jurisdiction(rec, jurisdiction_hint);
         let Some(year) = obds_book_year(rec) else {
             unevaluable_rows += 1;
             continue;
@@ -1108,7 +1115,7 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
                 ministry_name: format!(
                     "{agency} — {demand_desc} (Demand {demand_no}, {head_display})"
                 ),
-                jurisdiction: format!("State:{state}"),
+                jurisdiction: state,
                 fiscal_year: prev_fy_label,
                 budget_book_fy: book_fy,
                 prior_audited_fy: prior_audited_fy_label,
@@ -1116,16 +1123,17 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
                 obds_agency: agency,
                 obds_major_head: head_display,
                 obds_demand_mixed_agencies_quarantined: mixed_agencies,
-                be_inr: None,
-                re_inr: None,
-                actual_inr: None,
-                prior_audited_actuals_inr: 0.0,
-                has_same_year_actual: false,
+                // Each group has at least one member. A missing amount
+                // on any line makes that entire column unknown.
+                be_inr: Some(0.0),
+                re_inr: Some(0.0),
+                actual_inr: Some(0.0),
+                prior_audited_actuals_inr: Some(0.0),
+                partial: false,
+                pac_note: None,
+                conflicting_pac_notes: false,
                 row_indices: Vec::new(),
-                source_url: safe_citation_url(
-                    rec.get("source_url"),
-                    "https://finance.assam.gov.in",
-                ),
+                source_url: safe_citation_url(rec.get("source_url"), ""),
                 overflowed: false,
             }
         });
@@ -1133,45 +1141,23 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
         let be_prev = to_float_opt(rec.get("budget_estimates_previous_financial_year"));
         let re_prev = to_float_opt(rec.get("revised_estimates_previous_financial_year"));
         let act_last_audited = to_float_opt(rec.get("actuals_last_audited_year"));
-        let same_year_act = to_float_opt(rec.get("actuals_previous_financial_year"))
-            .or_else(|| to_float_opt(rec.get("actuals_same_fy")));
-
-        if let Some(v) = be_prev {
-            let scaled = v * scale;
-            let next = entry.be_inr.unwrap_or(0.0) + scaled;
-            if scaled.is_finite() && next.is_finite() {
-                entry.be_inr = Some(next);
-            } else {
-                entry.overflowed = true;
-            }
+        let mut same_year_act = to_float_opt(rec.get("actuals_previous_financial_year"));
+        if !observe_consistent(&mut same_year_act, to_float_opt(rec.get("actuals_same_fy"))) {
+            same_year_act = None;
         }
-        if let Some(v) = re_prev {
-            let scaled = v * scale;
-            let next = entry.re_inr.unwrap_or(0.0) + scaled;
-            if scaled.is_finite() && next.is_finite() {
-                entry.re_inr = Some(next);
-            } else {
-                entry.overflowed = true;
-            }
-        }
-        if let Some(v) = act_last_audited {
-            let scaled = v * scale;
-            let next = entry.prior_audited_actuals_inr + scaled;
-            if scaled.is_finite() && next.is_finite() {
-                entry.prior_audited_actuals_inr = next;
-            } else {
-                entry.overflowed = true;
-            }
-        }
-        if let Some(v) = same_year_act {
-            let scaled = v * scale;
-            let next = entry.actual_inr.unwrap_or(0.0) + scaled;
-            if scaled.is_finite() && next.is_finite() {
-                entry.actual_inr = Some(next);
-                entry.has_same_year_actual = true;
-            } else {
-                entry.overflowed = true;
-            }
+        entry.partial |= full_year_coverage(rec) == Some(false);
+        entry.conflicting_pac_notes |= !observe_consistent(
+            &mut entry.pac_note,
+            to_bool_opt(rec.get("pac_explanatory_note_tabled")),
+        );
+        for (total, amount) in [
+            (&mut entry.be_inr, be_prev),
+            (&mut entry.re_inr, re_prev),
+            (&mut entry.actual_inr, same_year_act),
+            (&mut entry.prior_audited_actuals_inr, act_last_audited),
+        ] {
+            *total = total.zip(amount).map(|(sum, v)| sum + v * scale);
+            entry.overflowed |= total.is_some_and(|sum| !sum.is_finite());
         }
         let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
         entry
@@ -1206,7 +1192,13 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
             "prior_audited_actuals_inr".into(),
             json!(e.prior_audited_actuals_inr),
         );
-        m.insert("has_same_year_actual".into(), json!(e.has_same_year_actual));
+        m.insert("has_same_year_actual".into(), json!(e.actual_inr.is_some()));
+        if e.partial {
+            m.insert("full_year_coverage".into(), json!(false));
+        }
+        if !e.conflicting_pac_notes {
+            m.insert("pac_explanatory_note_tabled".into(), json!(e.pac_note));
+        }
         m.insert("row_indices".into(), json!(e.row_indices));
         m.insert("source_url".into(), json!(e.source_url));
         out.push(m);
@@ -1722,7 +1714,8 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             (Some(rows), skipped)
         }
         BudgetSchema::Obds => {
-            let (rows, skipped) = rollup_obds_demands(records);
+            let (rows, skipped) =
+                rollup_obds_demands(records, ctx.get("jurisdiction").and_then(Value::as_str));
             (Some(rows), skipped)
         }
         BudgetSchema::Scheme => (Some(normalize_policystack_schemes(records)), 0),
@@ -2229,7 +2222,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 rules_hit.join("; ")
             ),
             citations: vec![Citation {
-                source_url: if rec.get("is_monthly_rollup") == Some(&Value::Bool(true)) {
+                source_url: if rec.get("is_monthly_rollup") == Some(&Value::Bool(true)) || rec.contains_key("budget_book_fy") {
                     rec.get("source_url").and_then(Value::as_str).and_then(validate_safe_citation_url)
                 } else {
                     Some(safe_citation_url(rec.get("source_url"), "https://cga.nic.in"))
@@ -3644,19 +3637,19 @@ mod tests {
     #[test]
     fn treasury_attribution_requires_specific_source_or_state_evidence() {
         let mut row = rec(json!({"source_url":"https://treasury.ap.gov.in/report"}));
-        assert_eq!(treasury_jurisdiction(&row, None), "State:Andhra Pradesh");
+        assert_eq!(fiscal_jurisdiction(&row, None), "State:Andhra Pradesh");
         row.insert(
             "source_url".into(),
             json!("https://raw.githubusercontent.com/CivicDataLab/child-budget-tracker/main/a.csv"),
         );
-        assert_eq!(treasury_jurisdiction(&row, None), "State:Andhra Pradesh");
+        assert_eq!(fiscal_jurisdiction(&row, None), "State:Andhra Pradesh");
         row.insert(
             "source_url".into(),
             json!("https://example.org/child-budget-tracker/a.csv"),
         );
-        assert_eq!(treasury_jurisdiction(&row, None), "Unspecified");
+        assert_eq!(fiscal_jurisdiction(&row, None), "Unspecified");
         row.insert("state_ut_name_eng".into(), json!("nct of delhi"));
-        assert_eq!(treasury_jurisdiction(&row, Some("State:Assam")), "UT:Delhi");
+        assert_eq!(fiscal_jurisdiction(&row, Some("State:Assam")), "UT:Delhi");
     }
 
     #[test]
@@ -3882,6 +3875,87 @@ mod tests {
             let out = run_m5(&[obds_row("2024-25", unit)], &Context::new()).unwrap();
             assert_eq!(out.unevaluable_count, 1, "{unit}");
             assert!(out.leads.is_empty());
+        }
+    }
+
+    #[test]
+    fn obds_comparisons_require_full_columns_for_the_same_grant() {
+        let mut first = obds_row("2024-25", "INR");
+        first.insert(
+            "revised_estimates_previous_financial_year".into(),
+            json!(100),
+        );
+        first.insert("actuals_previous_financial_year".into(), json!(100));
+        let mut second = first.clone();
+        second.remove("actuals_previous_financial_year");
+        for rows in [
+            [first.clone(), second.clone()],
+            [second.clone(), first.clone()],
+        ] {
+            let out = run_m5(&rows, &Context::new()).unwrap();
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 1);
+            assert_eq!(out.monetary_audited_inr, 200.);
+        }
+        first.remove("budget_estimates_previous_financial_year");
+        second.remove("revised_estimates_previous_financial_year");
+        let out = run_m5(&[first, second], &Context::new()).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(out.monetary_audited_inr, 0.);
+    }
+
+    #[test]
+    fn obds_unknown_previous_audit_stays_unknown_and_pac_evidence_survives() {
+        let mut row = obds_row("2024-25", "crore");
+        row.insert(
+            "revised_estimates_previous_financial_year".into(),
+            json!(250),
+        );
+        row.insert("pac_explanatory_note_tabled".into(), json!(false));
+        let out = run_m5(&[row.clone()], &Context::new()).unwrap();
+        let metrics = &out.leads[0].anomaly_metrics;
+        assert!(metrics["prior_audited_actuals_inr"].is_null());
+        assert_eq!(metrics["pac_explanatory_note_missing"], true);
+        row.insert("actuals_last_audited_year".into(), json!(0));
+        let out = run_m5(&[row], &Context::new()).unwrap();
+        assert_eq!(
+            out.leads[0].anomaly_metrics["prior_audited_actuals_inr"],
+            0.
+        );
+    }
+
+    #[test]
+    fn obds_unidentified_or_other_states_are_never_assigned_an_assam_portal() {
+        let mut row = obds_row("2024-25", "INR");
+        for (state, label) in [
+            (json!("Punjab"), "State:Punjab"),
+            (json!("Delhi"), "UT:Delhi"),
+            (Value::Null, "Unspecified"),
+        ] {
+            row.insert("state_ut_name_eng".into(), state);
+            let out = run_m5(&[row.clone()], &Context::new()).unwrap();
+            assert_eq!(out.leads[0].jurisdiction, label);
+            assert_eq!(out.leads[0].citations[0].source_url, None);
+        }
+        let url = "https://raw.githubusercontent.com/CivicDataLab/assam-budget-obds/main/book.csv";
+        row.insert("source_url".into(), json!(url));
+        let out = run_m5(&[row], &Context::new()).unwrap();
+        assert_eq!(out.leads[0].jurisdiction, "State:Assam");
+        assert_eq!(out.leads[0].citations[0].source_url.as_deref(), Some(url));
+    }
+
+    #[test]
+    fn obds_partial_coverage_and_conflicting_aliases_cannot_imply_an_annual_shortfall() {
+        let mut row = obds_row("2024-25", "INR");
+        row.remove("revised_estimates_previous_financial_year");
+        row.insert("actuals_previous_financial_year".into(), json!(10));
+        for (key, value) in [("months_covered", 6), ("actuals_same_fy", 120)] {
+            let mut partial = row.clone();
+            partial.insert(key.into(), json!(value));
+            let out = run_m5(&[partial], &Context::new()).unwrap();
+            assert!(out.leads.is_empty(), "{key}");
+            assert_eq!(out.unevaluable_count, 1);
         }
     }
 
