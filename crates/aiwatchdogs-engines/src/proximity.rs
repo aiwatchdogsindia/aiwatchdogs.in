@@ -26,7 +26,7 @@ use crate::registry::{
 use crate::{Context, EngineError, EngineOutput, Record};
 
 const INR_CRORE: f64 = 10_000_000.0;
-const MAX_PLAUSIBLE_DAYS: f64 = 365_000.0;
+const MAX_PLAUSIBLE_DAYS: i64 = 365_000;
 
 fn safe_citation_url_opt(val: Option<&Value>) -> Option<String> {
     let raw = val_to_clean_str(val);
@@ -1274,6 +1274,64 @@ fn run_electoral_bond_csr_disclosure(
     })
 }
 
+#[derive(Clone, Copy)]
+enum AwardInterval {
+    CompanyAge,
+    DisclosureGap,
+}
+
+impl AwardInterval {
+    fn days(self, rec: &Record) -> Result<Option<i64>, ()> {
+        let (interval_key, date_keys): (&str, &[&str]) = match self {
+            Self::CompanyAge => ("company_age_days", &["incorporation_date"]),
+            Self::DisclosureGap => (
+                "days_between_disclosure_and_award",
+                &["disclosure_date", "bond_purchase_date"],
+            ),
+        };
+        let field = |keys: &[&str]| {
+            keys.iter().find_map(|key| {
+                first_non_blank_value(rec, &[*key]).filter(|v| {
+                    !v.as_str().is_some_and(|s| {
+                        s.trim().eq_ignore_ascii_case("NA") || s.trim().eq_ignore_ascii_case("N/A")
+                    })
+                })
+            })
+        };
+        let normalize = |days: i64| {
+            if !(-MAX_PLAUSIBLE_DAYS..=MAX_PLAUSIBLE_DAYS).contains(&days) {
+                return Err(());
+            }
+            match self {
+                Self::CompanyAge if days < 0 => Err(()),
+                Self::CompanyAge => Ok(days),
+                // A disclosure can fall on either side of the award.
+                Self::DisclosureGap => Ok(days.abs()),
+            }
+        };
+        let reported = field(&[interval_key])
+            .map(|v| to_int_opt(Some(v)).ok_or(()).and_then(normalize))
+            .transpose()?;
+        let event_date = field(date_keys)
+            .map(|v| parse_date(Some(v)).ok_or(()))
+            .transpose()?;
+        if reported.is_none() && event_date.is_none() {
+            return Ok(None);
+        }
+        let award_date = field(&["award_date"])
+            .map(|v| parse_date(Some(v)).ok_or(()))
+            .transpose()?;
+        let Some((event_date, award_date)) = event_date.zip(award_date) else {
+            return Ok(reported);
+        };
+        let measured = normalize((award_date - event_date).num_days())?;
+        if reported.is_some_and(|value| value != measured) {
+            return Err(());
+        }
+        Ok(Some(measured))
+    }
+}
+
 /// M8: Corporate-Electoral-Procurement Proximity Disclosure Lead (strictly neutral framing).
 pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
     let is_eb = is_electoral_bond_ledger(records);
@@ -1447,30 +1505,9 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
         let safe_fiscal_year = neutralize_text(&fiscal_year);
 
-        let inc_dt = parse_date(rec.get("incorporation_date"));
-        let award_dt = parse_date(rec.get("award_date"));
-        let explicit_age_flt = to_float_opt(rec.get("company_age_days"));
-        let mut date_chronology_incompatible = false;
-        let company_age_days: Option<i64> = if let Some(age_f) = explicit_age_flt {
-            if !age_f.is_finite() || age_f.abs() > MAX_PLAUSIBLE_DAYS {
-                date_chronology_incompatible = true;
-                None
-            } else {
-                let age_i = age_f.round() as i64;
-                if age_i < 0 {
-                    date_chronology_incompatible = true;
-                }
-                Some(age_i)
-            }
-        } else if let (Some(id), Some(ad)) = (inc_dt, award_dt) {
-            let diff = (ad - id).num_days();
-            if diff < 0 {
-                date_chronology_incompatible = true;
-            }
-            Some(diff)
-        } else {
-            None
-        };
+        let age = AwardInterval::CompanyAge.days(rec);
+        let date_chronology_incompatible = age.is_err();
+        let company_age_days = age.unwrap_or_default();
 
         if date_chronology_incompatible {
             incompatible_date_count += 1;
@@ -1493,24 +1530,9 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             0.0,
         )
         .max(0.0);
-        let disc_dt = parse_date(first_non_blank_value(
-            rec,
-            &["disclosure_date", "bond_purchase_date"],
-        ));
-        let explicit_gap_flt = to_float_opt(rec.get("days_between_disclosure_and_award"));
-        let mut gap_out_of_range = false;
-        let days_gap: Option<i64> = if let Some(g) = explicit_gap_flt {
-            if !g.is_finite() || g.abs() > MAX_PLAUSIBLE_DAYS {
-                gap_out_of_range = true;
-                None
-            } else {
-                Some(g.abs().round().min(i64::MAX as f64) as i64)
-            }
-        } else if let (Some(dd), Some(ad)) = (disc_dt, award_dt) {
-            Some((ad - dd).num_days().saturating_abs())
-        } else {
-            None
-        };
+        let gap = AwardInterval::DisclosureGap.days(rec);
+        let gap_invalid = gap.is_err();
+        let days_gap = gap.unwrap_or_default();
 
         let disclosure_proximity_flag = electoral_inr > 0.0
             && award_val_valid.is_some_and(|v| v >= electoral_award_cutoff)
@@ -1531,7 +1553,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             if has_row_overlap {
                 // Losing co-colliding bidder row on a flagged tender: deduplicated, not cleared.
             } else if date_chronology_incompatible
-                || gap_out_of_range
+                || gap_invalid
                 || disclosure_unmeasured
                 || award_val_neg
                 || award_missing_for_risk
@@ -1737,6 +1759,62 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn company_age_and_disclosure_require_consistent_whole_days() {
+        for fields in [
+            json!({"company_age_days":-0.2}),
+            json!({"company_age_days":179.9}),
+            json!({"company_age_days":10,"award_date":"invalid"}),
+            json!({"company_age_days":1,"incorporation_date":"2024-03-01","award_date":"2024-01-01"}),
+            json!({"company_age_days":1,"incorporation_date":"2024-02-30","award_date":"2024-03-01"}),
+            json!({"company_age_days":600,"incorporation_date":"2024-02-29","award_date":"2024-03-01"}),
+            json!({"company_age_days":5,"incorporation_date":"2023-01-01","award_date":"2024-01-01"}),
+            json!({"electoral_bond_inr":100,"days_between_disclosure_and_award":180.2}),
+            json!({"electoral_bond_inr":100,"days_between_disclosure_and_award":-1,
+                "disclosure_date":"2023-01-01","award_date":"2024-01-01"}),
+            json!({"electoral_bond_inr":100,"days_between_disclosure_and_award":300,
+                "bond_purchase_date":"2024-01-01","award_date":"2024-01-02"}),
+            json!({"electoral_bond_inr":100,"days_between_disclosure_and_award":"bad",
+                "disclosure_date":"2024-01-02","award_date":"2024-01-02"}),
+        ] {
+            let mut row = rec(fields.clone());
+            row.insert("award_value_inr".into(), json!(80_000_000));
+            let out = run_m8(&[row], &Context::new()).unwrap();
+            assert_eq!(
+                (out.leads.len(), out.cleared_count, out.unevaluable_count),
+                (0, 0, 1),
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn company_age_and_disclosure_keep_independent_signals() {
+        let mut row = rec(
+            json!({"company_age_days":179,"incorporation_date":"2024-01-02",
+            "award_date":"2024-06-28T19:00:00Z","electoral_bond_inr":100,"award_value_inr":80_000_000,
+            "days_between_disclosure_and_award":-180,"disclosure_date":"2024-12-26"}),
+        );
+        let check = |row: &Record, age: Value, gap: Value| {
+            let out = run_m8(std::slice::from_ref(row), &Context::new()).unwrap();
+            assert_eq!(out.leads.len(), 1);
+            let metrics = &out.leads[0].anomaly_metrics;
+            assert_eq!(metrics["company_age_days"], age);
+            assert_eq!(metrics["days_between_disclosure_and_award"], gap);
+            assert_eq!(
+                out.leads[0].summary.contains("vendor_incorporated_"),
+                age.is_number()
+            );
+            assert_eq!(out.leads[0].summary.contains("_within_"), gap.is_number());
+        };
+        check(&row, json!(179), json!(180));
+        row.insert("company_age_days".into(), json!(180));
+        check(&row, Value::Null, json!(180));
+        row.insert("company_age_days".into(), json!("NA"));
+        row.insert("days_between_disclosure_and_award".into(), json!(30));
+        check(&row, json!(179), Value::Null);
     }
 
     #[test]
