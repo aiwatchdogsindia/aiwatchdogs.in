@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 pub mod coding_agents;
 pub mod constants;
 pub mod models;
+pub mod numbers;
 pub mod plain;
 pub mod rti;
 pub mod safety;
@@ -73,6 +74,7 @@ pub fn source_fingerprint() -> &'static str {
                 crowdsourcecompute::PROTOCOL_ID,
             ),
             ("models.rs", include_str!("models.rs")),
+            ("numbers.rs", include_str!("numbers.rs")),
             ("safety.rs", include_str!("safety.rs")),
             ("plain/mod.rs", include_str!("plain/mod.rs")),
             ("plain/common.rs", include_str!("plain/common.rs")),

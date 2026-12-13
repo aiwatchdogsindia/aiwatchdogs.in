@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::{to_float_opt_strict as to_float_opt, to_int_opt};
 use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
 use chrono::NaiveDate;
 use regex::Regex;
@@ -250,57 +251,8 @@ fn insert_thousands_commas(digits: &str) -> String {
     out
 }
 
-fn to_float_opt(val: Option<&Value>) -> Option<f64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
-        Value::String(s) => {
-            let cleaned = s.trim().replace([',', '₹'], "").replace("INR", "");
-            let cleaned = cleaned.trim();
-            if cleaned.is_empty() || matches!(cleaned, "--" | "-" | "NA" | "N/A" | "null" | "None")
-            {
-                return None;
-            }
-            cleaned.parse::<f64>().ok().filter(|x| x.is_finite())
-        }
-    }
-}
-
 fn to_float(val: Option<&Value>, default: f64) -> f64 {
     to_float_opt(val).unwrap_or(default)
-}
-
-fn to_int_opt(val: Option<&Value>) -> Option<i64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Some(i)
-            } else if let Some(u) = n.as_u64() {
-                i64::try_from(u).ok()
-            } else {
-                let f = n.as_f64()?;
-                if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
-                    return None;
-                }
-                Some(f.round() as i64)
-            }
-        }
-        Value::String(s) => {
-            let text = s.trim();
-            if text.is_empty() || matches!(text, "--" | "-" | "NA" | "N/A" | "null" | "None") {
-                return None;
-            }
-            let cleaned = text.replace(',', "");
-            let f = cleaned.parse::<f64>().ok()?;
-            if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
-                return None;
-            }
-            Some(f.round() as i64)
-        }
-    }
 }
 
 fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
@@ -3875,6 +3827,22 @@ mod tests {
         // D-42: The other 2 rows have peer_n < 4 and no benchmark/award/estimate -> unevaluable, NOT cleared!
         assert_eq!(out.cleared_count, 0);
         assert_eq!(out.unevaluable_count, 2);
+    }
+
+    #[test]
+    fn quantities_m1_does_not_create_a_single_bid_signal_by_rounding() {
+        let rows: Vec<_> = [json!(1.4), json!("1.4"), json!(0.6), json!("0.6")]
+            .into_iter()
+            .enumerate()
+            .map(|(i, count)| {
+                rec(json!({"tender_id":format!("T{i}"),"buyer_name":"Buyer A",
+                "procurement_method":"open","bid_count":count,"award_value_inr":500000}))
+            })
+            .collect();
+        let out = run_m1(&rows, &Context::new()).expect("m1");
+        assert!(out.leads.is_empty());
+        assert_eq!(out.unevaluable_count, rows.len());
+        assert_eq!(out.cleared_count, 0);
     }
 
     #[test]

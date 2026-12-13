@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::{parse_decimal, to_float_opt_strict, to_int_opt};
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, scrub_pii, truncate_preserving_redaction_tokens,
 };
@@ -545,73 +546,22 @@ pub fn normalize_entity_name(name: &str) -> String {
 }
 
 fn parse_int_strict(val: Option<&Value>) -> Option<i64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                (i >= 0).then_some(i)
-            } else if let Some(u) = n.as_u64() {
-                i64::try_from(u).ok()
-            } else {
-                let f = n.as_f64()?;
-                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (i64::MAX as f64) {
-                    Some(f as i64)
-                } else {
-                    None
-                }
-            }
-        }
-        Value::String(s) => {
-            let trimmed = s.trim();
-            let low = trimmed.to_lowercase();
-            if trimmed.is_empty()
-                || matches!(
-                    low.as_str(),
-                    "--" | "-" | "na" | "n/a" | "null" | "none" | "unknown" | "not available"
-                )
-            {
-                return None;
-            }
-            let cleaned = trimmed.replace(',', "");
-            let f = cleaned.parse::<f64>().ok()?;
-            if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (i64::MAX as f64) {
-                Some(f as i64)
-            } else {
-                None
-            }
-        }
-    }
+    to_int_opt(val).filter(|&i| i >= 0)
 }
 
 fn parse_nonneg_float_opt(val: Option<&Value>) -> Option<f64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite() && *x >= 0.0),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            let low = trimmed.to_lowercase();
-            if trimmed.is_empty()
-                || matches!(
-                    low.as_str(),
-                    "--" | "-" | "na" | "n/a" | "null" | "none" | "unknown"
-                )
-            {
-                return None;
-            }
-            let cleaned = trimmed
-                .replace([',', '₹', '%'], "")
-                .replace("INR", "")
-                .replace("Rs.", "")
-                .replace("Rs", "");
-            cleaned
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|x| x.is_finite() && *x >= 0.0)
+    to_float_opt_strict(val).filter(|&x| x >= 0.0)
+}
+
+fn parse_share(val: &Value) -> Option<f64> {
+    let value = match val.as_str() {
+        Some(s) => {
+            let s = s.trim();
+            parse_decimal(s.strip_suffix('%').unwrap_or(s))?
         }
-    }
+        None => val.as_f64()?,
+    };
+    (0.0..=100.0).contains(&value).then_some(value)
 }
 
 fn parse_float_opt(val: Option<&Value>) -> Option<f64> {
@@ -955,7 +905,7 @@ fn parse_supplier_explicit_amt_and_share_with_currency(
     }
     let mut share = None;
     for k in ["share_pct", "share_percent", "percentage", "share"] {
-        if let Some(v) = parse_nonneg_float_opt(s_obj.get(k)) {
+        if let Some(v) = s_obj.get(k).and_then(parse_share) {
             share = Some(v);
             break;
         }
@@ -5219,6 +5169,30 @@ mod tests {
             None,
             "flat value/amount with USD currency must be rejected"
         );
+    }
+
+    #[test]
+    fn quantities_p7_keeps_shares_separate_from_money() {
+        let supplier = json!({"share_pct":"19%","amount_inr":"19%"});
+        assert_eq!(
+            parse_supplier_explicit_amt_and_share(supplier.as_object().unwrap()),
+            (None, Some(19.0))
+        );
+        for share in ["₹1", "1%0", "12%%", "Rs. 2"] {
+            let supplier = json!({"share":share,"amount_inr":"₹1,20,000"});
+            assert_eq!(
+                parse_supplier_explicit_amt_and_share(supplier.as_object().unwrap()),
+                (Some(120000.0), None),
+                "{share}"
+            );
+        }
+        for count in [
+            json!("1.0000000000000001"),
+            json!("9223372036854775808"),
+            json!(9223372036854775808.0_f64),
+        ] {
+            assert_eq!(parse_int_strict(Some(&count)), None);
+        }
     }
 
     #[test]

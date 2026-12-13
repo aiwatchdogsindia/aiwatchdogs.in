@@ -97,97 +97,7 @@ pub fn to_float_safe(value: Option<&Value>, default: f64) -> f64 {
     to_float_opt_strict(value).unwrap_or(default)
 }
 
-/// Strictly parse a finite float from a JSON scalar, returning `None` for empty/placeholder/non-finite inputs.
-pub fn to_float_opt_strict(value: Option<&Value>) -> Option<f64> {
-    let val = value?;
-    match val {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => {
-            let parsed = n.as_f64()?;
-            if parsed.is_finite() {
-                Some(parsed)
-            } else {
-                None
-            }
-        }
-        Value::String(s) => {
-            let mut cleaned = s.trim().replace([',', '₹', ' '], "");
-            let upper = cleaned.to_ascii_uppercase();
-            if upper.starts_with("INR") || upper.starts_with("RS.") {
-                cleaned = cleaned[3..].to_string();
-            } else if upper.starts_with("RS") {
-                cleaned = cleaned[2..].to_string();
-            }
-            let upper_after = cleaned.to_ascii_uppercase();
-            if upper_after.ends_with("INR") {
-                let keep = cleaned.len().saturating_sub(3);
-                cleaned.truncate(keep);
-            }
-            let upper_check = cleaned.to_ascii_uppercase();
-            if cleaned.is_empty()
-                || matches!(
-                    upper_check.as_str(),
-                    "--" | "-" | "NA" | "N/A" | "NULL" | "NONE"
-                )
-            {
-                return None;
-            }
-            let parsed = cleaned.parse::<f64>().ok()?;
-            if parsed.is_finite() {
-                Some(parsed)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Parse an optional integer from a JSON scalar (rounding finite float representations).
-pub fn to_int_opt(value: Option<&Value>) -> Option<i64> {
-    let val = value?;
-    match val {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                return Some(i);
-            }
-            if let Some(u) = n.as_u64() {
-                return i64::try_from(u).ok();
-            }
-            let f = n.as_f64()?;
-            if !f.is_finite() {
-                return None;
-            }
-            let rounded = f.round();
-            // Note: `i64::MAX as f64` rounds up to `2^63` (not representable as i64),
-            // so strict `<` is required to prevent silent saturation to `i64::MAX`.
-            if rounded < (i64::MIN as f64) || rounded >= (i64::MAX as f64) {
-                return None;
-            }
-            Some(rounded as i64)
-        }
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() || matches!(trimmed, "--" | "-" | "NA" | "N/A" | "null" | "None")
-            {
-                return None;
-            }
-            let no_commas = trimmed.replace(',', "");
-            if let Ok(i) = no_commas.parse::<i64>() {
-                return Some(i);
-            }
-            let f = no_commas.parse::<f64>().ok()?;
-            if !f.is_finite() {
-                return None;
-            }
-            let rounded = f.round();
-            if rounded < (i64::MIN as f64) || rounded >= (i64::MAX as f64) {
-                return None;
-            }
-            Some(rounded as i64)
-        }
-    }
-}
+pub use aiwatchdogs_core::numbers::{to_float_opt_strict, to_int_opt};
 
 const IST_OFFSET_SECS: i32 = 5 * 3600 + 30 * 60;
 
@@ -1536,21 +1446,14 @@ pub fn normalize_ocds_flat_row(
             val_to_str(row.get("awards/0/rationale")),
         );
     }
-    if is_empty_value(out.get("bid_count"))
-        || to_int_opt(out.get("bid_count")).is_some_and(|n| n < 0)
-    {
+    if to_int_opt(out.get("bid_count")).is_none_or(|n| n < 0) {
         out.insert("bid_count".into(), opt_i64_to_value(bid_count));
     }
-    if is_empty_value(out.get("qualified_bid_count"))
-        || to_int_opt(out.get("qualified_bid_count")).is_some_and(|n| n < 0)
-    {
+    if to_int_opt(out.get("qualified_bid_count")).is_none_or(|n| n < 0) {
         let raw_q = row
             .get("tender/numberOfQualifiedTenderers")
             .filter(|v| !is_empty_value(Some(v)))
-            .or_else(|| {
-                row.get("qualified_bid_count")
-                    .filter(|v| !is_empty_value(Some(v)))
-            });
+            .or_else(|| row.get("tender/qualifiedTenderers"));
         out.insert(
             "qualified_bid_count".into(),
             opt_i64_to_value(to_int_opt(raw_q).filter(|&n| n >= 0)),
@@ -1565,9 +1468,7 @@ pub fn normalize_ocds_flat_row(
     set_if_empty(&mut out, "tender_start_date", start_date.clone());
     set_if_empty(&mut out, "tender_end_date", end_date);
     set_if_empty(&mut out, "bid_opening_date", bid_opening_date.clone());
-    if is_empty_value(out.get("bid_window_days"))
-        || to_int_opt(out.get("bid_window_days")).is_some_and(|n| n < 0)
-    {
+    if to_int_opt(out.get("bid_window_days")).is_none_or(|n| n < 0) {
         out.insert("bid_window_days".into(), opt_i64_to_value(bid_window_days));
     }
     if excluded_inactive_awards > 0 {
@@ -1677,6 +1578,25 @@ mod tests {
             Value::Object(m) => m,
             _ => panic!("expected object"),
         }
+    }
+
+    #[test]
+    fn quantities_exact_counts_across_nested_and_flat_releases() {
+        let rel = as_map(json!({"tender": {
+            "numberOfTenderers": 1.4, "numberOfQualifiedTenderers": "0.6",
+            "tenderPeriod": {"durationInDays": "13.8"}
+        }}));
+        let out = flatten_ocds_release(&rel, &Map::new(), 1);
+        for key in ["bid_count", "qualified_bid_count", "bid_window_days"] {
+            assert_eq!(out[key], Value::Null, "{key}");
+        }
+        let flat = as_map(json!({"bid_count": 1.4, "tender/numberOfTenderers":"2.0",
+            "qualified_bid_count":"1.0000000000000001", "tender/numberOfQualifiedTenderers":0,
+            "bid_window_days":"14.4", "tender/tenderPeriod/durationInDays": "13.8"}));
+        let flat = normalize_ocds_flat_row(&flat, "tenders.csv", 1);
+        assert_eq!(flat["bid_count"], 2);
+        assert_eq!(flat["qualified_bid_count"], 0);
+        assert_eq!(flat["bid_window_days"], Value::Null);
     }
 
     #[test]

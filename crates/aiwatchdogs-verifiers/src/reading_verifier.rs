@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
+use aiwatchdogs_core::numbers::is_valid_comma_grouping;
 use aiwatchdogs_core::safety::{scan_forbidden_terms, scrub_pii_in_value_with_tags};
 use aiwatchdogs_projects::SHA256_RE;
 use regex::Regex;
@@ -552,19 +553,6 @@ pub(crate) fn round2(val: f64) -> f64 {
         return val.round();
     }
     (val * 100.0).round() / 100.0
-}
-
-pub(crate) fn is_valid_comma_grouping(int_part: &str) -> bool {
-    let groups: Vec<&str> = int_part.split(',').collect();
-    if groups.len() < 2 || groups.iter().any(|g| g.is_empty()) {
-        return false;
-    }
-    let western = (1..=3).contains(&groups[0].len()) && groups[1..].iter().all(|g| g.len() == 3);
-    let indian = groups.len() >= 3
-        && (1..=2).contains(&groups[0].len())
-        && groups[1..groups.len() - 1].iter().all(|g| g.len() == 2)
-        && groups[groups.len() - 1].len() == 3;
-    western || indian
 }
 
 fn is_allowed_currency_prefix(before: &str) -> bool {
