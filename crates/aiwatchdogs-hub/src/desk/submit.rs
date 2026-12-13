@@ -266,7 +266,7 @@ fn attach_protocol_idempotency_meta(stored_output: &mut Value, payload: &Value) 
 
 /// Validate a caller-supplied `usage` JSON object via `UsageReport::validate()`, accepting both
 /// flat/layered `UsageReport` objects and top-level `{"agent": {...}, "engine": {...}}` maps (VB-M24).
-fn parse_and_validate_submit_usage(raw: &Value) -> Result<Option<Value>, HubError> {
+fn parse_and_validate_submit_usage(raw: &Value) -> Result<Option<UsageReport>, HubError> {
     if raw.is_null() {
         return Ok(None);
     }
@@ -301,7 +301,7 @@ fn parse_and_validate_submit_usage(raw: &Value) -> Result<Option<Value>, HubErro
     let report: UsageReport = serde_json::from_value(Value::Object(normalized))
         .map_err(|e| HubError::unprocessable(format!("usage object invalid: {e}")))?;
     report.validate().map_err(HubError::unprocessable)?;
-    Ok(Some(report.to_layered_value()))
+    Ok(Some(report))
 }
 
 /// Load & verify a static W1 batch CSV from `projects_dir` on a blocking thread BEFORE acquiring
@@ -1025,7 +1025,7 @@ impl DeskService {
             .to_ascii_lowercase();
         let clean_whisper = validate_whisper_text(payload.get("whisper").and_then(Value::as_str))?;
         // VB-M24: Validate incoming usage via UsageReport::validate() before opening write tx.
-        let validated_incoming_usage: Option<Value> = match payload.get("usage") {
+        let validated_incoming_usage = match payload.get("usage") {
             Some(raw_u) => parse_and_validate_submit_usage(raw_u)?,
             None => None,
         };
@@ -1636,7 +1636,7 @@ impl DeskService {
         let existing_task_usage = loads_json(task.get_opt_str("usage_json").as_deref(), json!({}));
         let merged_usage_opt = validated_incoming_usage
             .as_ref()
-            .map(|inc| merge_usage_layers(&existing_task_usage, inc));
+            .map(|inc| inc.merge_into(&existing_task_usage));
         let usage_json_str = merged_usage_opt
             .as_ref()
             .map(dumps_json)

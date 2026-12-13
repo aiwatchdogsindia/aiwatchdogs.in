@@ -3063,7 +3063,11 @@ async fn v1_usage(
     {
         Ok(mut res) => {
             if let Some(m) = res.as_object_mut() {
-                m.insert("recorded".into(), json!(true));
+                let recorded = m
+                    .get("updated")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0);
+                m.insert("recorded".into(), json!(recorded));
                 m.insert("points_awarded".into(), json!(0));
             }
             protocol_json(StatusCode::OK, res, Some("no-store"))
@@ -4589,6 +4593,34 @@ mod tests {
             "D-72 /v1/desk/usage cache_read_tokens-only must succeed: {u_resp}"
         );
         assert_eq!(u_resp["updated"], json!(1));
+        assert_eq!(u_resp["recorded"], true);
+        assert_eq!(u_resp["reported_tokens"], 400);
+        for (id, matched) in [(&exec_unit_id[..], true), ("missing-unit", false)] {
+            let (status, response) = send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/desk/usage")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &auth_w)
+                    .body(Body::from(
+                        json!({
+                            "unit_ids": [id],
+                            "usage": {"cache_write_tokens": 75}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["recorded"], matched);
+            assert_eq!(response["points_awarded"], 0);
+            if matched {
+                assert_eq!(response["reported_tokens"], 425);
+            } else {
+                assert_eq!(response["updated"], 0);
+            }
+        }
     }
 
     #[test]
