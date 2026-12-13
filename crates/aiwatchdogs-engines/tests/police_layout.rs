@@ -114,3 +114,45 @@ fn territory_totals_use_the_four_figures_on_the_same_line() {
         assert_eq!(read_head(id,&[(page,&format!("{truncated}\n9999999"))]).unevaluable_count,1,"{id}");
     }
 }
+
+#[test]
+fn bilingual_totals_do_not_borrow_from_surrounding_lines() {
+    for (id, page, line, amounts) in [
+        ("police-assam-2055-2026-27", 6, "2055 Police 542333.86 657884.51 664273.52 678510.95", [542333.86,657884.51,664273.52,678510.95]),
+        ("police-assam-4055-2026-27",4,"4055 Capital Outlay on Police 52736.75 59117.59 59317.59 35461.17",[52736.75,59117.59,59317.59,35461.17]),
+        ("police-telangana-4055-2026-27",21," బ 4055 Capital Outlay on Police 310,98.58 450,44.94 436,74.18 452,77.32",[31098.58,45044.94,43674.18,45277.32]),
+        ("police-puducherry-2055-2026-27",14,"351,12,33 335,83,54 374,68,94 மொத்தம் - Total - Major Head 392,24,58\nபெருந்தலைப்பு '2055' '2055'",[3511233.,3358354.,3746894.,3922458.]),
+        ("police-puducherry-4055-2026-27",29,"9,27,82 25,29,65 26,41,48 மொத்தம் - பெருந்தலைப்பு Total - Major Head '4055' 31,02,00",[92782.,252965.,264148.,310200.]),
+    ] {
+        let out=read_head(id,&[(page,&format!("\n 10 11 12 Total - Minor Head 13\n{line}\n99999"))]);
+        assert_eq!(out.unevaluable_count,0,"{id}");
+        let values=&out.engine_meta["readings"][0]["values"];
+        assert_eq!(["actual","be","re","be_next"].map(|k|values[k].as_f64().unwrap()),amounts,"{id}");
+    }
+}
+
+#[test]
+fn tamil_nadu_uses_the_revised_budget_column_and_does_not_compare_an_absent_budget() {
+    for (id, row, actual, re, be_next) in [
+        (
+            "police-tamil-nadu-2055-2026-27",
+            "2055 ககவல POLICE 10,763,07,20 11,490,23,20 12,435,99,57 12,814,33,04",
+            107630720.,
+            114902320.,
+            128143304.,
+        ),
+        (
+            "police-tamil-nadu-4055-2026-27",
+            "4055 ககவல தகற கறதத CAPITAL OUTLAY ON POLICE 137,72,02 408,18,63 353,54,08 508,89,39",
+            1377202.,
+            4081863.,
+            5088939.,
+        ),
+    ] {
+        let out = read_head(id, &[(2, &format!("Grant 22\n{row}"))]);
+        assert_eq!(out.unevaluable_count, 0, "{id}");
+        let values = &out.engine_meta["readings"][0]["values"];
+        assert_eq!(values, &json!({"actual":actual,"re":re,"be_next":be_next}));
+        assert_eq!(out.cleared_count + out.leads.len(), 1);
+    }
+}

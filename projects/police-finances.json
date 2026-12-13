@@ -926,7 +926,7 @@
               "parts": [
                 {
                   "page": 6,
-                  "pattern": "^2055\\s+\\d",
+                  "pattern": "^2055 Police [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+$",
                   "values": {
                     "actual": 1,
                     "be": 2,
@@ -1007,7 +1007,7 @@
               "parts": [
                 {
                   "page": 4,
-                  "pattern": "^4055\\s+\\d",
+                  "pattern": "^4055 Capital Outlay on Police [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+$",
                   "values": {
                     "actual": 1,
                     "be": 2,
@@ -2345,15 +2345,14 @@
               "parts": [
                 {
                   "page": 14,
-                  "pattern": "^Total - Major Head$",
+                  "pattern": "^[0-9,]+ [0-9,]+ [0-9,]+ [ஂ-௺ ]+ - Total - Major Head [0-9,]+$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 5
                   },
-                  "lines_before": 2,
-                  "lines_after": 2
+                  "lines_after": 1
                 }
               ],
               "years": {
@@ -2390,7 +2389,7 @@
         },
         "known_caveats": [
           "Police heads sit in Demand No. 17 Home, which also carries 2056 Jails, 2070 and 4070; only the 'Total - Major Head' rows for 2055 and 4055 are read.",
-          "Each total row is split over several extracted lines (figures and Tamil label, the quoted head code, then 'Total - Major Head' and the BE 2026-27 figure); the part joins neighbouring lines. Quoted codes like '2055' are not counted as numbers; the two lone '-' in the labels are tokens 3 and 4.",
+          "The four amounts share one printed total row. The two standalone dashes in its bilingual label occupy token positions 3 and 4. The quoted 2055 code follows on the next line and the quoted 4055 code sits inside its label.",
           "The 2055 total used is the combined Charged + Voted row (Charged is 10 / 5,00 / 17,03 / 5,00 thousand); separate Charged and Voted rows follow it.",
           "The URL contains a literal '&' in the path segment 'iii&iv'; the 2026-27 full budget was presented on 24 August 2026 after a Vote on Account."
         ]
@@ -2426,14 +2425,13 @@
               "parts": [
                 {
                   "page": 29,
-                  "pattern": "^Total - Major Head '4055'\\s+\\d",
+                  "pattern": "^[0-9,]+ [0-9,]+ [0-9,]+ [ஂ-௺ ]+ - [ஂ-௺ ]+ Total - Major Head '4055' [0-9,]+$",
                   "values": {
                     "actual": 0,
                     "be": 1,
                     "re": 2,
                     "be_next": 5
-                  },
-                  "lines_before": 2
+                  }
                 }
               ],
               "years": {
@@ -2470,7 +2468,7 @@
         },
         "known_caveats": [
           "Police heads sit in Demand No. 17 Home, which also carries 2056 Jails, 2070 and 4070; only the 'Total - Major Head' rows for 2055 and 4055 are read.",
-          "Each total row is split over several extracted lines (figures and Tamil label, the quoted head code, then 'Total - Major Head' and the BE 2026-27 figure); the part joins neighbouring lines. Quoted codes like '2055' are not counted as numbers; the two lone '-' in the labels are tokens 3 and 4.",
+          "The four amounts share one printed total row. The two standalone dashes in its bilingual label occupy token positions 3 and 4. The quoted 2055 code follows on the next line and the quoted 4055 code sits inside its label.",
           "The 2055 total used is the combined Charged + Voted row (Charged is 10 / 5,00 / 17,03 / 5,00 thousand); separate Charged and Voted rows follow it.",
           "The URL contains a literal '&' in the path segment 'iii&iv'; the 2026-27 full budget was presented on 24 August 2026 after a Vote on Account."
         ]
@@ -2479,7 +2477,7 @@
     {
       "id": "police-tamil-nadu-2055-2026-27",
       "title": "Tamil Nadu Police: revenue spending, Major Head 2055 (Tamil Nadu Budget 2026-27)",
-      "instructions": "Fetch the official Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police, verify the SHA-256, and run P1 on Major Head 2055 'Police' for Tamil Nadu (page 2). Compare BE 2026-27 with RE 2025-26. Flag the head if RE repeats BE exactly. Figures are Rs thousand. Cite page and printed line for every figure.",
+      "instructions": "Fetch the official Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police, verify the SHA-256, and run P1 on Major Head 2055 'Police' for Tamil Nadu (page 2). Compare the revised budget for 2026-27 with RE 2025-26. The 2025-26 budget estimate is absent, so omit the same-year equality check. Figures are Rs thousand. Cite page and printed line for every figure.",
       "dataset_key": "tamil-nadu-police-revenue-fy2026-27",
       "type": "run_check",
       "estimated_tokens": 300000,
@@ -2493,10 +2491,10 @@
         "artifact_title": "Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police (Home, Prohibition and Excise Department) (176 pages, Rs thousand)",
         "jurisdiction": "State:Tamil Nadu",
         "fiscal_year": "FY2024-27",
-        "description": "Tamil Nadu Police, Major Head 2055 'Police': Accounts 2024-25, RE 2025-26, BE 2026-27.",
+        "description": "Tamil Nadu Police, Major Head 2055 'Police': Accounts 2024-25, RE 2025-26, Revised Budget Estimate 2026-27.",
         "context": {
           "suggested_authority": "Home Department, Government of Tamil Nadu",
-          "flag_re_equals_be": true,
+          "flag_re_equals_be": false,
           "budget_lines": [
             {
               "key": "tamil-nadu-police-2055",
@@ -2537,14 +2535,14 @@
           "The Budget Estimate 2025-26 for this head (12,305,50,74 thousand) is printed only in the Interim Budget edition of the same demand, https://financedept.tn.gov.in/en/my-documents/2020/07/DemandBook_22-2.pdf (sha256 148cc6784134cbc1c49de9bcaffa5310acbf8538fdba9848ab2d47cf7d7d877e), page 2, whose columns are Accounts 2024-25, BE 2025-26, RE 2025-26, BE 2026-27 (interim).",
           "Figures are net expenditure in Rs thousand with Tamil Nadu digit grouping (10,763,07,20 = 1,07,63,07,20 thousand = Rs 10,763.07 crore). The head code 2055 is itself the first numeric token on the line.",
           "The row is the Demand No. 22 abstract by major head. The State-wide Annual Financial Statement (Revised Budget, Publication No. 61) prints the same RE 2025-26, Interim BE and Revised BE for Major Head 2055, and Accounts 2024-25 of 10,763,06,98 thousand against 10,763,07,20 in this demand book (22 thousand lower).",
-          "For Major Head 4055 the Tamil label wraps, so the head code sits two extracted lines above the figures; the row is read as the 'CAPITAL OUTLAY ON POLICE' line together with the two lines before it."
+          "The printed 4055 row contains the head code, Tamil and English labels and all four figures. Read the final column for the revised budget."
         ]
       }
     },
     {
       "id": "police-tamil-nadu-4055-2026-27",
       "title": "Tamil Nadu Police: capital outlay, Major Head 4055 (Tamil Nadu Budget 2026-27)",
-      "instructions": "Fetch the official Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police, verify the SHA-256, and run P1 on Major Head 4055 'Capital Outlay on Police' for Tamil Nadu (page 2). Compare BE 2026-27 with RE 2025-26. Flag the head if RE repeats BE exactly. Figures are Rs thousand. Cite page and printed line for every figure.",
+      "instructions": "Fetch the official Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police, verify the SHA-256, and run P1 on Major Head 4055 'Capital Outlay on Police' for Tamil Nadu (page 2). Compare the revised budget for 2026-27 with RE 2025-26. The 2025-26 budget estimate is absent, so omit the same-year equality check. Figures are Rs thousand. Cite page and printed line for every figure.",
       "dataset_key": "tamil-nadu-police-capital-fy2026-27",
       "type": "run_check",
       "estimated_tokens": 300000,
@@ -2558,10 +2556,10 @@
         "artifact_title": "Tamil Nadu Detailed Demand for Grant, Revised Budget Estimate 2026-27, Demand No. 22 Police (Home, Prohibition and Excise Department) (176 pages, Rs thousand)",
         "jurisdiction": "State:Tamil Nadu",
         "fiscal_year": "FY2024-27",
-        "description": "Tamil Nadu Police, Major Head 4055 'Capital Outlay on Police': Accounts 2024-25, RE 2025-26, BE 2026-27.",
+        "description": "Tamil Nadu Police, Major Head 4055 'Capital Outlay on Police': Accounts 2024-25, RE 2025-26, Revised Budget Estimate 2026-27.",
         "context": {
           "suggested_authority": "Home Department, Government of Tamil Nadu",
-          "flag_re_equals_be": true,
+          "flag_re_equals_be": false,
           "budget_lines": [
             {
               "key": "tamil-nadu-police-4055",
@@ -2571,13 +2569,12 @@
               "parts": [
                 {
                   "page": 2,
-                  "pattern": "^CAPITAL OUTLAY ON POLICE\\s+\\d",
+                  "pattern": "^4055 [ஂ-௺ ]+ CAPITAL OUTLAY ON POLICE [0-9,]+ [0-9,]+ [0-9,]+ [0-9,]+$",
                   "values": {
                     "actual": 1,
                     "re": 2,
                     "be_next": 4
-                  },
-                  "lines_before": 2
+                  }
                 }
               ],
               "years": {
@@ -2603,7 +2600,7 @@
           "The Budget Estimate 2025-26 for this head (12,305,50,74 thousand) is printed only in the Interim Budget edition of the same demand, https://financedept.tn.gov.in/en/my-documents/2020/07/DemandBook_22-2.pdf (sha256 148cc6784134cbc1c49de9bcaffa5310acbf8538fdba9848ab2d47cf7d7d877e), page 2, whose columns are Accounts 2024-25, BE 2025-26, RE 2025-26, BE 2026-27 (interim).",
           "Figures are net expenditure in Rs thousand with Tamil Nadu digit grouping (10,763,07,20 = 1,07,63,07,20 thousand = Rs 10,763.07 crore). The head code 2055 is itself the first numeric token on the line.",
           "The row is the Demand No. 22 abstract by major head. The State-wide Annual Financial Statement (Revised Budget, Publication No. 61) prints the same RE 2025-26, Interim BE and Revised BE for Major Head 2055, and Accounts 2024-25 of 10,763,06,98 thousand against 10,763,07,20 in this demand book (22 thousand lower).",
-          "For Major Head 4055 the Tamil label wraps, so the head code sits two extracted lines above the figures; the row is read as the 'CAPITAL OUTLAY ON POLICE' line together with the two lines before it."
+          "The printed 4055 row contains the head code, Tamil and English labels and all four figures. Read the final column for the revised budget."
         ]
       }
     },
@@ -2715,7 +2712,7 @@
               "parts": [
                 {
                   "page": 21,
-                  "pattern": "^\\s*4055\\s+Capital Outlay on Police\\s+\\d",
+                  "pattern": "^[^0-9-]*4055 Capital Outlay on Police [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+ [0-9,]+\\.[0-9]+$",
                   "values": {
                     "actual": 1,
                     "be": 2,
@@ -2759,7 +2756,7 @@
         "known_caveats": [
           "Source is the Annual Financial Statement volume (major-head summary, one State-wide row per major head), not Volume III-3 (Law and Home Departments), which prints a separate 'Total 2055' per head of department.",
           "The head code (2055 / 4055) is numeric token 0; the four figures are tokens 1-4 in printed order (Accounts 2024-25, BE 2025-26, RE 2025-26, BE 2026-27). Figures are Rs lakh with Indian grouping (10900,00.32 = Rs 10,90,000.32 lakh). The Telugu label text extracts poorly but the English label and figures are clean.",
-          "The 2055 line begins with an invisible non-ASCII character left over from the Telugu label, so its pattern is word-boundary anchored (\\b2055) rather than line-start anchored; only one line on page 16 matches."
+          "The Telugu label can leave extra glyphs before the head code. The four numeric columns follow the English label."
         ]
       }
     },
