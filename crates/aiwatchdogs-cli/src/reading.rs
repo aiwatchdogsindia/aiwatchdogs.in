@@ -2529,21 +2529,8 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
             Value::Array(unwrapped_readings.clone()),
         );
 
-        let mut verif_tmpl = Map::new();
-        verif_tmpl.insert(
-            "verdict".into(),
-            json!("<confirm | dispute | reject_false_positive | needs_review | flag_pii_or_legal>"),
-        );
-        verif_tmpl.insert(
-            "checks".into(),
-            json!({
-                "bytes_digest": "<pass | fail | unrecorded>",
-                "deterministic_reproduction": "<pass | fail | unrecorded>",
-                "metric_tolerance": "<pass | fail | unrecorded>",
-                "neutrality_privacy": "<pass | fail | unrecorded>",
-            }),
-        );
-        verif_tmpl.insert("reproduced_metrics".into(), json!({}));
+        let mut verif_tmpl =
+            aiwatchdogs_core::metrics::peer_review_fields(f_obj.get("anomaly_metrics"));
         if !unwrapped_readings.is_empty() {
             verif_tmpl.insert(
             "verified_citations".into(),
@@ -3076,7 +3063,7 @@ mod tests {
             let lease = json!({"task":{"id":"review","task_type":" Peer_Verify ","methodology_code":method,
                 "target_finding_id":"f1","payload":{"source_url":"https://example.org/original.pdf",
                 "context":{"secondary_url":"https://example.org/other.pdf"},"extra":"ignore",
-                "finding":{"id":"f1","title":"District count","engine_version":"actual"}}}});
+                "finding":{"id":"f1","title":"District count","engine_version":"actual","anomaly_metrics":{"change":[0.25,0.0],"missing":false}}}}});
             let bundle = build_coding_agent_swarm_bundle(
                 &lease,
                 &BTreeMap::new(),
@@ -3097,6 +3084,11 @@ mod tests {
             assert!(metadata.get("extra").is_none());
             let tmpl = &bundle["submission_template"]["verification"];
             assert_eq!(tmpl["engine_version"], "actual");
+            assert_eq!(
+                tmpl["reproduced_metrics"]["change"],
+                json!(["<number>", "<number>"])
+            );
+            assert_eq!(tmpl["reproduced_metrics"]["missing"], "<true | false>");
             assert!(tmpl.get("ruleset_version").is_none());
             assert!(tmpl.get("verified_citations").is_none());
             assert!(tmpl["verdict"].as_str().unwrap().contains("needs_review"));

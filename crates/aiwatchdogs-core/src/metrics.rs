@@ -5,6 +5,70 @@ use crate::MAX_VALUE_PII_DEPTH;
 use serde_json::{json, Map, Value};
 use std::fmt::Write;
 
+pub const CANONICAL_CHECKS: &[&str] = &[
+    "bytes_digest",
+    "deterministic_reproduction",
+    "metric_tolerance",
+    "neutrality_privacy",
+];
+
+pub const KNOWN_DISPUTE_VERDICTS: &[&str] = &[
+    "dispute",
+    "reject_false_positive",
+    "needs_review",
+    "flag_pii_or_legal",
+];
+
+fn metric_placeholder(key: &str, value: &Value, depth: usize) -> Value {
+    if depth > MAX_VALUE_PII_DEPTH {
+        return Value::Null;
+    }
+    match value {
+        Value::Number(_) => json!("<number>"),
+        Value::Bool(_) => json!("<true | false>"),
+        Value::String(_) => json!(format!("<{key}>")),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), metric_placeholder(k, v, depth + 1)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| metric_placeholder(key, v, depth + 1))
+                .collect(),
+        ),
+        Value::Null => Value::Null,
+    }
+}
+
+/// Shared prompts for manual verification and adjudication. The form
+/// preserves the evidence structure without entering any observations.
+pub fn peer_review_fields(metrics: Option<&Value>) -> Map<String, Value> {
+    let checks: Map<String, Value> = CANONICAL_CHECKS
+        .iter()
+        .map(|key| ((*key).to_string(), json!("<pass | fail | unrecorded>")))
+        .collect();
+    let reproduced: Map<String, Value> = metrics
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (key.clone(), metric_placeholder(key, value, 1)))
+        .collect();
+    let mut fields = Map::new();
+    fields.insert(
+        "verdict".into(),
+        json!(format!(
+            "<confirm | {}>",
+            KNOWN_DISPUTE_VERDICTS.join(" | ")
+        )),
+    );
+    fields.insert("checks".into(), Value::Object(checks));
+    fields.insert("reproduced_metrics".into(), Value::Object(reproduced));
+    fields
+}
+
 /// Scan workload is a task metric. A task can emit many leads with overlapping
 /// exposures, or carry no financial information at all.
 pub fn reported_audited_inr(metrics: &Value, payload: &Value) -> Result<Option<f64>, String> {
