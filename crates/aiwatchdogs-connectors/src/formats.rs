@@ -2911,15 +2911,29 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
             &mut materialized_cells,
         )?;
 
-        let mut tender_ocids: HashSet<String> = HashSet::new();
-        for t in &tenders {
+        // A procurement can occur on several rows. None means that
+        // this key alone no longer identifies a single tender.
+        let mut tender_by_ocid = HashMap::new();
+        let mut tender_by_id = HashMap::new();
+        for (i, t) in tenders.iter().enumerate() {
             let ocid = val_to_str(t.get("ocid"));
-            if !ocid.is_empty() {
-                tender_ocids.insert(ocid);
+            if ocid.is_empty() {
+                continue;
+            }
+            tender_by_ocid
+                .entry(ocid.clone())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(i));
+            let id = val_to_str(t.get("tender/id"));
+            if !id.is_empty() {
+                tender_by_id
+                    .entry((ocid, id))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(i));
             }
         }
 
-        let mut awards_by_ocid: HashMap<String, Vec<&Map<String, Value>>> = HashMap::new();
+        let mut awards_by_tender: HashMap<usize, Vec<&Map<String, Value>>> = HashMap::new();
         let mut orphan_ocid_order: Vec<String> = Vec::new();
         let mut orphan_awards_by_ocid: HashMap<String, Vec<&Map<String, Value>>> = HashMap::new();
         let mut unkeyed_awards: Vec<&Map<String, Value>> = Vec::new();
@@ -2928,8 +2942,23 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
             let ocid = val_to_str(aw.get("ocid"));
             if ocid.is_empty() {
                 unkeyed_awards.push(aw);
-            } else if tender_ocids.contains(&ocid) {
-                awards_by_ocid.entry(ocid).or_default().push(aw);
+            } else if let Some(unique) = tender_by_ocid.get(&ocid) {
+                let id = val_to_str(aw.get("tender/id"));
+                let index=match unique {
+                    Some(i) => {
+                        let tender_id=val_to_str(tenders[*i].get("tender/id"));
+                        if !id.is_empty() && !tender_id.is_empty() && id!=tender_id {
+                            return Err(ConnectorError::Parse(
+                                "XLSX award and tender reference different tender IDs.".into()
+                            ));
+                        }
+                        *i
+                    }
+                    None => tender_by_id.get(&(ocid,id)).copied().flatten().ok_or_else(||
+                        ConnectorError::Parse("Ambiguous XLSX award join: shared OCID requires one matching tender ID.".into())
+                    )?,
+                };
+                awards_by_tender.entry(index).or_default().push(aw);
             } else {
                 if !orphan_awards_by_ocid.contains_key(&ocid) {
                     orphan_ocid_order.push(ocid.clone());
@@ -2953,18 +2982,15 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
                 &mut join_materialized_bytes,
                 max_materialized_bytes,
             )?;
-            let ocid = val_to_str(t.get("ocid"));
             let mut base = t.clone();
-            if !ocid.is_empty() {
-                if let Some(matching) = awards_by_ocid.get(&ocid) {
-                    merge_award_rows_into_base(
-                        &mut base,
-                        matching,
-                        &mut total_join_entries,
-                        &mut join_materialized_bytes,
-                        max_materialized_bytes,
-                    )?;
-                }
+            if let Some(matching) = awards_by_tender.get(&i) {
+                merge_award_rows_into_base(
+                    &mut base,
+                    matching,
+                    &mut total_join_entries,
+                    &mut join_materialized_bytes,
+                    max_materialized_bytes,
+                )?;
             }
             if assume_currency_inr {
                 base.entry("assume_currency_inr".to_string())
@@ -10664,6 +10690,68 @@ mod tests {
         Ok(normalize_ocds_flat_row(&tender, "test.xlsx", 2))
     }
 
+    fn parse_two_tender_sheet(
+        second_ocid: &str,
+        tender_b: &str,
+        award_ref: &str,
+    ) -> Result<ParsedXlsx, ConnectorError> {
+        let tenders = format!(
+            r#"<worksheet><sheetData>
+            <row><c t="inlineStr"><is><t>ocid</t></is></c><c t="inlineStr"><is><t>tender/id</t></is></c></row>
+            <row><c t="inlineStr"><is><t>shared</t></is></c><c t="inlineStr"><is><t>A</t></is></c></row>
+            <row><c t="inlineStr"><is><t>{second_ocid}</t></is></c><c t="inlineStr"><is><t>{tender_b}</t></is></c></row>
+        </sheetData></worksheet>"#
+        );
+        let awards = format!(
+            r#"<worksheet><sheetData>
+            <row><c t="inlineStr"><is><t>ocid</t></is></c><c t="inlineStr"><is><t>tender/id</t></is></c>
+            <c t="inlineStr"><is><t>awards/0/value/amount</t></is></c><c t="inlineStr"><is><t>awards/0/value/currency</t></is></c></row>
+            <row><c t="inlineStr"><is><t>shared</t></is></c><c t="inlineStr"><is><t>{award_ref}</t></is></c>
+            <c><v>700</v></c><c t="inlineStr"><is><t>INR</t></is></c></row>
+        </sheetData></worksheet>"#
+        );
+        let workbook = make_xlsx(&[("tenders", &tenders), ("awards", &awards)], "worksheets/");
+        parse_xlsx_bytes(
+            &workbook,
+            "data.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+    }
+
+    #[test]
+    fn tender_joins_use_explicit_id_to_resolve_shared_procurements() {
+        let parsed = parse_two_tender_sheet("shared", "B", "B").unwrap();
+        assert_eq!(parsed.records.len(), 2);
+        assert_eq!(parsed.records[0]["tender_id"], "A");
+        assert!(parsed.records[0]["total_award_value_inr"].is_null());
+        assert_eq!(parsed.records[1]["total_award_value_inr"], 700.0);
+    }
+
+    #[test]
+    fn tender_joins_reject_missing_conflicting_and_nonunique_references() {
+        for (second, reference) in [("B", ""), ("A", "A"), ("B", "C")] {
+            assert!(matches!(
+                parse_two_tender_sheet("shared", second, reference),
+                Err(ConnectorError::Parse(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn tender_joins_check_explicit_references_even_for_unique_procurements() {
+        assert!(matches!(
+            parse_two_tender_sheet("other", "B", "B"),
+            Err(ConnectorError::Parse(_))
+        ));
+        let parsed = parse_two_tender_sheet("other", "B", "").unwrap();
+        assert_eq!(parsed.records[0]["total_award_value_inr"], 700.0);
+        assert!(parsed.records[1]["total_award_value_inr"].is_null());
+    }
+
     #[test]
     fn spreadsheet_award_repeats_do_not_multiply_spend() {
         let tender = json!({"ocid":"ocds-1","tender/id":"T1","awards/0/id":"A1","awards/0/value/amount":"250","awards/0/value/currency":"INR"});
@@ -14516,11 +14604,27 @@ mod tests {
             DEFAULT_MAX_PARSE_ROWS,
             None,
         )
-        .expect_err("tenders+awards join exceeding 64 MiB materialized bytes must fail");
+        .expect_err("ambiguous workbook must fail before multiplying award rows");
         assert!(
-            matches!(err_amp, ConnectorError::SizeLimitExceeded(_)),
-            "expected SizeLimitExceeded, got {err_amp:?}"
+            matches!(err_amp, ConnectorError::Parse(ref msg) if msg.contains("Ambiguous XLSX award join"))
         );
+
+        // Verify the byte budget independently on a valid one-to-one join
+        // now that the many-to-many fixture is rejected before allocation.
+        let award = json!({"awards/0/note":big_str});
+        let mut used_bytes = DEFAULT_MAX_XLSX_MATERIALIZED_BYTES - 100;
+        let mut base = Map::new();
+        assert!(matches!(
+            merge_award_rows_into_base(
+                &mut base,
+                &[award.as_object().unwrap()],
+                &mut 0,
+                &mut used_bytes,
+                DEFAULT_MAX_XLSX_MATERIALIZED_BYTES
+            ),
+            Err(ConnectorError::SizeLimitExceeded(_))
+        ));
+        assert!(base.is_empty());
 
         // 2. `max_parse_rows` enforced on `orphan_ocid_order` (2 tenders + 2 orphan awards = 4 > 3).
         let t_two = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
