@@ -74,7 +74,7 @@ use aiwatchdogs_core::safety::{
     compute_sha256, contains_pii_in_value, scan_forbidden_terms, scrub_pii,
 };
 use aiwatchdogs_engines::gigw_matrix::{
-    normalize_website_domain, validate_website_report, website_batch_domains,
+    validate_website_submission, verify_website_coverage, website_batch_domains, WebsiteAssignment,
 };
 use aiwatchdogs_engines::reading_verifier::verify_document_extraction;
 use aiwatchdogs_engines::registry::{is_supported_methodology, list_engines, run_engine};
@@ -2931,76 +2931,30 @@ fn resolve_w1_expected_domains(
     project_slug: Option<&str>,
     base_dir: Option<&Path>,
 ) -> Result<HashSet<String>, String> {
-    let empty = Map::new();
-    let payload = unit
-        .get("payload")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
-    let mut expected = HashSet::new();
-
-    for key in ["expected_domains", "domains", "hosts"] {
-        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(dom) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    expected.insert(normalize_website_domain(dom));
-                }
-            }
-        }
-    }
-    if !expected.is_empty() {
-        return Ok(expected);
-    }
-
+    let payload = &unit["payload"];
+    let assignment = WebsiteAssignment::from_payload(payload)?;
     let inputs = unit
         .get("inputs")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let primary = inputs
-        .iter()
-        .find(|input| input["name"] == "primary-source");
-    fn extract_pin(val: Option<&Value>) -> Result<Option<&str>, String> {
-        match val {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) => {
-                let trimmed = s.trim();
-                Ok((!trimmed.is_empty()).then_some(trimmed))
-            }
-            Some(_) => Err("Assigned W1 batch CSV checksum mismatch".to_owned()),
-        }
+    let mut primary_sources = inputs.iter().filter(|v| v["name"] == "primary-source");
+    let primary = primary_sources.next();
+    if primary_sources.next().is_some() {
+        return Err("W1 unit has multiple primary-source inputs".into());
     }
-    let mut payload_pin: Option<&str> = None;
-    for raw in [
-        payload.get("expected_sha256"),
-        payload.get("artifact_sha256"),
-    ] {
-        if let Some(pin) = extract_pin(raw)? {
-            payload_pin = Some(pin);
-            break;
-        }
-    }
-    let check_batch = |bytes: &[u8], input: Option<&Value>| -> Result<HashSet<String>, String> {
-        let got = compute_sha256(bytes);
-        let input_pin = extract_pin(input.and_then(|v| v.get("sha256")))?;
-        for pin in [payload_pin, input_pin].into_iter().flatten() {
-            if !pin.eq_ignore_ascii_case(&got) {
-                return Err("Assigned W1 batch CSV checksum mismatch".to_owned());
-            }
-        }
-        website_batch_domains(bytes)
-    };
-
     // A named primary source can coexist with non-CSV supporting material.
     // Without a named primary-source, skip non-CSV inline_text guidance entries
     // so they do not abort resolution before a CSV input URL is checked.
     let mut first_inline_err: Option<String> = None;
+    let mut expected = None;
     if let Some(primary_input) = primary {
         if let Some(inline) = primary_input
             .get("inline_text")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            expected.extend(check_batch(inline.as_bytes(), Some(primary_input))?);
+            return assignment.check_batch(inline.as_bytes(), Some(primary_input));
         }
     } else {
         for input in inputs {
@@ -3011,7 +2965,11 @@ fn resolve_w1_expected_domains(
             {
                 match website_batch_domains(inline.as_bytes()) {
                     Ok(_) => {
-                        expected.extend(check_batch(inline.as_bytes(), Some(input))?);
+                        let batch = assignment.check_batch(inline.as_bytes(), Some(input))?;
+                        if expected.as_ref().is_some_and(|other| other != &batch) {
+                            return Err("W1 inline batch inputs disagree".into());
+                        }
+                        expected = Some(batch);
                     }
                     Err(err) => {
                         if first_inline_err.is_none() {
@@ -3022,7 +2980,7 @@ fn resolve_w1_expected_domains(
             }
         }
     }
-    if !expected.is_empty() {
+    if let Some(expected) = expected {
         return Ok(expected);
     }
 
@@ -3035,7 +2993,7 @@ fn resolve_w1_expected_domains(
                     .filter_map(|k| v.get(k).and_then(Value::as_str))
                     .map(str::trim)
                     .any(|s| {
-                        s.split('?')
+                        s.split(['?', '#'])
                             .next()
                             .unwrap_or(s)
                             .rsplit(['/', '\\'])
@@ -3051,26 +3009,23 @@ fn resolve_w1_expected_domains(
                 .iter()
                 .find(|v| v["url"].is_string() || v["uri"].is_string())
         });
-    let retrieval_ref = [
-        payload.get("retrieval_url"),
-        payload.get("dataset_url"),
-        csv_input.and_then(|v| v.get("url")),
-        csv_input.and_then(|v| v.get("uri")),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_str)
-    .map(str::trim)
-    .find(|s| !s.is_empty())
-    .ok_or_else(|| {
-        first_inline_err.unwrap_or_else(|| {
-            "W1 unit has neither explicit expected_domains nor a pinned batch CSV retrieval_url"
-                .to_string()
-        })
-    })?;
+    let Some(retrieval_ref) = aiwatchdogs_core::evidence::task_field(
+        payload,
+        &["retrieval_url", "dataset_url"],
+    )
+    .or_else(|| {
+        csv_input.and_then(|input| aiwatchdogs_core::evidence::task_field(input, &["url", "uri"]))
+    }) else {
+        if primary.is_some() {
+            return Err("W1 primary source has no batch CSV".into());
+        }
+        return assignment
+            .without_batch()
+            .map_err(|err| first_inline_err.unwrap_or(err));
+    };
 
     let file_name = retrieval_ref
-        .split('?')
+        .split(['?', '#'])
         .next()
         .unwrap_or(retrieval_ref)
         .rsplit(['/', '\\'])
@@ -3169,7 +3124,7 @@ fn resolve_w1_expected_domains(
     let bytes = raw_bytes.ok_or_else(|| {
         format!("Assigned W1 batch CSV '{slug}/{file_name}' could not be located cleanly")
     })?;
-    check_batch(&bytes, csv_input)
+    assignment.check_batch(&bytes, csv_input)
 }
 
 fn emit_verifier_verdict(verdict: &str, notes: &str, code: u8) -> ExitCode {
@@ -3299,12 +3254,29 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
         .and_then(Value::as_str)
         .unwrap_or("");
 
+    let assigned_project = unit_val
+        .as_ref()
+        .and_then(|u| u["mission_slug"].as_str())
+        .filter(|s| !s.is_empty());
+    let worker_project = args
+        .project_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if matches!((assigned_project, worker_project), (Some(a), Some(b)) if a != b) {
+        return emit_verifier_verdict(
+            "rejected",
+            "Assigned project disagrees with CSC_PROJECT_SLUG.",
+            1,
+        );
+    }
     let is_w1 = method == "W1"
         || eff_outcome == "observations"
-        || args
-            .project_slug
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("gov-pages"));
+        || worker_project.or(assigned_project).is_some_and(|s| {
+            s.eq_ignore_ascii_case(
+                aiwatchdogs_projects::catalog::GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG,
+            ) || s.to_ascii_lowercase().contains("gov-pages")
+        });
 
     if is_w1 {
         if !eff_outcome.is_empty() && eff_outcome != "observations" {
@@ -3314,13 +3286,17 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
                 1,
             );
         }
-        if let Err(err) = validate_website_report(&artifact_val) {
-            return emit_verifier_verdict(
-                "rejected",
-                &format!("Website observation report invalid: {err}"),
-                1,
-            );
-        }
+        let mut report = artifact_val;
+        let submitted_domains = match validate_website_submission(&mut report) {
+            Ok(domains) => domains,
+            Err(err) => {
+                return emit_verifier_verdict(
+                    "rejected",
+                    &format!("Website observation report invalid: {err}"),
+                    1,
+                )
+            }
+        };
         if let Some(ref unit) = unit_val {
             let expected_domains = match resolve_w1_expected_domains(
                 unit,
@@ -3331,54 +3307,10 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
                 Ok(d) => d,
                 Err(e) => return emit_verifier_verdict("rejected", &e, 1),
             };
-            let rows: Vec<&Map<String, Value>> = match &artifact_val {
-                Value::Array(arr) => arr.iter().filter_map(Value::as_object).collect(),
-                Value::Object(map) => {
-                    if let Some(Value::Array(arr)) = map.get("observations") {
-                        arr.iter().filter_map(Value::as_object).collect()
-                    } else {
-                        vec![map]
-                    }
-                }
-                _ => Vec::new(),
-            };
-            let submitted_domains: HashSet<String> = rows
-                .iter()
-                .filter_map(|r| r.get("domain").and_then(Value::as_str))
-                .map(normalize_website_domain)
-                .filter(|d| !d.is_empty())
-                .collect();
-            let mut missing: Vec<&str> = expected_domains
-                .difference(&submitted_domains)
-                .map(String::as_str)
-                .collect();
-            let mut unexpected: Vec<&str> = submitted_domains
-                .difference(&expected_domains)
-                .map(String::as_str)
-                .collect();
-            missing.sort_unstable();
-            unexpected.sort_unstable();
-            if !missing.is_empty() || !unexpected.is_empty() {
-                let mut parts = Vec::new();
-                if !missing.is_empty() {
-                    let preview: Vec<&str> = missing.iter().copied().take(5).collect();
-                    parts.push(format!(
-                        "missing {} assigned host(s) (e.g. {})",
-                        missing.len(),
-                        preview.join(", ")
-                    ));
-                }
-                if !unexpected.is_empty() {
-                    let preview: Vec<&str> = unexpected.iter().copied().take(5).collect();
-                    parts.push(format!(
-                        "unexpected {} host(s) (e.g. {})",
-                        unexpected.len(),
-                        preview.join(", ")
-                    ));
-                }
+            if let Err(err) = verify_website_coverage(&submitted_domains, &expected_domains) {
                 return emit_verifier_verdict(
                     "rejected",
-                    &format!("Website batch coverage mismatch: {}", parts.join("; ")),
+                    &format!("Website batch coverage mismatch: {err}"),
                     1,
                 );
             }
@@ -8296,6 +8228,43 @@ mod tests {
             domains,
             HashSet::from(["alpha.gov.in".to_string(), "beta.nic.in".to_string()])
         );
+    }
+
+    #[test]
+    fn w1_coverage_checks_explicit_host_lists_as_a_complete_assignment() {
+        let csv = "domain\nalpha.gov.in\nbeta.nic.in\n";
+        let pin = compute_sha256(csv.as_bytes());
+        let primary = json!({"name":"primary-source","inline_text":csv,"sha256":pin});
+        let mut accepted = vec![];
+        for invalid in [
+            json!({"payload":{"expected_domains":["alpha.gov.in",null]}}),
+            json!({"payload":{"hosts":["", "alpha.gov.in"]}}),
+            json!({"payload":{"domains":["alpha.gov.in", "alpha.example.com"]}}),
+            json!({"payload":{"hosts":["alpha.gov.in","WWW.alpha.gov.in."]}}),
+            json!({"payload":{"expected_domains":["alpha.gov.in"], "domains":["beta.nic.in"]}}),
+            json!({"payload":{"expected_domains":"alpha.gov.in"}, "inputs":[primary]}),
+            json!({"payload":{"expected_domains":["alpha.gov.in"]}, "inputs":[primary]}),
+            json!({"payload":{"expected_sha256":pin,"artifact_sha256":"f".repeat(64)}, "inputs":[primary]}),
+            json!({"inputs":[primary,{"name":"primary-source","inline_text":"alpha.gov.in\n"}]}),
+        ] {
+            if resolve_w1_expected_domains(&invalid, None, None, None).is_ok() {
+                accepted.push(invalid);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted malformed assignments: {accepted:?}"
+        );
+        for valid in [
+            json!({"payload":{"expected_domains":["alpha.gov.in","beta.nic.in"]}}),
+            json!({"payload":{"hosts":["ALPHA.GOV.IN.","beta.nic.in"], "domains":["beta.nic.in","alpha.gov.in"]},"inputs":[primary]}),
+            json!({"payload":{"domains":[], "hosts":null},"inputs":[primary]}),
+        ] {
+            assert_eq!(
+                resolve_w1_expected_domains(&valid, None, None, None).unwrap(),
+                HashSet::from(["alpha.gov.in".to_owned(), "beta.nic.in".to_owned()])
+            );
+        }
     }
 
     #[test]

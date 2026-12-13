@@ -147,8 +147,9 @@ fn is_regular_non_symlink_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn read_regular_manifest_bytes_and_meta(
+fn read_regular_project_file_and_meta(
     path: &Path,
+    limit: u64,
 ) -> Result<(Vec<u8>, CatalogIndexFileMeta), String> {
     let sym_meta = fs::symlink_metadata(path).map_err(|e| {
         format!(
@@ -162,12 +163,12 @@ fn read_regular_manifest_bytes_and_meta(
             path.display()
         ));
     }
-    if sym_meta.len() > MAX_PROJECT_JSON_BYTES {
+    if sym_meta.len() > limit {
         return Err(format!(
             "Project manifest '{}' size ({} bytes) exceeds maximum limit of {} bytes.",
             path.display(),
             sym_meta.len(),
-            MAX_PROJECT_JSON_BYTES
+            limit
         ));
     }
     let file = open_regular_file_nofollow(path)
@@ -194,27 +195,64 @@ fn read_regular_manifest_bytes_and_meta(
             ));
         }
     }
-    if fd_meta.len() > MAX_PROJECT_JSON_BYTES {
+    if fd_meta.len() > limit {
         return Err(format!(
             "Project manifest '{}' size ({} bytes) exceeds maximum limit of {} bytes.",
             path.display(),
             fd_meta.len(),
-            MAX_PROJECT_JSON_BYTES
+            limit
         ));
     }
     let entry_meta = meta_to_index_entry(path, &fd_meta);
     let mut bytes = Vec::with_capacity((fd_meta.len() as usize).min(1024 * 1024));
-    file.take(MAX_PROJECT_JSON_BYTES.saturating_add(1))
+    file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Failed reading project manifest '{}': {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_PROJECT_JSON_BYTES {
+    if bytes.len() as u64 > limit {
         return Err(format!(
             "Project manifest '{}' exceeded maximum read limit of {} bytes.",
             path.display(),
-            MAX_PROJECT_JSON_BYTES
+            limit
         ));
     }
     Ok((bytes, entry_meta))
+}
+
+fn read_regular_manifest_bytes_and_meta(
+    path: &Path,
+) -> Result<(Vec<u8>, CatalogIndexFileMeta), String> {
+    read_regular_project_file_and_meta(path, MAX_PROJECT_JSON_BYTES)
+}
+
+/// Use the same file checks and size limit for published website batches
+/// and for the evidence used to verify a submission.
+pub fn read_website_batch_file(
+    projects_dir: &Path,
+    mission_slug: &str,
+    filename: &str,
+) -> Result<Vec<u8>, String> {
+    // Match the CLI's 8 MiB maximum protocol input.
+    const MAX_WEBSITE_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+    if mission_slug.is_empty()
+        || !mission_slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || !filename.ends_with(".csv")
+        || filename.contains(['/', '\\', ':'])
+        || filename.contains("..")
+    {
+        return Err("Invalid website batch filename or project slug".into());
+    }
+    let root = projects_dir
+        .canonicalize()
+        .map_err(|_| "Missing projects directory")?;
+    let directory = root.join(mission_slug);
+    if directory.canonicalize().as_ref().ok() != Some(&directory) {
+        return Err("Invalid website batch directory".into());
+    }
+    read_regular_project_file_and_meta(&directory.join(filename), MAX_WEBSITE_BATCH_BYTES)
+        .map(|(bytes, _)| bytes)
+        .map_err(|_| format!("Assigned W1 batch CSV '{mission_slug}/{filename}' is unavailable or exceeds the size limit"))
 }
 
 pub(crate) fn read_regular_project_bytes_bounded(path: &Path) -> Result<Vec<u8>, String> {

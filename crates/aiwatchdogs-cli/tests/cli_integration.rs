@@ -2047,6 +2047,28 @@ fn verify_submission_reads_a_claimed_w1_unit_and_checks_its_assignment() {
             .status
             .success()
     };
+    // A project-only unit without a stage must still run the website verifier.
+    for slug in ["gov-pages", "gov-in-public-information"] {
+        let unit = json!({"id":"w1-1","project":slug,"payload":{"domains":["ministry.gov.in"]}});
+        assert!(!check(&unit, json!({})));
+        assert!(check(&unit, valid_w1_observation("ministry.gov.in")));
+    }
+    // Matching observations cannot override a different assigned project.
+    let mut inline = unit.clone();
+    inline["payload"] = json!({"hosts":["ministry.gov.in"]});
+    assert!(check(&inline, valid_w1_observation("ministry.gov.in")));
+    let wrong_project = Command::new(cli_bin())
+        .args(["verify-submission", "--unit-path"])
+        .arg(&file)
+        .arg("--artifact-path")
+        .arg(&artifact)
+        .env("CSC_PROJECT_SLUG", "another-project")
+        .env_remove("CSC_OUTCOME")
+        .env_remove("CSC_SUBMISSION_PATH")
+        .output()
+        .unwrap();
+    assert!(!wrong_project.status.success(), "{wrong_project:?}");
+    assert!(String::from_utf8_lossy(&wrong_project.stdout).contains("project"));
     let claim = json!({"unit":unit,"lease":{"unit_id":"w1-1"}});
     for envelope in [&unit, &claim] {
         assert!(!check(envelope, json!({})));

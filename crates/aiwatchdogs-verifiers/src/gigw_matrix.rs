@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, RwLock};
 
+use aiwatchdogs_core::evidence::{read_digest, PRIMARY_PINS};
 use aiwatchdogs_projects::decode_url_path_checked;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -21,6 +22,83 @@ use url::Url;
 pub use crate::website_directory::{
     is_valid_gov_domain, normalize_website_domain, website_batch_domains, website_domain_header,
 };
+
+/// Every supplied representation describes the same complete W1 batch.
+/// Empty optional fields in older claims can defer to another source.
+#[derive(Debug)]
+pub struct WebsiteAssignment {
+    domains: Option<HashSet<String>>,
+    sha256: Option<String>,
+}
+
+impl WebsiteAssignment {
+    pub fn from_payload(payload: &Value) -> Result<Self, String> {
+        let mut domains = None;
+        for key in ["expected_domains", "domains", "hosts"] {
+            let Some(value) = payload.get(key).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let values = value
+                .as_array()
+                .ok_or_else(|| format!("W1 {key} must be a list of hostnames"))?;
+            if values.is_empty() {
+                continue;
+            }
+            let mut hosts = crate::website_directory::WebsiteHosts::default();
+            for (index, item) in values.iter().enumerate() {
+                hosts.insert(item.as_str().unwrap_or_default(), index + 1)?;
+            }
+            let assigned = hosts.finish()?;
+            if domains
+                .as_ref()
+                .is_some_and(|previous| previous != &assigned)
+            {
+                return Err("W1 host lists disagree".into());
+            }
+            domains = Some(assigned);
+        }
+        let sha256 = read_digest(&[payload, &payload["context"]], PRIMARY_PINS)
+            .map_err(|e| format!("Invalid W1 batch CSV checksum: {e}"))?;
+        Ok(Self { domains, sha256 })
+    }
+
+    /// Use the explicit list alone only for a list-only task.
+    pub fn without_batch(self) -> Result<HashSet<String>, String> {
+        if self.sha256.is_some() {
+            return Err("W1 batch CSV checksum supplied without a batch".into());
+        }
+        self.domains.ok_or_else(|| "W1 assignment has neither explicit expected_domains nor a pinned batch CSV retrieval_url".into())
+    }
+
+    pub fn check_batch(
+        &self,
+        bytes: &[u8],
+        input: Option<&Value>,
+    ) -> Result<HashSet<String>, String> {
+        let input_sha256 = read_digest(&[input.unwrap_or(&Value::Null)], &["sha256"])
+            .map_err(|e| format!("Invalid W1 batch CSV checksum: {e}"))?;
+        let pins = [self.sha256.as_deref(), input_sha256.as_deref()];
+        if pins.iter().any(Option::is_some) {
+            let digest = aiwatchdogs_core::compute_sha256(bytes);
+            if pins
+                .into_iter()
+                .flatten()
+                .any(|pin| !pin.eq_ignore_ascii_case(&digest))
+            {
+                return Err("Assigned W1 batch CSV checksum mismatch".into());
+            }
+        }
+        let batch = website_batch_domains(bytes)?;
+        if self
+            .domains
+            .as_ref()
+            .is_some_and(|domains| domains != &batch)
+        {
+            return Err("W1 explicit host list disagrees with the assigned batch CSV".into());
+        }
+        Ok(batch)
+    }
+}
 
 pub const MATRIX_VERSION: &str = "gigw-3.0-rti-2005-v1";
 pub const TOTAL_DIRECTORY_HOSTS: usize = 12_537;
@@ -638,7 +716,7 @@ fn validate_evidence_url(page: &str, domain: &str) -> bool {
     public_evidence_url(page, domain).is_ok_and(|canon| canon == page)
 }
 
-fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
+fn validate_observation_row(row: &Map<String, Value>) -> Result<String, String> {
     let domain = row
         .get("domain")
         .and_then(Value::as_str)
@@ -716,7 +794,7 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
         {
             return Err("Invalid unassessable site observation".to_string());
         }
-        return Ok(());
+        return Ok(domain);
     }
 
     if outcome != "observed"
@@ -832,7 +910,7 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
         }
     }
 
-    Ok(())
+    Ok(domain)
 }
 
 /// A read view for validated reports and older stored observations. Keep the
@@ -984,39 +1062,144 @@ pub fn public_website_observations(input: &Value) -> Vec<Value> {
 /// Validate a W1 website observation report (either a single observation object, a JSON array of
 /// observation objects, or an object wrapping `{"observations": [...]}`).
 pub fn validate_website_report(report: &Value) -> Result<(), String> {
-    match report {
-        Value::Array(rows) => {
-            if rows.is_empty() {
-                return Err(
-                    "Website observation report must contain at least one observation".to_string(),
-                );
+    validated_website_domains(report).map(|_| ())
+}
+
+fn validated_website_domains(report: &Value) -> Result<HashSet<String>, String> {
+    let rows = match report {
+        Value::Array(rows) => rows.as_slice(),
+        Value::Object(map) if map.contains_key("observations") => {
+            if map.contains_key("domain") || map.contains_key("host") {
+                return Err("Website report mixes a single host with a batch".into());
             }
-            let mut seen_domains = HashSet::new();
-            for row in rows {
-                let obj = row
-                    .as_object()
-                    .ok_or_else(|| "Each website observation must be a JSON object".to_string())?;
-                validate_observation_row(obj)?;
-                if let Some(dom) = obj.get("domain").and_then(Value::as_str) {
-                    let norm = normalize_website_domain(dom);
-                    let bare = norm.strip_prefix("www.").unwrap_or(&norm).to_string();
-                    if !seen_domains.insert(bare) {
-                        return Err("Unexpected or repeated host".to_string());
-                    }
-                }
-            }
-            Ok(())
+            map["observations"]
+                .as_array()
+                .ok_or("Website observations must be an array")?
+                .as_slice()
         }
-        Value::Object(map) => {
-            if let Some(Value::Array(rows)) = map.get("observations") {
-                return validate_website_report(&Value::Array(rows.clone()));
-            }
-            validate_observation_row(map)
-        }
+        Value::Object(_) => std::slice::from_ref(report),
         _ => {
-            Err("Website observation report must be an object or array of observations".to_string())
+            return Err(
+                "Website observation report must be an object or array of observations".into(),
+            )
+        }
+    };
+    if rows.is_empty() {
+        return Err("Website observation report must contain at least one observation".into());
+    }
+    let mut domains = HashSet::new();
+    let mut distinct = HashSet::new();
+    for row in rows {
+        let obj = row
+            .as_object()
+            .ok_or("Each website observation must be a JSON object")?;
+        let domain = validate_observation_row(obj)?;
+        if !distinct.insert(domain.strip_prefix("www.").unwrap_or(&domain).to_owned()) {
+            return Err("Unexpected or repeated host".into());
+        }
+        domains.insert(domain);
+    }
+    Ok(domains)
+}
+
+/// Deduplicate equivalent `evidence_path_key` entries inside `pages` for legacy pre-#345
+/// W1 CLI workers (e.g. `/` + `/en` or `/Contact` + `/contact/`), while keeping invalid/foreign
+/// URLs, >3-entry lists, and missing-homepage payloads intact so `validate_website_report`
+/// still rejects them.
+fn deduplicate_w1_observation_pages(obs: &mut Value) {
+    fn dedup_row(row: &mut Map<String, Value>) {
+        let Some(domain) = row
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(normalize_website_domain)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(pages) = row.get_mut("pages").and_then(Value::as_array_mut) else {
+            return;
+        };
+        if pages.len() <= 1 || pages.len() > 3 {
+            return;
+        }
+        let mut seen = HashSet::new();
+        pages.retain(|item| {
+            let Some(raw) = item.as_str() else {
+                return true;
+            };
+            if public_evidence_url(raw, &domain).as_deref() != Ok(raw) {
+                return true;
+            }
+            let Some(key) = evidence_path_key(raw) else {
+                return true;
+            };
+            seen.insert(key)
+        });
+    }
+
+    if let Some(arr) = obs.as_array_mut() {
+        for item in arr.iter_mut().filter_map(Value::as_object_mut) {
+            dedup_row(item);
+        }
+    } else if let Some(obj) = obs.as_object_mut() {
+        if let Some(arr) = obj.get_mut("observations").and_then(Value::as_array_mut) {
+            for item in arr.iter_mut().filter_map(Value::as_object_mut) {
+                dedup_row(item);
+            }
+        } else {
+            dedup_row(obj);
         }
     }
+}
+
+/// Accept equivalent legacy landing pages at both submission entry points.
+/// The deterministic observer still emits strictly distinct pages.
+pub fn validate_website_submission(report: &mut Value) -> Result<HashSet<String>, String> {
+    deduplicate_w1_observation_pages(report);
+    validated_website_domains(report)
+}
+
+/// A partial report cannot earn completion for an entire website batch.
+pub fn verify_website_coverage(
+    submitted_domains: &HashSet<String>,
+    expected_domains: &HashSet<String>,
+) -> Result<(), String> {
+    let mut missing: Vec<&str> = expected_domains
+        .difference(submitted_domains)
+        .map(String::as_str)
+        .collect();
+    let mut unexpected: Vec<&str> = submitted_domains
+        .difference(expected_domains)
+        .map(String::as_str)
+        .collect();
+    missing.sort_unstable();
+    unexpected.sort_unstable();
+    if !missing.is_empty() || !unexpected.is_empty() {
+        let mut parts = Vec::new();
+        if !missing.is_empty() {
+            let preview: Vec<&str> = missing.iter().copied().take(5).collect();
+            parts.push(format!(
+                "missing {} assigned host(s) (e.g. {})",
+                missing.len(),
+                preview.join(", ")
+            ));
+        }
+        if !unexpected.is_empty() {
+            let preview: Vec<&str> = unexpected.iter().copied().take(5).collect();
+            parts.push(format!(
+                "{} unexpected host(s) not in batch (e.g. {})",
+                unexpected.len(),
+                preview.join(", ")
+            ));
+        }
+        return Err(format!(
+            "Incomplete website batch submission ({}/{} assigned hosts): {}.",
+            submitted_domains.intersection(expected_domains).count(),
+            expected_domains.len(),
+            parts.join("; ")
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1041,6 +1224,31 @@ mod tests {
         row.insert("pages".into(), json!([format!("https://{domain}/")]));
         row.insert("checks".into(), Value::Object(checks));
         row
+    }
+
+    #[test]
+    fn website_submissions_validate_the_same_hosts_they_will_publish() {
+        let mut row = valid_observed_row("alpha.gov.in");
+        row.insert(
+            "pages".into(),
+            json!(["https://alpha.gov.in/", "https://alpha.gov.in/en"]),
+        );
+        let expected = HashSet::from(["alpha.gov.in".to_owned()]);
+        for mut shape in [json!(row), json!([row]), json!({"observations":[row]})] {
+            let domains = validate_website_submission(&mut shape).unwrap();
+            verify_website_coverage(&domains, &expected).unwrap();
+            let published = public_website_observations(&shape);
+            assert_eq!(published.len(), 1);
+            assert_eq!(published[0]["domain"], "alpha.gov.in");
+            assert_eq!(published[0]["pages"].as_array().unwrap().len(), 1);
+            let other = HashSet::from(["beta.nic.in".to_owned()]);
+            let error = verify_website_coverage(&domains, &other).unwrap_err();
+            assert!(error.contains("alpha.gov.in") && error.contains("beta.nic.in"));
+        }
+        let beta = valid_observed_row("beta.nic.in");
+        row.insert("observations".into(), json!([beta]));
+        assert!(validate_website_submission(&mut json!(row)).is_err());
+        assert!(validate_website_submission(&mut json!({"observations":beta})).is_err());
     }
 
     #[test]
