@@ -1474,6 +1474,21 @@ fn unevaluable_nil_actual_components(pairs: &[(&LineReading, &LineReading)]) -> 
     bad
 }
 
+// A row number or a task label cannot identify a programme across budgets.
+// Compare the printed headings and names, preserving multiplicity if rows move.
+fn same_printed_names(estimates: &[&LineReading], actuals: &[&LineReading]) -> bool {
+    let names = |rows: &[&LineReading]| {
+        let mut names: Vec<_> = rows
+            .iter()
+            .map(|r| normalise_name(&r.full_name()))
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let est = names(estimates);
+    est.iter().all(|name| !name.is_empty()) && est == names(actuals)
+}
+
 fn column_sum(rows: &[&LineReading], column: usize) -> Option<f64> {
     let mut sum = 0.0;
     let mut any = false;
@@ -1918,15 +1933,22 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                     continue;
                 }
             }
-            if link != "name" && !both_printed {
+            if !both_printed
+                && (link != "name"
+                    || common_est.is_some()
+                    || common_act.is_some()
+                    || !same_printed_names(&est_rows, &act_rows))
+            {
                 unevaluable += 1;
                 reading_obj.insert("status".into(), Value::String("unevaluable".into()));
-                reading_obj.insert(
-                    "reason".into(),
-                    Value::String(
-                        "the two budgets do not print a common figure for this line".into(),
-                    ),
-                );
+                let reason = if link != "name" {
+                    "the two budgets do not print a common figure for this line"
+                } else if common_est.is_some() || common_act.is_some() {
+                    "only one budget prints an estimate for the year in between"
+                } else {
+                    "the printed names or headings differ between the two budgets"
+                };
+                reading_obj.insert("reason".into(), Value::String(reason.into()));
                 readings.push(Value::Object(reading_obj));
                 continue;
             }
@@ -2648,6 +2670,48 @@ mod tests {
             by_num["4"].name,
             "National Institute of Rural Development and Panchayati Raj, Hyderabad"
         );
+    }
+
+    #[test]
+    fn name_only_links_require_matching_printed_names_and_two_absent_figures() {
+        let ctx: Context = serde_json::from_value(json!({"union_budget": {
+            "financial_year":"2019-20",
+            "estimates_document":{"budget":"2020-21","demand_no":42},
+            "actuals_document":{"budget":"2021-22","demand_no":44},
+            "lines":[{"key":"2","link":"name","estimates":[{"number":"2"}],"actuals":[{"number":"2"}]}]
+        }})).unwrap();
+        let run = |est: &str, act: &str| {
+            let pages: Vec<Record> = serde_json::from_value(json!([
+                {"page":1,"raw_text":est,"document":"primary"},
+                {"page":1,"raw_text":act,"document":"secondary"}
+            ]))
+            .unwrap();
+            run_ub1(&pages, &ctx).unwrap()
+        };
+        let no_est = sample_est_page()
+            .replace("120.00 ... 120.00", "... ... ...")
+            .replace("133.00 ... 133.00", "13.00 ... 13.00");
+        let no_act = sample_act_page()
+            .replace("120.00 ... 120.00", "... ... ...")
+            .replace("133.00 ... 133.00", "13.00 ... 13.00");
+        let renamed = no_act.replace("National AIDS Control Programme", "Other Programme");
+        for (est, act) in [
+            (&no_est, &renamed),
+            (&no_est, &sample_act_page()),
+            (&sample_est_page(), &no_act),
+        ] {
+            let out = run(est, act);
+            assert_eq!(
+                out.unevaluable_count, 1,
+                "{:?}",
+                out.engine_meta["readings"]
+            );
+            assert!(out.leads.is_empty());
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+        let out = run(&no_est, &no_act.replace("National AIDS", "National-AIDS"));
+        assert_eq!(out.leads.len(), 1, "{:?}", out.engine_meta["readings"]);
+        assert_eq!(out.engine_meta["readings"][0]["link"], "name");
     }
 
     #[test]
