@@ -1453,27 +1453,95 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
     })
 }
 
-fn classify_p6_status(raw: &str) -> &'static str {
-    let lo = raw.trim().to_ascii_lowercase();
-    // WV-18: Check partial & negative qualifiers BEFORE positive "fulfil"/"implement" substrings.
-    if lo.contains("partly") || lo.contains("partial") {
+fn p6_status(spec: &Value, metrics: &Value) -> &'static str {
+    let status = metrics
+        .get("recorded_status")
+        .or_else(|| spec.get("recorded_status"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match aiwatchdogs_core::parliament::normalize_recorded_status(status).as_str() {
+        "fully_implemented" => "fully_implemented",
         "partly_implemented"
-    } else if lo.contains("drop") {
-        "dropped"
-    } else if lo.contains("not_fulfil")
-        || lo.contains("not fulfil")
-        || lo.contains("unfulfil")
-        || lo.contains("not_implement")
-        || lo.contains("not implement")
-        || lo.contains("unimplement")
-        || lo.contains("pend")
-    {
+        | "partially_implemented"
+        | "partly_fulfilled"
+        | "partially_fulfilled" => "partly_implemented",
+        "dropped" | "dropped_without_fulfillment" => "dropped",
+        // Older summaries also used these labels for open assurances.
         "pending"
-    } else if lo.contains("fulfil") || lo.contains("implement") {
-        "fulfilled"
-    } else {
-        "other"
+        | "overdue_pending"
+        | "overdue_pending_assurance"
+        | "not_fulfilled"
+        | "not_implemented"
+        | "unfulfilled"
+        | "unimplemented" => "pending",
+        _ => "other",
     }
+}
+
+fn p6_group(spec: &Value, metrics: &Value) -> (String, String, String) {
+    let name = |row: &Value| jopt_str(row, "house_code").or_else(|| jopt_str(row, "house"));
+    let house = match name(spec)
+        .or_else(|| name(metrics))
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "rs" | "rajya sabha" | "rajya_sabha" => "Rajya Sabha",
+        "ls" | "lok sabha" | "lok_sabha" => "Lok Sabha",
+        _ => "Unspecified",
+    };
+    let assigned = jopt_str(spec, "ministry");
+    let key = jopt_str(spec, "ministry_key")
+        .or_else(|| assigned.as_ref().map(|s| s.to_ascii_lowercase()))
+        .or_else(|| jopt_str(metrics, "ministry_key"));
+    let ministry = assigned
+        .or_else(|| jopt_str(metrics, "ministry"))
+        .unwrap_or_else(|| "Unspecified".into());
+    let key = key.unwrap_or_else(|| ministry.to_ascii_lowercase());
+    (house.to_string(), ministry, key)
+}
+
+fn reviewed_assurances(c: &LoadedVisualCorpus) -> HashMap<&str, &FindingRecord> {
+    let mut selected = HashMap::new();
+    for f in &c.active_findings {
+        if !is_verified_finding_status(&f.status) {
+            continue;
+        }
+        let Some(t) = task_for_finding(c, f) else {
+            continue;
+        };
+        let spec = extract_task_ctx(&t.payload, "parliaments_to_do_list");
+        let reference = |v: &Value| {
+            jopt_str(v, "assurance_ref").map(|s| {
+                s.split_whitespace()
+                    .collect::<String>()
+                    .to_ascii_uppercase()
+            })
+        };
+        if reference(spec)
+            .zip(reference(&f.metrics))
+            .is_some_and(|(a, b)| a != b)
+        {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (
+            jopt_str(spec, "house_code"),
+            jopt_str(&f.metrics, "house_code"),
+        ) {
+            if !a.eq_ignore_ascii_case(&b) {
+                continue;
+            }
+        }
+        let current = selected.entry(f.task_id.as_str()).or_insert(f);
+        if f.status == "corrected" && current.status != "corrected" {
+            *current = f;
+        }
+    }
+    selected
+}
+
+fn p6_days(metrics: &Value, key: &str) -> Option<i64> {
+    aiwatchdogs_core::numbers::to_int_opt(metrics.get(key)).filter(|&n| n >= 0)
 }
 
 fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
@@ -1488,6 +1556,7 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
         fulfilled: i64,
         partly: i64,
         dropped: i64,
+        other: i64,
         leads: i64,
     }
     #[derive(Default)]
@@ -1509,6 +1578,7 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
         verified: i64,
     }
 
+    let reviewed = reviewed_assurances(c);
     let mut houses_set = BTreeSet::new();
     let mut by_house: BTreeMap<String, HouseAgg> = BTreeMap::new();
     let mut by_recorded_status: BTreeMap<String, i64> = BTreeMap::new();
@@ -1517,19 +1587,13 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
 
     for t in &c.tasks {
         let spec = extract_task_ctx(&t.payload, "parliaments_to_do_list");
-        let house = jopt_str(spec, "house").unwrap_or_else(|| {
-            if jstr(spec, "house_code").eq_ignore_ascii_case("RS") {
-                "Rajya Sabha".to_string()
-            } else {
-                "Lok Sabha".to_string()
-            }
-        });
+        let report = reviewed.get(t.id.as_str()).copied();
+        let metrics = report.map(|f| &f.metrics).unwrap_or(&Value::Null);
+        let (house, ministry, mkey) = p6_group(spec, metrics);
         let house_key = house.to_ascii_lowercase().replace(' ', "_");
         houses_set.insert(house.clone());
-        let rec_status = jopt_str(spec, "recorded_status").unwrap_or_else(|| "pending".to_string());
-        let bucket = classify_p6_status(&rec_status);
-        *by_recorded_status.entry(rec_status.clone()).or_insert(0) += 1;
-
+        let rec_status = p6_status(spec, metrics);
+        *by_recorded_status.entry(rec_status.into()).or_insert(0) += 1;
         let h = by_house.entry(house_key).or_insert_with(|| HouseAgg {
             house: house.clone(),
             ..Default::default()
@@ -1540,16 +1604,14 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
             "claimed" => h.claimed += 1,
             _ => h.open += 1,
         }
-        match bucket {
-            "fulfilled" => h.fulfilled += 1,
+        match rec_status {
+            "fully_implemented" => h.fulfilled += 1,
             "partly_implemented" => h.partly += 1,
             "dropped" => h.dropped += 1,
             "pending" => h.pending += 1,
-            _ => {}
+            _ => h.other += 1,
         }
 
-        let ministry = jopt_str(spec, "ministry").unwrap_or_else(|| "Unspecified".to_string());
-        let mkey = jopt_str(spec, "ministry_key").unwrap_or_else(|| ministry.to_ascii_lowercase());
         let m = ministries.entry(mkey.clone()).or_insert_with(|| MinAgg {
             ministry: ministry.clone(),
             ministry_key: mkey,
@@ -1561,44 +1623,52 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
             "claimed" => m.claimed += 1,
             _ => m.open += 1,
         }
-        if house.to_ascii_lowercase().contains("rajya") {
-            m.rajya_sabha_tasks += 1;
-        } else {
-            m.lok_sabha_tasks += 1;
+        match house.as_str() {
+            "Rajya Sabha" => m.rajya_sabha_tasks += 1,
+            "Lok Sabha" => m.lok_sabha_tasks += 1,
+            _ => {}
         }
-        match bucket {
-            "fulfilled" => m.fulfilled += 1,
+        match rec_status {
+            "fully_implemented" => m.fulfilled += 1,
             "partly_implemented" => m.partly += 1,
             "dropped" => m.dropped += 1,
             "pending" => m.pending += 1,
             _ => m.other += 1,
         }
 
-        if anchor_case.is_none() && jbool(spec, "is_anchor_case") {
-            let f_opt = c
-                .by_task_id
-                .get(&t.id)
-                .and_then(|&idx| c.active_findings.get(idx));
-            anchor_case = Some(json!({
-                "task_id": t.id,
-                "finding_id": f_opt.map(|f| f.id.as_str()),
-                "assurance_ref": jstr(spec, "assurance_ref"),
-                "house": house,
-                "session": jstr(spec, "session"),
-                "promise_date": jstr(spec, "promise_date"),
-                "ministry": ministry,
-                "member": jopt_str(spec, "member"),
-                "minister": jopt_str(spec, "minister"),
-                "subject": jstr(spec, "subject"),
-                "recorded_status": rec_status,
-                "days_elapsed": f_opt.and_then(|f| jopt_i64(&f.metrics, "days_elapsed")),
-                "original_promise": f_opt.and_then(|f| jopt_str(&f.metrics, "original_promise")),
-                "followup_answer": f_opt.and_then(|f| jopt_str(&f.metrics, "followup_answer")),
-                "source_url": jopt_str(&t.payload, "retrieval_url"),
-                "secondary_url": jopt_str(&t.payload, "secondary_url"),
-                "portal_url": jopt_str(&t.payload, "source_landing_page"),
-                "source_sha256": jopt_str(&t.payload, "expected_sha256"),
-            }));
+        // A submitted report can be listed with its review status. Only
+        // the reviewed assurance for this task may enrich the featured case.
+        if jbool(spec, "is_anchor_case") || jbool(metrics, "is_anchor_case") {
+            let (source, secondary) = report
+                .map(|f| finding_source_urls(c, f))
+                .unwrap_or_default();
+            let field = |key| jopt_str(spec, key).or_else(|| jopt_str(metrics, key));
+            merge_anchor_case(
+                &mut anchor_case,
+                Some(t),
+                report.is_some(),
+                json!({
+                    "task_id": t.id,
+                    "finding_id": report.map(|f| f.id.as_str()),
+                    "assurance_ref": field("assurance_ref"),
+                    "house": house,
+                    "session": field("session"),
+                    "promise_date": field("promise_date"),
+                    "ministry": ministry,
+                    "member": field("member"),
+                    "minister": field("minister"),
+                    "subject": field("subject").or_else(||report.map(|f|f.title.clone())),
+                    "recorded_status": rec_status,
+                    "days_elapsed": p6_days(metrics,"days_elapsed"),
+                    "fulfillment_days": p6_days(metrics,"fulfillment_days"),
+                    "followup_date": jopt_str(metrics,"followup_date"),
+                    "original_promise": jopt_str(metrics,"original_promise"),
+                    "followup_answer": jopt_str(metrics,"followup_answer"),
+                    "source_url": source,
+                    "secondary_url": secondary,
+                    "portal_url": jopt_str(spec,"portal_url"),
+                }),
+            );
         }
     }
 
@@ -1608,56 +1678,16 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
         let t_spec = t_opt
             .map(|t| extract_task_ctx(&t.payload, "parliaments_to_do_list"))
             .unwrap_or(&Value::Null);
-        let house = jopt_str(&f.metrics, "house")
-            .or_else(|| jopt_str(t_spec, "house"))
-            .unwrap_or_else(|| {
-                if jstr(t_spec, "house_code").eq_ignore_ascii_case("RS") {
-                    "Rajya Sabha".to_string()
-                } else {
-                    "Lok Sabha".to_string()
-                }
-            });
+        let (house, ministry, mkey) = p6_group(t_spec, &f.metrics);
         let hkey = house.to_ascii_lowercase().replace(' ', "_");
         if let Some(h) = by_house.get_mut(&hkey) {
             h.leads += 1;
         }
-        let ministry = jopt_str(&f.metrics, "ministry")
-            .or_else(|| jopt_str(t_spec, "ministry"))
-            .unwrap_or_else(|| f.entity_name.clone());
-        let mkey = jopt_str(&f.metrics, "ministry_key")
-            .or_else(|| jopt_str(t_spec, "ministry_key"))
-            .unwrap_or_else(|| ministry.to_ascii_lowercase());
         if let Some(m) = ministries.get_mut(&mkey) {
             m.leads += 1;
             if is_verified_finding_status(&f.status) {
                 m.verified += 1;
             }
-        }
-        if is_trusted_anchor_case(t_spec, f, "is_anchor_case") {
-            let (src_url, sec_url) = finding_source_urls(c, f);
-            merge_anchor_case(
-                &mut anchor_case,
-                t_opt,
-                is_verified_finding_status(&f.status),
-                json!({
-                    "task_id": f.task_id,
-                    "finding_id": f.id,
-                    "assurance_ref": jopt_str(&f.metrics, "assurance_ref").or_else(|| jopt_str(t_spec, "assurance_ref")),
-                    "house": house,
-                    "session": jopt_str(&f.metrics, "session").or_else(|| jopt_str(t_spec, "session")),
-                    "promise_date": jopt_str(&f.metrics, "promise_date").or_else(|| jopt_str(t_spec, "promise_date")),
-                    "ministry": ministry,
-                    "member": jopt_str(&f.metrics, "member").or_else(|| jopt_str(t_spec, "member")),
-                    "minister": jopt_str(&f.metrics, "minister").or_else(|| jopt_str(t_spec, "minister")),
-                    "subject": jopt_str(&f.metrics, "subject").or_else(|| jopt_str(t_spec, "subject")).unwrap_or_else(|| f.title.clone()),
-                    "recorded_status": jopt_str(&f.metrics, "recorded_status").or_else(|| jopt_str(t_spec, "recorded_status")),
-                    "days_elapsed": jopt_i64(&f.metrics, "days_elapsed"),
-                    "original_promise": jopt_str(&f.metrics, "original_promise"),
-                    "followup_answer": jopt_str(&f.metrics, "followup_answer"),
-                    "source_url": src_url,
-                    "secondary_url": sec_url,
-                }),
-            );
         }
         if top_leads.len() < 25 {
             top_leads.push(json!({
@@ -1670,7 +1700,9 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
                 "promise_date": jopt_str(&f.metrics, "promise_date").unwrap_or_else(|| jstr(t_spec, "promise_date")),
                 "recorded_status": jopt_str(&f.metrics, "recorded_status").unwrap_or_else(|| jstr(t_spec, "recorded_status")),
                 "signal_category": jstr(&f.metrics, "signal_category"),
-                "days_elapsed": jopt_i64(&f.metrics, "days_elapsed"),
+                "days_elapsed": p6_days(&f.metrics, "days_elapsed"),
+                "fulfillment_days": p6_days(&f.metrics, "fulfillment_days"),
+                "followup_date": jopt_str(&f.metrics, "followup_date"),
                 "original_promise": jstr(&f.metrics, "original_promise"),
                 "followup_answer": jstr(&f.metrics, "followup_answer"),
                 "status": f.status,
@@ -1727,6 +1759,7 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
                     "fulfilled_count": h.fulfilled,
                     "partly_implemented_count": h.partly,
                     "dropped_count": h.dropped,
+                    "other_count": h.other,
                     "leads": h.leads,
                 }),
             )

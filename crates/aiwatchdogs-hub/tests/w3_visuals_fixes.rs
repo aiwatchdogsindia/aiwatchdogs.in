@@ -1511,11 +1511,18 @@ async fn road_summary_counts_the_same_cited_exposure_once_across_tasks() {
     assert_eq!(detail["monetary_exposure_inr"], 0.0);
 }
 
-async fn school_reports(reports: &[(&str, &str, i64, Value)], samples: Option<Value>) -> Value {
+async fn featured_reports(
+    slug: &str,
+    code: &str,
+    key: &str,
+    task: Value,
+    reports: &[(&str, &str, i64, Value)],
+    samples: Option<Value>,
+) -> Value {
     let tmp = TempDir::new().unwrap();
     let projects = samples.map(|rows| {
         let pdir = tmp.path().join("projects");
-        let dir = pdir.join("one-teacher-five-grades");
+        let dir = pdir.join(slug);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("coverage.json"), rows.to_string()).unwrap();
         pdir
@@ -1525,33 +1532,45 @@ async fn school_reports(reports: &[(&str, &str, i64, Value)], samples: Option<Va
     let mut tx = state.db.tx().await.unwrap();
     tx.execute(
         "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
-         VALUES ('mis-p5', 'one-teacher-five-grades', 'Schools', 'd', 'services', 'P5', 'Union of India', 'Board', 'active', ?)",
-        &[DbValue::from(now)],
+         VALUES ('mis-test', ?, 'Project', 'd', 'services', ?, 'Union of India', 'Board', 'active', ?)",
+        &[DbValue::from(slug),DbValue::from(code),DbValue::from(now)],
     )
     .await
     .unwrap();
-    let spec = json!({"state_key":"bihar","state_name":"Bihar","academic_year":"2024-25"});
-    let task = json!({"context": {"one_teacher_five_grades": spec}});
     tx.execute(
         "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
-         VALUES ('prj-t1', 'mis-p5', 'one-teacher-five-grades', 'P5', 'audit', 'Task', 'inst', 'completed', ?, ?, ?)",
-        &[DbValue::from(task.to_string()), DbValue::from(now), DbValue::from(now)],
+         VALUES ('prj-t1', 'mis-test', ?, ?, 'audit', 'Task', 'inst', 'completed', ?, ?, ?)",
+        &[DbValue::from(slug),DbValue::from(code),DbValue::from(task.to_string()), DbValue::from(now), DbValue::from(now)],
     )
     .await
     .unwrap();
     for (id, status, exposure, metrics) in reports {
         tx.execute(
             "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
-             VALUES (?, 'mis-p5', 'one-teacher-five-grades', 'prj-t1', 'P5', 'services', 'Union of India', '2024-25', 'high', 'P5', 'https://dashboard.udiseplus.gov.in/test.pdf', 'Lead', 's', 'HC', ?, 0, ?, ?, 'bot1', ?)",
-            &[DbValue::from(*id), DbValue::from(*status), DbValue::from(metrics.to_string()), DbValue::from(*exposure), DbValue::from(now)],
+             VALUES (?, 'mis-test', ?, 'prj-t1', ?, 'services', 'Union of India', '2024-25', 'high', 'sample', 'https://example.org/test.pdf', 'Lead', 's', 'HC', ?, 0, ?, ?, 'bot1', ?)",
+            &[DbValue::from(*id),DbValue::from(slug),DbValue::from(code), DbValue::from(*status), DbValue::from(metrics.to_string()), DbValue::from(*exposure), DbValue::from(now)],
         )
         .await
         .unwrap();
     }
     tx.commit().await.unwrap();
-    let (st, body) = get_json(&app, "/api/missions/one-teacher-five-grades").await;
+    let (st, body) = get_json(&app, &format!("/api/missions/{slug}")).await;
     assert_eq!(st, StatusCode::OK);
-    body["visual_summary"]["one_teacher_five_grades"].clone()
+    body["visual_summary"][key].clone()
+}
+
+async fn school_reports(reports: &[(&str, &str, i64, Value)], samples: Option<Value>) -> Value {
+    let spec = json!({"state_key":"bihar","state_name":"Bihar","academic_year":"2024-25"});
+    let task = json!({"context": {"one_teacher_five_grades": spec}});
+    featured_reports(
+        "one-teacher-five-grades",
+        "P5",
+        "one_teacher_five_grades",
+        task,
+        reports,
+        samples,
+    )
+    .await
 }
 
 fn school_measures(enrolments: i64) -> Value {
@@ -1668,4 +1687,148 @@ async fn school_index_date_comes_from_coverage_and_never_from_the_request_clock(
         assert_eq!(p["generated_on"], expected);
     }
     assert_eq!(school_reports(&[], None).await["generated_on"], "");
+}
+async fn parliament_reports(status: Value, reports: &[(&str, &str, i64, Value)]) -> Value {
+    let task = json!({
+        "retrieval_url":"https://sansad.in/register",
+        "source_landing_page":"https://sansad.in/",
+        "as_of_date":"2025-02-01",
+        "context":{"parliaments_to_do_list":{
+            "assurance_ref":"RS-260/84","house":"Rajya Sabha","house_code":"RS",
+            "ministry":"Health","ministry_key":"health","recorded_status":status,
+            "promise_date":"2024-01-01","is_anchor_case":true
+        }}
+    });
+    featured_reports(
+        "parliaments-to-do-list",
+        "P6",
+        "parliaments_to_do_list",
+        task,
+        reports,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn parliament_feature_uses_one_reviewed_decision_across_all_breakdowns() {
+    let pending = json!({"recorded_status":"dropped","house":"Lok Sabha","ministry":"Finance","ministry_key":"finance","days_elapsed":9999,"original_promise":"pending quote","followup_answer":"unreviewed"});
+    let first = json!({"recorded_status":"pending","days_elapsed":200,"original_promise":"old promise","followup_answer":"old answer"});
+    let correction = json!({"recorded_status":"fully_implemented","assurance_ref":"RS-260/84","days_elapsed":397,"fulfillment_days":199,"followup_date":"2024-07-18","original_promise":"correct promise","followup_answer":"correct answer"});
+    let p = parliament_reports(
+        json!("pending"),
+        &[
+            ("proposed", "peer_review", 900, pending),
+            ("old", "verified", 600, first),
+            ("new", "corrected", 300, correction),
+            (
+                "late",
+                "peer_review",
+                1,
+                json!({"followup_answer":"later draft"}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(p["leads"], 4);
+    assert_eq!(p["as_of_date"], "2025-02-01");
+    assert_eq!(p["anchor_case"]["finding_id"], "new");
+    assert_eq!(p["anchor_case"]["original_promise"], "correct promise");
+    assert_eq!(p["anchor_case"]["followup_answer"], "correct answer");
+    assert_eq!(p["anchor_case"]["fulfillment_days"], 199);
+    assert_eq!(p["anchor_case"]["recorded_status"], "fully_implemented");
+    assert_eq!(p["by_recorded_status"], json!({"fully_implemented":1}));
+    assert_eq!(p["by_house"]["rajya_sabha"]["fulfilled_count"], 1);
+    assert_eq!(p["by_house"]["rajya_sabha"]["leads"], 4);
+    assert_eq!(p["ministries"][0]["leads"], 4);
+    assert_eq!(p["ministries"][0]["pending_count"], 0);
+    assert_eq!(p["ministries"][0]["fulfilled_count"], 1);
+}
+
+#[tokio::test]
+async fn parliament_pending_or_unrelated_quotes_do_not_fill_a_curated_feature() {
+    let reports = [
+        (
+            "draft",
+            "peer_review",
+            500,
+            json!({"days_elapsed":600,"recorded_status":"dropped","original_promise":"proposed","followup_answer":"draft"}),
+        ),
+        (
+            "different",
+            "verified",
+            200,
+            json!({"assurance_ref":"RS-260/99","recorded_status":"dropped","followup_answer":"different reference"}),
+        ),
+    ];
+    let p = parliament_reports(json!("pending"), &reports).await;
+    assert_eq!(p["anchor_case"]["assurance_ref"], "RS-260/84");
+    assert_eq!(p["anchor_case"]["source_url"], "https://sansad.in/register");
+    assert_eq!(p["anchor_case"]["recorded_status"], "pending");
+    for field in [
+        "original_promise",
+        "followup_answer",
+        "finding_id",
+        "days_elapsed",
+    ] {
+        assert!(p["anchor_case"][field].is_null(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn parliament_unrecorded_or_ambiguous_status_is_never_filled_in() {
+    for (status, bucket) in [
+        (Value::Null, "other"),
+        (json!("not dropped"), "other"),
+        (json!("suspended"), "other"),
+        (json!("not_fulfilled"), "pending"),
+        (json!("FIMP"), "fulfilled"),
+        (json!("PIMP"), "partly_implemented"),
+    ] {
+        let p = parliament_reports(status.clone(), &[]).await;
+        let key = format!("{bucket}_count");
+        assert_eq!(p["by_house"]["rajya_sabha"][&key], 1, "{status}");
+        assert_eq!(p["ministries"][0][&key], 1, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn parliament_catalog_counts_match_the_pinned_status_and_chamber_totals() {
+    let slug = "parliaments-to-do-list";
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects");
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("projects");
+    std::fs::create_dir_all(dir.join(slug)).unwrap();
+    for name in [format!("{slug}.json"), format!("{slug}/coverage.json")] {
+        std::fs::copy(src.join(&name), dir.join(&name)).unwrap();
+    }
+    let coverage: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(slug).join("coverage.json")).unwrap())
+            .unwrap();
+    let (app, _state) = make_hub(&tmp, Some(dir)).await;
+    let (st, body) = get_json(&app, "/api/missions/parliaments-to-do-list").await;
+    assert_eq!(st, StatusCode::OK);
+    let p = &body["visual_summary"]["parliaments_to_do_list"];
+    for k in [
+        "total_tasks",
+        "ministries_covered",
+        "by_recorded_status",
+        "as_of_date",
+        "generated_on",
+    ] {
+        assert_eq!(p[k], coverage[k], "{k}");
+    }
+    for (key, label) in [("lok_sabha", "Lok Sabha"), ("rajya_sabha", "Rajya Sabha")] {
+        let actual = &p["by_house"][key];
+        let expected = &coverage["by_house"][label];
+        assert_eq!(actual["tasks"], expected["tasks"]);
+        assert_eq!(actual["pending_count"], expected["pending"]);
+        assert_eq!(actual["fulfilled_count"], expected["fully_implemented"]);
+        assert_eq!(
+            actual["partly_implemented_count"],
+            expected["partly_implemented"]
+        );
+        assert_eq!(actual["dropped_count"], expected["dropped"]);
+        assert_eq!(actual["other_count"], 0);
+    }
 }

@@ -10,6 +10,7 @@
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
+use aiwatchdogs_core::parliament::normalize_recorded_status;
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, scan_forbidden_terms, scrub_pii,
 };
@@ -198,31 +199,6 @@ fn format_ministry_entity(ministry: &str) -> String {
         return cleaned;
     }
     format!("Ministry of {cleaned}")
-}
-
-fn normalize_recorded_status(raw_status: &str) -> String {
-    let text = MULTI_SPACE_RE
-        .replace_all(raw_status, " ")
-        .trim()
-        .to_uppercase();
-    // A pending request to drop an assurance is not a recorded decision.
-    // Recognize the register values and their documented annotations only.
-    match text.as_str() {
-        "" => "unknown",
-        "PENDING" | "P" => "pending",
-        "PARTLY IMPLEMENTED"
-        | "PARTLY_IMPLEMENTED"
-        | "PIMP"
-        | "PARTIALLY IMPLEMENTED"
-        | "PARTLY FULFILLED"
-        | "PARTIAL"
-        | "PARTLY IMPLEMENTED (PENDING)" => "partly_implemented",
-        "DROPPED" | "DROP" | "DRP" | "DROPPED (PENDING CONFIRMATION)" => "dropped",
-        "FULLY IMPLEMENTED" | "FULLY_IMPLEMENTED" | "FIMP" | "IMPLEMENTED" | "FULFILLED"
-        | "FULLY FULFILLED" => "fully_implemented",
-        _ => return text.to_lowercase().replace(' ', "_"),
-    }
-    .to_string()
 }
 
 fn parse_parliament_date(val: Option<&Value>) -> Option<NaiveDate> {

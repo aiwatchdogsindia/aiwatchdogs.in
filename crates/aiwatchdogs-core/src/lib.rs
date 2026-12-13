@@ -11,6 +11,7 @@ pub mod constants;
 pub mod metrics;
 pub mod models;
 pub mod numbers;
+pub mod parliament;
 pub mod plain;
 pub mod reporting;
 pub mod road_exposure;
