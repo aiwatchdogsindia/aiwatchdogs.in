@@ -83,6 +83,63 @@ fn json_val_f64_finite(val: &Value, key: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+fn budget_group_label(method: &str, task: &DbRow, payload: &Value) -> String {
+    let jurisdiction = json_val_str_nonempty(payload, "jurisdiction");
+    let context = &payload["context"];
+    let category = || {
+        json_val_str_nonempty(context, "category")
+            .or_else(|| json_val_str_nonempty(payload, "category"))
+    };
+    if method == "M5" {
+        return [
+            "department",
+            "department_name",
+            "ministry",
+            "ministry_name",
+            "demand_name",
+            "agency",
+        ]
+        .iter()
+        .find_map(|key| {
+            json_val_str_nonempty(context, key).or_else(|| json_val_str_nonempty(payload, key))
+        })
+        .or_else(category)
+        .or(jurisdiction)
+        .unwrap_or_else(|| "Public Budgets".to_owned());
+    }
+    if let Some(explicit) = json_val_str_nonempty(context, "force_category").or_else(category) {
+        return explicit;
+    }
+    let id = task.get_str("id");
+    let title = task.get_str("title");
+    let dataset = task.get_str("dataset_key");
+    let jur = jurisdiction.as_deref().unwrap_or_default();
+    if id.starts_with("metro-")
+        || id.contains("-metro-")
+        || title.to_ascii_lowercase().contains("commissionerate")
+    {
+        "Metro & Commissionerate Police".into()
+    } else if jur.starts_with("UT:")
+        || dataset.starts_with("ut-")
+        || dataset.starts_with("union-jk-police-")
+        || dataset.starts_with("puducherry-police-")
+    {
+        // The funding ministry can differ from the force's jurisdiction.
+        "Union Territory Police".into()
+    } else if jur.starts_with("State:") {
+        "State Police".into()
+    } else if jur.starts_with("Union")
+        || jur.eq_ignore_ascii_case("Central")
+        || ["CAPF", "CRPF", "BSF", "CISF"]
+            .iter()
+            .any(|name| title.contains(name))
+    {
+        "Union & Central Forces".into()
+    } else {
+        jurisdiction.unwrap_or_else(|| "Public Budgets".into())
+    }
+}
+
 fn derive_swarm_agent_role(task_type: &str, method: &str, payload: &Value) -> Value {
     if task_type.is_empty() && method.is_empty() {
         return Value::Null;
@@ -2057,6 +2114,8 @@ impl DeskService {
             "p5-reviewed-v1|"
         } else if method.eq_ignore_ascii_case("P6") {
             "p6-reviewed-v1|"
+        } else if method.eq_ignore_ascii_case("P1") || method.eq_ignore_ascii_case("M5") {
+            "budget-groups-v1|"
         } else {
             ""
         };
@@ -2172,17 +2231,17 @@ impl DeskService {
                         &[DbValue::from(mid)],
                     )
                     .await?;
-                let p1_tasks = read
+                let budget_tasks = read
                     .query_all(
                         &format!(
-                            "SELECT t.id, t.title, t.status, t.payload_json FROM tasks t \
+                            "SELECT t.id, t.title, t.status, t.dataset_key, t.payload_json FROM tasks t \
                              WHERE t.mission_id = ? AND t.task_type != 'peer_verify' AND t.status != 'retired' \
                              AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
                         ),
                         &[DbValue::from(mid)],
                     )
                     .await?;
-                if !f_rows.is_empty() || !p1_tasks.is_empty() || done > 0 {
+                if !f_rows.is_empty() || !budget_tasks.is_empty() || done > 0 {
                     let mut verified_count = 0i64;
                     let mut peer_review_count = 0i64;
                     let mut cleared_from_rows = 0i64;
@@ -2240,46 +2299,10 @@ impl DeskService {
                     }
                     // WV-09: Populate force/category coverage `groups` from primary tasks.
                     let mut group_agg: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-                    for tr in &p1_tasks {
-                        let tid = tr.get_str("id");
-                        let title_t = tr.get_str("title");
-                        let pl = loads_json(tr.get_opt_str("payload_json").as_deref(), json!({}));
-                        let jur = pl
-                            .get("jurisdiction")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        let explicit_grp = pl
-                            .pointer("/context/force_category")
-                            .or_else(|| pl.pointer("/context/category"))
-                            .or_else(|| pl.get("category"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let label = if let Some(g) = explicit_grp {
-                            g.to_string()
-                        } else if tid.starts_with("metro-")
-                            || tid.contains("-metro-")
-                            || title_t.to_ascii_lowercase().contains("commissionerate")
-                        {
-                            "Metro & Commissionerate Police".to_string()
-                        } else if jur.starts_with("Union")
-                            || jur.eq_ignore_ascii_case("Central")
-                            || title_t.contains("CAPF")
-                            || title_t.contains("CRPF")
-                            || title_t.contains("BSF")
-                            || title_t.contains("CISF")
-                        {
-                            "Union & Central Forces".to_string()
-                        } else if jur.starts_with("UT:") {
-                            "Union Territory Police".to_string()
-                        } else if jur.starts_with("State:") {
-                            "State Police".to_string()
-                        } else if !jur.is_empty() {
-                            jur.to_string()
-                        } else {
-                            "Public Budgets".to_string()
-                        };
+                    for tr in &budget_tasks {
+                        let payload =
+                            loads_json(tr.get_opt_str("payload_json").as_deref(), json!({}));
+                        let label = budget_group_label(&method, tr, &payload);
                         let entry = group_agg.entry(label).or_insert((0, 0));
                         entry.1 += 1;
                         if tr.get_str("status") == "completed" {

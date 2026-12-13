@@ -1832,3 +1832,48 @@ async fn parliament_catalog_counts_match_the_pinned_status_and_chamber_totals() 
         assert_eq!(actual["other_count"], 0);
     }
 }
+
+#[tokio::test]
+async fn budget_groups_cover_all_catalog_forces_once() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("projects");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = "police-finances.json";
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects")
+            .join(file),
+        dir.join(file),
+    )
+    .unwrap();
+    let (app, _state) = make_hub(&tmp, Some(dir)).await;
+    let (st, body) = get_json(&app, "/api/missions/police-finances").await;
+    assert_eq!(st, StatusCode::OK);
+    let groups = body["visual_summary"]["budget_audit"]["groups"]
+        .as_array()
+        .unwrap();
+    let count = |name: &str| {
+        groups
+            .iter()
+            .find(|g| g["label"] == name)
+            .and_then(|g| g["total"].as_i64())
+            .unwrap_or(0)
+    };
+    assert_eq!(count("Union Territory Police"), 14, "{groups:?}");
+    assert_eq!(count("Metro & Commissionerate Police"), 4);
+    assert_eq!(count("Union & Central Forces"), 50);
+    assert_eq!(count("State Police"), 32);
+    assert_eq!(groups.len(), 4);
+}
+
+#[tokio::test]
+async fn budget_groups_use_fiscal_departments_and_respect_explicit_police_groups() {
+    let task = json!({"jurisdiction":"State:Assam","context":{"force_category":"  ","department":"School Education"}});
+    let result = featured_reports("state-accounts", "M5", "budget_audit", task, &[], None).await;
+    assert_eq!(result["groups"][0]["label"], "School Education");
+    assert_eq!(result["groups"][0]["total"], 1);
+    assert_eq!(result["groups"][0]["done"], 1);
+    let task = json!({"jurisdiction":"Union of India","context":{"force_category":" ","category":"City Police"}});
+    let result = featured_reports("police-finances", "P1", "budget_audit", task, &[], None).await;
+    assert_eq!(result["groups"][0]["label"], "City Police");
+}
