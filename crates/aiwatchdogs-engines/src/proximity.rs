@@ -340,53 +340,164 @@ fn as_str_list(val: Option<&Value>) -> Vec<String> {
     }
 }
 
-struct BidderRef {
-    vendor_name: String,
-    dins: Vec<String>,
-    registered_address: String,
+fn usable_registry_text(value: &str) -> bool {
+    value.chars().any(|ch| ch.is_alphanumeric() && ch != '0')
+        && !matches!(
+            norm_ws_lower(value).as_str(),
+            "na" | "n/a"
+                | "n.a."
+                | "nil"
+                | "null"
+                | "unknown"
+                | "none"
+                | "not available"
+                | "not applicable"
+                | "not provided"
+                | "not disclosed"
+                | "not specified"
+        )
 }
 
-fn find_bidder_overlaps(competing_bidders: &[BidderRef]) -> (Vec<String>, Vec<String>) {
-    let mut din_to_vendors: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut addr_to_vendors: HashMap<String, HashSet<String>> = HashMap::new();
-
-    for bidder in competing_bidders {
-        let raw_vname = if bidder.vendor_name.trim().is_empty() {
-            "Bidder"
-        } else {
-            bidder.vendor_name.trim()
-        };
-        let vkey = norm_ws_lower(raw_vname);
-        for din in &bidder.dins {
-            let din_norm = din.trim().to_uppercase();
-            if !din_norm.is_empty() {
-                din_to_vendors
-                    .entry(din_norm)
-                    .or_default()
-                    .insert(vkey.clone());
-            }
+fn registry_field(rec: &Record, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        let value = rec.get(*key)?;
+        if !value.is_string() && !value.is_number() {
+            return None;
         }
-        let addr = norm_ws_lower(&bidder.registered_address);
-        if !addr.is_empty() {
-            addr_to_vendors.entry(addr).or_default().insert(vkey);
+        let field = val_to_clean_str(Some(value));
+        usable_registry_text(&field).then_some(field)
+    })
+}
+
+fn director_ids(rec: &Record) -> Vec<String> {
+    for key in ["director_dins", "dins"] {
+        let Some(value) = rec.get(key) else {
+            continue;
+        };
+        let entries = value
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(value));
+        let mut ids = Vec::new();
+        for value in entries.iter().filter(|v| v.is_string() || v.is_number()) {
+            ids.extend(
+                val_to_clean_str(Some(value))
+                    .split(',')
+                    .map(|id| id.trim().to_uppercase())
+                    .filter(|id| usable_registry_text(id)),
+            );
+        }
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    Vec::new()
+}
+
+struct BidderRef {
+    name: Option<String>,
+    cin: Option<String>,
+    dins: Vec<String>,
+    address: Option<String>,
+}
+
+impl BidderRef {
+    fn parse(rec: &Record, name_keys: &[&str]) -> Option<Self> {
+        let name = registry_field(rec, name_keys)
+            .map(|name| {
+                if name.is_ascii() {
+                    normalize_company_name(&name).0
+                } else {
+                    norm_ws_lower(&name)
+                }
+            })
+            .filter(|s| !s.is_empty());
+        let cin = registry_field(rec, &["cin"]).map(|id| id.to_uppercase());
+        if name.is_none() && cin.is_none() {
+            return None;
+        }
+        let dins = director_ids(rec);
+        let address = registry_field(rec, &["registered_address"]).map(|addr| norm_ws_lower(&addr));
+        if dins.is_empty() && address.is_none() {
+            return None;
+        }
+        Some(Self {
+            name,
+            cin,
+            dins,
+            address,
+        })
+    }
+}
+
+#[derive(Default)]
+struct BidderEvidence {
+    comparable: bool,
+    shared_dins: Vec<String>,
+    shared_addrs: Vec<String>,
+}
+
+fn find_bidder_overlaps(competing_bidders: &[BidderRef]) -> BidderEvidence {
+    let mut cins_by_name: HashMap<&str, Option<&str>> = HashMap::new();
+    for bidder in competing_bidders {
+        if let (Some(name), Some(cin)) = (&bidder.name, &bidder.cin) {
+            cins_by_name
+                .entry(name)
+                .and_modify(|known| {
+                    if *known != Some(cin.as_str()) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(cin));
         }
     }
 
-    let mut shared_dins: Vec<String> = din_to_vendors
-        .into_iter()
-        .filter(|(_, vs)| vs.len() >= 2)
-        .map(|(d, _)| d)
-        .collect();
-    shared_dins.sort();
+    let mut din_to_vendors: BTreeMap<&str, HashSet<String>> = BTreeMap::new();
+    let mut addr_to_vendors: BTreeMap<&str, HashSet<String>> = BTreeMap::new();
+    let mut with_directors = HashSet::new();
+    let mut with_addresses = HashSet::new();
+    for bidder in competing_bidders {
+        // CIN is the primary identity. Do not count a name-only alias as a
+        // second bidder when it belongs to an already identified company.
+        let vendor = if let Some(cin) = &bidder.cin {
+            format!("cin:{cin}")
+        } else if let Some(name) = &bidder.name {
+            match cins_by_name.get(name.as_str()) {
+                None => format!("name:{name}"),
+                Some(Some(cin)) => format!("cin:{cin}"),
+                Some(None) => continue,
+            }
+        } else {
+            continue;
+        };
+        if !bidder.dins.is_empty() {
+            with_directors.insert(vendor.clone());
+            for din in &bidder.dins {
+                din_to_vendors
+                    .entry(din)
+                    .or_default()
+                    .insert(vendor.clone());
+            }
+        }
+        if let Some(addr) = &bidder.address {
+            with_addresses.insert(vendor.clone());
+            addr_to_vendors.entry(addr).or_default().insert(vendor);
+        }
+    }
 
-    let mut shared_addrs: Vec<String> = addr_to_vendors
-        .into_iter()
-        .filter(|(_, vs)| vs.len() >= 2)
-        .map(|(a, _)| a)
-        .collect();
-    shared_addrs.sort();
-
-    (shared_dins, shared_addrs)
+    BidderEvidence {
+        comparable: with_directors.len() >= 2 || with_addresses.len() >= 2,
+        shared_dins: din_to_vendors
+            .into_iter()
+            .filter(|(_, vs)| vs.len() >= 2)
+            .map(|(d, _)| d.to_owned())
+            .collect(),
+        shared_addrs: addr_to_vendors
+            .into_iter()
+            .filter(|(_, vs)| vs.len() >= 2)
+            .map(|(a, _)| a.to_owned())
+            .collect(),
+    }
 }
 
 #[derive(Clone)]
@@ -1377,25 +1488,11 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if is_cancelled || is_non_inr {
             continue;
         }
-        let tid = norm_str(rec.get("tender_id"), "");
-        if !tid.is_empty()
-            && (rec.contains_key("director_dins")
-                || rec.contains_key("dins")
-                || rec.contains_key("registered_address"))
-        {
-            let dins = as_str_list(first_non_blank_value(rec, &["director_dins", "dins"]));
-            let addr = norm_str(rec.get("registered_address"), "");
-            if !dins.is_empty() || !addr.is_empty() {
-                tender_bidders.entry(tid).or_default().push(BidderRef {
-                    vendor_name: first_nonempty_str(
-                        rec,
-                        &["vendor_name", "supplier_name", "cin"],
-                        "Bidder",
-                    ),
-                    dins,
-                    registered_address: addr,
-                });
-            }
+        if let (Some(tid), Some(bidder)) = (
+            registry_field(rec, &["tender_id"]),
+            BidderRef::parse(rec, &["vendor_name", "supplier_name"]),
+        ) {
+            tender_bidders.entry(tid).or_default().push(bidder);
         }
     }
 
@@ -1413,37 +1510,21 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
         let fallback_tid = format!("PROX-{}", idx + 1);
         let tid = norm_str(rec.get("tender_id"), &fallback_tid);
-        let mut bidders_list: Vec<BidderRef> = Vec::new();
-        if let Some(Value::Array(arr)) = rec.get("competing_bidders") {
-            for item in arr {
-                if let Some(obj) = item.as_object() {
-                    bidders_list.push(BidderRef {
-                        vendor_name: first_nonempty_str(
-                            obj,
-                            &["vendor_name", "supplier_name", "name", "cin"],
-                            "Bidder",
-                        ),
-                        dins: as_str_list(first_non_blank_value(obj, &["dins", "director_dins"])),
-                        registered_address: norm_str(obj.get("registered_address"), ""),
-                    });
-                }
-            }
+        let evidence = if let Some(Value::Array(arr)) = rec.get("competing_bidders") {
+            let bidders: Vec<_> = arr
+                .iter()
+                .filter_map(Value::as_object)
+                .filter_map(|obj| BidderRef::parse(obj, &["vendor_name", "supplier_name", "name"]))
+                .collect();
+            find_bidder_overlaps(&bidders)
         } else if let Some(tb) = tender_bidders.get(&tid) {
-            if tb.len() >= 2 {
-                for b in tb {
-                    bidders_list.push(BidderRef {
-                        vendor_name: b.vendor_name.clone(),
-                        dins: b.dins.clone(),
-                        registered_address: b.registered_address.clone(),
-                    });
-                }
-            }
-        }
-
-        row_has_bidder_data.push(bidders_list.len() >= 2);
-        let (s_dins, s_addrs) = find_bidder_overlaps(&bidders_list);
-        let has_overlap = !s_dins.is_empty() || !s_addrs.is_empty();
-        row_overlaps.push((s_dins, s_addrs));
+            find_bidder_overlaps(tb)
+        } else {
+            BidderEvidence::default()
+        };
+        row_has_bidder_data.push(evidence.comparable);
+        let has_overlap = !evidence.shared_dins.is_empty() || !evidence.shared_addrs.is_empty();
+        row_overlaps.push((evidence.shared_dins, evidence.shared_addrs));
 
         if has_overlap {
             let raw_aw = first_num(rec, &["award_value_inr", "value_inr"], 0.0).max(0.0);
@@ -1759,6 +1840,79 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn bidder_comparisons_require_two_identities_and_a_comparable_field() {
+        for (left, right) in [
+            (
+                json!({"vendor_name":"A","dins":"N/A"}),
+                json!({"vendor_name":"B","dins":"n/a"}),
+            ),
+            (
+                json!({"vendor_name":"A","dins":"00000000"}),
+                json!({"vendor_name":"B","dins":"00000000"}),
+            ),
+            (
+                json!({"vendor_name":"A","registered_address":"-"}),
+                json!({"vendor_name":"B","registered_address":"-"}),
+            ),
+            (
+                json!({"vendor_name":"A","dins":[false,{}]}),
+                json!({"vendor_name":"B","dins":[false,{}]}),
+            ),
+            (
+                json!({"vendor_name":"A","dins":"11111111"}),
+                json!({"dins":"11111111"}),
+            ),
+            (
+                json!({"vendor_name":"A","dins":"11111111"}),
+                json!({"vendor_name":"B","registered_address":"Delhi"}),
+            ),
+            (json!({"vendor_name":"A"}), json!({"vendor_name":"B"})),
+            (
+                json!({"vendor_name":"Alpha Ltd","cin":"U45200MH2018PTC111111","dins":"11111111"}),
+                json!({"vendor_name":"Prior Name","cin":"u45200mh2018ptc111111","dins":"11111111"}),
+            ),
+            (
+                json!({"vendor_name":"Alpha Ltd","cin":"U45200MH2018PTC111111","dins":"11111111"}),
+                json!({"vendor_name":"Alpha Limited","dins":"11111111"}),
+            ),
+        ] {
+            let mut flat = vec![rec(left.clone()), rec(right.clone())];
+            let nested = vec![rec(json!({"competing_bidders":[left,right]}))];
+            for row in &mut flat {
+                row.insert("tender_id".into(), json!("T"));
+            }
+            for rows in [flat, nested] {
+                let out = run_m8(&rows, &Context::new()).unwrap();
+                assert_eq!(
+                    (out.leads.len(), out.cleared_count, out.unevaluable_count),
+                    (0, 0, rows.len()),
+                    "{rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bidder_comparisons_use_valid_aliases_and_distinct_primary_ids() {
+        let mut row = rec(json!({"competing_bidders":[
+            {"name":"Works Limited","cin":"U45200MH2018PTC111111","dins":["NA","01111111"]},
+            {"name":"Works Limited","cin":"U45200MH2019PTC222222","dins":"NA","director_dins":"01111111"}
+        ]}));
+        let out = run_m8(&[row.clone()], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].anomaly_metrics["shared_dins"],
+            json!(["01111111"])
+        );
+        row.get_mut("competing_bidders").unwrap()[1]["director_dins"] = json!("02222222");
+        let out = run_m8(&[row], &Context::new()).unwrap();
+        assert_eq!(
+            (out.leads.len(), out.cleared_count, out.unevaluable_count),
+            (0, 1, 0)
+        );
     }
 
     #[test]
