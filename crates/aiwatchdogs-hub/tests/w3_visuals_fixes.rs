@@ -737,6 +737,13 @@ async fn exam_previews_must_still_correspond_to_a_visible_disruption() {
 }
 
 async fn scheme_reports(reports: &[(&str, &str, i64, Value)]) -> (Value, Vec<Value>) {
+    scheme_reports_with_link(reports, true).await
+}
+
+async fn scheme_reports_with_link(
+    reports: &[(&str, &str, i64, Value)],
+    linked: bool,
+) -> (Value, Vec<Value>) {
     let tmp = TempDir::new().unwrap();
     let (app, state) = make_hub(&tmp, None).await;
     let now = "2026-12-08T00:00:00Z";
@@ -764,6 +771,14 @@ async fn scheme_reports(reports: &[(&str, &str, i64, Value)]) -> (Value, Vec<Val
             "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
              VALUES (?, 'mis-p8', 'sovereign-lies', 't1', 'P8', 'welfare', 'Union of India', '2024', 'high', 'P8', 'https://rbi.org.in/other.pdf', 'Lead', 's', 'HC', ?, 0, ?, ?, 'bot1', ?)",
             &[DbValue::from(*id), DbValue::from(*status), DbValue::from(metrics.to_string()), DbValue::from(*exposure), DbValue::from(now)],
+        )
+        .await
+        .unwrap();
+    }
+    if !linked {
+        tx.execute(
+            "UPDATE findings SET task_id = NULL WHERE mission_id = 'mis-p8'",
+            &[],
         )
         .await
         .unwrap();
@@ -1349,4 +1364,77 @@ async fn w3_visuals_real_p8_p9_p10_manifests_match_expected_invariants() {
             "W3-AWD-M13: leaked OCR/generic fragment {bad:?} in P10 top_prisons"
         );
     }
+}
+
+#[tokio::test]
+async fn p8_reviewed_scheme_change_keeps_leads_and_tasks_together() {
+    let metrics = json!({
+        "scheme_name":"Revised scheme","scheme_slug":"revised","jurisdiction_level":"state",
+        "state_or_ut":"Goa","jurisdiction":"State:Goa","walkback_mechanism":"eligibility_narrowing",
+        "retroactive_impact":"eligibility_narrowing","scheme_category":"pensions_retirement",
+        "promise_summary":null,"days_from_promise_to_walkback":-3
+    });
+    let (p8, _) = scheme_reports(&[("reviewed", "corrected", 30_000_000, metrics)]).await;
+    assert_eq!(p8["flagged_total_inr_cr"], 3.0);
+    for group in [
+        &p8["by_jurisdiction_level"]["state"],
+        &p8["by_mechanism"]["eligibility_narrowing"],
+        &p8["by_category"][0],
+        &p8["jurisdictions"][0],
+    ] {
+        assert_eq!(group["tasks"], 1, "{group}");
+        assert_eq!(group["leads"], 1, "{group}");
+        assert_eq!(group["flagged_inr_cr"], 3.0, "{group}");
+    }
+    assert_eq!(p8["by_category"][0]["category"], "pensions_retirement");
+    assert_eq!(p8["jurisdictions"][0]["jurisdiction"], "State:Goa");
+    assert_eq!(p8["states_and_uts_covered"], 1);
+    assert_eq!(p8["by_retroactive_impact"]["eligibility_narrowing"], 1);
+    assert_eq!(p8["top_schemes"][0]["scheme_slug"], "revised");
+    assert_eq!(p8["top_schemes"][0]["leads"], 1);
+    for view in [&p8["top_leads"][0], &p8["sgb_anchor_case"]] {
+        assert_eq!(view["scheme_name"], "Revised scheme");
+        assert!(view["promise_summary"].is_null());
+        assert!(view["days_from_promise_to_walkback"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn p8_pending_proposal_stays_in_the_original_scheme_breakdown() {
+    let proposal = json!({"scheme_slug":"new","scheme_name":"Proposal","jurisdiction_level":"state",
+        "walkback_mechanism":"eligibility_narrowing","days_from_promise_to_walkback":0.8});
+    let (p8, _) = scheme_reports(&[("pending", "peer_review", 20_000_000, proposal)]).await;
+    assert_eq!(p8["by_jurisdiction_level"]["union"]["leads"], 1);
+    assert_eq!(
+        p8["by_mechanism"]["midstream_benefit_cut"]["flagged_inr_cr"],
+        2.0
+    );
+    assert_eq!(p8["top_schemes"][0]["scheme_name"], "Bond scheme");
+    assert_eq!(p8["top_schemes"][0]["leads"], 1);
+    assert!(p8["top_leads"][0]["days_from_promise_to_walkback"].is_null());
+}
+
+#[tokio::test]
+async fn p8_unlinked_report_adds_exposure_without_inventing_task_coverage() {
+    let metrics = json!({"scheme_slug":"other","scheme_name":"Other","jurisdiction_level":"state",
+        "jurisdiction":"State:Goa","state_or_ut":"Goa","scheme_category":"pensions_retirement",
+        "walkback_mechanism":"eligibility_narrowing"});
+    let (p8, _) =
+        scheme_reports_with_link(&[("unlinked", "verified", 20_000_000, metrics)], false).await;
+    assert_eq!(p8["total_tasks"], 1);
+    assert_eq!(p8["unique_schemes_covered"], 1);
+    assert_eq!(p8["by_jurisdiction_level"]["state"]["leads"], 1);
+    assert_eq!(p8["by_jurisdiction_level"]["state"]["tasks"], 0);
+    assert_eq!(
+        p8["by_mechanism"]["eligibility_narrowing"]["flagged_inr_cr"],
+        2.0
+    );
+    let scheme = p8["top_schemes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["scheme_slug"] == "other")
+        .unwrap();
+    assert_eq!(scheme["tasks"], 0);
+    assert_eq!(scheme["leads"], 1);
 }

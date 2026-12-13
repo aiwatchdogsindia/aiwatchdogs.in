@@ -2253,6 +2253,63 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
     })
 }
 
+// Resolve the same classification for task coverage and the leads counted
+// against it. Pending proposals cannot move a task into a new category.
+struct SchemeGroup {
+    name: String,
+    slug: String,
+    jurisdiction: String,
+    level: String,
+    state: Option<String>,
+    category: String,
+    mechanism: String,
+    impact: String,
+}
+
+fn scheme_field(spec: &Value, metrics: &Value, key: &str) -> Option<String> {
+    // A field explicitly withdrawn in review must stay withdrawn.
+    jopt_str(
+        if metrics.get(key).is_some() {
+            metrics
+        } else {
+            spec
+        },
+        key,
+    )
+}
+
+fn scheme_days(f: &FindingRecord) -> Option<i64> {
+    aiwatchdogs_core::numbers::to_int_opt(f.metrics.get("days_from_promise_to_walkback"))
+        .filter(|n| *n >= 0)
+}
+
+impl SchemeGroup {
+    fn read(task: Option<&Value>, metrics: &Value, default_jurisdiction: &str) -> Self {
+        let field = |key| scheme_field(task.unwrap_or(&Value::Null), metrics, key);
+        let default = |value: &str| {
+            if task.is_none() {
+                "unclassified".to_owned()
+            } else {
+                value.to_owned()
+            }
+        };
+        let name = field("scheme_name").unwrap_or_else(|| "Scheme".into());
+        Self {
+            slug: field("scheme_slug").unwrap_or_else(|| name.to_ascii_lowercase()),
+            name,
+            jurisdiction: field("jurisdiction").unwrap_or_else(|| default_jurisdiction.to_owned()),
+            level: field("jurisdiction_level").unwrap_or_else(|| default("union")),
+            state: field("state_or_ut"),
+            category: field("scheme_category")
+                .unwrap_or_else(|| default("welfare_health_public_services")),
+            mechanism: field("walkback_mechanism")
+                .unwrap_or_else(|| default("midstream_benefit_cut")),
+            impact: field("retroactive_impact")
+                .unwrap_or_else(|| default("mid_stream_active_scheme")),
+        }
+    }
+}
+
 fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
     #[derive(Default)]
     struct Bucket {
@@ -2298,6 +2355,32 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         is_sgb_anchor: bool,
     }
 
+    impl From<&SchemeGroup> for JurAgg {
+        fn from(group: &SchemeGroup) -> Self {
+            Self {
+                jurisdiction: group.jurisdiction.clone(),
+                level: group.level.clone(),
+                state_or_ut: group.state.clone(),
+                ..Self::default()
+            }
+        }
+    }
+    impl From<&SchemeGroup> for SchemeAgg {
+        fn from(group: &SchemeGroup) -> Self {
+            Self {
+                scheme_name: group.name.clone(),
+                scheme_slug: group.slug.clone(),
+                jurisdiction: group.jurisdiction.clone(),
+                level: group.level.clone(),
+                state_or_ut: group.state.clone(),
+                category: group.category.clone(),
+                mechanism: group.mechanism.clone(),
+                impact: group.impact.clone(),
+                ..Self::default()
+            }
+        }
+    }
+
     let mut scheme_set = HashSet::new();
     let mut state_ut_set = HashSet::new();
     let mut sgb_tasks_count = 0i64;
@@ -2309,25 +2392,32 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
     let mut by_jur: BTreeMap<String, JurAgg> = BTreeMap::new();
     let mut by_scheme: BTreeMap<String, SchemeAgg> = BTreeMap::new();
     let reviewed = reviewed_findings_by_task(c);
+    let mut groups = HashMap::new();
     let mut sgb_anchor_case: Option<Value> = None;
 
     for t in &c.tasks {
         let spec = extract_task_ctx(&t.payload, "sovereign_lies");
-        let sname = jopt_str(spec, "scheme_name").unwrap_or_else(|| "Scheme".to_string());
-        let sslug = jopt_str(spec, "scheme_slug").unwrap_or_else(|| sname.to_ascii_lowercase());
+        let is_cleared_task = c.cleared_by_task_id.contains_key(&t.id);
+        let f_opt = reviewed
+            .get(t.id.as_str())
+            .copied()
+            .filter(|_| !is_cleared_task);
+        let metrics = f_opt.map(|f| &f.metrics).unwrap_or(&Value::Null);
+        let group = SchemeGroup::read(Some(spec), metrics, "Union of India");
+        let SchemeGroup {
+            name: sname,
+            slug: sslug,
+            jurisdiction: jur,
+            level: jlevel,
+            state: st_ut,
+            category: cat,
+            mechanism: mech,
+            impact,
+        } = &group;
         scheme_set.insert(sslug.clone());
-        let jur = jopt_str(spec, "jurisdiction").unwrap_or_else(|| "Union of India".to_string());
-        let jlevel = jopt_str(spec, "jurisdiction_level").unwrap_or_else(|| "union".to_string());
-        let st_ut = jopt_str(spec, "state_or_ut");
-        if let Some(ref s) = st_ut {
+        if let Some(s) = st_ut {
             state_ut_set.insert(s.clone());
         }
-        let cat = jopt_str(spec, "scheme_category")
-            .unwrap_or_else(|| "welfare_health_public_services".to_string());
-        let mech = jopt_str(spec, "walkback_mechanism")
-            .unwrap_or_else(|| "midstream_benefit_cut".to_string());
-        let impact = jopt_str(spec, "retroactive_impact")
-            .unwrap_or_else(|| "mid_stream_active_scheme".to_string());
         let is_sgb = jbool(spec, "is_sgb_anchor");
         // W3-AWD-H21: Count all SGB cohort tasks (`is_sgb_anchor` OR `scheme_slug == "sovereign-gold-bond"`).
         if is_sgb || sslug.eq_ignore_ascii_case("sovereign-gold-bond") {
@@ -2338,7 +2428,6 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         }
         let is_done = t.status == "completed";
         let is_claimed = t.status == "claimed";
-        let is_cleared_task = c.cleared_by_task_id.contains_key(&t.id);
 
         for bucket in [
             by_level.entry(jlevel.clone()).or_default(),
@@ -2359,12 +2448,9 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         }
         *by_impact.entry(impact.clone()).or_insert(0) += 1;
 
-        let j = by_jur.entry(jur.clone()).or_insert_with(|| JurAgg {
-            jurisdiction: jur.clone(),
-            level: jlevel.clone(),
-            state_or_ut: st_ut.clone(),
-            ..Default::default()
-        });
+        let j = by_jur
+            .entry(jur.clone())
+            .or_insert_with(|| JurAgg::from(&group));
         j.tasks += 1;
         if is_done {
             j.done += 1;
@@ -2377,21 +2463,12 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
             j.cleared += 1;
         }
 
-        let sc = by_scheme.entry(sslug.clone()).or_insert_with(|| SchemeAgg {
-            scheme_name: sname.clone(),
-            scheme_slug: sslug.clone(),
-            jurisdiction: jur.clone(),
-            level: jlevel.clone(),
-            state_or_ut: st_ut.clone(),
-            category: cat.clone(),
-            mechanism: mech.clone(),
-            impact: impact.clone(),
-            is_sgb_anchor: is_sgb,
-            ..Default::default()
-        });
+        let sc = by_scheme
+            .entry(sslug.clone())
+            .or_insert_with(|| SchemeAgg::from(&group));
         sc.distinct_jurs.insert(jur.clone());
         sc.levels.insert(jlevel.to_ascii_lowercase());
-        if let Some(ref s) = st_ut {
+        if let Some(s) = st_ut {
             sc.distinct_states_uts.insert(s.clone());
         } else if let Some(rest) = jur
             .strip_prefix("State:")
@@ -2401,7 +2478,7 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         {
             sc.distinct_states_uts.insert(rest.to_string());
         }
-        let stripped_sname = strip_p8_state_prefix(&sname, st_ut.as_deref(), &jur);
+        let stripped_sname = strip_p8_state_prefix(sname, st_ut.as_deref(), jur);
         *sc.stripped_name_counts.entry(stripped_sname).or_insert(0) += 1;
         sc.tasks += 1;
         if is_done {
@@ -2415,36 +2492,34 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         }
 
         if sgb_anchor_case.is_none() && is_sgb {
-            let f_opt = reviewed
-                .get(t.id.as_str())
-                .copied()
-                .filter(|_| !is_cleared_task);
+            let field = |key| scheme_field(spec, metrics, key);
             sgb_anchor_case = Some(json!({
                 "task_id": t.id,
                 "finding_id": f_opt.map(|f| f.id.as_str()),
                 "scheme_name": sname,
-                "tranche_or_phase": jopt_str(spec, "tranche_or_phase"),
+                "tranche_or_phase": field("tranche_or_phase"),
                 "jurisdiction": jur,
-                "authority": jstr(spec, "authority"),
-                "promise_date": jopt_str(spec, "promise_date"),
-                "promise_summary": jstr(spec, "promise_summary"),
-                "promise_document_ref": jopt_str(spec, "promise_document_ref"),
-                "walkback_date": jopt_str(spec, "walkback_date"),
-                "walkback_summary": jstr(spec, "walkback_summary"),
-                "walkback_document_ref": jopt_str(spec, "walkback_document_ref"),
+                "authority": field("authority"),
+                "promise_date": field("promise_date"),
+                "promise_summary": field("promise_summary"),
+                "promise_document_ref": field("promise_document_ref"),
+                "walkback_date": field("walkback_date"),
+                "walkback_summary": field("walkback_summary"),
+                "walkback_document_ref": field("walkback_document_ref"),
                 "walkback_mechanism": mech,
                 "retroactive_impact": impact,
-                "promised_metric": jopt_str(spec, "promised_metric"),
-                "revised_metric": jopt_str(spec, "revised_metric"),
-                "metric_unit": jopt_str(spec, "metric_unit"),
-                "affected_group": jopt_str(spec, "affected_group"),
-                "days_from_promise_to_walkback": f_opt.and_then(|f| jopt_i64(&f.metrics, "days_from_promise_to_walkback")),
+                "promised_metric": field("promised_metric"),
+                "revised_metric": field("revised_metric"),
+                "metric_unit": field("metric_unit"),
+                "affected_group": field("affected_group"),
+                "days_from_promise_to_walkback": f_opt.and_then(scheme_days),
                 "source_url": jopt_str(&t.payload, "retrieval_url"),
                 "secondary_url": jopt_str(&t.payload, "secondary_url"),
                 "portal_url": jopt_str(&t.payload, "source_landing_page"),
                 "source_sha256": jopt_str(&t.payload, "expected_sha256"),
             }));
         }
+        groups.insert(t.id.as_str(), group);
     }
 
     // WV-15: Also attribute any orphan cleared findings not matched by a visible task row.
@@ -2452,26 +2527,18 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         if c.task_by_id.contains_key(&cf.task_id) {
             continue;
         }
-        let jlevel = jstr(&cf.metrics, "jurisdiction_level");
-        let mech = jstr(&cf.metrics, "walkback_mechanism");
-        let cat = jstr(&cf.metrics, "scheme_category");
-        let jur = jopt_str(&cf.metrics, "jurisdiction").unwrap_or_else(|| cf.jurisdiction.clone());
-        let sslug = jstr(&cf.metrics, "scheme_slug");
-        if let Some(b) = by_level.get_mut(&jlevel) {
-            b.cleared += 1;
-        }
-        if let Some(b) = by_mech.get_mut(&mech) {
-            b.cleared += 1;
-        }
-        if let Some(b) = by_cat.get_mut(&cat) {
-            b.cleared += 1;
-        }
-        if let Some(j) = by_jur.get_mut(&jur) {
-            j.cleared += 1;
-        }
-        if let Some(sc) = by_scheme.get_mut(&sslug) {
-            sc.cleared += 1;
-        }
+        let group = SchemeGroup::read(None, &cf.metrics, &cf.jurisdiction);
+        by_level.entry(group.level.clone()).or_default().cleared += 1;
+        by_mech.entry(group.mechanism.clone()).or_default().cleared += 1;
+        by_cat.entry(group.category.clone()).or_default().cleared += 1;
+        by_jur
+            .entry(group.jurisdiction.clone())
+            .or_insert_with(|| JurAgg::from(&group))
+            .cleared += 1;
+        by_scheme
+            .entry(group.slug.clone())
+            .or_insert_with(|| SchemeAgg::from(&group))
+            .cleared += 1;
     }
 
     let mut flagged_inr = 0.0f64;
@@ -2482,53 +2549,50 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         let t_spec = t_opt
             .map(|t| extract_task_ctx(&t.payload, "sovereign_lies"))
             .unwrap_or(&Value::Null);
-        // VB2-AWD-L05 / HR-15: Share P8 task-loop canonical default bucket keys.
-        let jlevel = jopt_str(&f.metrics, "jurisdiction_level")
-            .or_else(|| jopt_str(t_spec, "jurisdiction_level"))
-            .unwrap_or_else(|| "union".to_string());
-        let mech = jopt_str(&f.metrics, "walkback_mechanism")
-            .or_else(|| jopt_str(t_spec, "walkback_mechanism"))
-            .unwrap_or_else(|| "midstream_benefit_cut".to_string());
-        let cat = jopt_str(&f.metrics, "scheme_category")
-            .or_else(|| jopt_str(t_spec, "scheme_category"))
-            .unwrap_or_else(|| "welfare_health_public_services".to_string());
-        let jur = jopt_str(&f.metrics, "jurisdiction")
-            .or_else(|| jopt_str(t_spec, "jurisdiction"))
-            .unwrap_or_else(|| f.jurisdiction.clone());
-        let sname =
-            jopt_str(&f.metrics, "scheme_name").unwrap_or_else(|| jstr(t_spec, "scheme_name"));
-        let sslug = jopt_str(&f.metrics, "scheme_slug")
-            .or_else(|| jopt_str(t_spec, "scheme_slug"))
-            .unwrap_or_else(|| sname.to_ascii_lowercase());
-        let promise_summary =
-            jopt_str(&f.metrics, "promise_summary").or_else(|| jopt_str(t_spec, "promise_summary"));
-        let walkback_summary = jopt_str(&f.metrics, "walkback_summary")
-            .or_else(|| jopt_str(t_spec, "walkback_summary"));
-        let promise_doc_ref = jopt_str(&f.metrics, "promise_document_ref")
-            .or_else(|| jopt_str(t_spec, "promise_document_ref"));
-        let walkback_doc_ref = jopt_str(&f.metrics, "walkback_document_ref")
-            .or_else(|| jopt_str(t_spec, "walkback_document_ref"));
+        let orphan;
+        let group = match groups.get(f.task_id.as_str()) {
+            Some(group) => group,
+            None => {
+                orphan = SchemeGroup::read(None, &f.metrics, &f.jurisdiction);
+                &orphan
+            }
+        };
+        let SchemeGroup {
+            name: sname,
+            slug: sslug,
+            jurisdiction: jur,
+            level: jlevel,
+            state: st_ut,
+            category: cat,
+            mechanism: mech,
+            impact,
+        } = group;
+        let field = |key| scheme_field(t_spec, &f.metrics, key);
+        let promise_summary = field("promise_summary");
+        let walkback_summary = field("walkback_summary");
+        let promise_doc_ref = field("promise_document_ref");
+        let walkback_doc_ref = field("walkback_document_ref");
         let (src_url, sec_url) = finding_source_urls(c, f);
 
-        if let Some(b) = by_level.get_mut(&jlevel) {
+        // Findings without a linked task still contribute to the headline.
+        // Give them a matching breakdown without increasing task coverage.
+        for b in [
+            by_level.entry(jlevel.clone()).or_default(),
+            by_mech.entry(mech.clone()).or_default(),
+            by_cat.entry(cat.clone()).or_default(),
+        ] {
             b.leads += 1;
             b.flagged_inr += f.exposure_inr;
         }
-        if let Some(b) = by_mech.get_mut(&mech) {
-            b.leads += 1;
-            b.flagged_inr += f.exposure_inr;
-        }
-        if let Some(b) = by_cat.get_mut(&cat) {
-            b.leads += 1;
-            b.flagged_inr += f.exposure_inr;
-        }
-        if let Some(j) = by_jur.get_mut(&jur) {
-            j.leads += 1;
-            j.flagged_inr += f.exposure_inr;
-        }
-        if let Some(sc) = by_scheme.get_mut(&sslug) {
-            sc.leads += 1;
-        }
+        let j = by_jur
+            .entry(jur.clone())
+            .or_insert_with(|| JurAgg::from(group));
+        j.leads += 1;
+        j.flagged_inr += f.exposure_inr;
+        by_scheme
+            .entry(sslug.clone())
+            .or_insert_with(|| SchemeAgg::from(group))
+            .leads += 1;
         if is_trusted_anchor_case(t_spec, f, "is_sgb_anchor")
             && is_verified_finding_status(&f.status)
             && !c.cleared_by_task_id.contains_key(&f.task_id)
@@ -2544,22 +2608,22 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
                     "task_id": f.task_id,
                     "finding_id": f.id,
                     "scheme_name": sname,
-                    "tranche_or_phase": jopt_str(&f.metrics, "tranche_or_phase").or_else(|| jopt_str(t_spec, "tranche_or_phase")),
+                    "tranche_or_phase": field("tranche_or_phase"),
                     "jurisdiction": jur,
-                    "authority": jopt_str(&f.metrics, "authority").or_else(|| jopt_str(t_spec, "authority")).unwrap_or_else(|| f.entity_name.clone()),
-                    "promise_date": jopt_str(&f.metrics, "promise_date").or_else(|| jopt_str(t_spec, "promise_date")),
+                    "authority": field("authority"),
+                    "promise_date": field("promise_date"),
                     "promise_summary": promise_summary,
                     "promise_document_ref": promise_doc_ref,
-                    "walkback_date": jopt_str(&f.metrics, "walkback_date").or_else(|| jopt_str(t_spec, "walkback_date")),
+                    "walkback_date": field("walkback_date"),
                     "walkback_summary": walkback_summary,
                     "walkback_document_ref": walkback_doc_ref,
                     "walkback_mechanism": mech,
-                    "retroactive_impact": jopt_str(&f.metrics, "retroactive_impact").unwrap_or_else(|| jstr(t_spec, "retroactive_impact")),
-                    "promised_metric": jopt_str(&f.metrics, "promised_metric").or_else(|| jopt_str(t_spec, "promised_metric")),
-                    "revised_metric": jopt_str(&f.metrics, "revised_metric").or_else(|| jopt_str(t_spec, "revised_metric")),
-                    "metric_unit": jopt_str(&f.metrics, "metric_unit").or_else(|| jopt_str(t_spec, "metric_unit")),
-                    "affected_group": jopt_str(&f.metrics, "affected_group").or_else(|| jopt_str(t_spec, "affected_group")),
-                    "days_from_promise_to_walkback": jopt_i64(&f.metrics, "days_from_promise_to_walkback"),
+                    "retroactive_impact": impact,
+                    "promised_metric": field("promised_metric"),
+                    "revised_metric": field("revised_metric"),
+                    "metric_unit": field("metric_unit"),
+                    "affected_group": field("affected_group"),
+                    "days_from_promise_to_walkback": scheme_days(f),
                     "source_url": src_url,
                     "secondary_url": sec_url,
                 }),
@@ -2571,26 +2635,26 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
                 "title": f.title,
                 "scheme_name": sname,
                 "scheme_slug": sslug,
-                "tranche_or_phase": jopt_str(&f.metrics, "tranche_or_phase").or_else(|| jopt_str(t_spec, "tranche_or_phase")),
+                "tranche_or_phase": field("tranche_or_phase"),
                 "entity_name": f.entity_name,
                 "jurisdiction": jur,
                 "jurisdiction_level": jlevel,
-                "state_or_ut": jopt_str(&f.metrics, "state_or_ut").or_else(|| jopt_str(t_spec, "state_or_ut")),
+                "state_or_ut": st_ut,
                 "scheme_category": cat,
                 "walkback_mechanism": mech,
-                "retroactive_impact": jopt_str(&f.metrics, "retroactive_impact").unwrap_or_else(|| jstr(t_spec, "retroactive_impact")),
+                "retroactive_impact": impact,
                 "signal_category": jstr(&f.metrics, "signal_category"),
-                "promise_date": jopt_str(&f.metrics, "promise_date").or_else(|| jopt_str(t_spec, "promise_date")),
+                "promise_date": field("promise_date"),
                 "promise_summary": promise_summary,
                 "promise_document_ref": promise_doc_ref,
-                "walkback_date": jopt_str(&f.metrics, "walkback_date").or_else(|| jopt_str(t_spec, "walkback_date")),
+                "walkback_date": field("walkback_date"),
                 "walkback_summary": walkback_summary,
                 "walkback_document_ref": walkback_doc_ref,
-                "days_from_promise_to_walkback": jopt_i64(&f.metrics, "days_from_promise_to_walkback"),
-                "promised_metric": jopt_str(&f.metrics, "promised_metric").or_else(|| jopt_str(t_spec, "promised_metric")),
-                "revised_metric": jopt_str(&f.metrics, "revised_metric").or_else(|| jopt_str(t_spec, "revised_metric")),
-                "metric_unit": jopt_str(&f.metrics, "metric_unit").or_else(|| jopt_str(t_spec, "metric_unit")),
-                "affected_group": jopt_str(&f.metrics, "affected_group").or_else(|| jopt_str(t_spec, "affected_group")),
+                "days_from_promise_to_walkback": scheme_days(f),
+                "promised_metric": field("promised_metric"),
+                "revised_metric": field("revised_metric"),
+                "metric_unit": field("metric_unit"),
+                "affected_group": field("affected_group"),
                 // VB2-AWD-M13 / HR-11: Enforce `is_trusted_anchor_case` on P8 `top_leads`.
                 "is_sgb_anchor": is_trusted_anchor_case(t_spec, f, "is_sgb_anchor"),
                 "monetary_exposure_inr": f.exposure_inr,
