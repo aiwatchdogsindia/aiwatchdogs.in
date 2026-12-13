@@ -432,7 +432,11 @@ pub fn infer_format_from_ref(reference: &str) -> Option<&'static str> {
     {
         return Some("jsonl");
     }
-    if lower_path.ends_with(".csv") || lower_query.contains(".csv") {
+    if lower_path.ends_with(".csv")
+        || lower_query.contains(".csv")
+        || lower_path.ends_with(".tsv")
+        || lower_query.contains(".tsv")
+    {
         return Some("csv");
     }
     if lower_path.ends_with(".json") {
@@ -593,15 +597,35 @@ pub fn is_csv_comment_line(line: &str, next_line: Option<&str>) -> bool {
     true
 }
 
+/// A spreadsheet export can start with an explicit separator line. Only
+/// consume the exact directive so a header such as "sep=1,Name" survives.
+fn separator_directive(line: &str) -> Option<u8> {
+    let raw = line.trim_end_matches(['\r', '\n']).as_bytes();
+    if raw.len() == 5
+        && raw[..4].eq_ignore_ascii_case(b"sep=")
+        && matches!(raw[4], b',' | b';' | b'\t')
+    {
+        Some(raw[4])
+    } else {
+        None
+    }
+}
+
 /// Heuristically detect comma/semicolon/tab-delimited tabular data in extensionless files.
 pub fn looks_like_csv_bytes(raw_bytes: &[u8]) -> bool {
-    let head = &raw_bytes[..raw_bytes.len().min(4096)];
-    if raw_bytes.is_empty() || head.contains(&0u8) {
+    let sample_slice = &raw_bytes[..raw_bytes.len().min(16_384)];
+    let utf16 = sample_slice.starts_with(&[0xff, 0xfe]) || sample_slice.starts_with(&[0xfe, 0xff]);
+    if sample_slice.is_empty() || (!utf16 && sample_slice.contains(&0)) {
         return false;
     }
-    let sample_slice = &raw_bytes[..raw_bytes.len().min(16_384)];
-    let sample = decode_utf8_sig_lossy(sample_slice);
-    let lines: Vec<&str> = sample.lines().filter(|ln| !ln.trim().is_empty()).collect();
+    let sample = decode_text_bytes(sample_slice);
+    if sample.contains('\0') {
+        return false;
+    }
+    let lines: Vec<&str> = split_lines_inclusive_any(&sample)
+        .into_iter()
+        .filter(|ln| !ln.trim().is_empty())
+        .collect();
     if lines.is_empty() {
         return false;
     }
@@ -613,14 +637,21 @@ pub fn looks_like_csv_bytes(raw_bytes: &[u8]) -> bool {
     if idx >= lines.len() {
         return false;
     }
+    let explicit = separator_directive(lines[idx]);
+    if explicit.is_some() {
+        idx += 1;
+        if idx >= lines.len() {
+            return false;
+        }
+    }
     let first_non_empty = lines[idx].trim_start();
     if first_non_empty.starts_with(['{', '[', '<']) {
         return false;
     }
 
     let tail_end = (idx + 12).min(lines.len());
-    let tail_sample = lines[idx..tail_end].join("\n");
-    let delim = sniff_csv_delimiter_from_sample(&tail_sample);
+    let tail_sample = lines[idx..tail_end].concat();
+    let delim = explicit.unwrap_or_else(|| sniff_csv_delimiter_from_sample(&tail_sample));
 
     let mut reader = ReaderBuilder::new()
         .has_headers(false)
@@ -688,6 +719,9 @@ pub fn infer_format_with_override(
 ) -> String {
     if let Some(fmt) = explicit_fmt {
         let cleaned = fmt.trim().trim_start_matches('.').to_ascii_lowercase();
+        if cleaned == "tsv" {
+            return "csv".into();
+        }
         if !cleaned.is_empty() {
             return cleaned;
         }
@@ -754,7 +788,7 @@ pub fn infer_format_with_override(
     if ct.contains("application/json") || ct.contains("+json") {
         return "json".to_string();
     }
-    if ct.contains("text/csv") {
+    if ct.contains("text/csv") || ct.contains("text/tab-separated-values") {
         return "csv".to_string();
     }
     if ct.contains("application/xml") || ct.contains("text/xml") {
@@ -862,9 +896,15 @@ pub(crate) fn parse_csv_bytes_with_opts(
         return Ok((Vec::new(), preview));
     }
 
+    let explicit = separator_directive(line_slices[skip_lines]);
+    if explicit.is_some() {
+        byte_offset += line_slices[skip_lines].len();
+    }
     let remaining = &full_text[byte_offset..];
-    let sniff_window: String = remaining.chars().take(16_384).collect();
-    let delimiter = sniff_csv_delimiter_from_sample(&sniff_window);
+    let delimiter = explicit.unwrap_or_else(|| {
+        let sniff_window: String = remaining.chars().take(16_384).collect();
+        sniff_csv_delimiter_from_sample(&sniff_window)
+    });
 
     let mut reader = ReaderBuilder::new()
         .delimiter(delimiter)
@@ -9530,6 +9570,58 @@ mod tests {
             zw.finish().expect("finish xlsx");
         }
         cursor.into_inner()
+    }
+
+    #[test]
+    fn delimited_excel_exports_with_separator_directives_keep_the_header() {
+        let text = "# Export\r\nsep=;\r\nBuyer;Amount;Records\r\nHealth;1,23,456;2\r\n";
+        assert!(looks_like_csv_bytes(text.as_bytes()));
+        let (rows, _) = parse_csv_bytes(text.as_bytes(), "export", 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["Amount"], "1,23,456");
+        let (rows, _) = parse_csv_bytes(b"sep=1,Name\nX,ABC\n", "test.csv", 1).unwrap();
+        assert_eq!(rows[0]["sep=1"], "X");
+    }
+
+    #[test]
+    fn delimited_utf16_tsv_uses_the_same_decoder_for_detection_and_import() {
+        for little in [true, false] {
+            let text = "विभाग\tAmount\rशिक्षा\t1,23,456\r";
+            let mut raw = if little {
+                vec![255, 254]
+            } else {
+                vec![254, 255]
+            };
+            for c in text.encode_utf16() {
+                raw.extend(if little {
+                    c.to_le_bytes()
+                } else {
+                    c.to_be_bytes()
+                });
+            }
+            assert_eq!(infer_format(&raw, "source", "", ""), "csv");
+            let (rows, _) = parse_csv_bytes(&raw, "source", 1).unwrap();
+            assert_eq!(rows[0]["विभाग"], "शिक्षा");
+            assert_eq!(rows[0]["Amount"], "1,23,456");
+        }
+        assert!(!looks_like_csv_bytes(b"abc\0de\tfoo\n1\t2"));
+        assert_eq!(
+            infer_format(b"not inspected", "awards.TSV", "text/plain", ""),
+            "csv"
+        );
+        assert_eq!(
+            infer_format(
+                b"not inspected",
+                "source",
+                "text/tab-separated-values; charset=utf-8",
+                ""
+            ),
+            "csv"
+        );
+        assert_eq!(
+            infer_format(b"<html>maintenance", "awards.tsv", "text/html", ""),
+            "html"
+        );
     }
 
     #[test]
