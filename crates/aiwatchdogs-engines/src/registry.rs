@@ -620,6 +620,35 @@ pub(crate) fn secondary_document_role(
     valid_roles.contains(&role.as_str()).then_some(role)
 }
 
+/// Full date and timestamp formats used in public tenders and scheme exports.
+/// Offset timestamps follow the same India-time conversion as reporting dates.
+pub(crate) fn parse_portal_date(val: Option<&Value>) -> Option<chrono::NaiveDate> {
+    let raw = val?.as_str()?.trim();
+    parse_reporting_date(raw)
+        .or_else(|| {
+            ["%d-%b-%Y", "%d/%b/%Y", "%Y/%m/%d"]
+                .iter()
+                .find_map(|fmt| chrono::NaiveDate::parse_from_str(raw, fmt).ok())
+        })
+        .or_else(|| {
+            [
+                "%d-%b-%Y %I:%M %p",
+                "%d-%b-%Y %H:%M",
+                "%d/%b/%Y %I:%M %p",
+                "%d-%m-%Y %H:%M:%S",
+                "%d-%m-%Y %H:%M",
+                "%d/%m/%Y %H:%M:%S",
+                "%d/%m/%Y %H:%M",
+            ]
+            .iter()
+            .find_map(|fmt| {
+                chrono::NaiveDateTime::parse_from_str(raw, fmt)
+                    .ok()
+                    .map(|dt| dt.date())
+            })
+        })
+}
+
 pub(crate) fn normalize_as_of_date_val(val: Option<&Value>) -> Option<String> {
     parse_reporting_date(val?.as_str()?).map(|date| date.to_string())
 }
@@ -1609,6 +1638,37 @@ mod tests {
         assert!(!is_supported_methodology("W1"));
         assert!(!is_supported_methodology("R1"));
         assert!(!is_supported_methodology("UNKNOWN"));
+    }
+
+    #[test]
+    fn portal_timestamps_must_be_valid_in_full() {
+        for bad in [
+            "2024-03-31Tbad",
+            "2024-03-31T24:99",
+            "2024-03-31T00:00:00+65:20",
+            "2024-03-31T",
+            "31-Mar-2024Tunknown",
+            "2024-03-31 25:99",
+        ] {
+            assert_eq!(parse_portal_date(Some(&json!(bad))), None, "{bad}");
+        }
+        for good in [
+            "2024-03-31T18:30:00Z",
+            "2024-03-31T18:30:00z",
+            "2024-04-01T00:00",
+            "2024-04-01 00:00:00.125",
+            "01-Apr-2024",
+            "01/Apr/2024",
+            "01-Apr-2024 12:00 AM",
+            "01/04/2024 10:10",
+            "2024/04/01",
+        ] {
+            assert_eq!(
+                parse_portal_date(Some(&json!(good))),
+                chrono::NaiveDate::from_ymd_opt(2024, 4, 1),
+                "{good}"
+            );
+        }
     }
 
     #[test]

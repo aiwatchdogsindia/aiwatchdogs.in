@@ -19,13 +19,13 @@ use aiwatchdogs_core::numbers::{to_float_opt_strict, to_int_opt};
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, scrub_pii, truncate_preserving_redaction_tokens,
 };
-use chrono::{Datelike, FixedOffset, NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
-    digest_gate_failure_reason, record_is_secondary, truncate_scrubbed_then_neutralize,
-    validate_safe_citation_url,
+    digest_gate_failure_reason, parse_portal_date as parse_date, record_is_secondary,
+    truncate_scrubbed_then_neutralize, validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
@@ -535,57 +535,6 @@ fn parse_nonneg_float_opt(val: Option<&Value>) -> Option<f64> {
 
 fn parse_float_opt(val: Option<&Value>) -> Option<f64> {
     parse_nonneg_float_opt(val).filter(|&x| x > 0.0)
-}
-
-const IST_OFFSET_SECS: i32 = 5 * 3600 + 30 * 60;
-
-fn ist_offset() -> FixedOffset {
-    FixedOffset::east_opt(IST_OFFSET_SECS).expect("valid IST +05:30 offset")
-}
-
-fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
-    let raw = val_to_str(val).trim().to_string();
-    let low = raw.to_lowercase();
-    if raw.is_empty() || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none") {
-        return None;
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&raw) {
-        return Some(dt.with_timezone(&ist_offset()).date_naive());
-    }
-    if let Some(prefix) = raw.strip_suffix('z') {
-        let cand = format!("{prefix}+00:00");
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&cand) {
-            return Some(dt.with_timezone(&ist_offset()).date_naive());
-        }
-    }
-    let head = raw.split('T').next().unwrap_or(&raw).trim();
-    if let Ok(d) = NaiveDate::parse_from_str(head, "%Y-%m-%d") {
-        return Some(d);
-    }
-    const DT_FMTS: &[&str] = &[
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%d-%b-%Y %I:%M %p",
-        "%d-%b-%Y %H:%M",
-        "%d/%b/%Y %I:%M %p",
-        "%d-%m-%Y %H:%M:%S",
-        "%d-%m-%Y %H:%M",
-        "%d/%m/%Y %H:%M:%S",
-        "%d/%m/%Y %H:%M",
-    ];
-    for fmt in DT_FMTS {
-        if let Ok(dtm) = NaiveDateTime::parse_from_str(&raw, fmt) {
-            return Some(dtm.date());
-        }
-    }
-    const D_FMTS: &[&str] = &["%d-%b-%Y", "%d/%b/%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"];
-    for fmt in D_FMTS {
-        if let Ok(d) = NaiveDate::parse_from_str(head, fmt) {
-            return Some(d);
-        }
-    }
-    None
 }
 
 fn normalize_fy(raw_fy: Option<&Value>, fallback_date: Option<NaiveDate>) -> String {

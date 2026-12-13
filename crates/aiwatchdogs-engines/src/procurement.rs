@@ -16,7 +16,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
-    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
+    digest_gate_failure_engine_output, first_non_blank_value, parse_portal_date as parse_date,
     validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
@@ -319,45 +319,6 @@ fn norm_key_str(raw: &str, fallback: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
-    let raw = val_to_clean_str(val);
-    if raw.is_empty() || matches!(raw.as_str(), "--" | "-" | "NA" | "N/A") {
-        return None;
-    }
-    if let Some(dt) = parse_rfc3339_date_ist(&raw) {
-        return Some(dt);
-    }
-    if let Some((iso_part, _)) = raw.split_once('T') {
-        if let Ok(dt) = NaiveDate::parse_from_str(iso_part, "%Y-%m-%d") {
-            return Some(dt);
-        }
-    }
-    const FMTS: &[&str] = &[
-        "%Y-%m-%d",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%d-%b-%Y %I:%M %p",
-        "%d-%b-%Y %H:%M",
-        "%d-%b-%Y",
-        "%d/%b/%Y %I:%M %p",
-        "%d/%b/%Y",
-        "%d-%m-%Y %H:%M:%S",
-        "%d-%m-%Y %H:%M",
-        "%d-%m-%Y",
-        "%d/%m/%Y",
-        "%Y/%m/%d",
-    ];
-    for fmt in FMTS {
-        if let Ok(dt) = NaiveDate::parse_from_str(&raw, fmt) {
-            return Some(dt);
-        }
-        if let Ok(dtm) = chrono::NaiveDateTime::parse_from_str(&raw, fmt) {
-            return Some(dtm.date());
-        }
-    }
-    None
 }
 
 fn first_date(rec: &Record, keys: &[&str]) -> Option<NaiveDate> {

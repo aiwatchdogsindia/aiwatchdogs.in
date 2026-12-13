@@ -17,7 +17,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
-    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
+    digest_gate_failure_engine_output, first_non_blank_value, parse_portal_date as parse_date,
     validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
@@ -219,23 +219,6 @@ fn fmt_jurisdiction(val: Option<&Value>, fallback: &str) -> String {
         return text;
     }
     format!("State:{}", title_case(&text))
-}
-
-fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
-    let raw = val_to_clean_str(val);
-    if raw.is_empty() {
-        return None;
-    }
-    if let Some(ist_date) = parse_rfc3339_date_ist(&raw) {
-        return Some(ist_date);
-    }
-    let head = raw.split('T').next().unwrap_or(&raw).trim();
-    for fmt in ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d/%b/%Y"] {
-        if let Ok(dt) = NaiveDate::parse_from_str(head, fmt) {
-            return Some(dt);
-        }
-    }
-    None
 }
 
 fn has_nonempty_key(rec: &Record, keys: &[&str]) -> bool {
