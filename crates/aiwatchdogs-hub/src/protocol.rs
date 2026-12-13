@@ -221,7 +221,7 @@ fn protocol_non_r1_submission_template(
                 vec![json!({
                     "seed_url": landing,
                     "status": "sources_found | checked_no_qualifying_report",
-                    "notes": "<neutral factual notes >= 20 chars>"
+                    "notes": ""
                 })]
             } else {
                 seed_urls
@@ -230,7 +230,7 @@ fn protocol_non_r1_submission_template(
                         json!({
                             "seed_url": u,
                             "status": "sources_found | checked_no_qualifying_report",
-                            "notes": "<neutral factual notes >= 20 chars>"
+                            "notes": ""
                         })
                     })
                     .collect()
@@ -247,7 +247,7 @@ fn protocol_non_r1_submission_template(
                     "source_landing_page": landing,
                     "relevance_quote": "<short verbatim excerpt from document showing relevance>",
                     "document_type": doc_type,
-                    "page_count": 1
+                    "page_count": null
                 }],
                 "seed_outcomes": seed_outcomes,
                 "whisper": "<optional short public summary>"
@@ -5315,6 +5315,8 @@ mod tests {
         assert_eq!(st_s1, StatusCode::OK);
         let s1_tpl = &s1_json["unit"]["submission_template"];
         assert_eq!(s1_tpl["outcome"], json!("discovery"));
+        assert_eq!(s1_tpl["seed_outcomes"][0]["notes"], "");
+        assert!(s1_tpl["discovered_sources"][0]["page_count"].is_null());
         assert_eq!(
             s1_tpl["seed_outcomes"][0]["seed_url"],
             json!("https://cag.gov.in/en/audit-report/details/125861")

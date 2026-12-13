@@ -2915,6 +2915,29 @@ fn extract_configured_seed_urls(context: &Value) -> Vec<String> {
     out
 }
 
+/// Older CLI and HTTP bundles contained prompts long enough to satisfy
+/// the structural length checks. Match the prompts, leaving real excerpts
+/// (including XML or other angle-bracketed text) eligible for review.
+fn discovery_prompt(text: &str) -> bool {
+    if !text.trim_start().starts_with('<') {
+        return false;
+    }
+    matches!(
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+            .as_str(),
+        "<copy a short verbatim excerpt proving relevance>"
+            | "<short verbatim excerpt from document showing relevance>"
+            | "<short verbatim excerpt from the document showing relevance to audit_question>"
+            | "<neutral descriptive title of this official document>"
+            | "<official publisher>"
+            | "<government body from untrusted_source_metadata.official_publisher>"
+            | "<neutral factual notes >= 20 chars>"
+    )
+}
+
 /// Deterministically verify a Stage 1 (S1) scout submission of official public-record files.
 pub fn verify_source_discovery(submission: &Value, context: &Value) -> VerificationOutcome {
     let mut checks = Map::new();
@@ -3073,7 +3096,7 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
                             .chars()
                             .take(300)
                             .collect();
-                        if s_notes.chars().count() < 20 {
+                        if s_notes.chars().count() < 20 || discovery_prompt(&s_notes) {
                             empty_errs.push(format!(
                                 "seed_outcomes[{o_idx}].notes must be >= 20 chars documenting what was checked on '{s_url}'."
                             ));
@@ -3305,6 +3328,18 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
         }
 
         schema_checked = true;
+        if let Some(field) = ["title", "official_publisher", "relevance_quote"]
+            .into_iter()
+            .find(|key| {
+                item.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(discovery_prompt)
+            })
+        {
+            schema_failed = true;
+            errors.push(format!("{where_str}.{field} still contains a template prompt. Replace it with evidence from the document."));
+            continue;
+        }
         let title = item
             .get("title")
             .and_then(Value::as_str)
@@ -3722,6 +3757,14 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
                     .chars()
                     .take(300)
                     .collect();
+                if discovery_prompt(&s_notes) {
+                    schema_checked = true;
+                    schema_failed = true;
+                    errors.push(format!(
+                        "seed_outcomes[{o_idx}].notes still contains a template prompt."
+                    ));
+                    continue;
+                }
                 reported_outcomes.insert(canon_s_url, (s_status, s_notes));
             }
         }
@@ -6659,6 +6702,59 @@ mod tests {
             !verify_cross_check_submission(&fake_exp_sub, &[reading_school], &json!({})).accepted,
             "non-monetary unitless row must reject fabricated 1*1e7 monetary_exposure_inr"
         );
+    }
+
+    #[test]
+    fn discovery_templates_cannot_supply_evidence_for_a_publication() {
+        let publication = json!({
+            "url":"https://cag.gov.in/reports/audit-2025.pdf",
+            "sha256":SHA_A,"byte_length":4096,"content_type":"application/pdf",
+            "title":"Official CAG Audit Report 2025","official_publisher":"CAG of India",
+            "relevance_quote":"Official CAG audit report for FY 2024-25"
+        });
+        assert!(verify_source_discovery(&json!([publication]), &json!({})).accepted);
+        for (field, prompt) in [
+            (
+                "relevance_quote",
+                "<copy a short verbatim excerpt proving relevance>",
+            ),
+            (
+                "relevance_quote",
+                "<short verbatim excerpt from document showing relevance>",
+            ),
+            (
+                "relevance_quote",
+                "<short verbatim excerpt from the document showing relevance to audit_question>",
+            ),
+            (
+                "title",
+                "<neutral descriptive title of this official document>",
+            ),
+            ("official_publisher", "<official publisher>"),
+            (
+                "official_publisher",
+                "<government body from untrusted_source_metadata.official_publisher>",
+            ),
+        ] {
+            let mut supplied = publication.clone();
+            supplied[field] = json!(prompt);
+            let result = verify_source_discovery(&json!([supplied]), &json!({}));
+            assert!(!result.accepted, "{prompt}");
+            assert_eq!(result.checks["metadata_schema"], "fail");
+        }
+    }
+
+    #[test]
+    fn discovery_templates_do_not_settle_an_empty_seed_review() {
+        let seed = "https://sansad.in/rs/questions/2024";
+        let ctx = json!({"seed_urls":[seed]});
+        let report = json!({"discovered_sources":[],"seed_outcomes":[{
+            "seed_url":seed,"status":"checked_no_qualifying_report",
+            "notes":"<neutral factual notes >= 20 chars>"
+        }]});
+        let result = verify_source_discovery(&report, &ctx);
+        assert!(!result.accepted);
+        assert!(result.errors.iter().any(|s| s.contains("notes")));
     }
 
     #[test]

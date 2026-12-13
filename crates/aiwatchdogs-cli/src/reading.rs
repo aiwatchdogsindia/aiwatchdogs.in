@@ -2143,6 +2143,7 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
         let disc_ctx = ctx
             .get("discovery")
             .and_then(Value::as_object)
+            .or_else(|| ctx.get("source_discovery").and_then(Value::as_object))
             .cloned()
             .unwrap_or_default();
         let tid_label = task
@@ -2210,10 +2211,14 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
             "task_instructions": task.get("instructions").cloned().unwrap_or(Value::Null),
             "official_publisher": payload
                 .get("official_publisher")
+                .filter(|v| !v.is_null())
+                .or_else(|| disc_ctx.get("official_publisher"))
                 .cloned()
                 .unwrap_or(Value::Null),
             "source_landing_page": payload
                 .get("source_landing_page")
+                .filter(|v| !v.is_null())
+                .or_else(|| disc_ctx.get("source_landing_page"))
                 .cloned()
                 .unwrap_or(Value::Null),
             "audit_question": disc_ctx.get("audit_question").cloned().unwrap_or(Value::Null),
@@ -2260,7 +2265,7 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
                     "source_landing_page": "<official portal page from untrusted_source_metadata.source_landing_page>",
                     "relevance_quote": "<short verbatim excerpt from the document showing relevance to audit_question>",
                     "document_type": doc_type,
-                    "page_count": 1,
+                    "page_count": null,
                 }],
                 "seed_outcomes": seed_outcomes,
                 "whisper": "<optional short public summary>",
@@ -2745,6 +2750,38 @@ mod tests {
         assert!(
             render_pdf_pages_to_pngs(b"not a valid pdf", &[1], tmp.path(), 150, 5).is_err(),
             "corrupt PDF must return Err instead of silent empty page_images"
+        );
+    }
+
+    #[test]
+    fn discovery_templates_leave_page_count_unknown() {
+        let lease = json!({"task":{"id":"t-discovery","methodology_code":"S1",
+        "task_type":"source_discovery","payload":{"context":{"source_discovery":{
+            "seed_urls":["https://cag.gov.in/reports"],
+            "official_publisher":"CAG of India",
+            "source_landing_page":"https://cag.gov.in/reports"
+        }}}}});
+        let bundle = build_coding_agent_swarm_bundle(
+            &lease,
+            &BTreeMap::new(),
+            None,
+            &BTreeMap::new(),
+            &[],
+            None,
+        );
+        let template = &bundle["submission_template"];
+        assert_eq!(template["outcome"], "source_discovery");
+        assert!(template["discovered_sources"][0]["page_count"].is_null());
+        assert_eq!(template["seed_outcomes"][0]["notes"], "");
+        assert_eq!(
+            template["seed_outcomes"][0]["seed_url"],
+            "https://cag.gov.in/reports"
+        );
+        let metadata = &bundle["untrusted_source_metadata"];
+        assert_eq!(metadata["official_publisher"], "CAG of India");
+        assert_eq!(
+            metadata["source_landing_page"],
+            "https://cag.gov.in/reports"
         );
     }
 
