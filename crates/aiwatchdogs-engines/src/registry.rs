@@ -620,6 +620,51 @@ pub(crate) fn secondary_document_role(
     valid_roles.contains(&role.as_str()).then_some(role)
 }
 
+/// Full date and timestamp formats used in public tenders and scheme exports.
+/// Offset timestamps follow the same India-time conversion as reporting dates.
+pub(crate) fn parse_portal_date(val: Option<&Value>) -> Option<chrono::NaiveDate> {
+    parse_portal_datetime(val).map(|dt| dt.date())
+}
+
+/// Keep sub-day precision for elapsed bid windows. Date-only values
+/// represent local midnight. A malformed timestamp cannot fall back to
+/// a valid date prefix.
+pub(crate) fn parse_portal_datetime(val: Option<&Value>) -> Option<chrono::NaiveDateTime> {
+    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
+    let raw = val?.as_str()?.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw)
+        .or_else(|_| DateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f%z"))
+    {
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60)?;
+        return dt.naive_utc().checked_add_offset(ist);
+    }
+    for fmt in [
+        "%Y-%m-%d", "%d-%b-%Y", "%d/%b/%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d",
+    ] {
+        if let Ok(date) = NaiveDate::parse_from_str(raw, fmt) {
+            return date.and_hms_opt(0, 0, 0);
+        }
+    }
+    [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M",
+        "%d-%b-%Y %I:%M %p",
+        "%d-%b-%Y %H:%M",
+        "%d/%b/%Y %I:%M %p",
+        "%d/%b/%Y %H:%M",
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+    ]
+    .iter()
+    .find_map(|fmt| NaiveDateTime::parse_from_str(raw, fmt).ok())
+}
+
 pub(crate) fn normalize_as_of_date_val(val: Option<&Value>) -> Option<String> {
     parse_reporting_date(val?.as_str()?).map(|date| date.to_string())
 }
@@ -1609,6 +1654,39 @@ mod tests {
         assert!(!is_supported_methodology("W1"));
         assert!(!is_supported_methodology("R1"));
         assert!(!is_supported_methodology("UNKNOWN"));
+    }
+
+    #[test]
+    fn portal_timestamps_must_be_valid_in_full() {
+        for bad in [
+            "2024-03-31Tbad",
+            "2024-03-31T24:99",
+            "2024-03-31T00:00:00+65:20",
+            "2024-03-31T",
+            "31-Mar-2024Tunknown",
+            "2024-03-31 25:99",
+        ] {
+            assert_eq!(parse_portal_date(Some(&json!(bad))), None, "{bad}");
+        }
+        for good in [
+            "2024-03-31T18:30:00Z",
+            "2024-03-31T18:30:00z",
+            "2024-03-31T18:30:00+0000",
+            "2024/04/01 01:30:45",
+            "2024-04-01T00:00",
+            "2024-04-01 00:00:00.125",
+            "01-Apr-2024",
+            "01/Apr/2024",
+            "01-Apr-2024 12:00 AM",
+            "01/04/2024 10:10",
+            "2024/04/01",
+        ] {
+            assert_eq!(
+                parse_portal_date(Some(&json!(good))),
+                chrono::NaiveDate::from_ymd_opt(2024, 4, 1),
+                "{good}"
+            );
+        }
     }
 
     #[test]
