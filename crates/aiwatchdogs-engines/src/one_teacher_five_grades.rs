@@ -450,42 +450,65 @@ pub fn extract_udise_table_rows(
 
 type UdiseTableRows = HashMap<String, (String, Vec<i64>)>;
 
+static TABLE_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[^\S\r\n]*table[^\S\r\n]+[0-9]+(?:\.[0-9]+)+[\w.-]*").unwrap()
+});
+static REPORT_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b((?:19|20)[0-9]{2})\s*[-–—/]\s*([0-9]{2})\b").unwrap());
+static SINGLE_TEACHER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bsingle[\s-]+teachers?\b").unwrap());
+static GOVERNMENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bgovernment\b").unwrap());
+static OTHER_MANAGEMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:non[\s–—-]*government|aided|unaided|private|all\s+managements?)\b")
+        .unwrap()
+});
+
 fn find_table_page_and_rows(
     pages: &BTreeMap<i64, String>,
     preferred_page: i64,
     table_prefix: &str,
-    required_phrase: Option<&str>,
+    academic_year: &str,
     expected_cols: usize,
     key: &str,
 ) -> Option<(i64, UdiseTableRows)> {
-    let prefix_low = table_prefix.to_lowercase();
-    let req_low = required_phrase.map(str::to_lowercase);
-    let matches_page = |txt: &str| -> bool {
-        let norm = collapse_ws(txt).to_lowercase();
-        let has_bounded_prefix = norm.match_indices(&prefix_low).any(|(idx, _)| {
-            let after = &norm[idx + prefix_low.len()..];
-            !after
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit() || c == '.')
-        });
-        has_bounded_prefix
-            && req_low
-                .as_deref()
-                .is_none_or(|phrase| norm.contains(phrase))
-    };
-
-    // Try the hint first, then skip contents and narrative pages with no row.
+    // The contents and neighbouring tables can repeat labels and have rows
+    // of the same width. Require the label *before* this table's data.
     pages
         .get_key_value(&preferred_page)
         .into_iter()
         .chain(pages.iter().filter(|(pg, _)| **pg != preferred_page))
         .find_map(|(&pg, txt)| {
-            if !matches_page(txt) {
-                return None;
+            let mut headings = TABLE_HEADING_RE.find_iter(txt).peekable();
+            while let Some(heading) = headings.next() {
+                if !collapse_ws(heading.as_str()).eq_ignore_ascii_case(table_prefix) {
+                    continue;
+                }
+                let end = headings.peek().map_or(txt.len(), |h| h.start());
+                let section = &txt[heading.start()..end];
+                let header = section
+                    .lines()
+                    .take_while(|line| !has_trailing_int_cols(line, expected_cols))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let matches_scope = if table_prefix == "Table 2.2" {
+                    SINGLE_TEACHER_RE.is_match(&header)
+                } else {
+                    GOVERNMENT_RE.is_match(&header) && !OTHER_MANAGEMENT_RE.is_match(&header)
+                };
+                if !matches_scope
+                    || REPORT_YEAR_RE
+                        .captures_iter(&header)
+                        .any(|year| format!("{}-{}", &year[1], &year[2]) != academic_year)
+                {
+                    continue;
+                }
+                let rows = extract_udise_table_rows(section, expected_cols);
+                if rows.contains_key(key) {
+                    return Some((pg, rows));
+                }
             }
-            let rows = extract_udise_table_rows(txt, expected_cols);
-            rows.contains_key(key).then_some((pg, rows))
+            None
         })
 }
 
@@ -573,7 +596,7 @@ pub fn extract_state_metrics_from_pages(
         pages,
         safe_page_num(table_pages.and_then(|m| m.get("table_2_2")), 32),
         "Table 2.2",
-        Some("Single Teacher"),
+        academic_year,
         10,
         &key,
     )?;
@@ -581,7 +604,7 @@ pub fn extract_state_metrics_from_pages(
         pages,
         safe_page_num(table_pages.and_then(|m| m.get("table_3_3")), 42),
         "Table 3.3",
-        Some("Government"),
+        academic_year,
         11,
         &key,
     )?;
@@ -589,7 +612,7 @@ pub fn extract_state_metrics_from_pages(
         pages,
         safe_page_num(table_pages.and_then(|m| m.get("table_4_3")), 54),
         "Table 4.3",
-        Some("Government"),
+        academic_year,
         11,
         &key,
     )?;
@@ -597,7 +620,7 @@ pub fn extract_state_metrics_from_pages(
         pages,
         safe_page_num(table_pages.and_then(|m| m.get("table_5_2")), 86),
         "Table 5.2",
-        Some("Government"),
+        academic_year,
         7,
         &key,
     )?;
@@ -1263,6 +1286,44 @@ mod tests {
     }
 
     #[test]
+    fn table_headings_cannot_borrow_counts_or_labels_from_other_sections() {
+        for (page, heading) in [
+            (32, "Table 2.2: Single Teacher\nTable 2.3: Distribution"),
+            (32, "Table 2.2: Highlights\nTable 2.3: Single Teacher"),
+            (32, "Table 2.2a: Single Teacher"),
+            (32, "See Table 2.2: Single Teacher"),
+            (42, "Table 3.3: Government Aided"),
+            (42, "Table 3.3: Non-Government"),
+            (42, "Table 3.3: Private\nNumber of Government schools"),
+            (54, "Table 4.3: Number of teachers, 2024-25: Government"),
+            (86, "Table 5.2: Enrolments, 2024–25: Government"),
+        ] {
+            let mut pages = school_pages("Jharkhand");
+            let row = pages[&page].lines().nth(1).unwrap();
+            pages.insert(page, format!("{heading}\n{row}"));
+            assert!(
+                extract_state_metrics_from_pages(&pages, "2025-26", "Jharkhand", None, None)
+                    .is_none(),
+                "{heading}"
+            );
+        }
+    }
+
+    #[test]
+    fn selects_only_the_correct_heading_and_its_rows_on_multi_table_pages() {
+        let mut pages = school_pages("Jharkhand");
+        pages.insert(32, format!("Table 2.1: Previous\nJharkhand 1 2 3 4 5 6 7 8 9 10\n{}\nTable 2.3: Next\nJharkhand 11 12 13 14 15 16 17 18 19 20", pages[&32]));
+        pages.insert(
+            42,
+            pages[&42].replace("Table 3.3:", "  Table    3.3: Schools, 2025–26:"),
+        );
+        let counts =
+            extract_state_metrics_from_pages(&pages, "2025-26", "Jharkhand", None, None).unwrap();
+        assert_eq!(counts.single_teacher_schools, 9827);
+        assert_eq!(counts.gov_total_schools, 35788);
+    }
+
+    #[test]
     fn merges_five_line_wrapped_state_ut_row() {
         let page = "\
 Table 2.2: Single Teacher
@@ -1869,15 +1930,8 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
             2,
             "Table 2.2: Single Teacher Schools\nJharkhand 100 10 20 30 40 50\n".to_string(),
         );
-        let found = find_table_page_and_rows(
-            &pages,
-            1,
-            "Table 2.2",
-            Some("Single Teacher"),
-            6,
-            "jharkhand",
-        )
-        .expect("must find Table 2.2 on page 2, not Table 2.20 on page 1");
+        let found = find_table_page_and_rows(&pages, 1, "Table 2.2", "2025-26", 6, "jharkhand")
+            .expect("must find Table 2.2 on page 2, not Table 2.20 on page 1");
         assert_eq!(found.0, 2);
 
         // VB2-AWD-H28: truncating a long state_name containing "Prevention of Corruption Act" at 160 chars passes neutrality lint
