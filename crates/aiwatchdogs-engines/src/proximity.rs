@@ -874,7 +874,8 @@ fn run_electoral_bond_csr_disclosure(
         eb_total_inr: f64,
         bond_count: usize,
         row_indices: Vec<i64>,
-        party_totals: BTreeMap<String, f64>,
+        party_totals: BTreeMap<String, (String, f64)>,
+        unmatched_recipient_inr: f64,
         dates: Vec<NaiveDate>,
         sample_bonds: Vec<SampleBondTuple>,
         source_url: String,
@@ -902,11 +903,17 @@ fn run_electoral_bond_csr_disclosure(
         let amt_opt = first_num_opt(rec, &["amount", "Denominations"]);
         let purchaser =
             registry_field(rec, &["purchaser_name", "Name of the Purchaser"]).unwrap_or_default();
-        let party = first_nonempty_str(
+        let party = registry_field(
             rec,
             &["political_party_name", "Name of the Political Party"],
-            "Undisclosed / Unmatched Party",
-        );
+        )
+        .filter(|label| {
+            !matches!(
+                norm_ws_lower(label).as_str(),
+                "undisclosed / unmatched party" | "undisclosed" | "unmatched"
+            )
+        })
+        .map(|label| label.split_whitespace().collect::<Vec<_>>().join(" "));
         // Never substitute the redeeming political party as the bond purchaser when
         // purchaser_name is absent (e.g., encashment-only rows).
         let (strict_k, _) = normalize_company_name(&purchaser);
@@ -990,6 +997,7 @@ fn run_electoral_bond_csr_disclosure(
             bond_count: 0,
             row_indices: Vec::new(),
             party_totals: BTreeMap::new(),
+            unmatched_recipient_inr: 0.0,
             dates: Vec::new(),
             sample_bonds: Vec::new(),
             source_url: row_source_url
@@ -1064,19 +1072,25 @@ fn run_electoral_bond_csr_disclosure(
         entry.exact_bonds += usize::from(exact_verified);
         entry.candidate_count = entry.candidate_count.max(candidate_count);
         entry.row_indices.push(row_idx);
-        let party_slot = entry.party_totals.entry(party.clone()).or_insert(0.0);
-        if (*party_slot + amt.max(0.0)).is_finite() {
-            *party_slot += amt.max(0.0);
+        if let Some(label) = &party {
+            let (name, total) = entry
+                .party_totals
+                .entry(norm_ws_lower(label))
+                .or_insert_with(|| (label.clone(), 0.0));
+            if label < name {
+                name.clone_from(label);
+            }
+            if (*total + amt).is_finite() {
+                *total += amt;
+            }
+        } else if (entry.unmatched_recipient_inr + amt).is_finite() {
+            entry.unmatched_recipient_inr += amt;
         }
 
+        // Encashment can occur in a later financial year than the purchase.
         let dt = parse_date(first_non_blank_value(
             rec,
-            &[
-                "date_of_purchase",
-                "Date of Purchase",
-                "date_of_encashment",
-                "Date of Encashment",
-            ],
+            &["date_of_purchase", "Date of Purchase"],
         ));
         if let Some(d) = dt {
             entry.dates.push(d);
@@ -1088,7 +1102,7 @@ fn run_electoral_bond_csr_disclosure(
             row_idx,
             format!("{prefix}{bond_no}"),
             amt.max(0.0),
-            party,
+            party.unwrap_or_else(|| "recipient unavailable".to_string()),
             dt,
             purchaser,
             row_source_url,
@@ -1117,37 +1131,53 @@ fn run_electoral_bond_csr_disclosure(
         let cand_names: Vec<String> = entry.join_candidate_names.into_iter().collect();
         let raw_purchasers: Vec<String> = entry.bond_source_purchaser_names.into_iter().collect();
 
-        let (top_party, top_party_inr) = entry
+        let top_inr = entry
             .party_totals
-            .iter()
-            .max_by(|(ka, va), (kb, vb)| va.total_cmp(vb).then_with(|| ka.cmp(kb)))
-            .map(|(k, v)| (k.clone(), *v))
-            .unwrap_or_else(|| ("Undisclosed / Unmatched Party".to_string(), 0.0));
-        let top_party_share_pct = if eb_inr > 0.0 {
-            (top_party_inr / eb_inr) * 100.0
-        } else {
-            0.0
+            .values()
+            .map(|(_, amount)| *amount)
+            .max_by(f64::total_cmp);
+        let leaders: Vec<_> = entry
+            .party_totals
+            .values()
+            .filter(|(_, amount)| Some(*amount) == top_inr)
+            .map(|(name, _)| neutralize_text(name))
+            .collect();
+        let top_share = top_inr.map(|v| (v / eb_inr) * 100.0);
+        let mut recipients = match (leaders.as_slice(),top_inr,top_share) {
+            ([party],Some(amount),Some(share)) => format!("The largest named recipient was {party} with INR {:.2} Cr ({share:.1}% of all disclosed value).",amount/INR_CRORE),
+            (_,Some(amount),Some(share)) => format!("{} named recipients tied for the largest total at INR {:.2} Cr each ({share:.1}% each).",leaders.len(),amount/INR_CRORE),
+            _ => "No political recipient was identified.".to_string(),
         };
+        if entry.unmatched_recipient_inr > 0.0 {
+            recipients.push_str(&format!(
+                " INR {:.2} Cr has no named recipient.",
+                entry.unmatched_recipient_inr / INR_CRORE
+            ));
+        }
 
-        let (date_span, fy_start, fy_end) = match (
-            entry.dates.iter().min().copied(),
-            entry.dates.iter().max().copied(),
-        ) {
-            (Some(mn), Some(mx)) => (
-                format!("{} to {}", mn.format("%Y-%m-%d"), mx.format("%Y-%m-%d")),
-                indian_fy_label(mn),
-                indian_fy_label(mx),
-            ),
-            _ => (
-                "2019-2024".to_string(),
-                "FY 2019-20".to_string(),
-                "FY 2023-24".to_string(),
-            ),
-        };
-        let fy_span = if fy_start != fy_end {
-            format!("{fy_start} to {fy_end}")
-        } else {
-            fy_start.clone()
+        let undated = entry.bond_count - entry.dates.len();
+        let (date_span, fy_start, fy_end) =
+            match (entry.dates.iter().min(), entry.dates.iter().max()) {
+                (Some(mn), Some(mx)) if undated == 0 => (
+                    format!("purchase dates {mn} to {mx}"),
+                    Some(indian_fy_label(*mn)),
+                    Some(indian_fy_label(*mx)),
+                ),
+                (Some(mn), Some(mx)) => (
+                    format!(
+                        "purchase dates known for {} of {} bonds, {mn} to {mx}",
+                        entry.dates.len(),
+                        entry.bond_count
+                    ),
+                    None,
+                    None,
+                ),
+                _ => ("purchase dates unavailable".to_string(), None, None),
+            };
+        let fy_span = match (&fy_start, &fy_end) {
+            (Some(start), Some(end)) if start != end => format!("{start} to {end}"),
+            (Some(start), _) => start.clone(),
+            _ => "Unspecified".to_string(),
         };
 
         let display_name = entry
@@ -1156,7 +1186,6 @@ fn run_electoral_bond_csr_disclosure(
             .or_else(|| raw_purchasers.first().cloned())
             .unwrap_or_else(|| entry.display_name.clone());
         let safe_company = neutralize_text(&display_name);
-        let safe_party = neutralize_text(&top_party);
         let safe_matched_csr_cin = entry.matched_csr_cin.as_deref().map(neutralize_text);
         let safe_bond_source_cin = entry.bond_source_cin.as_deref().map(neutralize_text);
         let safe_cand_cins: Vec<String> = cand_cins.iter().map(|c| neutralize_text(c)).collect();
@@ -1270,13 +1299,11 @@ fn run_electoral_bond_csr_disclosure(
             String::new()
         };
         let summary = format!(
-            "Corporate-Electoral Public Disclosure summary for {safe_company}: SBI/ECI statutory disclosures ({date_span}; bond purchaser name(s): {}; bond source CIN: {}) record {} electoral bond(s) with disclosed bond value INR {:.2} Cr across {} political recipient(s), with largest recipient {safe_party} receiving {top_party_share_pct:.1}% (INR {:.2} Cr). Join basis: {safe_join_basis} (exact_identifier_verified={exact_py}; ambiguous={ambig_py}). {join_counts}{csr_clause}These inputs describe statutory disclosures only — no tender award establishes a procurement relationship, and this summary makes no allegation of improper conduct, regulatory breach, or quid pro quo.",
+            "Corporate-Electoral Public Disclosure summary for {safe_company}: SBI/ECI statutory disclosures ({date_span}; bond purchaser name(s): {}; bond source CIN: {}) record {} electoral bond(s) with disclosed bond value INR {:.2} Cr. {recipients} Join basis: {safe_join_basis} (exact_identifier_verified={exact_py}; ambiguous={ambig_py}). {join_counts}{csr_clause}These inputs describe statutory disclosures only — no tender award establishes a procurement relationship, and this summary makes no allegation of improper conduct, regulatory breach, or quid pro quo.",
             safe_purchasers.join(", "),
             safe_bond_source_cin.as_deref().unwrap_or("absent in bond file"),
             entry.bond_count,
             eb_inr / INR_CRORE,
-            entry.party_totals.len(),
-            top_party_inr / INR_CRORE,
         );
 
         let severity = if eb_inr >= 100.0 * INR_CRORE {
@@ -1419,11 +1446,20 @@ fn run_electoral_bond_csr_disclosure(
         );
         metrics.insert("bond_count".into(), json!(entry.bond_count));
         metrics.insert("distinct_parties".into(), json!(entry.party_totals.len()));
-        metrics.insert("top_party_name".into(), json!(safe_party));
+        metrics.insert(
+            "top_party_name".into(),
+            json!(leaders.first().filter(|_| leaders.len() == 1)),
+        );
+        metrics.insert("top_party_names".into(), json!(leaders));
         metrics.insert(
             "top_party_share_pct".into(),
-            json!(round_dp(top_party_share_pct, 2)),
+            json!(top_share.map(|v| round_dp(v, 2))),
         );
+        metrics.insert(
+            "unmatched_recipient_inr".into(),
+            json!(round_dp(entry.unmatched_recipient_inr, 2)),
+        );
+        metrics.insert("undated_bond_count".into(), json!(undated));
         metrics.insert("amount_type".into(), json!("disclosed_bond_value"));
         metrics.insert("procurement_relationship_established".into(), json!(false));
         metrics.insert("disclosure_only".into(), json!(true));
@@ -1435,8 +1471,8 @@ fn run_electoral_bond_csr_disclosure(
             entity_name: safe_company,
             jurisdiction: "Union of India".to_string(),
             fiscal_year: fy_span,
-            fiscal_year_start: Some(fy_start),
-            fiscal_year_end: Some(fy_end),
+            fiscal_year_start: fy_start,
+            fiscal_year_end: fy_end,
             source_locator: Some(locator),
             amount_type: Some("disclosed_bond_value".to_string()),
             monetary_exposure_inr: clamp_nonneg_finite(round_dp(eb_inr, 2)),
@@ -1904,6 +1940,84 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn bond_disclosure_reports_tied_parties_and_complete_purchase_period() {
+        let rows = vec![
+            rec(
+                json!({"purchaser_name":"Alpha Ltd","amount":300_000_000,"date_of_purchase":"2024-03-31","political_party_name":"X"}),
+            ),
+            rec(
+                json!({"purchaser_name":"Alpha Ltd","amount":300_000_000,"date_of_purchase":"2024-04-01","political_party_name":"Y"}),
+            ),
+        ];
+        let out = run_m8(&rows, &Context::new()).unwrap();
+        let lead = &out.leads[0];
+        let m = &lead.anomaly_metrics;
+        assert!(m["top_party_name"].is_null());
+        assert_eq!(m["top_party_names"], json!(["X", "Y"]));
+        assert_eq!(m["top_party_share_pct"], json!(50.0));
+        assert_eq!(lead.fiscal_year_start.as_deref(), Some("FY 2023-24"));
+        assert_eq!(lead.fiscal_year_end.as_deref(), Some("FY 2024-25"));
+        assert!(lead.summary.contains("tied"));
+    }
+
+    #[test]
+    fn bond_disclosure_never_invents_recipients_dates_or_source_rows() {
+        let rows = vec![
+            rec(json!({"company_name":"Alpha Limited","csr_total":50})),
+            rec(
+                json!({"purchaser_name":"Alpha Ltd","amount":600_000_000,"political_party_name":"NA"}),
+            ),
+        ];
+        let out = crate::run_engine("M8", &rows, &Context::new()).unwrap();
+        let lead = &out.leads[0];
+        let m = &lead.anomaly_metrics;
+        assert_eq!(m["distinct_parties"], 0);
+        assert!(m["top_party_name"].is_null());
+        assert!(m["top_party_share_pct"].is_null());
+        assert_eq!(m["unmatched_recipient_inr"], json!(600_000_000.0));
+        assert_eq!(lead.fiscal_year_start, None);
+        assert_eq!(lead.fiscal_year_end, None);
+        assert_eq!(lead.source_locator.as_deref(), Some("rows=2"));
+        assert_eq!(lead.citations[0].extra["row_id"], 2);
+        assert!(!lead.summary.contains("2019-2024"));
+        assert!(!lead.summary.contains("largest recipient"));
+    }
+
+    #[test]
+    fn bond_disclosure_distinguishes_named_and_unmatched_money_and_dates() {
+        let mut rows = vec![
+            rec(
+                json!({"purchaser_name":"Alpha Ltd","amount":600_000_000,"date_of_encashment":"2024-04-20"}),
+            ),
+            rec(
+                json!({"purchaser_name":"Alpha Ltd","amount":150_000_000,"date_of_purchase":"2023-12-03","political_party_name":"Party X"}),
+            ),
+            rec(
+                json!({"purchaser_name":"Alpha Ltd","amount":100_000_000,"date_of_purchase":"2024-02-20","political_party_name":"party   x"}),
+            ),
+            rec(
+                json!({"purchaser_name":"Alpha Ltd","amount":150_000_000,"date_of_purchase":"2024-03-01","political_party_name":"Party Y"}),
+            ),
+        ];
+        for _ in 0..2 {
+            let out = run_m8(&rows, &Context::new()).unwrap();
+            let lead = &out.leads[0];
+            let m = &lead.anomaly_metrics;
+            assert_eq!(m["distinct_parties"], 2);
+            assert_eq!(m["top_party_name"], "Party X");
+            assert_eq!(m["top_party_share_pct"], json!(25.0));
+            assert_eq!(m["unmatched_recipient_inr"], json!(600_000_000.0));
+            assert_eq!(m["undated_bond_count"], 1);
+            assert!(lead.summary.contains("largest named recipient"));
+            assert!(lead.summary.contains("60.00 Cr"));
+            assert!(lead.summary.contains("3 of 4"));
+            assert_eq!(lead.fiscal_year_start, None);
+            assert_eq!(lead.fiscal_year_end, None);
+            rows.reverse();
+        }
     }
 
     #[test]
