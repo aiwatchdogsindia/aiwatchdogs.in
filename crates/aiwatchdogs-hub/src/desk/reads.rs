@@ -83,6 +83,29 @@ fn json_val_f64_finite(val: &Value, key: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+// A statement can supply estimates in one task and actuals in another.
+// The source edition, unlike the comparison year, stays the same in both roles.
+fn union_statement_key(doc: &Value, pin: &Value) -> Option<(String, String)> {
+    let edition =
+        json_val_str_nonempty(doc, "budget").or_else(|| json_val_str_nonempty(doc, "union_budget"));
+    let demand = doc.get("demand_no").and_then(|v| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| json_val_str_nonempty(doc, "demand_no"))
+    });
+    if let (Some(edition), Some(demand)) = (edition, demand) {
+        let demand = demand
+            .parse::<u64>()
+            .map(|n| n.to_string())
+            .unwrap_or(demand);
+        return Some((edition.trim_start_matches("FY").trim().to_string(), demand));
+    }
+    pin.as_str()
+        .map(str::trim)
+        .filter(|pin| !pin.is_empty())
+        .map(|pin| ("sha256".to_string(), pin.to_ascii_lowercase()))
+}
+
 fn budget_group_label(method: &str, task: &DbRow, payload: &Value) -> String {
     let jurisdiction = json_val_str_nonempty(payload, "jurisdiction");
     let context = &payload["context"];
@@ -2116,6 +2139,8 @@ impl DeskService {
             "p6-reviewed-v1|"
         } else if method.eq_ignore_ascii_case("P1") || method.eq_ignore_ascii_case("M5") {
             "budget-chart-v2|"
+        } else if method.eq_ignore_ascii_case("UB1") {
+            "ub-statements-v1|"
         } else {
             ""
         };
@@ -2426,45 +2451,35 @@ impl DeskService {
                     .await?;
                 if !t_rows.is_empty() || !f_rows.is_empty() {
                     let mut years_map: BTreeMap<String, UbYearAgg> = BTreeMap::new();
-                    let mut statements_set: std::collections::HashSet<(String, String)> =
-                        std::collections::HashSet::new();
+                    let mut statements_set = std::collections::HashSet::new();
+                    let (mut reading_tasks, mut readings_done, mut readings_claimed) =
+                        (0i64, 0i64, 0i64);
                     for tr in &t_rows {
                         let payload =
                             loads_json(tr.get_opt_str("payload_json").as_deref(), json!({}));
-                        let ub = payload
-                            .get("context")
-                            .and_then(|c| c.get("union_budget"))
-                            .unwrap_or(&Value::Null);
-                        let fy = ub
-                            .get("financial_year")
-                            .and_then(Value::as_str)
-                            .or_else(|| payload.get("fiscal_year").and_then(Value::as_str))
-                            .or_else(|| {
-                                ub.pointer("/estimates_document/budget")
-                                    .and_then(Value::as_str)
-                            })
-                            .or_else(|| {
-                                payload
-                                    .pointer("/context/reading/union_budget")
-                                    .and_then(Value::as_str)
-                            })
-                            .map(|s| s.trim().trim_start_matches("FY").trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_default();
-                        let demand = ub
-                            .pointer("/estimates_document/demand_no")
-                            .or_else(|| payload.pointer("/context/reading/demand_no"))
-                            .and_then(|v| {
-                                v.as_str()
-                                    .map(|s| s.trim().to_string())
-                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-                            })
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| tr.get_str("id"));
-                        if !fy.is_empty() {
-                            statements_set.insert((fy.clone(), demand));
-                        }
+                        let ub = &payload["context"]["union_budget"];
+                        let reading = &payload["context"]["reading"];
                         let st = tr.get_str("status");
+                        if reading["union_budget"].is_string() && ub.is_null() {
+                            statements_set
+                                .extend(union_statement_key(reading, &payload["expected_sha256"]));
+                            reading_tasks += 1;
+                            readings_done += i64::from(st == "completed");
+                            readings_claimed += i64::from(st == "claimed");
+                            continue;
+                        }
+                        statements_set.extend(union_statement_key(
+                            &ub["estimates_document"],
+                            &payload["expected_sha256"],
+                        ));
+                        statements_set.extend(union_statement_key(
+                            &ub["actuals_document"],
+                            &payload["secondary_expected_sha256"],
+                        ));
+                        let fy = json_val_str_nonempty(ub, "financial_year")
+                            .or_else(|| json_val_str_nonempty(&payload, "fiscal_year"))
+                            .map(|s| s.trim_start_matches("FY").trim().to_string())
+                            .unwrap_or_default();
                         let y = years_map.entry(fy).or_default();
                         y.tasks += 1;
                         match st.as_str() {
@@ -2693,12 +2708,6 @@ impl DeskService {
                     let final_lines = total_lines.max(active_findings_cnt);
                     let final_with_actuals =
                         total_lines_with_actuals.max(active_findings_with_actuals);
-                    // WV-04 & HD-16: Never defeat (fy, demand) deduplication with `.max(t_rows.len())`!
-                    let statements_cnt = if statements_set.is_empty() {
-                        t_rows.len()
-                    } else {
-                        statements_set.len()
-                    };
                     let cov_lines_alone = ub_cov
                         .as_ref()
                         .and_then(|v| v.get("lines_alone").and_then(Value::as_i64))
@@ -2724,7 +2733,10 @@ impl DeskService {
                             "lines_alone": cov_lines_alone,
                             "alone_from_crore": cov_alone_from_crore,
                             "set_size": cov_set_size,
-                            "statements": statements_cnt,
+                            "statements": statements_set.len(),
+                            "reading_tasks": reading_tasks,
+                            "readings_done": readings_done,
+                            "readings_claimed": readings_claimed,
                             "financial_years": fy_keys,
                             "generated_on": cov_generated_on,
                             "leads": verified + peer_review,

@@ -1933,3 +1933,47 @@ async fn budget_chart_retains_each_threshold_and_small_rupee_difference() {
     assert!(top[2]["threshold_pct"].is_null());
     assert!(top[3]["threshold_pct"].is_null());
 }
+
+#[tokio::test]
+async fn union_budget_counts_the_two_pinned_editions_separately() {
+    let task = json!({"context":{"union_budget":{
+        "financial_year":"2023-24",
+        "estimates_document":{"budget":"2024-25","demand_no":7},
+        "actuals_document":{"budget":"2025-26","demand_no":7},
+        "lines":[{"key":"a","actuals":[{"number":"1","name":"Schools"}]}]
+    }}});
+    let result = featured_reports(
+        "union-budget-unspent-funds",
+        "UB1",
+        "union_budget",
+        task,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(result["statements"], 2);
+    assert_eq!(result["financial_years"], json!(["2023-24"]));
+    assert_eq!(result["years"][0]["tasks"], 1);
+    assert_eq!(result["reading_tasks"], 0);
+}
+
+#[tokio::test]
+async fn union_budget_readings_do_not_imply_a_financial_year_comparison() {
+    let reading = json!({"context":{"reading":{"document_type":"union_budget_sbe",
+        "union_budget":"2016-17","demand_no":25}}});
+    let result = featured_reports(
+        "union-budget-unspent-funds",
+        "UB1",
+        "union_budget",
+        reading,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(result["statements"], 1);
+    assert_eq!(result["financial_years"], json!([]));
+    assert_eq!(result["years"], json!([]));
+    assert_eq!(result["reading_tasks"], 1);
+    assert_eq!(result["readings_done"], 1);
+    assert_eq!(result["readings_claimed"], 0);
+}
