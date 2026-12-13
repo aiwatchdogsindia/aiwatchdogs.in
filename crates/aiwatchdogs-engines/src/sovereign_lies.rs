@@ -261,9 +261,30 @@ static DISCONTINUATION_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static regex")
 });
 
+// Keep zero rates, beneficiary counts and issuance counts separate from claims
+// about a financial transfer. A decimal must match the entire zero amount.
 static ZERO_FUNDING_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\b(?:zero|nil)\b|\b(?:inr|rs\.?|₹)\s*0(?:\.0+)?\b|\b0\.00\s*(?:cr|crore|lakh|lakhs|inr|rs)\b)")
-        .expect("valid static regex")
+    let funding = r"(?:funds?|funding|releases?|disbursements?|grants?|outlays?|allocations?|sanctions?|transfers?|payments?|expenditure|pdrdg)";
+    Regex::new(&format!(r"(?ix)
+        \b(?:zero|nil)\s+(?:(?:central|state|pension|cash|net|total|actual|benefit|(?-i:[A-Z]{{2,10}})|fy\s*20\d\d[-–]\d\d)\s+){{0,4}}{funding}\b
+        |\b{funding}\s*(?:(?:was|were|is|remained|stood\s+at|fell\s+to|:|=)\s*)?(?:zero|nil)\b
+        |\bno\s+(?:central\s+)?(?:funds?|grants?|payments?)\s+(?:(?:were|was|have\s+been)\s+)?(?:released|allocated|disbursed|sanctioned|made)\b
+        |\b(?:no\s+(?:releases?|disbursements?|allocations?)\s+of\s+funds?|funds?\s+(?:(?:was|were)\s+)?not\s+released)\b
+    ")).expect("valid zero funding claim")
+});
+static ZERO_RUPEE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:(?:\b(?:inr|rs\.?|rupees?)|₹)\s*0+(?:\.0+)?\b|\b0+(?:\.0+)?\s*(?:crs?|crores?|lakhs?|lacs?|inr|rs|rupees?)\b)")
+        .expect("valid zero amount")
+});
+static NON_TRANSFER_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:tax\s+deductions?|deductions?|receipts?|interest\s+rates?|rate\s+revision)\b",
+    )
+    .expect("valid non-transfer figure")
+});
+static CLAIM_BREAK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:[;\n]|,\s+(?:with|while|but|reflecting)\s+|\b(?:(?:up|down)\s+from|compared\s+(?:to|with)|versus|vs\.?)\s+)")
+        .expect("valid comparison boundary")
 });
 
 static FUNDING_DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1693,6 +1714,61 @@ fn verify_numeric_funding_binding(
     verify_numeric_funding_binding_with_state(spec, walkback_records, walkback_segments, None)
 }
 
+fn zero_funding_years(claim_text: &str) -> Option<Vec<String>> {
+    let mut found = false;
+    let mut years = Vec::new();
+    let financial_context = FUNDING_DOMAIN_RE.is_match(claim_text);
+    for clause in CLAIM_BREAK_RE.split(claim_text) {
+        let mut scope = clause;
+        if !ZERO_FUNDING_CLAIM_RE.is_match(clause) {
+            if !financial_context || NON_TRANSFER_ZERO_RE.is_match(clause) {
+                continue;
+            }
+            let Some(amount) = ZERO_RUPEE_RE.find_iter(clause).find(|m| {
+                let before = &clause[..m.start()];
+                let after = &clause[m.end()..];
+                // A word boundary also occurs at the decimal point in INR 0.10.
+                !(before.ends_with(['.', ','])
+                    && before
+                        .chars()
+                        .rev()
+                        .nth(1)
+                        .is_some_and(|c| c.is_ascii_digit()))
+                    && !after
+                        .strip_prefix(['.', ','])
+                        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+                    && !TRAILING_NON_MONETARY_NOUN_RE.is_match(after)
+            }) else {
+                continue;
+            };
+            // A series can report nonzero amounts in earlier years and zero
+            // for a later year. Preserve every year attached to the zero.
+            if FY_TOKEN_RE.is_match(&clause[amount.end()..])
+                && EXPOSURE_CURRENCY_RE
+                    .captures_iter(&clause[..amount.start()])
+                    .any(|c| c.get(1).is_some() || c.get(3).is_some())
+            {
+                scope = &clause[amount.end()..];
+            }
+        }
+        found = true;
+        for year in extract_fy_labels(scope) {
+            if !years.contains(&year) {
+                years.push(year);
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    // Some manifests put the period only in the phase label. Retain it
+    // when the zero claim itself has no fiscal-year qualifier.
+    if years.is_empty() {
+        years = extract_fy_labels(claim_text);
+    }
+    Some(years)
+}
+
 fn verify_numeric_funding_binding_with_state(
     spec: &Map<String, Value>,
     walkback_records: &[Record],
@@ -1703,15 +1779,10 @@ fn verify_numeric_funding_binding_with_state(
         .iter()
         .map(|k| val_to_str(spec.get(*k)))
         .collect::<Vec<_>>()
-        .join(" ");
-    if !FUNDING_DOMAIN_RE.is_match(&claim_text) {
+        .join("\n");
+    let Some(claimed_fys) = zero_funding_years(&claim_text) else {
         return (true, "", Map::new());
-    }
-    if !ZERO_FUNDING_CLAIM_RE.is_match(&claim_text) {
-        return (true, "", Map::new());
-    }
-
-    let claimed_fys = extract_fy_labels(&claim_text);
+    };
     let mut state_or_ut = val_to_str(spec.get("state_or_ut")).trim().to_string();
     if state_or_ut.is_empty() {
         state_or_ut = extract_state_from_jurisdiction(&val_to_str(spec.get("jurisdiction")));
@@ -3972,6 +4043,74 @@ mod tests {
         assert_eq!(before.engine_meta["reason"], "actual_end_after_as_of_date");
         ctx_early.insert("as_of_date".into(), json!("2024-09-15"));
         assert_eq!(run_p8(&early_records, &ctx_early).unwrap().leads.len(), 1);
+    }
+
+    #[test]
+    fn funding_claims_do_not_turn_fractions_or_unrelated_zeros_into_no_release() {
+        for text in [
+            "Sanctioned outlay cut from INR 0.1 Cr to INR 0.011 Cr during 2022-23.",
+            "The allocation was Rs. 0.05 crore for FY 2024-25.",
+            "Release declined by INR 0.68 crore per instalment.",
+            "Zero rate revision proposals. Central funds remained at the old rate.",
+            "There were zero new tranches. The scheme budget was revised.",
+            "Only 535 houses sanctioned, zero in FY 2021-22.",
+            "Zero UT-funded social security pensioners reported.",
+            "Budget receipts dropped to ₹0.",
+            "The loan sanction window lapsed with ₹0 deduction for later loans.",
+            "The budget was INR 1,000 crore.",
+        ] {
+            let spec = rec(json!({"walkback_summary":text}));
+            assert_eq!(
+                verify_numeric_funding_binding(&spec, &[], &[]),
+                (true, "", Map::new()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn genuine_zero_release_claims_require_documentary_support() {
+        for text in [
+            "The grant was ₹0 in FY 2024-25.",
+            "Funds released: 0 crore.",
+            "INR 0.00 crore released to Bihar.",
+            "Zero central NSAP pension releases across two years.",
+            "Nil funds released.",
+            "No funds were released for the programme.",
+            "The disbursement remained zero for FY 2023-24.",
+        ] {
+            let spec = rec(json!({"walkback_summary":text}));
+            assert!(!verify_numeric_funding_binding(&spec, &[], &[]).0, "{text}");
+        }
+    }
+
+    #[test]
+    fn zero_funding_applies_to_claimed_years_and_keeps_comparison_amounts_separate() {
+        let rows = [rec(
+            json!({"state":"Tamil Nadu", "2022-23_released":2107.23,"2023-24_released":1876.16,"2024-25_released":0.0}),
+        )];
+        let mut spec = rec(json!({
+            "state_or_ut":"Tamil Nadu",
+            "tranche_or_phase":"FY 2024-25 central release slashed to INR 0.00 Cr (down from INR 1,876.16 Cr in 2023-24 and INR 2,107.23 Cr in 2022-23)",
+            "walkback_summary":"Fund releases fell to INR 0.00 crore in FY 2024-25.",
+            "revised_metric":"INR 0.00 crore released in FY 2024-25 (100% freeze)"
+        }));
+        let (ok, _, detail) = verify_numeric_funding_binding(&spec, &rows, &[]);
+        assert!(ok, "{detail:?}");
+        assert_eq!(detail["claimed_fys"], json!(["2024-25"]));
+        spec.insert(
+            "walkback_summary".into(),
+            json!("Zero funding in FY 2023-24 and 2024-25."),
+        );
+        assert!(!verify_numeric_funding_binding(&spec, &rows, &[]).0);
+        let series = rec(
+            json!({"state_or_ut":"Tamil Nadu","walkback_summary":"Release cut to INR 1,876.16 Cr (2023-24) and INR 0.00 Cr in FY 2024-25."}),
+        );
+        assert!(verify_numeric_funding_binding(&series, &rows, &[]).0);
+        let only_clause = rec(
+            json!({"state_or_ut":"Tamil Nadu","walkback_summary":"Expenditure of INR 19.94 lakh in FY 2023-24, with zero central release in FY 2024-25."}),
+        );
+        assert!(verify_numeric_funding_binding(&only_clause, &rows, &[]).0);
     }
 
     #[test]
