@@ -91,12 +91,6 @@ static FEEDBACK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bfeedback\b|suggestions?|प्रतिक्रिया|सुझाव|கருத்து|అభిప్రాయం|ಪ್ರತಿಕ್ರಿಯೆ|মতামত|પ્રતિભાવ")
         .expect("valid static regex")
 });
-static NATIONAL_PORTAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:^|\.)india\.gov\.in\b|national\s+portal\s+of\s+india|भारत\s+का\s+राष्ट्रीय\s+पोर्टल",
-    )
-    .expect("valid static regex")
-});
 static WIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)web\s+information\s+manager|web[-_]?information[-_]?manager|वेब\s+सूचना\s+प्रबंधक")
         .expect("valid static regex")
@@ -180,9 +174,59 @@ static ADDRESS_ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PIN_CODE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[1-9][0-9]{2}\s?[0-9]{3}\b").expect("valid static regex"));
 static UPDATED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:last\s+(?:updated|reviewed)|(?:अंतिम|अन्तिम)\s+(?:अद्यतन|अपडेट))\s*(?:on|दिनांक)?\s*[:\-]?\s*(?:[0-9]{1,4}[- ./,][\w]+[- ./,]+[0-9]{1,4}|[a-z]{3,9}\s+[0-9]{1,2},?\s+[0-9]{4})")
+    Regex::new(r"(?i)(?:last\s+(?:updated|reviewed)|(?:अंतिम|अन्तिम)\s+(?:अद्यतन|अपडेट))\s*(?:on|दिनांक)?\s*[:\-]?\s*(\w{1,16})[- ./,]+(\w{1,16})[- ./,]+([0-9०-९]{1,4})\b")
         .expect("valid static regex")
 });
+
+fn has_update_date(body: &str) -> bool {
+    fn normalize(token: &str) -> String {
+        token
+            .chars()
+            .map(|ch| match ch {
+                '०'..='९' => char::from(b'0' + (ch as u32 - '०' as u32) as u8),
+                _ => ch.to_ascii_lowercase(),
+            })
+            .collect()
+    }
+    fn month(token: &str) -> Option<u32> {
+        Some(match token {
+            "jan" | "january" | "जनवरी" => 1,
+            "feb" | "february" | "फ़रवरी" | "फरवरी" => 2,
+            "mar" | "march" | "मार्च" => 3,
+            "apr" | "april" | "अप्रैल" => 4,
+            "may" | "मई" => 5,
+            "jun" | "june" | "जून" => 6,
+            "jul" | "july" | "जुलाई" => 7,
+            "aug" | "august" | "अगस्त" => 8,
+            "sep" | "sept" | "september" | "सितंबर" | "सितम्बर" => 9,
+            "oct" | "october" | "अक्टूबर" => 10,
+            "nov" | "november" | "नवंबर" | "नवम्बर" => 11,
+            "dec" | "december" | "दिसंबर" | "दिसम्बर" => 12,
+            _ if token.len() <= 2 => token.parse().ok()?,
+            _ => return None,
+        })
+    }
+    UPDATED_RE.captures_iter(body).any(|caps| {
+        let [first, second, last] = [1, 2, 3].map(|i| normalize(&caps[i]));
+        let (y, m, d) = if first.len() == 4 && first.bytes().all(|b| b.is_ascii_digit()) {
+            (&first, &second, &last)
+        } else if first.as_bytes()[0].is_ascii_digit() {
+            (&last, &second, &first)
+        } else {
+            (&last, &first, &second)
+        };
+        if d.len() > 2 || !matches!(y.len(), 2 | 4) {
+            return false;
+        }
+        let (Ok(year), Some(month), Ok(day)) = (y.parse::<i32>(), month(m), d.parse::<u32>())
+        else {
+            return false;
+        };
+        let year = if y.len() == 2 { 2000 + year } else { year };
+        year > 0 && chrono::NaiveDate::from_ymd_opt(year, month, day).is_some()
+    })
+}
+
 static EMBLEM_OR_LOGO_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)emblem|ashoka|satyameva|national[-_\s]?logo|state[-_\s]?logo|gov[-_\s]?logo|govt[-_\s]?logo|ministry[-_\s]?logo|department[-_\s]?logo|\blogo\b|प्रतीक|अशोक\s+स्तंभ|सत्यमेव\s+जयते")
         .expect("valid static regex")
@@ -230,7 +274,7 @@ static STQC_CQW_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 static OPEN_DATA_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|\.)(?:data|apisetu)\.gov\.in\b|\bopen\s+(?:government\s+)?data\b|\bopen[-_]?data\b|\bdatasets?\b|ओपन\s+डेटा")
+    Regex::new(r"(?i)\bopen\s+(?:government\s+)?data\b|\bopen[-_]?data\b|\bdatasets?\b|ओपन\s+डेटा")
         .expect("valid static regex")
 });
 static OPEN_DATA_EXT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1296,14 +1340,14 @@ impl ParsedPage {
         }
     }
 
-    fn has_social_links(&self) -> bool {
+    fn links_to_host(&self, hosts: &[&str]) -> bool {
         for (href, _) in &self.links {
             let Some((_, host_raw, _, _)) = split_href(href) else {
                 continue;
             };
             let host_nodot = host_raw.trim_end_matches('.');
             let host = host_nodot.strip_prefix("www.").unwrap_or(host_nodot);
-            if SOCIAL_HOSTS
+            if hosts
                 .iter()
                 .any(|&sh| host == sh || host.ends_with(&format!(".{sh}")))
             {
@@ -1419,7 +1463,9 @@ impl ParsedPage {
     }
 
     fn has_open_data_link(&self) -> bool {
-        if self.has_matching_link(&OPEN_DATA_LINK_RE) {
+        if self.links_to_host(&["data.gov.in", "apisetu.gov.in"])
+            || self.has_matching_link(&OPEN_DATA_LINK_RE)
+        {
             return true;
         }
         for (href, _) in &self.links {
@@ -1834,6 +1880,7 @@ struct EvalState {
     contact_url: Option<String>,
     rti_found: bool,
     rti_url: Option<String>,
+    policy_url: Option<String>,
 }
 
 impl EvalState {
@@ -1847,11 +1894,12 @@ impl EvalState {
         let (contact_found, contact_url) = home.contact_link(home_url, domain);
         let (rti_found, rti_url) = home.rti_page_link(home_url, domain);
 
+        let (_, policy_url) = home.first_local_link(home_url, domain, &[&WEBSITE_POLICIES_RE]);
         let (home_email, home_addr, home_phone) = home.contact_fields();
         let (home_any_email, home_gov_email) = home.email_classification();
         let home_wim = WIM_RE.is_match(&home.body) || home.has_matching_link(&WIM_RE);
         let home_pio_faa = PIO_FAA_RE.is_match(&home.body) || home.has_matching_link(&PIO_FAA_RE);
-        let home_updated = UPDATED_RE.is_match(&home.body);
+        let home_updated = has_update_date(&home.body);
         let home_under_construction = UNDER_CONSTRUCTION_RE.is_match(&home.body);
         let home_privacy =
             PRIVACY_POLICY_RE.is_match(&home.body) || home.has_matching_link(&PRIVACY_POLICY_RE);
@@ -1911,7 +1959,7 @@ impl EvalState {
         );
         put(
             "national_portal_link",
-            obs(home.has_matching_link(&NATIONAL_PORTAL_RE)),
+            obs(home.links_to_host(&["india.gov.in"])),
         );
         put(
             "responsive_viewport",
@@ -1927,7 +1975,7 @@ impl EvalState {
             },
         );
         put("gov_domain_canonical", obs(canonical_host_ok));
-        put("social_media_links", obs(home.has_social_links()));
+        put("social_media_links", obs(home.links_to_host(SOCIAL_HOSTS)));
         put("wim_disclosure", obs(home_wim));
         put(
             "website_policies_link",
@@ -2028,10 +2076,13 @@ impl EvalState {
             contact_url,
             rti_found,
             rti_url,
+            policy_url,
         }
     }
 
-    fn merge_subpage(&mut self, sub: &ParsedPage) {
+    fn merge_contact(&mut self, sub: &ParsedPage) {
+        // The matrix limits contact indicators to the homepage or the linked
+        // contact / directory page. An RTI-only page can list a different officer.
         let (sub_email, sub_addr, sub_phone) = sub.contact_fields();
         if sub_email {
             self.checks.insert("email".into(), json!("observed"));
@@ -2046,7 +2097,27 @@ impl EvalState {
         let (s_any, s_gov) = sub.email_classification();
         self.any_email = self.any_email || s_any;
         self.gov_email = self.gov_email || s_gov;
+    }
 
+    fn merge_subpage(&mut self, sub: &ParsedPage, url: &str) {
+        let page_key = canonical_page_key(url);
+        let matches_page = |candidate: &Option<String>| {
+            candidate
+                .as_deref()
+                .is_some_and(|u| canonical_page_key(u) == page_key)
+        };
+        if matches_page(&self.contact_url) {
+            self.merge_contact(sub);
+        }
+        // A single page can serve more than one navigation link.
+        if matches_page(&self.policy_url)
+            && (PRIVACY_POLICY_RE.is_match(&sub.body) || sub.has_matching_link(&PRIVACY_POLICY_RE))
+        {
+            self.checks
+                .insert("privacy_policy_link".into(), json!("observed"));
+        }
+        // Only checks defined over sampled pages can change here. Homepage
+        // checks (update date, legacy plugins, open data) stay as observed.
         if WIM_RE.is_match(&sub.body) || sub.has_matching_link(&WIM_RE) {
             self.checks
                 .insert("wim_disclosure".into(), json!("observed"));
@@ -2054,13 +2125,6 @@ impl EvalState {
         if PIO_FAA_RE.is_match(&sub.body) || sub.has_matching_link(&PIO_FAA_RE) {
             self.checks
                 .insert("pio_faa_disclosure".into(), json!("observed"));
-        }
-        if UPDATED_RE.is_match(&sub.body) {
-            self.checks.insert("updated_date".into(), json!("observed"));
-        }
-        if PRIVACY_POLICY_RE.is_match(&sub.body) || sub.has_matching_link(&PRIVACY_POLICY_RE) {
-            self.checks
-                .insert("privacy_policy_link".into(), json!("observed"));
         }
         if sub.has_matching_link(&CITIZEN_CHARTER_RE) {
             self.checks
@@ -2077,14 +2141,6 @@ impl EvalState {
         if UNDER_CONSTRUCTION_RE.is_match(&sub.body) {
             self.checks
                 .insert("no_under_construction".into(), json!("not_observed"));
-        }
-        if sub.has_legacy_plugin {
-            self.checks
-                .insert("no_legacy_plugins".into(), json!("not_observed"));
-        }
-        if sub.has_open_data_link() {
-            self.checks
-                .insert("open_data_link".into(), json!("observed"));
         }
         self.table_count += sub.table_count;
         self.semantic_table_count += sub.semantic_table_count;
@@ -2252,7 +2308,7 @@ pub fn observe_html_pages_with_observed_at(
                                 evidence_pages.push(ev);
                             }
                         }
-                        state.merge_subpage(&sub);
+                        state.merge_subpage(&sub, &cu);
                     } else {
                         contact_failed = true;
                     }
@@ -2294,7 +2350,7 @@ pub fn observe_html_pages_with_observed_at(
                                 evidence_pages.push(ev);
                             }
                         }
-                        state.merge_subpage(&sub);
+                        state.merge_subpage(&sub, &ru);
                     } else {
                         rti_failed = true;
                     }
@@ -2687,7 +2743,7 @@ async fn observe_live(
                                     evidence_pages.push(ev);
                                 }
                             }
-                            state.merge_subpage(&contact_page);
+                            state.merge_subpage(&contact_page, &cu);
                         }
                         _ => contact_failed = true,
                     }
@@ -2722,7 +2778,7 @@ async fn observe_live(
                                     evidence_pages.push(ev);
                                 }
                             }
-                            state.merge_subpage(&rti_page);
+                            state.merge_subpage(&rti_page, &ru);
                         }
                         _ => rti_failed = true,
                     }
@@ -2807,6 +2863,134 @@ mod tests {
             ("x-content-type-options".to_string(), "nosniff".to_string()),
             ("x-frame-options".to_string(), "DENY".to_string()),
         ]
+    }
+
+    fn observe_fixture(home: &str, subpages: &[(&str, &str)]) -> Value {
+        let mut pages = vec![(
+            "https://dept.gov.in/".into(),
+            format!("<title>Department of Public Works</title><main>Official information and public services for citizens. {home}</main>"),
+            utf8_hdrs(),
+        )];
+        for (path, content) in subpages {
+            pages.push((format!("https://dept.gov.in{path}"),format!("<main>Department of Public Works public information and services. {content}</main>"),utf8_hdrs()));
+        }
+        let report = observe_html_pages("dept.gov.in", &pages);
+        assert_eq!(report["outcome"], "observed");
+        validate_website_report(&report).unwrap();
+        report
+    }
+
+    #[test]
+    fn homepage_checks_are_not_supplied_by_contact_page() {
+        let report = observe_fixture(
+            "<a href='/contact'>Contact us</a>",
+            &[(
+                "/contact",
+                "Last reviewed on 05/05/2024 <a href='/data.csv'>Statistics</a> <applet></applet>
+            <a href='/privacy-policy'>Privacy policy</a> <p>Office telephone: +91 11 23061234</p>",
+            )],
+        );
+        let checks = &report["checks"];
+        assert_eq!(checks["telephone"], "observed");
+        assert_eq!(checks["updated_date"], "not_observed");
+        assert_eq!(checks["open_data_link"], "not_observed");
+        assert_eq!(checks["no_legacy_plugins"], "observed");
+        assert_eq!(checks["privacy_policy_link"], "not_observed");
+    }
+
+    #[test]
+    fn rti_directory_does_not_replace_general_contact_details() {
+        let report=observe_fixture("<a href='/rti'>Right to information</a>", &[("/rti",
+            "First Appellate Authority. Telephone: +91 11 23061234. Email: public[at]dept[dot]gov[dot]in")]);
+        let checks = &report["checks"];
+        assert_eq!(checks["pio_faa_disclosure"], "observed");
+        assert_eq!(checks["telephone"], "not_observed");
+        assert_eq!(checks["email"], "not_observed");
+        assert_eq!(checks["gov_email_domain"], "not_applicable");
+    }
+
+    #[test]
+    fn national_portal_check_uses_destination_host() {
+        for target in [
+            "/news",
+            "https://india.gov.in.example.org/",
+            "https://example.org/india.gov.in",
+        ] {
+            let report = observe_fixture(
+                &format!("<a href='{target}'>National Portal of India</a>"),
+                &[],
+            );
+            assert_eq!(
+                report["checks"]["national_portal_link"], "not_observed",
+                "{target}"
+            );
+        }
+        for target in [
+            "//www.india.gov.in/en",
+            "HTTPS://INDIA.GOV.IN/",
+            "https://services.india.gov.in",
+        ] {
+            let report = observe_fixture(&format!("<a href='{target}'>Services</a>"), &[]);
+            assert_eq!(
+                report["checks"]["national_portal_link"], "observed",
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_contact_and_website_policies_page_can_supply_privacy_details() {
+        let report = observe_fixture(
+            "<a href='/contact'>Contact us</a> <a href='/contact'>Website policies</a>",
+            &[("/contact", "<h2>Privacy policy</h2> Citizen information is collected only to answer enquiries.")],
+        );
+        assert_eq!(report["checks"]["privacy_policy_link"], "observed");
+    }
+
+    #[test]
+    fn open_data_distinguishes_the_portal_host_from_labels_and_data_files() {
+        for target in ["https://data.gov.in.example.org/", "/data.gov.in"] {
+            let report = observe_fixture(&format!("<a href='{target}'>Portal</a>"), &[]);
+            assert_eq!(
+                report["checks"]["open_data_link"], "not_observed",
+                "{target}"
+            );
+        }
+        for target in [
+            "//www.data.gov.in/",
+            "https://data.gov.in/",
+            "/downloads/records.csv",
+            "/datasets",
+        ] {
+            let report = observe_fixture(&format!("<a href='{target}'>Portal</a>"), &[]);
+            assert_eq!(report["checks"]["open_data_link"], "observed", "{target}");
+        }
+    }
+
+    #[test]
+    fn last_update_indicator_needs_a_real_calendar_date() {
+        for date in [
+            "31/02/2026",
+            "2023-02-29",
+            "13-notamonth-2026",
+            "2025/00/13",
+            "February 30, 2026",
+            "20 June 20261",
+        ] {
+            let report = observe_fixture(&format!("Last updated on {date}"), &[]);
+            assert_eq!(report["checks"]["updated_date"], "not_observed", "{date}");
+        }
+        for date in [
+            "Last Updated: 2024-02-29",
+            "Last reviewed on 9 Sept 2025",
+            "Last updated March 4, 2026",
+            "अंतिम अद्यतन दिनांक २९ फ़रवरी २०२४",
+            "अन्तिम अपडेट 2025/12/31",
+            "Last updated: 01.02.25",
+        ] {
+            let report = observe_fixture(date, &[]);
+            assert_eq!(report["checks"]["updated_date"], "observed", "{date}");
+        }
     }
 
     #[test]
