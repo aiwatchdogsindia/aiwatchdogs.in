@@ -203,6 +203,10 @@ static NON_RELEASE_COL_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:unspent|balance|arrears?|pending|dues?|shortfall|deficit|backlog|remark|remarks|note|notes|error|errors|beneficiar(?:y|ies)|houses?|households?|target|count|pct|percent|percentage|ratio)\b")
         .expect("valid NON_RELEASE_COL_KEY_RE")
 });
+static APPROVAL_COL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:sanction(?:s|ed)?|approv(?:al|ed)|budget(?:ed)?|allocat(?:ed|ions?)|outlays?|provisions?)\b")
+        .expect("valid allocation column")
+});
 static RELEASE_COL_PRIORITY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:release(?:d|s)?|disburs(?:ed|al|ement|ements)?|actuals?|exp(?:enditure)?|transfer(?:red|s)?|paid|remit(?:ted|tance)?)\b")
         .expect("valid RELEASE_COL_PRIORITY_RE")
@@ -294,6 +298,8 @@ static FUNDING_DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static regex")
 });
 
+static UNDERSCORE_FY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(20\d{2})_(\d{2,4})").expect("valid fiscal year column"));
 static FY_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:fy\s*)?(20\d{2})\s*[-–—]\s*(\d{2,4})\b").expect("valid static regex")
 });
@@ -1105,19 +1111,17 @@ fn extract_fy_labels(text: &str) -> Vec<String> {
 }
 
 fn is_zero_or_nil_token(tok: &str) -> bool {
-    let t = tok.trim().to_lowercase();
-    if matches!(t.as_str(), "nil" | "zero" | "-" | "—" | "–") {
-        return true;
-    }
-    t.replace(',', "").parse::<f64>().is_ok_and(|v| v == 0.0)
+    let t = tok.trim();
+    // A dash keeps its column position but provides no measured value.
+    t.eq_ignore_ascii_case("nil")
+        || t.eq_ignore_ascii_case("zero")
+        || parse_decimal(t).is_some_and(|v| v == 0.0) && !t.contains(['e', 'E'])
 }
 
 fn is_numeric_cell_token(tok: &str) -> bool {
     let t = tok.trim().to_lowercase();
-    if matches!(t.as_str(), "nil" | "zero" | "-" | "—" | "–" | "n/a" | "na") {
-        return true;
-    }
-    t.replace(',', "").parse::<f64>().is_ok_and(f64::is_finite)
+    matches!(t.as_str(), "nil" | "zero" | "-" | "—" | "–" | "n/a" | "na")
+        || parse_decimal(&t).is_some()
 }
 
 fn extract_num_or_nil_cells(text: &str) -> Vec<String> {
@@ -1604,11 +1608,8 @@ fn verify_arrears_documentary_evidence_with_state(
         if is_page_text_record(rec) {
             continue;
         }
-        if !norm_state.is_empty() {
-            let row_str = norm_search(&flatten_record_text(rec, 0));
-            if find_token_in_norm(&norm_state, &row_str).is_none() {
-                continue;
-            }
+        if !row_matches_state(rec, &norm_state) {
+            continue;
         }
         for (k, v) in rec {
             if SKIP_FLATTEN_KEYS.contains(&k.as_str()) {
@@ -1642,6 +1643,9 @@ fn verify_arrears_documentary_evidence_with_state(
                     && !matches!(
                         amt_low.as_str(),
                         "false"
+                            | "-"
+                            | "–"
+                            | "—"
                             | "no"
                             | "none"
                             | "n/a"
@@ -1769,6 +1773,60 @@ fn zero_funding_years(claim_text: &str) -> Option<Vec<String>> {
     Some(years)
 }
 
+/// A long-format amount belongs to its period column. Years in comments
+/// and reference numbers cannot supply or override that period.
+fn funding_row_years(row: &Record) -> Option<Vec<String>> {
+    let mut years = Vec::new();
+    for (k, v) in row {
+        let label = k.replace(['_', '-'], " ").to_ascii_lowercase();
+        if !matches!(
+            label.trim(),
+            "fy" | "fy label"
+                | "fy year"
+                | "financial year"
+                | "fin year"
+                | "fiscal year"
+                | "year"
+                | "period"
+                | "reporting period"
+                | "financial year label"
+        ) {
+            continue;
+        }
+        let value = v.as_str()?;
+        let normalized = UNDERSCORE_FY_RE.replace_all(value, "$1-$2");
+        let labels = extract_fy_labels(&normalized);
+        if labels.len() != 1 || (!years.is_empty() && labels != years) {
+            return None;
+        }
+        years = labels;
+    }
+    Some(years)
+}
+
+fn covers_zero_years(
+    actual: &HashSet<&String>,
+    claimed: &[String],
+    minimum: usize,
+    consecutive: bool,
+) -> bool {
+    if actual.len() < minimum || !claimed.iter().all(|fy| actual.contains(fy)) {
+        return false;
+    }
+    if !consecutive || minimum <= 1 {
+        return true;
+    }
+    let start = |fy: &String| fy.split_once('-')?.0.parse::<i32>().ok();
+    let mut years = actual.iter().filter_map(|fy| start(fy)).collect::<Vec<_>>();
+    years.sort_unstable();
+    years.windows(minimum).any(|window| {
+        window[minimum - 1] - window[0] == minimum as i32 - 1
+            && claimed
+                .iter()
+                .all(|fy| start(fy).is_some_and(|y| window.contains(&y)))
+    })
+}
+
 fn verify_numeric_funding_binding_with_state(
     spec: &Map<String, Value>,
     walkback_records: &[Record],
@@ -1801,9 +1859,12 @@ fn verify_numeric_funding_binding_with_state(
     let mut min_zero_years = claimed_fys.len().max(1);
     if TWO_YEARS_RE.is_match(&claim_text) {
         min_zero_years = min_zero_years.max(2);
-    } else if THREE_YEARS_RE.is_match(&claim_text) {
+    }
+    if THREE_YEARS_RE.is_match(&claim_text) {
         min_zero_years = min_zero_years.max(3);
     }
+    let consecutive = claim_text.to_ascii_lowercase().contains("consecutive");
+    let checks_release = RELEASE_COL_PRIORITY_RE.is_match(&claim_text);
 
     // 1. Structured rows first (CSV/JSON) — accumulate across ALL matching candidate rows
     //    before returning true so a second subplan/component zero row can never discard a non-zero release.
@@ -1812,16 +1873,10 @@ fn verify_numeric_funding_binding_with_state(
         .filter(|r| !is_page_text_record(r))
         .collect();
     if !structured_rows.is_empty() {
-        let mut candidate_rows: Vec<&Record> = Vec::new();
-        for row in structured_rows {
-            if !norm_state.is_empty() {
-                let row_str = norm_search(&flatten_record_text(row, 0));
-                if find_token_in_norm(&norm_state, &row_str).is_none() {
-                    continue;
-                }
-            }
-            candidate_rows.push(row);
-        }
+        let candidate_rows: Vec<&Record> = structured_rows
+            .into_iter()
+            .filter(|row| row_matches_state(row, &norm_state))
+            .collect();
         if candidate_rows.is_empty() {
             let mut d = Map::new();
             d.insert("claimed_fys".into(), json!(claimed_fys));
@@ -1847,23 +1902,31 @@ fn verify_numeric_funding_binding_with_state(
                 if SKIP_FLATTEN_KEYS.contains(&k.as_str()) {
                     continue;
                 }
-                let k_spaced = k.replace('_', " ");
+                let k_spaced = UNDERSCORE_FY_RE.replace_all(k, "$1-$2").replace('_', " ");
+                if checks_release
+                    && APPROVAL_COL_RE.is_match(&k_spaced)
+                    && !RELEASE_COL_PRIORITY_RE.is_match(&k_spaced)
+                {
+                    continue;
+                }
                 let k_fys = extract_fy_labels(&k_spaced);
                 let v_str = val_to_str(Some(v)).trim().to_string();
                 if !k_fys.is_empty() {
-                    for fy in &k_fys {
-                        fy_col_entries
-                            .entry(fy.clone())
-                            .or_default()
-                            .push((k_spaced.clone(), v_str.clone()));
+                    // One multi-year total cannot establish a value in every year.
+                    if k_fys.len() != 1 || !is_funding_or_bare_fy_col(&k_spaced) {
+                        continue;
                     }
-                } else if !v_str.is_empty() && !NON_RELEASE_COL_KEY_RE.is_match(&k_spaced) {
+                    fy_col_entries
+                        .entry(k_fys[0].clone())
+                        .or_default()
+                        .push((k_spaced, v_str));
+                } else if !NON_RELEASE_COL_KEY_RE.is_match(&k_spaced) {
                     if RELEASE_COL_PRIORITY_RE.is_match(&k_spaced) {
-                        row_release_vals.push(v_str.clone());
+                        row_release_vals.push(v_str);
                     } else if FUNDING_DOMAIN_RE.is_match(&k_spaced)
                         || MONETARY_COL_KEY_RE.is_match(&k_spaced)
                     {
-                        row_funding_vals.push(v_str.clone());
+                        row_funding_vals.push(v_str);
                     }
                 }
             }
@@ -1893,7 +1956,7 @@ fn verify_numeric_funding_binding_with_state(
 
             if !fy_col_entries.is_empty() {
                 saw_wide_fy = true;
-                let fys_to_check: Vec<String> = if !claimed_fys.is_empty() {
+                let fys_to_check: Vec<String> = if claimed_fys.len() >= min_zero_years {
                     claimed_fys.clone()
                 } else {
                     fy_col_entries.keys().cloned().collect()
@@ -1944,8 +2007,9 @@ fn verify_numeric_funding_binding_with_state(
                 let cleaned = strip_currency_and_unit_for_amount(val);
                 !cleaned.is_empty() && is_zero_or_nil_token(&cleaned)
             });
-            let row_raw = flatten_record_text(row, 0);
-            let row_fys = extract_fy_labels(&row_raw);
+            let Some(row_fys) = funding_row_years(row) else {
+                continue;
+            };
             if !all_zero {
                 if row_fys.is_empty() {
                     unlabeled_nonzero_rows += 1;
@@ -1977,8 +2041,9 @@ fn verify_numeric_funding_binding_with_state(
             .iter()
             .filter(|fy| !acc_nonzero_fys.contains(*fy))
             .collect();
+        let covered = covers_zero_years(&clean_zero_fys, &claimed_fys, min_zero_years, consecutive);
         if !claimed_fys.is_empty() {
-            if claimed_fys.iter().all(|fy| clean_zero_fys.contains(fy)) {
+            if covered {
                 let mut d = Map::new();
                 d.insert("claimed_fys".into(), json!(claimed_fys));
                 if saw_wide_fy && !acc_bound_vals.is_empty() {
@@ -1988,7 +2053,7 @@ fn verify_numeric_funding_binding_with_state(
                 d.insert("zero_cells".into(), json!(claimed_fys.len()));
                 return (true, "structured_row_zero_bound", d);
             }
-        } else if clean_zero_fys.len() >= min_zero_years {
+        } else if covered {
             let mut d = Map::new();
             d.insert("claimed_fys".into(), json!(claimed_fys));
             d.insert("zero_cells".into(), json!(clean_zero_fys.len()));
@@ -2364,7 +2429,12 @@ fn verify_numeric_funding_binding_with_state(
             d.insert("claimed_fys".into(), json!(claimed_fys));
             return (false, "numeric_funding_nonzero_in_claimed_fy", d);
         }
-        if claimed_fys.iter().all(|fy| clean_pdf_zero_fys.contains(fy)) {
+        if covers_zero_years(
+            &clean_pdf_zero_fys,
+            &claimed_fys,
+            min_zero_years,
+            consecutive,
+        ) {
             let mut bmap = Map::new();
             for fy in &claimed_fys {
                 if let Some(v) = pdf_bound_vals.get(fy) {
@@ -2379,7 +2449,12 @@ fn verify_numeric_funding_binding_with_state(
         if let Some((tag, detail)) = pdf_success_candidate {
             return (true, tag, detail);
         }
-    } else if clean_pdf_zero_fys.len() >= min_zero_years {
+    } else if covers_zero_years(
+        &clean_pdf_zero_fys,
+        &claimed_fys,
+        min_zero_years,
+        consecutive,
+    ) {
         let mut d = Map::new();
         d.insert("entity".into(), json!(state_or_ut));
         d.insert("zero_cells".into(), json!(clean_pdf_zero_fys.len()));
@@ -4043,6 +4118,113 @@ mod tests {
         assert_eq!(before.engine_meta["reason"], "actual_end_after_as_of_date");
         ctx_early.insert("as_of_date".into(), json!("2024-09-15"));
         assert_eq!(run_p8(&early_records, &ctx_early).unwrap().leads.len(), 1);
+    }
+
+    #[test]
+    fn funding_rows_bind_the_state_and_year_columns_before_notes() {
+        let spec = rec(
+            json!({"state_or_ut":"Goa","walkback_summary":"Zero funds released in FY 2024-25."}),
+        );
+        let allocation =
+            rec(json!({"state_or_ut":"Goa","walkback_summary":"Zero allocation in FY 2024-25."}));
+        assert!(
+            verify_numeric_funding_binding(
+                &allocation,
+                &[rec(json!({"state":"Goa","2024-25_allocated":0}))],
+                &[]
+            )
+            .0
+        );
+        for row in [
+            json!({"state":"Goa","fy":"2024-25","sanctioned":0}),
+            json!({"state":"Goa","2024-25_allocated":0}),
+            json!({"state":"Bihar","note":"Goa","fy":"2024-25","released":0}),
+            json!({"state":"Goa","note":"see FY 2024-25","fy":"2023-24","released":0}),
+            json!({"state":"Goa","note":"see FY 2024-25","released":0}),
+            json!({"state":"Goa","financial_year":"2023-24 to 2024-25","released":0}),
+            json!({"state":"Goa","financial_year":"2024-25","released":0,"actuals":40}),
+            json!({"state":"Goa","fy":"2024-25","released":null,"sanctioned":0}),
+        ] {
+            assert!(
+                !verify_numeric_funding_binding(&spec, &[rec(row.clone())], &[]).0,
+                "{row}"
+            );
+        }
+        for row in [
+            json!({"state":"Goa","financial_year":"FY 2024-25","released":0,"note":"see FY 2023-24"}),
+            json!({"state":"Goa","released_2024_25":0}),
+            json!({"state":"Goa","2024-25_released":"Rs. 0.00 crore"}),
+        ] {
+            assert!(
+                verify_numeric_funding_binding(&spec, &[rec(row.clone())], &[]).0,
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_and_malformed_release_cells_are_not_measured_zeros() {
+        let spec = rec(
+            json!({"state_or_ut":"Goa","walkback_summary":"Zero funds released in FY 2024-25."}),
+        );
+        for val in [
+            json!("-"),
+            json!("—"),
+            json!("0,00"),
+            json!("0,0,0"),
+            json!("N/A"),
+            json!(""),
+            json!(false),
+        ] {
+            let row = rec(json!({"state":"Goa","2024-25_released":val}));
+            assert!(
+                !verify_numeric_funding_binding(&spec, &[row], &[]).0,
+                "{val}"
+            );
+        }
+        for val in [
+            json!(0),
+            json!("0.00"),
+            json!("nil"),
+            json!("₹0"),
+            json!("0,000"),
+        ] {
+            let row = rec(json!({"state":"Goa","2024-25_released":val}));
+            assert!(
+                verify_numeric_funding_binding(&spec, &[row], &[]).0,
+                "{val}"
+            );
+        }
+    }
+
+    #[test]
+    fn consecutive_zero_years_need_distinct_adjacent_years() {
+        let spec = rec(
+            json!({"state_or_ut":"Goa","walkback_summary":"Zero funds released across two consecutive financial years."}),
+        );
+        for (years, expected) in [
+            (["2022-23", "2024-25"], false),
+            (["2023-24", "2023-24"], false),
+            (["2023-24", "2024-25"], true),
+        ] {
+            let rows = years.map(|fy| rec(json!({"state":"Goa","fy":fy,"funds_released":0})));
+            assert_eq!(
+                verify_numeric_funding_binding(&spec, &rows, &[]).0,
+                expected,
+                "{years:?}"
+            );
+        }
+        let spec = rec(
+            json!({"state_or_ut":"Goa","walkback_summary":"Zero funding across two consecutive years ending in FY 2024-25."}),
+        );
+        assert!(
+            !verify_numeric_funding_binding(
+                &spec,
+                &[rec(json!({"state":"Goa","fy":"2024-25","released":0}))],
+                &[]
+            )
+            .0
+        );
     }
 
     #[test]
