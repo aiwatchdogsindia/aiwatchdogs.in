@@ -1885,14 +1885,8 @@ impl DeskService {
         let cleared_findings_c = cleared_rows.len() as i64;
         let cleared_c: i64 = cleared_rows
             .iter()
-            .map(|r| {
-                let m = loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
-                m.get("cleared_count")
-                    .and_then(Value::as_i64)
-                    .filter(|&c| c > 0)
-                    .unwrap_or(1)
-            })
-            .sum();
+            .map(cleared_record_count)
+            .fold(0i64, i64::saturating_add);
         tx.execute(
             "UPDATE missions SET total_tasks = ?, completed_tasks = ?, verified_findings_count = ?, \
              cleared_count = ?, cleared_findings_count = ?, monetary_audited_inr = ? \

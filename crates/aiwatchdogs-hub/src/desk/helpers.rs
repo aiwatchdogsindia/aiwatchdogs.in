@@ -515,6 +515,19 @@ pub(super) fn copy_peer_reproduction_inputs(target: &mut Map<String, Value>, par
     }
 }
 
+/// One older clearance may omit the count, meaning one record.
+pub(super) fn cleared_record_count(row: &DbRow) -> i64 {
+    let metrics = loads_json(
+        row.get_opt_str("anomaly_metrics_json").as_deref(),
+        json!({}),
+    );
+    metrics
+        .get("cleared_count")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)
+        .unwrap_or(1)
+}
+
 pub(super) fn round2(v: f64) -> f64 {
     if v.is_finite() {
         (v * 100.0).round() / 100.0

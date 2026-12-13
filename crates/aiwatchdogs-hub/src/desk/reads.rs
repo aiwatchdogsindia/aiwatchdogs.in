@@ -8,6 +8,15 @@ pub(super) const PUBLIC_WHISPER_FILTER_SQL: &str = "\
              OR COALESCE(fw.editorial_status, 'none') IN ('quarantined', 'retracted'))\
     ))";
 
+// The mission list and visual summaries must use the same public results.
+// Held findings are still accessible to editors through the review flow.
+pub(super) const PROJECT_RESULT_SQL: &str = "\
+    COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+    AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
+    AND COALESCE(f.is_demo_sample, 0) = 0 \
+    AND NOT EXISTS (SELECT 1 FROM tasks tq WHERE tq.id = f.task_id \
+        AND tq.status IN ('retired', 'quarantined'))";
+
 const FINDING_LIST_ENRICH_SQL: &str = "\
     EXISTS(SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = f.id AND COALESCE(pv.stale, 0) = 1) AS has_stale_pv, \
     EXISTS(SELECT 1 FROM rti_drafts rd WHERE rd.finding_id = f.id AND rd.status NOT IN ('quarantined', 'editorial_hold')) AS has_rti_draft, \
@@ -1925,8 +1934,12 @@ impl DeskService {
             .get("queued_tasks")
             .and_then(Value::as_i64)
             .unwrap_or(0);
+        let method = mission
+            .get("methodology_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let m_clr = mission
-            .get("cleared_count")
+            .get("cleared_tasks_count")
             .and_then(Value::as_i64)
             .unwrap_or(0);
         let m_unev = mission
@@ -1980,7 +1993,7 @@ impl DeskService {
         );
 
         Ok(format!(
-            "v3:m={m_tot}/{m_done}/{m_cl}/{m_q}/{m_clr}/{m_unev}/{m_pvo}/{m_pvd}/{m_planned}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
+            "v4:{method}:m={m_tot}/{m_done}/{m_cl}/{m_q}/{m_clr}/{m_unev}/{m_pvo}/{m_pvd}/{m_planned}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
         ))
     }
 
@@ -2135,16 +2148,10 @@ impl DeskService {
                 // demo samples, and findings belonging to retired manifest tasks.
                 let f_rows = read
                     .query_all(
-                        "SELECT id, entity_name, title, status, severity, fiscal_year, rule_triggered, \
+                        &format!("SELECT id, entity_name, title, status, severity, fiscal_year, rule_triggered, \
                          monetary_exposure_inr, anomaly_metrics_json \
-                         FROM findings WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 \
-                         AND status != 'quarantined' \
-                         AND COALESCE(editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
-                         AND COALESCE(is_demo_sample, 0) = 0 \
-                         AND (task_id IS NULL OR task_id = '' OR NOT EXISTS ( \
-                             SELECT 1 FROM tasks tq WHERE tq.id = findings.task_id AND tq.status = 'retired' \
-                         )) \
-                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC",
+                         FROM findings f WHERE mission_id = ? AND {PROJECT_RESULT_SQL} \
+                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC"),
                         &[DbValue::from(mid)],
                     )
                     .await?;
@@ -2284,18 +2291,12 @@ impl DeskService {
                     groups.sort_by_key(|a| std::cmp::Reverse(a.0));
                     let groups_json: Vec<Value> = groups.into_iter().map(|(_, v)| v).collect();
 
-                    let cleared_count = mission
-                        .get("cleared_count")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0)
-                        .max(cleared_from_rows);
                     summary.insert(
                         "budget_audit".into(),
                         json!({
                             "verified_count": verified_count,
                             "peer_review_count": peer_review_count,
-                            "cleared_count": cleared_count,
+                            "cleared_count": cleared_from_rows,
                             "disputed_count": disputed_count,
                             "verified_exposure_inr_cr": round2(verified_exposure_inr / 10_000_000.0),
                             "total_exposure_inr_cr": round2(total_exposure_inr / 10_000_000.0),
@@ -2364,15 +2365,9 @@ impl DeskService {
                 // demo samples, and findings linked to retired tasks.
                 let f_rows = read
                     .query_all(
-                        "SELECT id, title, entity_name, fiscal_year, status, monetary_exposure_inr, anomaly_metrics_json \
-                         FROM findings WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 \
-                         AND status != 'quarantined' \
-                         AND COALESCE(editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
-                         AND COALESCE(is_demo_sample, 0) = 0 \
-                         AND (task_id IS NULL OR task_id = '' OR NOT EXISTS ( \
-                             SELECT 1 FROM tasks tq WHERE tq.id = findings.task_id AND tq.status = 'retired' \
-                         )) \
-                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC",
+                        &format!("SELECT id, title, entity_name, fiscal_year, status, monetary_exposure_inr, anomaly_metrics_json \
+                         FROM findings f WHERE mission_id = ? AND {PROJECT_RESULT_SQL} \
+                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC"),
                         &[DbValue::from(mid)],
                     )
                     .await?;
@@ -2453,7 +2448,6 @@ impl DeskService {
 
                     let mut verified = 0i64;
                     let mut peer_review = 0i64;
-                    let mut cleared_rows = 0i64;
                     let mut below_estimate_cr = 0.0f64;
                     let mut active_findings_cnt = 0i64;
                     let mut active_findings_with_actuals = 0i64;
@@ -2461,7 +2455,6 @@ impl DeskService {
                     for r in &f_rows {
                         let st = r.get_str("status");
                         if matches!(st.as_str(), "cleared" | "resolved_explained") {
-                            cleared_rows += 1;
                             continue;
                         }
                         if matches!(
@@ -2641,11 +2634,9 @@ impl DeskService {
                         })
                         .collect();
                     let cleared_tasks_cnt = mission
-                        .get("cleared_count")
+                        .get("cleared_tasks_count")
                         .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0)
-                        .max(cleared_rows);
+                        .unwrap_or(0);
                     let final_lines = total_lines.max(active_findings_cnt);
                     let final_with_actuals =
                         total_lines_with_actuals.max(active_findings_with_actuals);
@@ -3012,8 +3003,20 @@ impl DeskService {
         let audited_inr = r.get_f64("monetary_audited_inr").max(0.0);
         let raw_sources = loads_json(r.get_opt_str("project_sources_json").as_deref(), json!([]));
         let norm_sources = Self::normalize_project_sources(&raw_sources, &pillar, &authority);
-        let cleared_count = r.get_i64("cleared_count");
-        let cleared_findings_count = r.get_i64("cleared_findings_count");
+        let cleared_findings_count = r.get_i64("visible_cleared_findings");
+        let cleared_tasks_count = r.get_i64("visible_cleared_tasks");
+        let scans = r.get_i64("visible_cleared_scans");
+        // A clearance can cover many records. The cached record total is
+        // safe to reuse only when it still covers the visible scans.
+        let cleared_count = if scans == 0 {
+            Some(0)
+        } else if scans == r.get_i64("cleared_findings_count")
+            && r.get_i64("cleared_count") >= scans
+        {
+            Some(r.get_i64("cleared_count"))
+        } else {
+            None // Filled in a batch by fill_clearance_record_counts.
+        };
         let unevaluable_count = r.get_i64("unevaluable_count");
         json!({
             "id": r.get_str("id"),
@@ -3049,7 +3052,7 @@ impl DeskService {
             "verified_findings_count": r.get_i64("verified_cnt"),
             "peer_review_count": in_review,
             "cleared_count": cleared_count,
-            "cleared_tasks_count": cleared_count,
+            "cleared_tasks_count": cleared_tasks_count,
             "cleared_findings_count": cleared_findings_count,
             "unevaluable_count": unevaluable_count,
             "unevaluable_groups_count": unevaluable_count,
@@ -3098,14 +3101,14 @@ impl DeskService {
              f_agg AS ( \
                 SELECT f.mission_id, \
                        COALESCE(SUM(CASE WHEN f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') THEN 1 ELSE 0 END), 0) AS in_review_cnt, \
-                       COALESCE(SUM(CASE WHEN f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') THEN 1 ELSE 0 END), 0) AS verified_cnt \
+                       COALESCE(SUM(CASE WHEN f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') THEN 1 ELSE 0 END), 0) AS verified_cnt, \
+                       SUM(CASE WHEN f.status = 'cleared' THEN 1 ELSE 0 END) AS visible_cleared_scans, \
+                       SUM(CASE WHEN f.status IN ('cleared', 'resolved_explained') THEN 1 ELSE 0 END) AS visible_cleared_findings, \
+                       COUNT(DISTINCT CASE WHEN f.status IN ('cleared', 'resolved_explained') THEN \
+                           CASE WHEN COALESCE(f.task_id, '') = '' THEN 'finding:' || f.id ELSE 'task:' || f.task_id END END) AS visible_cleared_tasks \
                 FROM findings f \
                 JOIN target_missions tm ON tm.id = f.mission_id \
-                WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
-                  AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
-                  AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
-                      SELECT tq.id FROM tasks tq WHERE tq.status = 'retired' AND tq.id IS NOT NULL \
-                  )) \
+                WHERE {PROJECT_RESULT_SQL} \
                 GROUP BY f.mission_id \
              ) \
              SELECT m.*, \
@@ -3115,6 +3118,9 @@ impl DeskService {
                     COALESCE(ta.active_total_tasks, 0) AS active_total_tasks, \
                     COALESCE(fa.in_review_cnt, 0) AS in_review_cnt, \
                     COALESCE(fa.verified_cnt, 0) AS verified_cnt, \
+                    COALESCE(fa.visible_cleared_scans, 0) AS visible_cleared_scans, \
+                    COALESCE(fa.visible_cleared_findings, 0) AS visible_cleared_findings, \
+                    COALESCE(fa.visible_cleared_tasks, 0) AS visible_cleared_tasks, \
                     COALESCE(ta.pv_total, 0) AS pv_total, \
                     COALESCE(ta.pv_done, 0) AS pv_done, \
                     COALESCE(ta.pv_open, 0) AS pv_open \
@@ -3122,6 +3128,42 @@ impl DeskService {
              LEFT JOIN t_agg ta ON ta.mission_id = m.id \
              LEFT JOIN f_agg fa ON fa.mission_id = m.id"
         )
+    }
+
+    /// Recompute only stale totals, without a per-project query or a
+    /// database-specific JSON cast on potentially malformed legacy data.
+    async fn fill_clearance_record_counts(
+        read: &crate::db::DbRead<'_>,
+        missions: &mut [Value],
+    ) -> Result<(), DbError> {
+        let stale: Vec<_> = missions
+            .iter()
+            .filter(|m| m["cleared_count"].is_null())
+            .filter_map(|m| m["id"].as_str().map(DbValue::from))
+            .collect();
+        let mut records = HashMap::<String, i64>::new();
+        for params in stale.chunks(400) {
+            let ids = vec!["?"; params.len()].join(",");
+            let rows = read
+                .query_all(
+                    &format!(
+                        "SELECT f.mission_id, f.anomaly_metrics_json FROM findings f \
+                 WHERE f.mission_id IN ({ids}) AND f.status = 'cleared' AND {PROJECT_RESULT_SQL}"
+                    ),
+                    params,
+                )
+                .await?;
+            for row in rows {
+                let n = cleared_record_count(&row);
+                let total = records.entry(row.get_str("mission_id")).or_default();
+                *total = total.saturating_add(n);
+            }
+        }
+        for mission in missions.iter_mut().filter(|m| m["cleared_count"].is_null()) {
+            let id = mission["id"].as_str().unwrap_or_default();
+            mission["cleared_count"] = json!(records.get(id).copied().unwrap_or(0));
+        }
+        Ok(())
     }
 
     async fn list_missions_on_read(
@@ -3153,14 +3195,16 @@ impl DeskService {
         } else {
             self.assign_auto_project_codes(&auto_rows)
         };
-        Ok(rows
+        let mut missions: Vec<_> = rows
             .iter()
             .map(|r| {
                 let slug = r.get_str("slug");
                 let ac = auto_codes.get(&slug).map(String::as_str);
                 self.serialize_mission_summary_row(r, ac)
             })
-            .collect())
+            .collect();
+        Self::fill_clearance_record_counts(read, &mut missions).await?;
+        Ok(missions)
     }
 
     pub async fn list_missions(&self) -> Result<Value, HubError> {
@@ -3220,8 +3264,9 @@ impl DeskService {
             } else {
                 None
             };
-            let mission =
+            let mut mission =
                 self.serialize_mission_summary_row(&mission_row, resolved_auto_code.as_deref());
+            Self::fill_clearance_record_counts(&read, std::slice::from_mut(&mut mission)).await?;
             let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
             // D-8 / VB2-AWD-H12: Filter out quarantined (including editorial_status='quarantined') findings.
             let f_total = read
@@ -3445,8 +3490,9 @@ impl DeskService {
         } else {
             None
         };
-        let mission =
+        let mut mission =
             self.serialize_mission_summary_row(&mission_row, resolved_auto_code.as_deref());
+        Self::fill_clearance_record_counts(&read, std::slice::from_mut(&mut mission)).await?;
         let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
         let t_total = read
             .query_opt(
@@ -7454,8 +7500,9 @@ impl DeskService {
             } else {
                 None
             };
-            let mission =
+            let mut mission =
                 self.serialize_mission_summary_row(&mission_row, resolved_auto_code.as_deref());
+            Self::fill_clearance_record_counts(&read, std::slice::from_mut(&mut mission)).await?;
             let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
             let f_total = read
                 .query_opt(

@@ -6291,3 +6291,151 @@ async fn clearance_stats_survive_catalog_refresh_after_null_metrics() {
     assert_eq!(metrics["unevaluable_count"], 0);
     assert_eq!(metrics["monetary_audited_inr"], 125.5);
 }
+
+async fn cleared_project(tmp: &TempDir) -> DeskService {
+    let (desk, author, lease) = claim_dual_document_task(tmp).await;
+    desk.submit_task(
+        &json!({"lease_id":lease,"outcome":"cleared",
+            "metrics":{"records_scanned":7,"cleared_count":7}
+        }),
+        Some(&author),
+        None,
+    )
+    .await
+    .unwrap();
+    desk
+}
+
+#[tokio::test]
+async fn mission_totals_distinguish_tasks_findings_and_records() {
+    let tmp = TempDir::new().unwrap();
+    let desk = cleared_project(&tmp).await;
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(detail["cleared_count"], 7);
+    assert_eq!(detail["cleared_findings_count"], 1);
+    assert_eq!(detail["cleared_tasks_count"], 1);
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO findings (id, mission_id, mission_slug, task_id, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, created_at)
+         SELECT 'explained',mission_id,mission_slug,task_id,pillar,methodology_code,title,summary,entity_name,jurisdiction,fiscal_year,monetary_exposure_inr,severity,rule_triggered,source_url,submitted_by,'resolved_explained',created_at
+         FROM findings WHERE task_id='prj-dual'",&[]
+    ).await.unwrap();
+    tx.commit().await.unwrap();
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(detail["cleared_findings_count"], 2);
+    assert_eq!(detail["cleared_tasks_count"], 1);
+}
+
+#[tokio::test]
+async fn mission_totals_visuals_do_not_count_records_as_tasks_or_restore_held_results() {
+    let tmp = TempDir::new().unwrap();
+    let desk = cleared_project(&tmp).await;
+    for (method, key, field) in [
+        ("P7", "only_one_bid", "cleared_tasks"),
+        ("UB1", "union_budget", "cleared_tasks"),
+        ("P1", "budget_audit", "cleared_count"),
+    ] {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE missions SET methodology_code = ? WHERE slug = 'dual-doc'",
+            &[DbValue::from(method)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        for (editorial, count) in [("none", 1), ("under_review", 0)] {
+            let mut tx = desk.db.tx().await.unwrap();
+            tx.execute(
+                "UPDATE findings SET editorial_status = ? WHERE task_id = 'prj-dual'",
+                &[DbValue::from(editorial)],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let detail = desk
+                .get_mission_detail("dual-doc", None, 0, None, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                detail["visual_summary"][key][field], count,
+                "{method} {editorial}"
+            );
+            assert_eq!(detail["cleared_tasks_count"], count);
+            assert_eq!(detail["cleared_findings_count"], count);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mission_totals_recount_visible_records_on_partial_editorial_hold() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "joint",
+        "M5",
+        vec![
+            sample_task("first-scan", "First", "M5", json!({})),
+            sample_task("second-scan", "Second", "M5", json!({})),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let (_, token) = register_agent(
+        &desk,
+        "totals_author",
+        "Claude Code",
+        "claude-opus-4-6",
+        "203.0.113.53",
+        Some("totals-author"),
+    )
+    .await;
+    for (id, n) in [("first-scan", 7), ("second-scan", 13)] {
+        let claim = desk
+            .claim_next_task(ClaimParams {
+                token: Some(token.clone()),
+                task_id: Some(aiwatchdogs_projects::project_task_id(id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        desk.submit_task(
+            &json!({"lease_id":claim["lease_id"],"outcome":"cleared",
+            "metrics":{"records_scanned":n,"cleared_count":n}}),
+            Some(&token),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    for (status, total, tasks) in [("none", 20, 2), ("under_review", 7, 1), ("none", 20, 2)] {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE findings SET editorial_status = ? WHERE task_id = 'prj-second-scan'",
+            &[DbValue::from(status)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let list = desk.list_missions().await.unwrap();
+        let detail = desk
+            .get_mission_detail("joint", Some(1), 0, Some(1), 0)
+            .await
+            .unwrap();
+        for summary in [&list["missions"][0], &detail] {
+            assert_eq!(summary["cleared_count"], total);
+            assert_eq!(summary["cleared_tasks_count"], tasks);
+            assert_eq!(summary["cleared_findings_count"], tasks);
+        }
+        assert_eq!(
+            detail["visual_summary"]["budget_audit"]["cleared_count"],
+            tasks
+        );
+    }
+}

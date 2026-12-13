@@ -873,18 +873,12 @@ async fn load_visual_corpus(
     // leak into published_leads/verified/visual metrics even if legacy finding rows remain.
     let f_rows = read
         .query_all(
-            "SELECT f.id, f.task_id, f.entity_name, f.jurisdiction, f.title, f.summary, f.status, \
+            &format!("SELECT f.id, f.task_id, f.entity_name, f.jurisdiction, f.title, f.summary, f.status, \
              f.severity, f.fiscal_year, f.rule_triggered, f.source_url, f.monetary_exposure_inr, \
              f.anomaly_metrics_json \
              FROM findings f \
-             WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 \
-             AND f.status != 'quarantined' \
-             AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
-             AND COALESCE(f.is_demo_sample, 0) = 0 \
-             AND (f.task_id IS NULL OR f.task_id = '' OR NOT EXISTS ( \
-                 SELECT 1 FROM tasks tq WHERE tq.id = f.task_id AND tq.status = 'retired' \
-             )) \
-             ORDER BY COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at ASC",
+             WHERE f.mission_id = ? AND {} \
+             ORDER BY COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at ASC", super::reads::PROJECT_RESULT_SQL),
             &[DbValue::from(mid)],
         )
         .await?;
@@ -895,7 +889,7 @@ async fn load_visual_corpus(
     let mut cleared_by_task_id = HashMap::new();
     let mut verified = 0i64;
     let mut peer_review = 0i64;
-    let mut cleared_rows = 0i64;
+    let mut unlinked_clearances = 0i64;
     let mut by_signal = BTreeMap::new();
 
     for r in f_rows {
@@ -921,10 +915,11 @@ async fn load_visual_corpus(
             metrics,
         };
         if is_cleared_finding_status(&status) {
-            cleared_rows += 1;
             let idx = cleared_findings.len();
             if !tid.is_empty() {
                 cleared_by_task_id.entry(tid).or_insert(idx);
+            } else {
+                unlinked_clearances += 1;
             }
             cleared_findings.push(rec);
             continue;
@@ -945,12 +940,7 @@ async fn load_visual_corpus(
         active_findings.push(rec);
     }
 
-    let mission_cleared = mission
-        .get("cleared_count")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let cleared_tasks = mission_cleared.max(cleared_rows);
+    let cleared_tasks = cleared_by_task_id.len() as i64 + unlinked_clearances;
     let mission_unevaluable = mission
         .get("unevaluable_count")
         .and_then(Value::as_i64)
