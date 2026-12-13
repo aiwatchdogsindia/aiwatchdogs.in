@@ -23,11 +23,42 @@ pub(super) const PROJECT_RESULT_SQL: &str = "\
 // Keep legacy completed tasks without a linked finding eligible.
 const VISIBLE_COVERAGE_SQL: &str = "\
     t.status = 'completed' AND t.task_type != 'peer_verify' AND t.monetary_audited_inr > 0 \
-    AND t.id NOT IN (SELECT fc.task_id FROM findings fc WHERE fc.task_id IS NOT NULL AND (\
+    AND NOT EXISTS (SELECT 1 FROM findings fc WHERE fc.task_id = t.id AND (\
         COALESCE(fc.is_demo_sample, 0) != 0 \
         OR fc.status IN ('retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'editorial_review') \
         OR fc.editorial_status IN ('retracted', 'under_review')\
     ))";
+
+// Portable SQLite + PostgreSQL 16 expression matching `public_exposure_inr` so
+// rejected/withdrawn P8 and undisclosed OR1 findings never outrank verified exposures.
+const PUBLIC_EXPOSURE_SORT_SQL: &str = "\
+    CASE \
+      WHEN UPPER(TRIM(COALESCE(f.methodology_code, ''))) = 'P8' \
+        AND ( \
+          f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\":false%' \
+          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\": false%' \
+          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\":null%' \
+          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\": null%' \
+          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr\":null%' \
+          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr\": null%' \
+          OR ( \
+            f.anomaly_metrics_json LIKE '%\"unverified_estimated_exposure_claimed\"%' \
+            AND f.anomaly_metrics_json NOT LIKE '%\"unverified_estimated_exposure_claimed\":null%' \
+            AND f.anomaly_metrics_json NOT LIKE '%\"unverified_estimated_exposure_claimed\": null%' \
+          ) \
+        ) \
+      THEN 0.0 \
+      WHEN UPPER(TRIM(COALESCE(f.methodology_code, ''))) = 'OR1' \
+        AND ( \
+          f.anomaly_metrics_json LIKE '%\"amount_disclosed\":false%' \
+          OR f.anomaly_metrics_json LIKE '%\"amount_disclosed\": false%' \
+          OR f.anomaly_metrics_json LIKE '%\"amount_disclosed\":null%' \
+          OR f.anomaly_metrics_json LIKE '%\"amount_disclosed\": null%' \
+        ) \
+      THEN 0.0 \
+      WHEN COALESCE(f.monetary_exposure_inr, 0.0) > 0.0 THEN f.monetary_exposure_inr \
+      ELSE 0.0 \
+    END";
 
 const FINDING_LIST_ENRICH_SQL: &str = "\
     EXISTS(SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = f.id AND COALESCE(pv.stale, 0) = 1) AS has_stale_pv, \
@@ -90,7 +121,7 @@ fn budget_group_label(method: &str, task: &DbRow, payload: &Value) -> String {
         json_val_str_nonempty(context, "category")
             .or_else(|| json_val_str_nonempty(payload, "category"))
     };
-    if method == "M5" {
+    if method.eq_ignore_ascii_case("M5") {
         return [
             "department",
             "department_name",
@@ -2107,20 +2138,20 @@ impl DeskService {
 
         // Invalidate affected summaries when the public projection changes.
         let projection = if method.eq_ignore_ascii_case("W1") {
-            "w1-public-v3|"
+            "w1-public-v4|"
         } else if method.eq_ignore_ascii_case("OR1") {
-            "or1-exposure-v2|"
+            "or1-exposure-v3|"
         } else if method.eq_ignore_ascii_case("P5") {
-            "p5-reviewed-v1|"
+            "p5-reviewed-v2|"
         } else if method.eq_ignore_ascii_case("P6") {
-            "p6-reviewed-v1|"
+            "p6-reviewed-v2|"
         } else if method.eq_ignore_ascii_case("P1") || method.eq_ignore_ascii_case("M5") {
             "budget-chart-v2|"
         } else {
             ""
         };
         Ok(format!(
-            "v5:{method}:{projection}slug={canon_slug}|index-dates=v1|catalog={revision}|m={progress}/{m_clr}/{m_unev}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
+            "v5:{method}:{projection}slug={canon_slug}|index-dates=v2|catalog={revision}|m={progress}/{m_clr}/{m_unev}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
         ))
     }
 
@@ -2286,7 +2317,7 @@ impl DeskService {
                                 json!({}),
                             );
                             let mut pct_diff = json_val_f64_finite(&am, "pct_difference");
-                            if method == "M5" && pct_diff.is_none() {
+                            if method.eq_ignore_ascii_case("M5") && pct_diff.is_none() {
                                 pct_diff = json_val_f64_finite(&am, "unspent_pct");
                             }
                             let threshold = pct_diff
@@ -2298,7 +2329,7 @@ impl DeskService {
                                 "title": r.get_str("title"),
                                 "pct_difference": pct_diff,
                                 "threshold_pct": threshold,
-                                "compare": json_val_str_nonempty(&am,"compare"),
+                                "compare": json_val_str_nonempty(&am, "compare"),
                                 "monetary_exposure_inr": exp,
                                 "monetary_exposure_inr_cr": round2(exp / 10_000_000.0),
                                 "status": st,
@@ -2714,8 +2745,11 @@ impl DeskService {
                         .unwrap_or(t_rows.len());
                     let cov_generated_on = ub_cov
                         .as_ref()
-                        .and_then(|v| json_val_str_nonempty(v, "generated_on"))
-                        .unwrap_or_else(utc_now_iso);
+                        .and_then(|v| v.get("generated_on"))
+                        .and_then(Value::as_str)
+                        .and_then(aiwatchdogs_core::reporting::parse_reporting_date)
+                        .map(|date| date.to_string())
+                        .unwrap_or_default();
                     summary.insert(
                         "union_budget".into(),
                         json!({
@@ -2788,7 +2822,7 @@ impl DeskService {
                      WHERE t.mission_id = ? AND UPPER(t.methodology_code) = 'W1' \
                      AND t.task_type != 'peer_verify' AND t.status = 'completed' \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
-                     ORDER BY COALESCE(t.completed_at, t.updated_at) DESC, t.id DESC"
+                     ORDER BY COALESCE(NULLIF(t.completed_at, ''), t.updated_at) DESC, t.id DESC"
                 ),
                 &[DbValue::from(mid)],
             )
@@ -3048,17 +3082,10 @@ impl DeskService {
         let cleared_findings_count = r.get_i64("visible_cleared_findings");
         let cleared_tasks_count = r.get_i64("visible_cleared_tasks");
         let scans = r.get_i64("visible_cleared_scans");
-        // A clearance can cover many records. The cached record total is
-        // safe to reuse only when it still covers the visible scans.
-        let cleared_count = if scans == 0 {
-            Some(0)
-        } else if scans == r.get_i64("cleared_findings_count")
-            && r.get_i64("cleared_count") >= scans
-        {
-            Some(r.get_i64("cleared_count"))
-        } else {
-            None // Filled in a batch by fill_clearance_record_counts.
-        };
+        // Always compute visible clearance record totals via the batched
+        // `fill_clearance_record_counts` query whenever visible clearances exist,
+        // avoiding stale `missions.cleared_count` across editorial updates.
+        let cleared_count = if scans == 0 { Some(0) } else { None };
         let unevaluable_count = r.get_i64("unevaluable_count");
         json!({
             "id": r.get_str("id"),
@@ -4489,10 +4516,12 @@ impl DeskService {
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "latest".to_string());
-        let order_sql = match norm_sort.as_str() {
+        let largest_order_sql =
+            format!("({PUBLIC_EXPOSURE_SORT_SQL}) DESC, f.created_at DESC, f.id DESC");
+        let order_sql: &str = match norm_sort.as_str() {
             "oldest" => "f.created_at ASC, f.id ASC",
             "most_read" => "COALESCE(f.view_count, 0) DESC, f.created_at DESC, f.id DESC",
-            "largest" => "COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at DESC, f.id DESC",
+            "largest" => largest_order_sql.as_str(),
             "top" => {
                 "COALESCE(f.vote_score, 0) DESC, COALESCE(f.upvotes, 0) DESC, f.created_at DESC, f.id DESC"
             }
@@ -4518,13 +4547,19 @@ impl DeskService {
             .as_deref()
             .is_some_and(|m| m.trim().eq_ignore_ascii_case("projects"));
         let rows = if mix_projects {
-            let outer_order_sql = order_sql.replace("f.", "ranked.");
+            let outer_order_sql = if norm_sort == "largest" {
+                "ranked.eff_exposure_inr DESC, ranked.created_at DESC, ranked.id DESC".to_string()
+            } else {
+                order_sql.replace("f.", "ranked.")
+            };
             // Select only minimal sort-key columns in the window subquery so `mix=projects`
             // never buffers 57 full `f.*` columns across 20k+ rows (and stays index-only for
             // default `latest`/`oldest` via `idx_findings_mission_slug_mix_v45`).
-            let mix_key_cols = match norm_sort.as_str() {
+            let largest_mix_cols =
+                format!("f.id, f.created_at, ({PUBLIC_EXPOSURE_SORT_SQL}) AS eff_exposure_inr");
+            let mix_key_cols: &str = match norm_sort.as_str() {
                 "most_read" => "f.id, f.created_at, f.view_count",
-                "largest" => "f.id, f.created_at, f.monetary_exposure_inr",
+                "largest" => largest_mix_cols.as_str(),
                 "top" => "f.id, f.created_at, f.vote_score, f.upvotes",
                 _ => "f.id, f.created_at",
             };

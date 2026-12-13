@@ -67,7 +67,7 @@ static NUMBERED_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
 // Prefer compound units before their shorter prefixes.
 static RUPEE_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:₹|\bINR|\bRs\.?)\s*([0-9,]+(?:\.[0-9]+)?)\s*((?:(?:lakhs?|lacs?|thousands?|hundreds?)\s+)?(?:crores?|crs?)|(?:hundreds?\s+)?(?:lakhs?|lacs?)|thousands?|millions?|billions?)\b",
+        r"(?i)(?:₹|\bINR|\bRs\.?)\s*([0-9,]+(?:\.[0-9]+)?)\s*((?:(?:lakhs?|lacs?|thousands?|hundreds?)\s+)?(?:crores?\b|crs?\b\.?)|(?:(?:hundreds?\s+)?(?:lakhs?|lacs?)|thousands?|millions?|billions?)\b)",
     )
     .expect("valid static regex")
 });
@@ -116,17 +116,23 @@ static AUDIT_IMPACT_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 // Require a local connection to the amount. A sanction, allocation or
 // second figure in the same sentence does not quantify an observation.
-static IMPACT_TO_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:(?:of|for|to|an?|the|in|on|at|by|expenditure|payment|amount|cost|investment|funds?|revenue|tax|interest|loss|outlay|benefit|totalling|totaling|amounting|valued|estimated|aggregating|was|is|were|worth|involving|incurred)\b[\s,:()=-]*){0,9}[\s:|()=–—-]*$").expect("valid static regex")
+static SPAN_BOUNDARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:budget|allocat(?:ed|ion)|sanction(?:ed)?|approved|project\s+cost|total\s+cost|contract\s+value|out\s+of|against\s+a|received\s+a|unquantified)\b",
+    )
+    .expect("valid static regex")
 });
-static AMOUNT_TO_IMPACT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:(?:of|the|in|was|were|is|had|has|been|remained|rendered|found|as|an?|payment|expenditure|investment|treated|reported|became|towards|constituted|resulted)\b\s*){0,7}$").expect("valid static regex")
+static AMOUNT_CONTEXT_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:budget|allocat(?:ed|ion)|sanction(?:ed)?|approved|project\s+cost|total\s+cost|contract\s+value|out\s+of|against\s+a|received\s+a)\b[^.;!?\n]{0,25}$",
+    )
+    .expect("valid static regex")
 });
 static NEGATED_IMPACT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:no|not|never|without|nil|denied|refuted|disputed|alleged|allegation|unsubstantiated)\b").expect("valid static regex")
+    Regex::new(r"(?i)\b(?:(?:no|not|never|without|nil)\s+(?:(?:any|such|further|direct|actual|financial|audit|evidence\s+of|proof\s+of|instance\s+of|case\s+of|finding\s+of|trace\s+of|sign\s+of|establish(?:ed)?|found|observed|incurred|resulted\s+in|a|an|the)\s+){0,4}|(?:denied|refuted|disputed|alleged|allegation\s+of|unsubstantiated)\s+(?:(?:a|an|the)\s+)?)$").expect("valid static regex")
 });
 static IMPACT_DENIAL_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:(?:has|was|is|were|could|had|been|be|found|later)\s+){0,5}(?:not|never|refuted|denied|disputed|unsubstantiated|ruled\s+out)\b").expect("valid static regex")
+    Regex::new(r"(?i)^\s*(?:(?:has|was|is|were|could|had|been|be|found|later)\s+){0,5}(?:(?:not|never)\s+(?:yet\s+)?(?:(?:be|been|found)\s+)?(?:substantiated|established|proved|proven|confirmed|sustained|corroborated|tenable|incurred|occur(?:red)?|exist(?:ed)?)|refuted|denied|disputed|unsubstantiated|ruled\s+out)\b").expect("valid static regex")
 });
 
 static EXPLICIT_PENDING_DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -199,14 +205,14 @@ static PAC_ATR_FILED_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static ATN_NOT_PENDING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:not|never|no\s+longer|no)\b[^.;\n]{0,38}\b(?:pending|unresolved|awaited|overdue)\b").expect("valid static regex")
+    Regex::new(r"(?i)\b(?:(?:not|never|no\s+longer)\s+(?:(?:yet|still|any\s+longer|be|been|remaining|remained|considered|treated\s+as)\s+){0,3}|no\s+(?:(?:further|such|audit|departmental)\s+){0,2}(?:atns?|action\s+taken\s+notes?|repl(?:y|ies)|responses?|para(?:graph)?s?|observations?)\s+(?:(?:is|are|was|were|remains?|remained|stood)\s+)?(?:still\s+)?)\b(?:pending|unresolved|awaited|overdue)\b").expect("valid static regex")
 });
 static PLANNED_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:(?:will|would|could|should|shall|can|might|may|must)\s+(?:still\s+)?(?:be|have\s+been)|(?:proposed|planned|expected|likely|due|requested|scheduled|recommended|yet|remains)\s+to\s+be|(?:if|unless)\s+(?:it\s+is\s+)?)\s*(?:settled|dropped|closed|tabled|filed|submitted)\b").expect("valid static regex")
 });
 
 static REPEATED_OBSERVATION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:(?:repeat(?:ed)?|recurring)\s+(?:audit\s+)?(?:finding|observation|objection|para(?:graph)?|irregularity)s?|(?:same|similar)\s+(?:audit\s+)?(?:finding|observation|objection|issue|irregularity)s?\s+(?:was\s+|were\s+|had\s+been\s+)?(?:also\s+)?(?:raised|reported|noted|observed|flagged|pointed\s+out)\s+(?:in|during)\s+(?:(?:the|a|an)\s+)?(?:earlier|previous|prior)\s+audit)\b").expect("valid static regex")
+    Regex::new(r"(?i)\b(?:(?:repeat(?:ed)?|recurring)\s+(?:audit\s+)?(?:(?:finding|observation|objection|para(?:graph)?)s?|irregularit(?:y|ies))|(?:same|similar)\s+(?:audit\s+)?(?:(?:finding|observation|objection|issue)s?|irregularit(?:y|ies))\s+(?:was\s+|were\s+|had\s+been\s+)?(?:also\s+)?(?:raised|reported|noted|observed|flagged|pointed\s+out)\s+(?:in|during)\s+(?:(?:the|a|an)\s+)?(?:earlier|previous|prior)\s+audit)\b").expect("valid static regex")
 });
 
 static REPORT_NO_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -552,6 +558,15 @@ fn parse_date_opt(val: Option<&Value>) -> Option<NaiveDate> {
     if let Some(ist_date) = parse_rfc3339_date_ist(&raw) {
         return Some(ist_date);
     }
+    for dt_fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&raw, dt_fmt) {
+            return Some(dt.date());
+        }
+    }
     for fmt in [
         "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d %b %Y", "%d %B %Y",
     ] {
@@ -625,6 +640,24 @@ fn cap_leads_deterministically(
 }
 
 fn obds_unit_scale(unit_raw: &str) -> (Option<f64>, String) {
+    // Reject slash-separated alternative scale cells like "lakh/crore" or
+    // "crore / lakh" (never treat "/" between two scale units as compound
+    // multiplication, while still allowing currency/unit like "Rs./Crore").
+    if unit_raw.contains('/') {
+        let scale_sides = unit_raw
+            .split('/')
+            .filter(|part| {
+                let trimmed = part
+                    .trim()
+                    .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'));
+                aiwatchdogs_verifiers::reading_verifier::try_amount_unit_cell(trimmed)
+                    .is_some_and(|s| s > 1.0)
+            })
+            .count();
+        if scale_sides >= 2 {
+            return (None, "unrecorded".to_string());
+        }
+    }
     let scale = aiwatchdogs_verifiers::reading_verifier::try_amount_unit_cell(unit_raw);
     let label = match scale {
         Some(1.0) => "inr",
@@ -786,6 +819,14 @@ fn rollup_monthly_treasury(
         jurisdiction: String,
         fiscal_year: String,
         accounts: BTreeMap<TreasurySubhead, TreasuryAccount>,
+        has_unkeyed: bool,
+        be_unkeyed_by_month: BTreeMap<u32, f64>,
+        re_unkeyed_by_month: BTreeMap<u32, f64>,
+        unkeyed_missing_be: bool,
+        unkeyed_missing_re: bool,
+        unkeyed_waivers: Vec<Option<bool>>,
+        unkeyed_notes: Vec<Option<bool>>,
+        months_seen: HashSet<u32>,
         incomplete_months: HashSet<u32>,
         actual_inr: f64,
         q4_spend_inr: f64,
@@ -833,6 +874,7 @@ fn rollup_monthly_treasury(
         );
         let jurisdiction = fiscal_jurisdiction(rec, jurisdiction_hint);
         let subhead_key = treasury_subhead(rec);
+        let keyed = subhead_key.iter().any(|s| !s.is_empty());
         let key = (
             jurisdiction.clone(),
             fy_label.clone(),
@@ -846,6 +888,14 @@ fn rollup_monthly_treasury(
             jurisdiction,
             fiscal_year: fy_label,
             accounts: BTreeMap::new(),
+            has_unkeyed: false,
+            be_unkeyed_by_month: BTreeMap::new(),
+            re_unkeyed_by_month: BTreeMap::new(),
+            unkeyed_missing_be: false,
+            unkeyed_missing_re: false,
+            unkeyed_waivers: Vec::new(),
+            unkeyed_notes: Vec::new(),
+            months_seen: HashSet::new(),
             incomplete_months: HashSet::new(),
             actual_inr: 0.0,
             q4_spend_inr: 0.0,
@@ -855,15 +905,48 @@ fn rollup_monthly_treasury(
             invalid: false,
         });
 
-        let account = entry.accounts.entry(subhead_key).or_default();
-        if !account.observe(rec, m_num) {
-            entry.invalid = true;
+        if keyed {
+            let account = entry.accounts.entry(subhead_key).or_default();
+            if !account.observe(rec, m_num) {
+                entry.invalid = true;
+            }
+        } else {
+            entry.has_unkeyed = true;
+            if let Some(be_val) = get_inr_opt(rec, "be_inr", "be_crore").filter(|v| *v >= 0.0) {
+                let slot = entry.be_unkeyed_by_month.entry(m_num).or_insert(0.0);
+                let next = *slot + be_val;
+                if next.is_finite() {
+                    *slot = next;
+                } else {
+                    entry.invalid = true;
+                }
+            } else {
+                entry.unkeyed_missing_be = true;
+            }
+            if let Some(re_val) = get_inr_opt(rec, "re_inr", "re_crore").filter(|v| *v >= 0.0) {
+                let slot = entry.re_unkeyed_by_month.entry(m_num).or_insert(0.0);
+                let next = *slot + re_val;
+                if next.is_finite() {
+                    *slot = next;
+                } else {
+                    entry.invalid = true;
+                }
+            } else {
+                entry.unkeyed_missing_re = true;
+            }
+            entry
+                .unkeyed_waivers
+                .push(to_bool_opt(rec.get("mof_waiver_recorded")));
+            entry
+                .unkeyed_notes
+                .push(to_bool_opt(rec.get("pac_explanatory_note_tabled")));
         }
         let Some(amt) = amt_opt else {
             entry.incomplete_months.insert(m_num);
             skipped_unevaluable += 1;
             continue;
         };
+        entry.months_seen.insert(m_num);
         let next_act = entry.actual_inr + amt;
         if !next_act.is_finite() {
             entry.invalid = true;
@@ -893,16 +976,52 @@ fn rollup_monthly_treasury(
         }
     }
 
+    let combine_budget = |accounts: &BTreeMap<TreasurySubhead, TreasuryAccount>,
+                          keyed_getter: fn(&TreasuryAccount) -> Option<f64>,
+                          has_unkeyed: bool,
+                          unkeyed_missing: bool,
+                          unkeyed_by_month: &BTreeMap<u32, f64>|
+     -> Option<f64> {
+        let keyed_sum: Option<f64> = if accounts.is_empty() {
+            None
+        } else {
+            accounts.values().map(keyed_getter).sum()
+        };
+        let unkeyed_max: Option<f64> = if !has_unkeyed || unkeyed_missing {
+            None
+        } else {
+            unkeyed_by_month.values().copied().reduce(f64::max)
+        };
+        match (!accounts.is_empty(), has_unkeyed) {
+            (true, true) => keyed_sum.zip(unkeyed_max).map(|(a, b)| a + b),
+            (true, false) => keyed_sum,
+            (false, true) => unkeyed_max,
+            (false, false) => None,
+        }
+    };
+
     let mut rolled: Vec<Record> = Vec::new();
     for entry in groups.into_values() {
         if entry.row_indices.is_empty() {
             // Every row has already been counted as unevaluable.
             continue;
         }
-        // Only sum an estimate if every contributing account has it.
+        // Only sum an estimate if every contributing account/unkeyed bucket has it.
         let accounts = &entry.accounts;
-        let be_total: Option<f64> = accounts.values().map(|a| a.be).sum();
-        let re_total: Option<f64> = accounts.values().map(|a| a.re).sum();
+        let be_total = combine_budget(
+            accounts,
+            |a| a.be,
+            entry.has_unkeyed,
+            entry.unkeyed_missing_be,
+            &entry.be_unkeyed_by_month,
+        );
+        let re_total = combine_budget(
+            accounts,
+            |a| a.re,
+            entry.has_unkeyed,
+            entry.unkeyed_missing_re,
+            &entry.re_unkeyed_by_month,
+        );
         if entry.invalid
             || be_total.is_some_and(|v| !v.is_finite())
             || re_total.is_some_and(|v| !v.is_finite())
@@ -911,19 +1030,35 @@ fn rollup_monthly_treasury(
             skipped_unevaluable += 1;
             continue;
         }
-        // January on one account and February on a second are not
-        // evidence of two fully observed months for their combined head.
-        let covered = |m: &u32| {
-            !entry.incomplete_months.contains(m) && accounts.values().all(|a| a.months.contains(m))
-        };
+        // Real Indian state treasury disbursement CSVs are sparse across DDOs/subheads
+        // (zero-spend months omit rows — e.g. March-only capital schemes). A month is
+        // covered for the Major Head rollup whenever the group reported valid spending
+        // in that month with no missing/NA amount rows for that month.
+        let covered =
+            |m: &u32| entry.months_seen.contains(m) && !entry.incomplete_months.contains(m);
         let months_covered = (1..=12).filter(covered).count();
         let quarters_covered = [1, 4, 7, 10]
             .into_iter()
             .filter(|&first| (first..first + 3).all(|m| covered(&m)))
             .count();
-        let waiver = unanimous(accounts.values().map(|a| a.waiver));
-        let note = unanimous(accounts.values().map(|a| a.note));
-        let mixed_waivers = waiver.is_none() && accounts.values().any(|a| a.waiver == Some(true));
+        let waiver = unanimous(
+            accounts
+                .values()
+                .map(|a| a.waiver)
+                .chain(entry.unkeyed_waivers.iter().copied()),
+        );
+        let note = unanimous(
+            accounts
+                .values()
+                .map(|a| a.note)
+                .chain(entry.unkeyed_notes.iter().copied()),
+        );
+        let mixed_waivers = waiver.is_none()
+            && accounts
+                .values()
+                .map(|a| a.waiver)
+                .chain(entry.unkeyed_waivers.iter().copied())
+                .any(|w| w == Some(true));
         let q4 = (!mixed_waivers && (1..=3).all(|m| covered(&m))).then_some(entry.q4_spend_inr);
         let march = (!mixed_waivers && covered(&3)).then_some(entry.march_spend_inr);
         let mut m = Record::new();
@@ -1001,8 +1136,7 @@ fn rollup_obds_demands(
         actual_inr: Option<f64>,
         prior_audited_actuals_inr: Option<f64>,
         partial: bool,
-        pac_note: Option<bool>,
-        conflicting_pac_notes: bool,
+        pac_notes: Vec<Option<bool>>,
         row_indices: Vec<i64>,
         source_url: String,
         overflowed: bool,
@@ -1118,15 +1252,18 @@ fn rollup_obds_demands(
                 obds_agency: agency,
                 obds_major_head: head_display,
                 obds_demand_mixed_agencies_quarantined: mixed_agencies,
-                // Each group has at least one member. A missing amount
-                // on any line makes that entire column unknown.
-                be_inr: Some(0.0),
-                re_inr: Some(0.0),
+                // Blank BE/RE sub-lines are normal in Indian OBDS budget books
+                // (mid-year supplementary grants leave BE blank; unrevised lines
+                // leave RE blank). Accumulate observed BE/RE/prior-audited cells
+                // without collapsing the entire Demand on one blank sub-line,
+                // while keeping same-year actuals strict so partial actuals never
+                // fabricate an underspend.
+                be_inr: None,
+                re_inr: None,
                 actual_inr: Some(0.0),
-                prior_audited_actuals_inr: Some(0.0),
+                prior_audited_actuals_inr: None,
                 partial: false,
-                pac_note: None,
-                conflicting_pac_notes: false,
+                pac_notes: Vec::new(),
                 row_indices: Vec::new(),
                 source_url: safe_citation_url(rec.get("source_url"), ""),
                 overflowed: false,
@@ -1141,19 +1278,25 @@ fn rollup_obds_demands(
             same_year_act = None;
         }
         entry.partial |= full_year_coverage(rec) == Some(false);
-        entry.conflicting_pac_notes |= !observe_consistent(
-            &mut entry.pac_note,
-            to_bool_opt(rec.get("pac_explanatory_note_tabled")),
-        );
+        entry
+            .pac_notes
+            .push(to_bool_opt(rec.get("pac_explanatory_note_tabled")));
         for (total, amount) in [
             (&mut entry.be_inr, be_prev),
             (&mut entry.re_inr, re_prev),
-            (&mut entry.actual_inr, same_year_act),
             (&mut entry.prior_audited_actuals_inr, act_last_audited),
         ] {
-            *total = total.zip(amount).map(|(sum, v)| sum + v * scale);
-            entry.overflowed |= total.is_some_and(|sum| !sum.is_finite());
+            if let Some(v) = amount {
+                let next = total.unwrap_or(0.0) + v * scale;
+                *total = Some(next);
+                entry.overflowed |= !next.is_finite();
+            }
         }
+        entry.actual_inr = entry
+            .actual_inr
+            .zip(same_year_act)
+            .map(|(sum, v)| sum + v * scale);
+        entry.overflowed |= entry.actual_inr.is_some_and(|sum| !sum.is_finite());
         let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
         entry
             .row_indices
@@ -1191,8 +1334,8 @@ fn rollup_obds_demands(
         if e.partial {
             m.insert("full_year_coverage".into(), json!(false));
         }
-        if !e.conflicting_pac_notes {
-            m.insert("pac_explanatory_note_tabled".into(), json!(e.pac_note));
+        if let Some(pac_note) = unanimous(e.pac_notes.into_iter()) {
+            m.insert("pac_explanatory_note_tabled".into(), json!(pac_note));
         }
         m.insert("row_indices".into(), json!(e.row_indices));
         m.insert("source_url".into(), json!(e.source_url));
@@ -1552,6 +1695,18 @@ enum BudgetSchema {
 // for a different export. A preamble or all-blank column is not evidence.
 fn budget_schema(records: &[Record]) -> Result<BudgetSchema, EngineError> {
     use BudgetSchema::*;
+    let has_treasury_shape = |row: &Record| {
+        (row.contains_key("Month") || row.contains_key("month"))
+            && (row.contains_key("Amount") || row.contains_key("amount"))
+            && (row.contains_key("District")
+                || row.contains_key("district")
+                || row.contains_key("Major Head Description")
+                || row.contains_key("major_head_description"))
+    };
+    let dataset_has_treasury = records.iter().any(|row| {
+        has_treasury_shape(row)
+            && first_non_blank_value(row, &["Month", "month", "Amount", "amount"]).is_some()
+    });
     let mut selected = None;
     for (idx, row) in records.iter().enumerate() {
         let observed = |keys: &[&str]| first_non_blank_value(row, keys).is_some();
@@ -1562,6 +1717,7 @@ fn budget_schema(records: &[Record]) -> Result<BudgetSchema, EngineError> {
                 idx + 1
             ))
         };
+        let treasury_shape = has_treasury_shape(row);
         for (candidate, active) in [
             (
                 Cga,
@@ -1569,13 +1725,7 @@ fn budget_schema(records: &[Record]) -> Result<BudgetSchema, EngineError> {
             ),
             (
                 Treasury,
-                (row.contains_key("Month") || row.contains_key("month"))
-                    && (row.contains_key("Amount") || row.contains_key("amount"))
-                    && observed(&["Month", "month", "Amount", "amount"])
-                    && (row.contains_key("District")
-                        || row.contains_key("district")
-                        || row.contains_key("Major Head Description")
-                        || row.contains_key("major_head_description")),
+                treasury_shape && observed(&["Month", "month", "Amount", "amount"]),
             ),
             (
                 Obds,
@@ -1603,12 +1753,8 @@ fn budget_schema(records: &[Record]) -> Result<BudgetSchema, EngineError> {
                 return Err(conflict());
             }
         }
-        if schema.is_none()
-            && observed(&[
-                "be_inr",
-                "be_crore",
-                "re_inr",
-                "re_crore",
+        if schema.is_none() {
+            let has_annual_only = observed(&[
                 "actual_inr",
                 "actual_crore",
                 "annual_budget_inr",
@@ -1617,9 +1763,14 @@ fn budget_schema(records: &[Record]) -> Result<BudgetSchema, EngineError> {
                 "annual_actual_crore",
                 "annual_total_inr",
                 "annual_total_crore",
-            ])
-        {
-            schema = Some(Annual);
+            ]);
+            let has_budget_estimate = observed(&["be_inr", "be_crore", "re_inr", "re_crore"]);
+            // A blank-Month/Amount subtotal or header row inside a Treasury CSV can
+            // carry be_inr/re_inr without constituting an Annual schema conflict.
+            if has_annual_only || (has_budget_estimate && !(dataset_has_treasury && treasury_shape))
+            {
+                schema = Some(Annual);
+            }
         }
         if let Some(source) = schema {
             if selected.is_some_and(|prior| prior != source) {
@@ -2273,6 +2424,17 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     })
 }
 
+fn is_local_impact_span(span: &str, allow_pipe: bool) -> bool {
+    if span.chars().count() > 75 || span.contains(['.', ';', '!', '?']) {
+        return false;
+    }
+    let max_pipes = usize::from(allow_pipe);
+    if span.matches('|').count() > max_pipes || span.split_whitespace().count() > 10 {
+        return false;
+    }
+    !RUPEE_AMOUNT_RE.is_match(span) && !SPAN_BOUNDARY_RE.is_match(span)
+}
+
 fn linked_cag_figure(text: &str) -> Option<(f64, String)> {
     if !AUDIT_IMPACT_LINK_RE.is_match(text) {
         return None;
@@ -2307,12 +2469,22 @@ fn linked_cag_figure(text: &str) -> Option<(f64, String)> {
                 .rsplit([',', '|'])
                 .next()
                 .unwrap_or_default();
-            IMPACT_TO_AMOUNT_RE.is_match(&before[m.end()..]) && !NEGATED_IMPACT_RE.is_match(lead_in)
+            is_local_impact_span(&before[m.end()..], true) && !NEGATED_IMPACT_RE.is_match(lead_in)
         });
-        let linked_after = AUDIT_IMPACT_LINK_RE.find(after).is_some_and(|m| {
-            AMOUNT_TO_IMPACT_RE.is_match(&after[..m.start()])
-                && !NEGATED_IMPACT_RE.is_match(before.rsplit([',', '|']).next().unwrap_or_default())
-        });
+        let before_clause = before.rsplit([',', '|']).next().unwrap_or_default();
+        let linked_after = !AMOUNT_CONTEXT_PREFIX_RE.is_match(before_clause)
+            && !NEGATED_IMPACT_RE.is_match(before_clause)
+            && AUDIT_IMPACT_LINK_RE.find(after).is_some_and(|m| {
+                let between = &after[..m.start()];
+                let impact_has_own_forward_amount = RUPEE_AMOUNT_RE
+                    .find(&after[m.end()..])
+                    .is_some_and(|next_amt| {
+                        is_local_impact_span(&after[m.end()..m.end() + next_amt.start()], true)
+                    });
+                is_local_impact_span(between, false)
+                    && !NEGATED_IMPACT_RE.is_match(between)
+                    && !impact_has_own_forward_amount
+            });
         if (!linked_before && !linked_after) || IMPACT_DENIAL_AFTER_RE.is_match(after) {
             continue;
         }
@@ -3056,8 +3228,19 @@ fn extract_paras_from_pages(
         record.insert("fiscal_year".into(), json!(fiscal_year));
 
         if let Some(&existing_idx) = seen_keys.get(&dedup_key) {
-            let existing_amt = to_float(extracted[existing_idx].get("quantified_impact_inr"), 0.0);
-            if amount_inr.unwrap_or(0.0) > existing_amt {
+            let existing = &extracted[existing_idx];
+            let existing_amt = to_float(existing.get("quantified_impact_inr"), 0.0);
+            let existing_yp = to_float(existing.get("years_pending"), 0.0);
+            let existing_rep = safe_int(existing.get("repeat_cycle_count"), 1);
+            let cand_amt = amount_inr.unwrap_or(0.0);
+            let cand_yp = years_pending.unwrap_or(0.0);
+            let cand_rep = i64::from(repeat_count);
+            if cand_amt
+                .total_cmp(&existing_amt)
+                .then_with(|| cand_yp.total_cmp(&existing_yp))
+                .then_with(|| cand_rep.cmp(&existing_rep))
+                .is_gt()
+            {
                 extracted[existing_idx] = record;
             }
         } else {
@@ -3219,7 +3402,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if let Some(yp) = years_pending_val {
             if yp >= 2.0 {
                 triggers.push(format!(
-                    "atn_pending={yp}_years (dated_evidence={})",
+                    "atn_pending={yp:.2}_years (dated_evidence={})",
                     disposition_date.as_deref().unwrap_or("recorded")
                 ));
             }
@@ -3289,7 +3472,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
         let age_text = match years_pending_val {
             Some(yp) => format!(
-                "{yp} yr(s) pending (evidence: {})",
+                "{yp:.2} yr(s) pending (evidence: {})",
                 disposition_date.as_deref().unwrap_or("recorded")
             ),
             None => "follow-up age unrecorded".to_string(),
@@ -3338,7 +3521,10 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             json!(linked_sentence.as_deref().map(neutralize_text)),
         );
         metrics.insert("atn_status".into(), json!(safe_status));
-        metrics.insert("years_pending".into(), json!(years_pending_val));
+        metrics.insert(
+            "years_pending".into(),
+            json!(years_pending_val.map(|yp| round_dp(yp, 4))),
+        );
         metrics.insert("disposition_evidence_date".into(), json!(disposition_date));
         metrics.insert("repeat_cycle_count".into(), json!(repeat_cycles));
         metrics.insert("pac_atr_filed".into(), json!(pac_atr_filed));
@@ -3824,21 +4010,29 @@ mod tests {
     }
 
     #[test]
-    fn treasury_coverage_is_complete_only_for_months_seen_for_each_subhead() {
-        let rows = [
+    fn treasury_sparse_subheads_preserve_march_rush_and_full_year_coverage() {
+        // Real Indian state treasury disbursement CSVs omit zero-spend months per DDO/subhead.
+        // DDO A spends steadily across all 12 months while capital DDO B spends only in March:
+        // the combined Major Head still has full 12-month coverage and must flag March Rush.
+        let mut rows: Vec<Record> = [
             "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb", "Mar",
         ]
         .iter()
-        .enumerate()
-        .map(|(i, m)| treasury_row(m, if i < 6 { "A" } else { "B" }, 1.))
-        .collect::<Vec<_>>();
+        .map(|m| treasury_row(m, "A", 5.))
+        .collect();
+        rows.push(treasury_row("Mar", "B", 60.));
+        let (rolled, skipped) = rollup_monthly_treasury(&rows, None);
+        assert_eq!(skipped, 0);
+        assert_eq!(rolled.len(), 1);
+        assert_eq!(rolled[0]["full_year_coverage"], true);
+        assert_eq!(rolled[0]["months_covered"], 12);
+        assert_eq!(rolled[0]["quarters_covered"], 4);
+        assert_eq!(rolled[0]["be_inr"], 200.);
+        assert_eq!(rolled[0]["q4_spend_inr"], 75.);
+        assert_eq!(rolled[0]["march_spend_inr"], 65.);
         let out = run_m5(&rows, &Context::new()).unwrap();
-        assert!(out.leads.is_empty());
-        assert_eq!(out.unevaluable_count, 1);
-        let (rolled, _) = rollup_monthly_treasury(&rows, None);
-        assert_eq!(rolled[0]["full_year_coverage"], false);
-        assert!(rolled[0]["q4_spend_inr"].is_null());
-        assert!(rolled[0]["march_spend_inr"].is_null());
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].anomaly_metrics["march_share_pct"], 32.5);
     }
 
     #[test]
@@ -3969,7 +4163,7 @@ mod tests {
     }
 
     #[test]
-    fn obds_comparisons_require_full_columns_for_the_same_grant() {
+    fn obds_comparisons_keep_actuals_strict_without_collapsing_blank_be_or_re_sublines() {
         let mut first = obds_row("2024-25", "INR");
         first.insert(
             "revised_estimates_previous_financial_year".into(),
@@ -3987,12 +4181,24 @@ mod tests {
             assert_eq!(out.cleared_count, 1);
             assert_eq!(out.monetary_audited_inr, 200.);
         }
-        first.remove("budget_estimates_previous_financial_year");
-        second.remove("revised_estimates_previous_financial_year");
-        let out = run_m5(&[first, second], &Context::new()).unwrap();
-        assert!(out.leads.is_empty());
-        assert_eq!(out.unevaluable_count, 1);
-        assert_eq!(out.monetary_audited_inr, 0.);
+        // A mid-year supplementary sub-line (blank BE, populated RE) or unrevised line
+        // (populated BE, blank RE) must NOT collapse the entire OBDS Demand to unevaluable.
+        let mut supplementary = obds_row("2024-25", "INR");
+        supplementary.remove("budget_estimates_previous_financial_year");
+        supplementary.insert(
+            "revised_estimates_previous_financial_year".into(),
+            json!(200),
+        );
+        let mut unrevised = obds_row("2024-25", "INR");
+        unrevised.insert(
+            "budget_estimates_previous_financial_year".into(),
+            json!(100),
+        );
+        unrevised.remove("revised_estimates_previous_financial_year");
+        let out = run_m5(&[supplementary, unrevised], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].anomaly_metrics["be_inr"], 100.);
+        assert_eq!(out.leads[0].anomaly_metrics["re_inr"], 200.);
     }
 
     #[test]
@@ -5246,5 +5452,230 @@ mod tests {
         bad_ctx.insert("digest_verified".into(), json!(false));
         assert_eq!(run_m5(&[], &bad_ctx).unwrap().unevaluable_count, 1);
         assert_eq!(run_m6(&[], &bad_ctx).unwrap().unevaluable_count, 1);
+    }
+
+    #[test]
+    fn dec13_audit_m5_treasury_schema_unkeyed_and_obds_pac_unanimity() {
+        // PR #322: Blank Month/Amount row carrying be_inr inside a Treasury CSV must not
+        // trigger a false Treasury vs Annual schema conflict.
+        let blank_subtotal = rec(json!({
+            "District": "Guntur",
+            "Major Head": "2210",
+            "Month": "",
+            "Year": "",
+            "Amount": "",
+            "be_inr": 100
+        }));
+        let valid_mar = rec(json!({
+            "District": "Guntur",
+            "Major Head": "2210",
+            "Month": "Mar",
+            "Year": 2025,
+            "Amount": 25,
+            "be_inr": 100
+        }));
+        for rows in [
+            [blank_subtotal.clone(), valid_mar.clone()],
+            [valid_mar, blank_subtotal],
+        ] {
+            let out = run_m5(&rows, &Context::new()).expect("treasury blank row must not fail");
+            assert_eq!(out.leads.len(), 1);
+            assert_eq!(out.unevaluable_count, 1);
+        }
+
+        // PR #324: Unkeyed multi-row treasury budgets sum per month instead of colliding.
+        let unkeyed_rows = [
+            rec(json!({
+                "District": "Guntur",
+                "Major Head": "2210",
+                "Year": 2024,
+                "Month": "Apr",
+                "Amount": 20,
+                "be_inr": 60
+            })),
+            rec(json!({
+                "District": "Guntur",
+                "Major Head": "2210",
+                "Year": 2024,
+                "Month": "Apr",
+                "Amount": 15,
+                "be_inr": 40
+            })),
+            rec(json!({
+                "District": "Guntur",
+                "Major Head": "2210",
+                "Year": 2025,
+                "Month": "Mar",
+                "Amount": 25,
+                "be_inr": 60
+            })),
+        ];
+        let (rolled, skipped) = rollup_monthly_treasury(&unkeyed_rows, None);
+        assert_eq!(skipped, 0);
+        assert_eq!(rolled.len(), 1);
+        assert_eq!(rolled[0]["be_inr"], 100.0);
+        assert_eq!(rolled[0]["march_spend_inr"], 25.0);
+
+        // PR #326: OBDS pac_note uses unanimity like #324 — 1 false + 1 None must not flag
+        // pac_explanatory_note_missing for the whole Demand.
+        let mut with_false = obds_row("2024-25", "crore");
+        with_false.insert(
+            "revised_estimates_previous_financial_year".into(),
+            json!(250),
+        );
+        with_false.insert("pac_explanatory_note_tabled".into(), json!(false));
+        let mut without_note = obds_row("2024-25", "crore");
+        without_note.insert(
+            "revised_estimates_previous_financial_year".into(),
+            json!(250),
+        );
+        let out_mixed_pac = run_m5(&[with_false, without_note], &Context::new()).unwrap();
+        assert_eq!(out_mixed_pac.leads.len(), 1);
+        assert_eq!(
+            out_mixed_pac.leads[0].anomaly_metrics["pac_explanatory_note_missing"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn dec13_audit_m6_cag_phrasing_negations_atn_dedup_and_formatting() {
+        // PR #327 H1 + #330 H1: bare "was not" predicates (not recovered / not regularised / not settled)
+        // are NOT denials of the finding!
+        for (text, expected) in [
+            (
+                "Excess payment of ₹8.00 crore was not recovered from the contractor.",
+                Some(8.0 * INR_CRORE),
+            ),
+            (
+                "Irregular expenditure of ₹5.00 crore was not regularised by the department.",
+                Some(5.0 * INR_CRORE),
+            ),
+            // M1: Cr. with trailing period
+            (
+                "An expenditure of Rs. 42.75 Cr. remained unfruitful.",
+                Some(42.75 * INR_CRORE),
+            ),
+            ("Excess payment of Rs. 42.75 Cr. was refuted.", None),
+            // H2: local anchored negation does not drop "without inviting tenders" / "did not obtain prior approval"
+            (
+                "Purchase without inviting tenders resulted in irregular expenditure of ₹14 crore.",
+                Some(14.0 * INR_CRORE),
+            ),
+            (
+                "Department did not obtain prior approval and incurred avoidable expenditure of ₹15 crore.",
+                Some(15.0 * INR_CRORE),
+            ),
+            // H3: canonical Indian CAG phrasings
+            (
+                "Undue benefit to the contractor of Rs. 5.60 crore.",
+                Some(5.60 * INR_CRORE),
+            ),
+            (
+                "Non-recovery of liquidated damages of Rs. 3.10 crore.",
+                Some(3.10 * INR_CRORE),
+            ),
+            (
+                "Short levy of stamp duty of Rs. 6.50 crore.",
+                Some(6.50 * INR_CRORE),
+            ),
+            (
+                "Loss of revenue to the State exchequer of Rs. 15.20 crore.",
+                Some(15.20 * INR_CRORE),
+            ),
+            (
+                "Avoidable expenditure on delayed procurement of ₹12.50 crore.",
+                Some(12.50 * INR_CRORE),
+            ),
+            (
+                "Idle investment in medical equipment of Rs. 5.00 crore.",
+                Some(5.00 * INR_CRORE),
+            ),
+            (
+                "Rs. 12.50 crore spent on the building remained unfruitful.",
+                Some(12.50 * INR_CRORE),
+            ),
+            (
+                "Rs. 12.50 crore (avoidable expenditure).",
+                Some(12.50 * INR_CRORE),
+            ),
+        ] {
+            assert_eq!(extract_linked_cag_amount("", text).0, expected, "{text}");
+        }
+
+        // H1/H2/M3 on repeated observations
+        for text in [
+            "This repeat audit observation was not settled.",
+            "No corrective action was taken on the recurring audit finding.",
+            "Audit flagged recurring audit irregularities across divisions.",
+            "Similar audit irregularities were also reported in the earlier audit.",
+        ] {
+            assert!(
+                repeated_observation(text).is_some(),
+                "expected repeat observation match: {text}"
+            );
+        }
+
+        // PR #328 H4: unresolved ATNs with "not furnished" / "not received" / "No reply was received"
+        for (text, expect_years) in [
+            (
+                "Reply was not furnished and remains pending for 3 years.",
+                Some(3.0),
+            ),
+            ("Reply was not received and is still awaited.", None),
+            (
+                "No reply was received and ATN is pending for 3 years.",
+                Some(3.0),
+            ),
+        ] {
+            let (status, years, _, _) = extract_dated_disposition(text);
+            assert_eq!(status, "unresolved", "{text}");
+            assert_eq!(years, expect_years, "{text}");
+        }
+
+        // PR #329 + #330 M2: richer non-monetary overdue/repeat body replaces exec-summary stub
+        let stub_and_body = [
+            rec(json!({
+                "page": 1,
+                "raw_text": "Para 4.1 Delay in hospital equipment procurement\nExecutive summary overview."
+            })),
+            rec(json!({
+                "page": 12,
+                "raw_text": "Para 4.1 Delay in hospital equipment procurement\nReply was not furnished and remains pending for 3 years."
+            })),
+        ];
+        let out_dedup = run_m6(&stub_and_body, &Context::new()).unwrap();
+        assert_eq!(out_dedup.leads.len(), 1);
+        assert_eq!(out_dedup.leads[0].anomaly_metrics["years_pending"], 3.0);
+        assert_eq!(out_dedup.leads[0].anomaly_metrics["page"], 12);
+
+        // PR #328 L1 & L2: naive ISO datetimes in parse_date_opt + {yp:.2} display / 4dp metric rounding
+        assert_eq!(
+            parse_date_opt(Some(&json!("2025-01-01T12:00:00"))),
+            NaiveDate::from_ymd_opt(2025, 1, 1)
+        );
+        let iso_dt_row = rec(json!({
+            "para_id": "Para 5.1",
+            "atn_status": "pending",
+            "audit_date": "2022-01-01T09:30:00",
+            "follow_up_date": "2024-05-01T17:45:00"
+        }));
+        let out_dt = run_m6(&[iso_dt_row], &Context::new()).unwrap();
+        assert_eq!(out_dt.leads.len(), 1);
+        let yp_metric = out_dt.leads[0].anomaly_metrics["years_pending"]
+            .as_f64()
+            .unwrap();
+        assert_eq!(yp_metric, round_dp(yp_metric, 4));
+        assert!(
+            out_dt.leads[0]
+                .rule_triggered
+                .contains("atn_pending=2.33_years"),
+            "rule_triggered: {}",
+            out_dt.leads[0].rule_triggered
+        );
+        assert!(
+            out_dt.leads[0].summary.contains("2.33 yr(s) pending"),
+            "summary: {}",
+            out_dt.leads[0].summary
+        );
     }
 }

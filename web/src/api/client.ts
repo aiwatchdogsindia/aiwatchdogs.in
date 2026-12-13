@@ -1,4 +1,4 @@
-import { countCurrentConfirms, isRtiHeld } from '../lib/findingReview';
+import { countCurrentConfirms, countEditorialReviews, isRtiHeld } from '../lib/findingReview';
 import {
   DEFAULT_IDLE_WINDOW_SECONDS,
   DEFAULT_LIVE_WINDOW_SECONDS,
@@ -320,6 +320,26 @@ function posNum(...vals: unknown[]): number | null {
   return null;
 }
 
+function optBool(val: unknown): boolean | undefined {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (val === 1) return true;
+    if (val === 0) return false;
+    return undefined;
+  }
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes') return true;
+    if (s === 'false' || s === '0' || s === 'no' || s === '') return false;
+    return undefined;
+  }
+  return undefined;
+}
+
+function asBool(val: unknown): boolean {
+  return optBool(val) ?? false;
+}
+
 function formatLocator(val: unknown): string | null {
   if (val === null || val === undefined) return null;
   if (typeof val === 'string') {
@@ -519,7 +539,7 @@ export function normalizeVerification(raw: Record<string, unknown>): PeerVerific
     source_locator: optStr(raw.source_locator),
     engine_version: optStr(raw.engine_version),
     ruleset_version: optStr(raw.ruleset_version),
-    stale: raw.stale !== undefined ? Boolean(raw.stale) : undefined,
+    stale: optBool(raw.stale),
     superseded_by_correction_id: optStr(raw.superseded_by_correction_id),
     created_at: raw.created_at ? String(raw.created_at) : undefined,
     finding_title: raw.finding_title ? String(raw.finding_title) : undefined,
@@ -538,8 +558,8 @@ export function normalizeRtiDraft(raw: Record<string, unknown> | null | undefine
       subject: '', body_text: '', word_count: 0, requested_records: [],
     };
   }
-  const editorialHold = status === 'editorial_hold' || Boolean(raw.editorial_hold);
-  const filingBlocked = editorialHold || Boolean(raw.filing_blocked);
+  const editorialHold = status === 'editorial_hold' || asBool(raw.editorial_hold);
+  const filingBlocked = editorialHold || asBool(raw.filing_blocked);
   if (!raw.body_text && !raw.subject && !filingBlocked) return null;
   const stateName = optStr(raw.state_name);
   return {
@@ -565,8 +585,8 @@ export function normalizeRtiDraft(raw: Record<string, unknown> | null | undefine
     editorial_warning: optStr(raw.editorial_notice ?? raw.editorial_warning ?? raw.correction_notice),
     editorial_hold: editorialHold,
     filing_blocked: filingBlocked,
-    is_preview: status === 'preview' || (raw.is_preview !== undefined ? Boolean(raw.is_preview) : undefined),
-    persisted: raw.persisted !== undefined ? Boolean(raw.persisted) : undefined,
+    is_preview: status === 'preview' || optBool(raw.is_preview),
+    persisted: optBool(raw.persisted),
     version: optNum(raw.version) ?? undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
   };
@@ -679,7 +699,7 @@ function normalizeProvenance(raw: Record<string, unknown>, citations: Citation[]
 }
 
 function isWithheldFinding(raw: Record<string, unknown>): boolean {
-  return Boolean(raw.quarantined) || [raw.status, raw.editorial_status].some((value) => {
+  return asBool(raw.quarantined) || [raw.status, raw.editorial_status].some((value) => {
     const status = optStr(value)?.toLowerCase();
     return status === 'quarantined' || status === 'withheld';
   });
@@ -688,14 +708,16 @@ function isWithheldFinding(raw: Record<string, unknown>): boolean {
 // A cached or mixed-version response may contain details from before the
 // hold. Construct the public placeholder without normalizing private fields.
 function withheldFinding(raw: Record<string, unknown>): FindingItem {
+  const missionObj = asRecord(raw.mission);
   const id = typeof raw.id === 'string' || typeof raw.id === 'number' ? raw.id : '';
   const notice = 'Details are withheld pending privacy or legal review.';
+  const rawMissionId = raw.mission_id ?? missionObj.id;
   return {
     id,
-    mission_id: typeof raw.mission_id === 'string' || typeof raw.mission_id === 'number'
-      ? raw.mission_id : undefined,
-    mission_slug: optStr(raw.mission_slug ?? asRecord(raw.mission).slug) ?? undefined,
-    pillar: optStr(raw.pillar) ?? undefined,
+    mission_id: typeof rawMissionId === 'string' || typeof rawMissionId === 'number'
+      ? rawMissionId : undefined,
+    mission_slug: optStr(raw.mission_slug ?? missionObj.slug) ?? undefined,
+    pillar: optStr(raw.pillar ?? missionObj.pillar) ?? undefined,
     methodology_code: optStr(raw.methodology_code) ?? '',
     title: id !== '' ? `Finding ${id} (Withheld)` : 'Finding withheld',
     summary: notice,
@@ -718,7 +740,7 @@ function withheldFinding(raw: Record<string, unknown>): FindingItem {
     source_url: '',
     artifact_sha256: '',
     provenance: {},
-    is_demo_sample: Boolean(raw.is_demo_sample),
+    is_demo_sample: asBool(raw.is_demo_sample),
     confirm_count: 0,
     required_quorum: reviewCount(raw.required_quorum, 1) ?? 3,
     verifications: [],
@@ -789,13 +811,15 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
   const confirmCount = reviewCount(repro.computational_confirm_count) ??
     reviewCount(raw.confirm_count) ?? countCurrentConfirms(verifications);
   const required = reviewCount(repro.required_quorum, 1) ?? reviewCount(raw.required_quorum, 1) ?? 3;
-  const stale = raw.quorum_stale !== undefined || repro.quorum_stale !== undefined
-    ? Boolean(raw.quorum_stale || repro.quorum_stale)
-    : undefined;
+  const stale = optBool(repro.quorum_stale) ?? optBool(raw.quorum_stale);
+  const editorialReviewCount =
+    reviewCount(repro.editorial_review_count) ??
+    reviewCount(raw.editorial_review_count) ??
+    (verifications.length > 0 ? countEditorialReviews(verifications) : undefined);
   const reproSummary = Object.keys(repro).length > 0
     ? {
         computational_confirm_count: confirmCount,
-        editorial_review_count: reviewCount(repro.editorial_review_count) ?? 0,
+        editorial_review_count: editorialReviewCount,
         required_quorum: required,
         quorum_stale: stale,
       }
@@ -828,7 +852,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     has_corrections: Boolean(
       normalizedEditorial === 'corrected' ||
         hasExplicitFactualCorrection ||
-        (!isNonCorrectedEditorial && (Boolean(raw.has_corrections) || corrections.length > 0)),
+        (!isNonCorrectedEditorial && (asBool(raw.has_corrections) || corrections.length > 0)),
     ),
     corrections,
     reproduction_summary: reproSummary,
@@ -844,8 +868,8 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     ),
     artifact_title: optStr(raw.artifact_title ?? artifactObj.title) ?? undefined,
     provenance,
-    is_demo_sample: Boolean(raw.is_demo_sample),
-    legal_lint_passed: raw.legal_lint_passed !== undefined ? Boolean(raw.legal_lint_passed) : undefined,
+    is_demo_sample: asBool(raw.is_demo_sample),
+    legal_lint_passed: optBool(raw.legal_lint_passed),
     submitted_coding_agent: optStr(raw.submitted_coding_agent) ?? undefined,
     submitted_coding_agent_model: optStr(raw.submitted_coding_agent_model) ?? undefined,
     submitted_by: raw.submitted_by
@@ -868,7 +892,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),
     verifications,
     has_rti_draft: !isRtiHeld({ status: statusStr, editorial_status: editorialStatus }, rti)
-      && Boolean(raw.has_rti_draft || (rti && !rti.is_preview)),
+      && (asBool(raw.has_rti_draft) || Boolean(rti && !rti.is_preview)),
     suggested_authority: optStr(raw.suggested_authority),
     rti_draft: rti,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
@@ -916,7 +940,7 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     jurisdiction: String(raw.jurisdiction || 'Union'),
     statutory_anchors: asArray<string>(raw.statutory_anchors ?? raw.statutory_anchors_json),
     data_mode: String(raw.data_mode || 'live_public'),
-    is_demo_sample: Boolean(raw.is_demo_sample),
+    is_demo_sample: asBool(raw.is_demo_sample),
     status: String(raw.status || 'active'),
     priority: Number(raw.priority ?? 1),
     listing_source: normalizeListingSource(raw.listing_source),
@@ -1262,7 +1286,7 @@ function normalizeJustIn(raw: unknown): JustInItem | null {
     entity_name: String(r.entity_name || ''),
     monetary_exposure_inr_cr: Number(r.monetary_exposure_inr_cr ?? 0),
     verified_at: String(r.verified_at || ''),
-    is_demo_sample: Boolean(r.is_demo_sample),
+    is_demo_sample: asBool(r.is_demo_sample),
   };
 }
 
@@ -1278,7 +1302,7 @@ function normalizeRecordEvent(raw: Record<string, unknown>): RecordEvent {
     methodology_code: raw.methodology_code ? String(raw.methodology_code) : undefined,
     finding_id: (raw.finding_id ?? null) as string | number | null,
     monetary_exposure_inr_cr: optNum(raw.monetary_exposure_inr_cr) ?? undefined,
-    is_demo_sample: Boolean(raw.is_demo_sample),
+    is_demo_sample: asBool(raw.is_demo_sample),
   };
 }
 
@@ -1680,7 +1704,9 @@ export const api = {
     );
     if (raw.finding && typeof raw.finding === 'object') {
       const f = raw.finding as Record<string, unknown>;
-      if (isWithheldFinding(raw) || isWithheldFinding(f)) return withheldFinding(f);
+      if (isWithheldFinding(raw) || isWithheldFinding(f)) {
+        return withheldFinding({ ...f, mission: raw.mission ?? f.mission });
+      }
       return normalizeFinding({
         ...f,
         mission: raw.mission ?? f.mission,
@@ -2005,7 +2031,7 @@ export const api = {
         compute_credit_units: optStr(e.compute_credit_units),
         receipt_ref: optStr(e.receipt_ref),
         reconciled_receipt_ref: optStr(e.reconciled_receipt_ref),
-        is_demo_entry: Boolean(e.is_demo_entry),
+        is_demo_entry: asBool(e.is_demo_entry),
       }),
     );
     const total = optNum(raw.total ?? sum.entry_count) ?? entries.length;
@@ -2139,7 +2165,7 @@ export const api = {
         confirm_count: Number(e.confirm_count ?? 0),
         dispute_count: Number(e.dispute_count ?? 0),
         corrections_count: Number(e.corrections_count ?? 0),
-        rti_on_hold: Boolean(e.rti_on_hold),
+        rti_on_hold: asBool(e.rti_on_hold),
       };
     });
     const serverProjects = asArray<Record<string, unknown>>(raw.projects)

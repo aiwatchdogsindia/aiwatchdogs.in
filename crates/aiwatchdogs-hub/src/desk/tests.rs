@@ -14389,3 +14389,783 @@ fn dataset_coverage_normalizes_separators_without_losing_fiscal_years_or_marks()
     assert_eq!(key("café"), key("cafe\u{301}"));
     assert_ne!(key("---"), key("+++"));
 }
+
+#[test]
+fn dec13_audit_helpers_exposure_slug_rename_and_legacy_peer_hydration() {
+    // PR #340/#357 L1: case-insensitive method matching & non-finite float safety.
+    assert_eq!(
+        public_exposure_inr(
+            "p8",
+            500_000.0,
+            &json!({"estimated_exposure_inr_verified": false})
+        ),
+        0.0
+    );
+    assert_eq!(
+        public_exposure_inr(" or1 ", 500_000.0, &json!({"amount_disclosed": false})),
+        0.0
+    );
+    assert_eq!(public_exposure_inr("P1", f64::NAN, &json!({})), 0.0);
+    assert_eq!(public_exposure_inr("P1", f64::INFINITY, &json!({})), 0.0);
+    assert_eq!(public_exposure_inr("P1", -10.0, &json!({})), 0.0);
+    assert_eq!(public_exposure_inr("P1", 123.5, &json!({})), 123.5);
+
+    // PR #282: legacy peer_verify payloads lacking `audit_context_fields` must not bake
+    // routing `methodology_code` into replacement slots and block claim-time hydration.
+    let legacy_peer = json!({
+        "hub_spawned": true,
+        "finding_id": "fnd-legacy",
+        "review_type": "computational_reproduction",
+        "methodology_code": "M1",
+        "retrieval_url": "https://example.gov.in/report.csv",
+        "expected_sha256": TEST_SHA,
+    });
+    let mut replacement = Map::new();
+    replacement.insert("methodology_code".into(), json!("M1"));
+    copy_peer_reproduction_inputs(&mut replacement, &legacy_peer);
+    assert!(
+        !replacement.contains_key("audit_context_fields"),
+        "legacy peer_verify payload must not synthesize audit_context_fields: {replacement:?}"
+    );
+    assert_eq!(
+        replacement["retrieval_url"],
+        json!("https://example.gov.in/report.csv")
+    );
+    // Later claim-time hydration from the true primary task must populate `audit_context_fields`.
+    let primary_parent = json!({
+        "jurisdiction": "State:Assam",
+        "filter_buyer": "PWD",
+        "retrieval_url": "https://example.gov.in/report.csv",
+        "expected_sha256": TEST_SHA,
+    });
+    copy_peer_reproduction_inputs(&mut replacement, &primary_parent);
+    assert_eq!(
+        replacement["audit_context_fields"],
+        json!({
+            "jurisdiction": "State:Assam",
+            "filter_buyer": "PWD",
+            "expected_sha256": TEST_SHA,
+            "retrieval_url": "https://example.gov.in/report.csv"
+        })
+    );
+    assert!(
+        replacement["audit_context_fields"]
+            .get("methodology_code")
+            .is_none(),
+        "routing methodology_code must not leak into hydrated audit_context_fields"
+    );
+}
+
+#[tokio::test]
+async fn dec13_audit_pr280_slug_rename_does_not_change_execution_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('m-ren', 'old-slug', 'Rename Test', 'd', 'budget', 'P1', 'Union', 'MoF', 'active', ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, financial_quantity_type, work_type, status, created_at, updated_at) \
+         VALUES ('t-ren', 'm-ren', 'old-slug', 'P1', 'audit', 'T', 'I', '{\"cohort\":\"a\"}', 'expenditure', 'extract_data', 'queued', ?, ?)",
+        &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    let row = tx
+        .query_opt("SELECT * FROM tasks WHERE id = 't-ren'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        !pending_sync_update_changes_execution_inputs(
+            &row,
+            &json!({"mission_slug": "new-slug", "mission_id": "m-ren", "payload_json": "{\"cohort\":\"b\"}"})
+        ),
+        "renaming mission_slug must not invalidate queued execution inputs or retry history"
+    );
+    assert!(
+        pending_sync_update_changes_execution_inputs(&row, &json!({"mission_id": "m-other"})),
+        "moving to a different mission_id must still count as an execution input change"
+    );
+}
+
+#[tokio::test]
+async fn dec13_audit_pr270_unpinned_r1_sha_aliases_null_max_page_and_no_qualifying_records() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let unpinned_task = json!({
+        "expected_sha256": "",
+        "page_count": 4,
+        "context": {
+            "reading": {
+                "max_page": null,
+                "required_fields": ["district"],
+                "numeric_fields": ["count"],
+                "min_rows": 1
+            }
+        }
+    });
+    let row = json!({"district": "Patna", "count": 12, "page": 2, "verbatim_quote": "Patna reported 12 cases"});
+    let ext_alias = json!({
+        "artifact_sha256": TEST_SHA,
+        "page": 2,
+        "rows": [row]
+    });
+    let (mode, clean) = desk
+        .validate_r1_extraction_completeness(&unpinned_task, &ext_alias, &json!({}), None)
+        .expect("unpinned R1 with artifact_sha256 and null max_page must pass");
+    assert_eq!(mode, "structural_only");
+    assert_eq!(clean["document_sha256"], json!(TEST_SHA));
+
+    // Null max_page must fall through to task page_count (4) so page 5 is rejected.
+    let bad_page = json!({
+        "source_sha256": TEST_SHA,
+        "page": 5,
+        "rows": [{"district": "Patna", "count": 12, "page": 5, "verbatim_quote": "Patna reported 12 cases"}]
+    });
+    assert!(
+        desk.validate_r1_extraction_completeness(&unpinned_task, &bad_page, &json!({}), None)
+            .is_err(),
+        "max_page: null must fall through to page_count=4 and reject page=5"
+    );
+
+    // Unpinned no_qualifying_records supplying digest via submit_payload["artifact_sha256"].
+    let neg = json!({
+        "no_qualifying_records": true,
+        "rows": [],
+        "pages_checked": 4,
+        "evidence_page": 1,
+        "evidence_quote": "Administrative circular on office timings",
+        "no_qualifying_reason": "The circular covers office attendance rules with no district figures."
+    });
+    let (neg_mode, neg_clean) = desk
+        .validate_r1_extraction_completeness(
+            &unpinned_task,
+            &neg,
+            &json!({"artifact_sha256": TEST_SHA}),
+            None,
+        )
+        .expect("unpinned no_qualifying_records with submit_payload artifact_sha256 must pass");
+    assert_eq!(neg_mode, "structural_only");
+    assert_eq!(neg_clean["document_sha256"], json!(TEST_SHA));
+}
+
+#[tokio::test]
+async fn dec13_audit_pr281_mission_task_totals_excludes_quarantined_and_hidden_release_tasks() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, total_tasks, created_at) \
+         VALUES ('m-tot', 'm-tot', 'Totals', 'd', 'budget', 'P1', 'Union', 'MoF', 'active', 99, ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    for (tid, status) in [
+        ("t-ok", "queued"),
+        ("t-hidden", "queued"),
+        ("t-fq", "completed"),
+        ("t-quar", "quarantined"),
+    ] {
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES (?, 'm-tot', 'm-tot', 'P1', 'audit', 'T', 'I', '{}', ?, ?, ?)",
+            &[DbValue::from(tid), DbValue::from(status), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+        )
+        .await
+        .unwrap();
+    }
+    tx.execute(
+        "INSERT INTO release_items (id, feed_id, category, title, url, publisher, status, task_id, first_seen_at) \
+         VALUES ('ri-hi', 'f-1', 'audit', 'Hindi', 'https://example.gov.in/hi.pdf', 'CAG', 'non_english', 't-hidden', ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "INSERT INTO findings (id, mission_id, mission_slug, task_id, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, editorial_status, quarantined, created_at) \
+         VALUES ('f-q', 'm-tot', 'm-tot', 't-fq', 'budget', 'P1', 'Q', 's', 'E', 'Union', '2024', 0.0, 'low', 'R', 'https://example.gov.in/1', 'a', 'verified', 'quarantined', 0, ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    let mut totals = leases::MissionTaskTotals::default();
+    totals.0.insert("m-tot".to_string());
+    totals.refresh(&mut tx).await.unwrap();
+    let total_tasks = tx
+        .query_opt("SELECT total_tasks FROM missions WHERE id = 'm-tot'", &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("total_tasks");
+    tx.commit().await.unwrap();
+    assert_eq!(
+        total_tasks, 1,
+        "MissionTaskTotals::refresh must exclude quarantined-finding tasks and non_english hidden release tasks"
+    );
+}
+
+#[tokio::test]
+async fn dec13_audit_pr271_disagreeing_paired_x1_defers_cooldown_without_hot_loop() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let tok = register_test_agent(
+        &desk,
+        "x1_worker",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.9.0.1",
+    )
+    .await;
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('m-x1', 'm-x1', 'X1 Test', 'd', 'budget', 'X1', 'Union', 'MoF', 'active', ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    let r_payload = json!({"expected_sha256": TEST_SHA, "context": {"reading": {"required_fields": ["district"], "numeric_fields": ["amount_inr"], "min_rows": 1}}});
+    let r1_out = json!({"outcome": "reading_extraction", "extraction": {"document_sha256": TEST_SHA, "page": 1, "rows": [{"district": "A", "amount_inr": 100, "page": 1, "verbatim_quote": "District A spent 100"}]}});
+    let r2_out = json!({"outcome": "reading_extraction", "extraction": {"document_sha256": TEST_SHA, "page": 1, "rows": [{"district": "B", "amount_inr": 999, "page": 1, "verbatim_quote": "District B spent 999"}]}});
+    for (id, out) in [("r1-a", &r1_out), ("r1-b", &r2_out)] {
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, output_json, status, completed_at, created_at, updated_at) \
+             VALUES (?, 'm-x1', 'm-x1', 'R1', 'reading', 'R1', 'I', ?, ?, 'completed', ?, ?, ?)",
+            &[DbValue::from(id), DbValue::from(r_payload.to_string()), DbValue::from(out.to_string()), DbValue::from(now.as_str()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+        )
+        .await
+        .unwrap();
+    }
+    let x1_payload = json!({
+        "hub_spawned": true,
+        "trigger_reading_task_id": "r1-b",
+        "reading_task_ids": ["r1-a", "r1-b"],
+        "context": {"cross_check": {"trigger_reading_task_id": "r1-b", "reading_task_ids": ["r1-a", "r1-b"]}}
+    });
+    tx.execute(
+        "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+         VALUES ('x1-bad', 'm-x1', 'm-x1', 'X1', 'cross_check', 'X1', 'I', ?, 'queued', ?, ?)",
+        &[DbValue::from(x1_payload.to_string()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let claimed = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok),
+            preferred_mission: Some("m-x1".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(claimed.is_none());
+    let avail = desk
+        .db
+        .read()
+        .await
+        .query_opt("SELECT available_at FROM tasks WHERE id = 'x1-bad'", &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_opt_str("available_at");
+    assert!(
+        avail.as_deref().is_some_and(|ts| ts > now.as_str()),
+        "disagreeing paired X1 task must receive future available_at cooldown instead of hot-looping: {avail:?}"
+    );
+}
+
+#[tokio::test]
+async fn dec13_audit_pr305_pr308_pr340_editorial_cap_quarantined_vote_and_rti_exposure() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('m-ed', 'sovereign-lies', 'Sovereign Lies', 'd', 'promises', 'P8', 'Union of India', 'MoF', 'active', ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, anomaly_metrics_json, submitted_by, status, editorial_status, quarantined, created_at) \
+         VALUES \
+           ('f-cap', 'm-ed', 'sovereign-lies', 'promises', 'P8', 'Cap Finding', 'Summary text', 'MoF', 'Union of India', '2024-25', 500000000.0, 'high', 'P8-WALKBACK', 'https://rbi.org.in/1.pdf', '{\"estimated_exposure_inr_verified\":false,\"estimated_exposure_inr\":null}', 'a1', 'needs_adjudication', 'none', 0, ?), \
+           ('f-eq', 'm-ed', 'sovereign-lies', 'promises', 'P8', 'Ed Quar', 'Summary', 'MoF', 'Union of India', '2024-25', 0.0, 'low', 'P8', 'https://rbi.org.in/2.pdf', '{}', 'a1', 'verified', 'quarantined', 0, ?)",
+        &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    for i in 0..15 {
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, target_finding_id, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES (?, 'm-ed', 'sovereign-lies', 'P8', 'peer_verify', 'f-cap', 'PV', 'I', '{}', 'completed', ?, ?)",
+            &[DbValue::from(format!("pv-cap-{i}")), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // PR #308: voting on an editorial_status='quarantined' finding must fail 404.
+    let vote_err = desk
+        .record_finding_vote_with_ip("f-eq", "voter-1", None, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(vote_err.status, axum::http::StatusCode::NOT_FOUND);
+
+    // PR #340 H3: RTI preview for rejected P8 exposure must not leak raw 50 Cr exposure.
+    let preview = desk
+        .create_or_get_rti_draft("f-cap", None, Some(true))
+        .await
+        .unwrap();
+    let body_text = preview["rti_draft"]["body_text"].as_str().unwrap_or("");
+    assert!(
+        !body_text.contains("50,00,00,000")
+            && !body_text.contains("50.00 crore")
+            && !body_text.contains("50 crore"),
+        "rejected P8 exposure leaked into RTI preview: {body_text}"
+    );
+
+    // PR #305: reopening a finding already at the 15-task peer-review cap to `peer_review`
+    // must fail 409 Conflict instead of stranding it with 0 open tasks.
+    let reopen_err = desk
+        .record_editorial_correction(
+            "f-cap",
+            EditorialCorrectionParams {
+                correction_type: "status_update".into(),
+                new_status: "peer_review".into(),
+                editorial_status: "none".into(),
+                summary: "Attempt to reopen after 15-task review cap reached.".into(),
+                details: String::new(),
+                source_evidence_url: None,
+                secondary_evidence_url: None,
+                evidence_urls: None,
+                rti_editorial_notice: None,
+                updated_title: None,
+                updated_summary: None,
+                updated_monetary_exposure_inr: None,
+                updated_anomaly_metrics: None,
+                reviewed_by: "editor".into(),
+                clear_quarantine: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reopen_err.status, axum::http::StatusCode::CONFLICT);
+    assert!(
+        reopen_err.message.contains("15"),
+        "expected peer-review limit message, got: {}",
+        reopen_err.message
+    );
+
+    // Explicit editorial resolution (`editorially_verified`) must still succeed at 15 tasks.
+    let resolved = desk
+        .record_editorial_correction(
+            "f-cap",
+            EditorialCorrectionParams {
+                correction_type: "editorial_verification".into(),
+                new_status: "verified".into(),
+                editorial_status: "editorially_verified".into(),
+                summary: "Resolved by editorial review after 15-task limit.".into(),
+                details: String::new(),
+                source_evidence_url: None,
+                secondary_evidence_url: None,
+                evidence_urls: None,
+                rti_editorial_notice: None,
+                updated_title: None,
+                updated_summary: None,
+                updated_monetary_exposure_inr: None,
+                updated_anomaly_metrics: None,
+                reviewed_by: "editor".into(),
+                clear_quarantine: false,
+            },
+        )
+        .await
+        .expect("editorially_verified resolution must succeed at 15 tasks");
+    assert_eq!(resolved["new_status"], json!("verified"));
+
+    // Persisted RTI draft on the now-verified rejected-P8 finding must also exclude 50 Cr!
+    let persisted = desk
+        .create_or_get_rti_draft("f-cap", None, Some(false))
+        .await
+        .unwrap();
+    let persisted_body = persisted["rti_draft"]["body_text"].as_str().unwrap_or("");
+    assert!(
+        !persisted_body.contains("50,00,00,000")
+            && !persisted_body.contains("50.00 crore")
+            && !persisted_body.contains("50 crore"),
+        "rejected P8 exposure leaked into persisted RTI draft: {persisted_body}"
+    );
+}
+
+#[tokio::test]
+async fn dec13_audit_pr288_pr289_demo_excluded_from_refresh_and_live_cleared_count() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, cleared_count, cleared_findings_count, created_at) \
+         VALUES ('m-clr', 'm-clr', 'Cleared Demo', 'd', 'budget', 'P1', 'Union', 'MoF', 'active', 999, 1, ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, anomaly_metrics_json, submitted_by, status, editorial_status, quarantined, is_demo_sample, created_at) \
+         VALUES \
+           ('f-real-clr', 'm-clr', 'm-clr', 'budget', 'P1', 'Real Clr', 's', 'E', 'Union', '2024', 0.0, 'low', 'R', 'https://example.gov.in/1', '{\"cleared_count\":4}', 'a', 'cleared', 'none', 0, 0, ?), \
+           ('f-demo-clr', 'm-clr', 'm-clr', 'budget', 'P1', 'Demo Clr', 's', 'E', 'Union', '2024', 0.0, 'low', 'R', 'https://example.gov.in/2', '{\"cleared_count\":500}', 'a', 'cleared', 'none', 0, 1, ?), \
+           ('f-demo-ver', 'm-clr', 'm-clr', 'budget', 'P1', 'Demo Ver', 's', 'E', 'Union', '2024', 100.0, 'low', 'R', 'https://example.gov.in/3', '{}', 'a', 'verified', 'none', 0, 1, ?)",
+        &[DbValue::from(now.as_str()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Even when `missions.cleared_count = 999` and `cleared_findings_count = 1` match `scans = 1`,
+    // `list_missions` must compute live `cleared_count = 4` (never trusting stale 999!).
+    let missions = desk.list_missions().await.unwrap();
+    let m = missions["missions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "m-clr")
+        .expect("m-clr");
+    assert_eq!(m["cleared_count"], json!(4));
+
+    // And `refresh_mission_counters_on_tx` must exclude `is_demo_sample = 1` from all counters.
+    let mut tx = desk.db.tx().await.unwrap();
+    DeskService::refresh_mission_counters_on_tx(&mut tx, "m-clr")
+        .await
+        .unwrap();
+    let refreshed = tx
+        .query_opt(
+            "SELECT verified_findings_count, cleared_count, cleared_findings_count FROM missions WHERE id = 'm-clr'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(refreshed.get_i64("verified_findings_count"), 0);
+    assert_eq!(refreshed.get_i64("cleared_count"), 4);
+    assert_eq!(refreshed.get_i64("cleared_findings_count"), 1);
+}
+
+#[tokio::test]
+async fn dec13_audit_pr286_provenance_sha256_no_context_lockout_and_malformed_pin_dispute() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let tok_a = register_test_agent(
+        &desk,
+        "p286_a",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.8.0.1",
+    )
+    .await;
+    let tok_b = register_test_agent(&desk, "p286_b", "Codex", "gpt-5.4", "10.8.0.2").await;
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('m-286', 'm-286', 'Digests', 'd', 'budget', 'P1', 'Union', 'MoF', 'active', ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    // Task 1: normal primary pin; Task 2: malformed secondary pin in DB for dispute test.
+    tx.execute(
+        "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+         VALUES ('t-286-1', 'm-286', 'm-286', 'P1', 'audit', 'T1', 'I', ?, 'queued', ?, ?)",
+        &[DbValue::from(json!({"expected_sha256": TEST_SHA}).to_string()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let claim1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some("t-286-1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let lid1 = claim1["lease_id"].as_str().unwrap().to_string();
+
+    // Conflicting `provenance.sha256` must be rejected by `Digests::observed` / `bind_result`.
+    let bad_prov_sha = desk
+        .submit_task(
+            &json!({
+                "lease_id": lid1,
+                "outcome": "finding",
+                "findings": [{
+                    "title": "Mismatch SHA",
+                    "summary": "Budget divergence observed in official statement.",
+                    "entity_name": "MoF",
+                    "jurisdiction": "Union of India",
+                    "fiscal_year": "2024-25",
+                    "severity": "high",
+                    "rule_triggered": "P1-DIV",
+                    "source_url": "https://www.indiabudget.gov.in/doc.pdf",
+                    "artifact_sha256": TEST_SHA,
+                    "provenance": {"sha256": TEST_SHA2},
+                    "benign_explanations": ["Timing difference in official statement."],
+                    "anomaly_metrics": {"pct_difference": 22.0}
+                }]
+            }),
+            Some(&tok_a),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_prov_sha.status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // Valid submission with `provenance.context.secondary_sha256 = "invalid"` must NOT lock out peer confirm!
+    let good_sub = desk
+        .submit_task(
+            &json!({
+                "lease_id": lid1,
+                "outcome": "finding",
+                "findings": [{
+                    "title": "Valid Digest",
+                    "summary": "Budget divergence observed in official statement.",
+                    "entity_name": "MoF",
+                    "jurisdiction": "Union of India",
+                    "fiscal_year": "2024-25",
+                    "severity": "high",
+                    "rule_triggered": "P1-DIV",
+                    "source_url": "https://www.indiabudget.gov.in/doc.pdf",
+                    "artifact_sha256": TEST_SHA,
+                    "provenance": {"sha256": TEST_SHA, "context": {"secondary_sha256": "invalid-not-hex"}},
+                    "benign_explanations": ["Timing difference in official statement."],
+                    "anomaly_metrics": {"pct_difference": 22.0}
+                }]
+            }),
+            Some(&tok_a),
+            None,
+        )
+        .await
+        .expect("finding submit must succeed");
+    let fid = good_sub["finding_id"].as_str().unwrap().to_string();
+
+    let pv_claim = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_b.clone()),
+            mode: Some("verify".into()),
+            preferred_mission: Some("m-286".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("claim peer_verify");
+    let pv_lid = pv_claim["lease_id"].as_str().unwrap().to_string();
+    desk.submit_task(
+        &json!({
+            "lease_id": pv_lid,
+            "outcome": "verification",
+            "verification": {
+                "finding_id": fid,
+                "verdict": "confirm",
+                "artifact_sha256": TEST_SHA,
+                "checks": {"bytes_digest":"pass","deterministic_reproduction":"pass","metric_tolerance":"pass","neutrality_privacy":"pass"},
+                "reproduced_metrics": {"pct_difference": 22.0},
+                "notes": "Independently reproduced."
+            }
+        }),
+        Some(&tok_b),
+        None,
+    )
+    .await
+    .expect("peer confirm must not be locked out by unvalidated provenance.context.secondary_sha256");
+
+    // Corrupt the DB task's `expected_sha256` pin and verify a third peer can still submit `dispute`!
+    let tok_c =
+        register_test_agent(&desk, "p286_c", "Antigravity", "gemini-3.5-pro", "10.8.0.3").await;
+    let pv_claim2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_c.clone()),
+            mode: Some("verify".into()),
+            preferred_mission: Some("m-286".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("claim 2nd peer_verify");
+    let pv_tid2 = pv_claim2["task"]["id"].as_str().unwrap().to_string();
+    let pv_lid2 = pv_claim2["lease_id"].as_str().unwrap().to_string();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET payload_json = ? WHERE id = ?",
+            &[
+                DbValue::from(
+                    json!({"expected_sha256": "corrupted-pin", "finding_id": fid}).to_string(),
+                ),
+                DbValue::from(pv_tid2.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let disp = desk
+        .submit_task(
+            &json!({
+                "lease_id": pv_lid2,
+                "outcome": "verification",
+                "verification": {
+                    "finding_id": fid,
+                    "verdict": "dispute",
+                    "checks": {"bytes_digest":"fail","deterministic_reproduction":"fail","metric_tolerance":"fail","neutrality_privacy":"pass"},
+                    "reproduced_metrics": {},
+                    "notes": "Malformed DB pin prevents source verification."
+                }
+            }),
+            Some(&tok_c),
+            None,
+        )
+        .await
+        .expect("verdict='dispute' must succeed even when DB task has malformed pins");
+    assert_eq!(disp["dispute_count"], json!(1));
+}
+
+#[tokio::test]
+async fn dec13_audit_pr345_w1_legacy_duplicate_pages_deduped_while_homepage_still_required() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    let tok = register_test_agent(
+        &desk,
+        "w1_legacy",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.7.0.1",
+    )
+    .await;
+    let now = utc_now_iso();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('m-w1', 'gov-in-public-information', 'W1', 'd', 'services', 'W1', 'Union', 'MeitY', 'active', ?)",
+        &[DbValue::from(now.as_str())],
+    )
+    .await
+    .unwrap();
+    for tid in ["t-w1-dup", "t-w1-nohome"] {
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES (?, 'm-w1', 'gov-in-public-information', 'W1', 'audit', 'W1', 'I', ?, 'queued', ?, ?)",
+            &[
+                DbValue::from(tid),
+                DbValue::from(json!({"expected_domains": ["alpha.gov.in"]}).to_string()),
+                DbValue::from(now.as_str()),
+                DbValue::from(now.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let mut checks = Map::new();
+    for &k in aiwatchdogs_verifiers::gigw_matrix::W1_CHECKS {
+        checks.insert(k.to_string(), json!("not_observed"));
+    }
+    checks.insert("contact_link".into(), json!("observed"));
+    checks.insert("email".into(), json!("observed"));
+    checks.insert("gov_email_domain".into(), json!("observed"));
+    checks.insert("rti_link".into(), json!("not_observed"));
+    checks.insert("pio_faa_disclosure".into(), json!("not_observed"));
+
+    // Legacy CLI worker sends equivalent `/` + `/en` + `/contact` -> dedupes to 2 distinct pages!
+    let c1 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok.clone()),
+            task_id: Some("t-w1-dup".into()),
+            website_observations: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let res = desk
+        .submit_task(
+            &json!({
+                "lease_id": c1["lease_id"],
+                "outcome": "observations",
+                "observations": [{
+                    "domain": "alpha.gov.in",
+                    "outcome": "observed",
+                    "pages": ["https://alpha.gov.in/", "https://alpha.gov.in/en", "https://alpha.gov.in/contact"],
+                    "checks": checks
+                }]
+            }),
+            Some(&tok),
+            None,
+        )
+        .await
+        .expect("legacy W1 worker sending / and /en must succeed after path-key dedup");
+    assert_eq!(res["status"], json!("completed"));
+
+    // Non-homepage-only duplicate payload (`/Contact` + `/contact/`) MUST STILL FAIL!
+    let c2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok.clone()),
+            task_id: Some("t-w1-nohome".into()),
+            website_observations: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let err = desk
+        .submit_task(
+            &json!({
+                "lease_id": c2["lease_id"],
+                "outcome": "observations",
+                "observations": [{
+                    "domain": "alpha.gov.in",
+                    "outcome": "observed",
+                    "pages": ["https://alpha.gov.in/Contact", "https://alpha.gov.in/contact/"],
+                    "checks": checks
+                }]
+            }),
+            Some(&tok),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn dec13_audit_sql_clauses_translate_cleanly_for_postgres() {
+    assert!(crate::db::translate_sql_for_postgres(
+        "SELECT 1 FROM tasks t WHERE COALESCE(NULLIF(t.completed_at, ''), t.updated_at) IS NOT NULL"
+    )
+    .is_some());
+    assert!(crate::db::translate_sql_for_postgres(
+        "SELECT f.id FROM findings f ORDER BY COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at ASC, f.id ASC"
+    )
+    .is_some());
+}

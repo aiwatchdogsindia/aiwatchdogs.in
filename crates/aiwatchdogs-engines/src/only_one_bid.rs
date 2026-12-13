@@ -543,49 +543,67 @@ fn ist_offset() -> FixedOffset {
     FixedOffset::east_opt(IST_OFFSET_SECS).expect("valid IST +05:30 offset")
 }
 
-fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
+fn parse_datetime(val: Option<&Value>) -> Option<NaiveDateTime> {
     let raw = val_to_str(val).trim().to_string();
     let low = raw.to_lowercase();
     if raw.is_empty() || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none") {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&raw) {
-        return Some(dt.with_timezone(&ist_offset()).date_naive());
+        return Some(dt.with_timezone(&ist_offset()).naive_local());
     }
     if let Some(prefix) = raw.strip_suffix('z') {
         let cand = format!("{prefix}+00:00");
         if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&cand) {
-            return Some(dt.with_timezone(&ist_offset()).date_naive());
+            return Some(dt.with_timezone(&ist_offset()).naive_local());
         }
     }
-    let head = raw.split('T').next().unwrap_or(&raw).trim();
-    if let Ok(d) = NaiveDate::parse_from_str(head, "%Y-%m-%d") {
-        return Some(d);
+    for tz_fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(&raw, tz_fmt) {
+            return Some(dt.with_timezone(&ist_offset()).naive_local());
+        }
     }
     const DT_FMTS: &[&str] = &[
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
         "%d-%b-%Y %I:%M %p",
         "%d-%b-%Y %H:%M",
         "%d/%b/%Y %I:%M %p",
+        "%d/%b/%Y %H:%M",
         "%d-%m-%Y %H:%M:%S",
         "%d-%m-%Y %H:%M",
         "%d/%m/%Y %H:%M:%S",
         "%d/%m/%Y %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
     ];
     for fmt in DT_FMTS {
         if let Ok(dtm) = NaiveDateTime::parse_from_str(&raw, fmt) {
-            return Some(dtm.date());
+            return Some(dtm);
         }
     }
-    const D_FMTS: &[&str] = &["%d-%b-%Y", "%d/%b/%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"];
+    const D_FMTS: &[&str] = &[
+        "%Y-%m-%d", "%d-%b-%Y", "%d/%b/%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d",
+    ];
     for fmt in D_FMTS {
-        if let Ok(d) = NaiveDate::parse_from_str(head, fmt) {
-            return Some(d);
+        if let Ok(d) = NaiveDate::parse_from_str(&raw, fmt) {
+            return d.and_hms_opt(0, 0, 0);
+        }
+    }
+    if let Some((head, _)) = raw.split_once('T') {
+        if let Ok(d) = NaiveDate::parse_from_str(head.trim(), "%Y-%m-%d") {
+            return d.and_hms_opt(0, 0, 0);
         }
     }
     None
+}
+
+fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
+    parse_datetime(val).map(|dt| dt.date())
 }
 
 fn normalize_fy(raw_fy: Option<&Value>, fallback_date: Option<NaiveDate>) -> String {
@@ -907,8 +925,24 @@ fn extract_award_entries_and_suppliers(
                     };
                     let snorm = add_supplier(&s_name);
                     if !snorm.is_empty() {
-                        awd_supplier_names.push(clean_str(&s_name, 200));
-                        if !awd_supplier_norms.contains(&snorm) {
+                        if let Some(pos) = awd_supplier_norms
+                            .iter()
+                            .position(|existing| existing == &snorm)
+                        {
+                            let (_, ref mut existing_amt, ref mut existing_share) =
+                                awd_supplier_meta[pos];
+                            *existing_amt = match (*existing_amt, s_amt) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                            *existing_share = match (*existing_share, s_share) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                        } else {
+                            awd_supplier_names.push(clean_str(&s_name, 200));
                             awd_supplier_norms.push(snorm.clone());
                             awd_supplier_meta.push((snorm, s_amt, s_share));
                         }
@@ -933,8 +967,14 @@ fn extract_award_entries_and_suppliers(
                     reported_supplier_total += sum_amts;
                     if awd_supplier_meta.len() == 1 {
                         let (ref snorm, explicit_amt, _) = awd_supplier_meta[0];
-                        *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) +=
-                            explicit_amt.unwrap_or(ai).min(ai);
+                        // Only honor an explicit sole-supplier amount when it reconciles
+                        // to the award value within a paisa; never let amount_inr: 0 or a
+                        // partial supplier amount wipe sole-supplier award attribution.
+                        let attributed = match explicit_amt {
+                            Some(sa) if sa > 0.0 && (sa - ai).abs() <= 0.01 => sa,
+                            _ => ai,
+                        };
+                        *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) += attributed;
                     } else if awd_supplier_meta.len() > 1 {
                         let all_amts = awd_supplier_meta.iter().all(|(_, a, _)| a.is_some());
                         let all_shares = awd_supplier_meta.iter().all(|(_, _, sh)| sh.is_some());
@@ -1194,14 +1234,20 @@ fn extract_row(
     } else {
         let br = parse_int_strict(get_field(rec, "bid_count", field_map));
         let mut qb = parse_int_strict(get_field(rec, "qualified_bid_count", field_map));
-        // A disabled or explicitly mapped column must never fall through to
-        // status inference. A recorded zero remains meaningful even on partial lists.
-        if qb != Some(0) && !inconsistent_bid_counts(br, qb) {
+        let explicit_qb_unknown = rec.get("qualified_bid_count_unknown")
+            == Some(&Value::Bool(true))
+            || rec.get("bidder_status_incomplete") == Some(&Value::Bool(true));
+        if explicit_qb_unknown && !inconsistent_bid_counts(br, qb) {
+            // Explicit incomplete/unknown qualification status overrides even a
+            // placeholder qualified_bid_count == 0 so multi-bidder records do not
+            // emit false zero-bidder or single-bidder outcomes.
+            qb = None;
+        } else if qb != Some(0) && !inconsistent_bid_counts(br, qb) {
+            // A disabled or explicitly mapped column must never fall through to
+            // status inference. A recorded zero without an explicit unknown/incomplete
+            // flag remains meaningful even on partial lists.
             let (derived_q, has_unjudged_bidder) = inspect_raw_bids_qualification(rec, br);
-            if has_unjudged_bidder
-                || rec.get("qualified_bid_count_unknown") == Some(&Value::Bool(true))
-                || rec.get("bidder_status_incomplete") == Some(&Value::Bool(true))
-            {
+            if has_unjudged_bidder {
                 qb = None;
             } else if qb.is_none() && !field_map.contains_key("qualified_bid_count") {
                 qb = derived_q;
@@ -1294,20 +1340,39 @@ fn extract_row(
         (None, "unrecorded".to_string())
     };
 
-    let pub_dt = parse_date(get_field(rec, "publish_date", field_map));
-    let close_dt = parse_date(get_field(rec, "close_date", field_map));
+    let pub_dtm = parse_datetime(get_field(rec, "publish_date", field_map));
+    let close_dtm = parse_datetime(get_field(rec, "close_date", field_map));
+    let pub_dt = pub_dtm.map(|dt| dt.date());
+    let close_dt = close_dtm.map(|dt| dt.date());
     let award_dt = parse_date(get_field(rec, "award_date", field_map));
 
-    let raw_window =
-        parse_int_strict(get_field(rec, "bid_window_days", field_map)).filter(|&d| d >= 0);
-    let bid_window_days = if let (Some(p), Some(c)) = (pub_dt, close_dt) {
+    let (explicit_window, duration_fallback) = if field_map.contains_key("bid_window_days") {
+        (
+            parse_int_strict(get_field(rec, "bid_window_days", field_map)).filter(|&d| d >= 0),
+            None,
+        )
+    } else {
+        (
+            parse_int_strict(first_non_blank_path(
+                rec,
+                &["bid_window_days", "window_days"],
+            ))
+            .filter(|&d| d >= 0),
+            parse_int_strict(first_non_blank_path(
+                rec,
+                &["tender/tenderPeriod/durationInDays"],
+            ))
+            .filter(|&d| d >= 0),
+        )
+    };
+    let bid_window_days = if let (Some(p), Some(c)) = (pub_dtm, close_dtm) {
         if c < p {
             None
         } else {
-            raw_window.or_else(|| Some((c - p).num_days()))
+            explicit_window.or_else(|| Some((c - p).num_days()))
         }
     } else {
-        raw_window
+        explicit_window.or(duration_fallback)
     };
 
     let category = {
@@ -5591,5 +5656,104 @@ mod tests {
             out_sib.engine_meta["reason"],
             json!("non_finite_award_total")
         );
+    }
+
+    #[test]
+    fn dec13_audit_supplier_reconciliation_unknown_qb_and_datetime_bid_windows() {
+        // 1. PR #273: single-supplier amount_inr: 0 or partial amount must NOT wipe or under-attribute award.
+        for sup_amt in [0.0, 2_000_000.0] {
+            let row = rec(json!({
+                "awards": [{
+                    "value": {"amount": 10_000_000.0, "currency": "INR"},
+                    "suppliers": [{"name": "Sole Builders", "amount_inr": sup_amt}]
+                }]
+            }));
+            let ext = extract_award_entries_and_suppliers(&row, "", None, "", 1, "");
+            assert_eq!(ext.supplier_values_inr["sole builders"], 10_000_000.0);
+        }
+
+        // 2. PR #273: duplicate normalized suppliers within one award aggregate amounts & deduplicate identity.
+        let dup_amt_row = rec(json!({
+            "awards": [{
+                "value": {"amount": 10_000_000.0, "currency": "INR"},
+                "suppliers": [
+                    {"name": "Alpha Infra", "amount_inr": 4_000_000.0},
+                    {"name": "Alpha Infra.", "amount_inr": 2_000_000.0},
+                    {"name": "Beta Works", "amount_inr": 4_000_000.0}
+                ]
+            }]
+        }));
+        let ext_dup = extract_award_entries_and_suppliers(&dup_amt_row, "", None, "", 1, "");
+        assert!(!ext_dup.consortium_split_assumed_equal);
+        assert_eq!(ext_dup.supplier_values_inr["alpha infra"], 6_000_000.0);
+        assert_eq!(ext_dup.supplier_values_inr["beta works"], 4_000_000.0);
+        assert_eq!(ext_dup.awards[0].suppliers.len(), 2);
+
+        // 3. PR #274: qualified_bid_count_unknown / bidder_status_incomplete honored even when qb == 0.
+        for flag in ["qualified_bid_count_unknown", "bidder_status_incomplete"] {
+            let mut row = rec(json!({
+                "tender_id": "T-QB-UNK-0",
+                "buyer_name": "PWD",
+                "vendor_name": "Alpha",
+                "procurement_method": "open",
+                "bid_count": 3,
+                "qualified_bid_count": 0,
+                "award_value_inr": 5_000_000.0
+            }));
+            row.insert(flag.into(), json!(true));
+            let ctx = base_ctx(json!({
+                "case_key": "qb-unk-0",
+                "audit_mode": "single_bidder",
+                "record_selector": {"match_field": "tender_id", "match_value": "T-QB-UNK-0"}
+            }));
+            let out = run_p7(&[row], &ctx).expect("p7 qb unknown 0");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 1);
+            assert_eq!(out.unevaluable_count, 0);
+        }
+
+        // 4. PR #297: RFC3339 / naive ISO datetimes preserve time-of-day in bid_window_days.
+        let fm = HashMap::new();
+        // 16 hours = 0.67 days -> 0 full days (NOT 1).
+        let sub_day = rec(json!({
+            "tender_id": "T-DT-1",
+            "tender_start_date": "2025-01-01T17:00:00Z",
+            "tender_end_date": "2025-01-02T09:00:00Z",
+            "bid_count": 1
+        }));
+        let er1 = extract_row(&sub_day, 1, &fm, "India", "FY2024-25", false);
+        assert_eq!(er1.bid_window_days, Some(0));
+
+        // 13.5 days -> 13 full days (NOT 14).
+        let thirteen_half = rec(json!({
+            "tender_id": "T-DT-2",
+            "tender_start_date": "2025-01-01T12:00:00",
+            "tender_end_date": "2025-01-15T00:00:00",
+            "bid_count": 1
+        }));
+        let er2 = extract_row(&thirteen_half, 1, &fm, "India", "FY2024-25", false);
+        assert_eq!(er2.bid_window_days, Some(13));
+
+        // Reversed same-day timestamps -> None (NOT 0).
+        let reversed = rec(json!({
+            "tender_id": "T-DT-3",
+            "tender_start_date": "2025-01-01T17:00:00Z",
+            "tender_end_date": "2025-01-01T09:00:00Z",
+            "bid_window_days": 0,
+            "bid_count": 1
+        }));
+        let er3 = extract_row(&reversed, 1, &fm, "India", "FY2024-25", false);
+        assert_eq!(er3.bid_window_days, None);
+
+        // Pre-computed bid_window_days preserved when dates are valid non-inverted.
+        let precomputed = rec(json!({
+            "tender_id": "T-DT-4",
+            "tender_start_date": "2025-01-01",
+            "tender_end_date": "2025-01-15",
+            "bid_window_days": 13,
+            "bid_count": 1
+        }));
+        let er4 = extract_row(&precomputed, 1, &fm, "India", "FY2024-25", false);
+        assert_eq!(er4.bid_window_days, Some(13));
     }
 }

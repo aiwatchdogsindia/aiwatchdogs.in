@@ -356,21 +356,60 @@ fn has_ascii_digit(s: &str) -> bool {
 }
 
 /// When counts are vertically centered in a PDF cell, extraction can put
-/// the last line of a wrapped name *after* the numbers. Only move that line
-/// when it completes a recognized name and has no counts of its own.
-fn complete_centered_row(row: &str, suffix: &str, cols: usize) -> Option<String> {
-    if has_ascii_digit(suffix) || !has_trailing_int_cols(row, cols) {
+/// the last line(s) of a wrapped name *after* the numbers. Consume 1–3
+/// trailing digit-free non-header lines when they complete a recognized name
+/// (including extending a partial UT alias like "Dadra & Nagar Haveli" with
+/// "& Daman & Diu").
+fn complete_centered_row(
+    row: &str,
+    following: &[String],
+    cols: usize,
+    is_skippable_header: impl Fn(&str) -> bool,
+) -> Option<(String, usize)> {
+    if !has_trailing_int_cols(row, cols) {
         return None;
     }
     let prefix = leading_name_before_int_cols(row, cols);
-    if prefix.is_empty() || is_known_state_or_ut_key(&canonical_state_key(&prefix)) {
+    if prefix.is_empty() {
         return None;
     }
-    let name = format!("{prefix} {suffix}");
-    if !is_known_state_or_ut_key(&canonical_state_key(&name)) {
+    let prefix_key = canonical_state_key(&prefix);
+    let prefix_known = is_known_state_or_ut_key(&prefix_key);
+    let max_take = following
+        .iter()
+        .take(3)
+        .take_while(|ln| !has_ascii_digit(ln) && !is_skippable_header(ln))
+        .count();
+    if max_take == 0 {
         return None;
     }
-    Some(format!("{name}{}", &row[prefix.len()..]))
+    for take in (1..=max_take).rev() {
+        let suffix = following[..take].join(" ");
+        let name = format!("{prefix} {suffix}");
+        let combined_key = canonical_state_key(&name);
+        if !is_known_state_or_ut_key(&combined_key) {
+            continue;
+        }
+        if prefix_known {
+            if combined_key != prefix_key {
+                continue;
+            }
+            let starts_with_conj = suffix.starts_with('&')
+                || suffix
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("and"));
+            let followed_by_bare_nums = following.get(take).is_some_and(|next| {
+                has_trailing_int_cols(next, cols)
+                    && leading_name_before_int_cols(next, cols).is_empty()
+            });
+            if !starts_with_conj && followed_by_bare_nums {
+                continue;
+            }
+        }
+        return Some((format!("{name}{}", &row[prefix.len()..]), take));
+    }
+    None
 }
 
 /// Merge multi-line wrapped State/UT names (up to 5 lines total).
@@ -412,10 +451,12 @@ pub fn merge_wrapped_table_lines(text: &str, min_cols: usize) -> Vec<String> {
             }
         }
         i += 1;
-        if i < max_j {
-            if let Some(completed) = complete_centered_row(&row, &lines[i], min_cols) {
+        if i < lines.len() {
+            if let Some((completed, consumed)) =
+                complete_centered_row(&row, &lines[i..], min_cols, is_skippable_header)
+            {
                 row = completed;
-                i += 1;
+                i += consumed;
             }
         }
         merged.push(row);
@@ -474,19 +515,62 @@ pub fn extract_udise_table_rows(
 
 type UdiseTableRows = HashMap<String, (String, Vec<i64>)>;
 
-static TABLE_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)^[^\S\r\n]*table[^\S\r\n]+[0-9]+(?:\.[0-9]+)+[\w.-]*").unwrap()
+static TABLE_HEADING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^[^\S\r\n]*table[^\S\r\n]+[0-9]+(?:\.[0-9]+)+\w*").unwrap());
+static REPORT_YEAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b((?:19|20)[0-9]{2})\s*[-–—/]\s*(?:((?:19|20)[0-9]{2})|([0-9]{2}))\b").unwrap()
 });
-static REPORT_YEAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b((?:19|20)[0-9]{2})\s*[-–—/]\s*([0-9]{2})\b").unwrap());
 static SINGLE_TEACHER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bsingle[\s-]+teachers?\b").unwrap());
 static GOVERNMENT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bgovernment\b").unwrap());
+static EXCLUDED_MANAGEMENT_CLAUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\(\s*(?:excluding|excl\.?|other\s+than|except)\b[^)]*\)|\b(?:excluding|excl\.?|other\s+than|except)\s+(?:(?:non[\s–—-]*government|government[\s-]+aided|govt\.?[\s-]+aided|aided|unaided|private|others?|and|or|,)\s*)+)",
+    )
+    .unwrap()
+});
 static OTHER_MANAGEMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:non[\s–—-]*government|aided|unaided|private|all\s+managements?)\b")
         .unwrap()
 });
+
+fn is_column_index_row(line: &str) -> bool {
+    let nums: Option<Vec<u32>> = line
+        .split_whitespace()
+        .map(|t| t.parse::<u32>().ok())
+        .collect();
+    let Some(nums) = nums else {
+        return false;
+    };
+    nums.len() >= 2 && (nums[0] == 1 || nums[0] == 2) && nums.windows(2).all(|w| w[1] == w[0] + 1)
+}
+
+fn normalized_report_years(text: &str) -> Vec<String> {
+    REPORT_YEAR_RE
+        .captures_iter(text)
+        .filter_map(|caps| {
+            let start = caps.get(1)?.as_str();
+            let start_y: u32 = start.parse().ok()?;
+            let end2 = if let Some(full_end) = caps.get(2) {
+                let full_end_s = full_end.as_str();
+                let full_end_y: u32 = full_end_s.parse().ok()?;
+                if full_end_y != start_y + 1 {
+                    return None;
+                }
+                &full_end_s[2..]
+            } else {
+                let short_end = caps.get(3)?.as_str();
+                let end_y2: u32 = short_end.parse().ok()?;
+                if end_y2 != (start_y + 1) % 100 {
+                    return None;
+                }
+                short_end
+            };
+            Some(format!("{start}-{end2}"))
+        })
+        .collect()
+}
 
 fn find_table_page_and_rows(
     pages: &BTreeMap<i64, String>,
@@ -498,6 +582,10 @@ fn find_table_page_and_rows(
 ) -> Option<(i64, UdiseTableRows)> {
     // The contents and neighbouring tables can repeat labels and have rows
     // of the same width. Require the label *before* this table's data.
+    let target_year = normalized_report_years(academic_year)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| academic_year.to_string());
     pages
         .get_key_value(&preferred_page)
         .into_iter()
@@ -512,19 +600,22 @@ fn find_table_page_and_rows(
                 let section = &txt[heading.start()..end];
                 let header = section
                     .lines()
-                    .take_while(|line| !has_trailing_int_cols(line, expected_cols))
+                    .take_while(|line| {
+                        is_column_index_row(line) || !has_trailing_int_cols(line, expected_cols)
+                    })
                     .collect::<Vec<_>>()
                     .join(" ");
                 let matches_scope = if table_prefix == "Table 2.2" {
                     SINGLE_TEACHER_RE.is_match(&header)
                 } else {
-                    GOVERNMENT_RE.is_match(&header) && !OTHER_MANAGEMENT_RE.is_match(&header)
+                    let scoped_header = EXCLUDED_MANAGEMENT_CLAUSE_RE.replace_all(&header, " ");
+                    GOVERNMENT_RE.is_match(&scoped_header)
+                        && !OTHER_MANAGEMENT_RE.is_match(&scoped_header)
                 };
-                if !matches_scope
-                    || REPORT_YEAR_RE
-                        .captures_iter(&header)
-                        .any(|year| format!("{}-{}", &year[1], &year[2]) != academic_year)
-                {
+                let header_years = normalized_report_years(&header);
+                let year_mismatch =
+                    !header_years.is_empty() && !header_years.iter().any(|y| y == &target_year);
+                if !matches_scope || year_mismatch {
                     continue;
                 }
                 let rows = extract_udise_table_rows(section, expected_cols);
@@ -2103,6 +2194,102 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
         assert!(
             aiwatchdogs_core::safety::scan_forbidden_terms(&lbl).is_empty(),
             "truncated P5 label must pass neutrality lint: {lbl}"
+        );
+    }
+
+    #[test]
+    fn wrapped_partial_ut_alias_and_multiline_trailing_suffixes_do_not_corrupt_next_state() {
+        // 1. Wrapped "Dadra & Nagar Haveli" + "& Daman & Diu" must not leave "& Daman & Diu"
+        //    orphaned to corrupt the wrapped "Jammu & Kashmir" row that follows.
+        let page1 = "\
+Table 2.2: Single Teacher
+Dadra & Nagar Haveli 433 146825 5288 28 12 339 0 0 0 0
+& Daman & Diu
+Jammu &
+Kashmir 28805 2700000 170000 16 6 94 100 50 1200 20000
+";
+        let rows1 = extract_udise_table_rows(page1, 10);
+        assert_eq!(rows1["dadra-nagar-haveli-daman-diu"].1[0], 433);
+        assert_eq!(rows1["jammu-kashmir"].1[0], 28805);
+        assert_eq!(rows1.len(), 2);
+
+        // 2. Two-line trailing suffix after counts ("and Daman" + "& Diu").
+        let page2 = "\
+Table 2.2: Single Teacher
+Dadra & Nagar Haveli 433 146825 5288 28 12 339 0 0 0 0
+and Daman
+& Diu
+Jammu &
+Kashmir 28805 2700000 170000 16 6 94 100 50 1200 20000
+";
+        let rows2 = extract_udise_table_rows(page2, 10);
+        assert_eq!(rows2["dadra-nagar-haveli-daman-diu"].1[0], 433);
+        assert_eq!(rows2["jammu-kashmir"].1[0], 28805);
+        assert_eq!(rows2.len(), 2);
+
+        // 3. Partial "Andaman & Nicobar" + "Islands" trailing line.
+        let page3 = "\
+Table 2.2: Single Teacher
+Andaman & Nicobar 410 50000 3000 17 7 122 0 0 5 100
+Islands
+Andhra Pradesh 60000 7000000 300000 23 5 117 10 5 1000 20000
+";
+        let rows3 = extract_udise_table_rows(page3, 10);
+        assert_eq!(rows3["andaman-nicobar-islands"].1[0], 410);
+        assert_eq!(rows3["andhra-pradesh"].1[0], 60000);
+        assert_eq!(rows3.len(), 2);
+
+        // 4. Legacy single-line pre-merger "Dadra & Nagar Haveli" row without trailing Daman & Diu.
+        let page4 = "\
+Table 2.2: Single Teacher
+Dadra & Nagar Haveli 300 50000 2000 25 7 167 0 0 5 100
+Delhi 5000 1000000 50000 20 10 200 0 0 10 200
+";
+        let rows4 = extract_udise_table_rows(page4, 10);
+        assert_eq!(rows4["dadra-nagar-haveli-daman-diu"].1[0], 300);
+        assert_eq!(rows4["delhi"].1[0], 5000);
+    }
+
+    #[test]
+    fn table_heading_punctuation_report_years_column_numbers_and_excluding_clause() {
+        let mut pages = school_pages("Jharkhand");
+        // Table 2.2. trailing dot + bare column-number row before "Single Teacher" subheader + comparison years
+        let r22 = pages[&32].lines().nth(1).unwrap().to_string();
+        pages.insert(
+            32,
+            format!(
+                "Table 2.2. State highlights (2024-25 vs 2025-26)\n1 2 3 4 5 6 7 8 9 10 11\nSchools with Single Teacher\n{r22}"
+            ),
+        );
+        // Table 3.3 with 4-digit end year and "(excluding Government Aided and Private)"
+        let r33 = pages[&42].lines().nth(1).unwrap().to_string();
+        pages.insert(
+            42,
+            format!(
+                "Table 3.3 - Schools 2025-2026: Government (excluding Government Aided and Private)\n{r33}"
+            ),
+        );
+        // Table 4.3 with comparison range "2023-24 to 2025-26"
+        let r43 = pages[&54].lines().nth(1).unwrap().to_string();
+        pages.insert(
+            54,
+            format!("Table 4.3. Teachers, 2023-24 to 2025-26: Government\n{r43}"),
+        );
+        let m = extract_state_metrics_from_pages(&pages, "2025-26", "Jharkhand", None, None)
+            .expect("must parse Table 2.2./3.3/4.3 with col numbers, comparison years, and excluding clause");
+        assert_eq!(m.single_teacher_schools, 9827);
+        assert_eq!(m.gov_total_schools, 35788);
+
+        // Wrong 4-digit end year ("2024-2025" when expecting "2025-26") must still be rejected.
+        let mut wrong_year = school_pages("Jharkhand");
+        let r52 = wrong_year[&86].lines().nth(1).unwrap().to_string();
+        wrong_year.insert(
+            86,
+            format!("Table 5.2: Enrolments, 2024-2025: Government\n{r52}"),
+        );
+        assert!(
+            extract_state_metrics_from_pages(&wrong_year, "2025-26", "Jharkhand", None, None)
+                .is_none()
         );
     }
 }

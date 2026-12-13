@@ -301,7 +301,6 @@ fn render_inner(finding: &Value) -> (String, String) {
     let rule = clean_val(finding.get("rule_triggered")).to_ascii_uppercase();
     let category = clean_val(m.get("signal_category")).to_ascii_lowercase();
     let recorded = clean_val(m.get("recorded_status"));
-    let status = crate::parliament::normalize_recorded_status(&recorded);
     // Legacy reports may have a rule without a register label. Never let an
     // old rule or a numeric duration override an explicit register decision.
     let status = if recorded.is_empty() {
@@ -315,7 +314,7 @@ fn render_inner(finding: &Value) -> (String, String) {
             _ => "unknown",
         }
     } else {
-        status.as_str()
+        crate::parliament::canonical_recorded_status(&recorded)
     };
     let text_status = clean_val(m.get("followup_text_status")).to_ascii_lowercase();
 
@@ -511,5 +510,34 @@ mod tests {
             "{pending}"
         );
         assert_eq!(briefing("unknown", "readable_ir_pdf", json!(20)).trim(), "");
+    }
+
+    #[test]
+    fn legacy_recorded_status_aliases_render_plain_briefs_instead_of_blank() {
+        for (legacy_status, expected_phrase) in [
+            ("implemented", "fully implemented"),
+            ("fulfilled", "fully implemented"),
+            ("partly_fulfilled", "partly implemented"),
+            ("partially fulfilled", "partly implemented"),
+            ("partially implemented", "partly implemented"),
+            ("in progress", "pending"),
+            ("under consideration", "pending"),
+            ("not fulfilled", "pending"),
+            ("not_fulfilled", "pending"),
+            ("pending", "pending"),
+            ("dropped", "dropped"),
+            ("withdrawn", "dropped"),
+            ("lapsed", "dropped"),
+        ] {
+            let rendered = briefing(legacy_status, "readable_ir_pdf", json!(14));
+            assert!(
+                !rendered.trim().is_empty() && rendered.contains(expected_phrase),
+                "legacy status {legacy_status:?} rendered {rendered:?}"
+            );
+        }
+        assert_eq!(
+            briefing("NOT PENDING", "readable_ir_pdf", json!(14)).trim(),
+            ""
+        );
     }
 }

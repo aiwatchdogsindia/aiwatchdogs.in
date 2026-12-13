@@ -260,11 +260,11 @@ static P9_REF_DMY_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b").expect("valid static regex")
 });
 static P9_REF_D_MON_Y_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?,?\s+(\d{4})\b")
+    Regex::new(r"(?i)\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?,?\s+(\d{4})\b")
         .expect("valid static regex")
 });
 static P9_REF_MON_D_Y_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2}),?\s+(\d{4})\b")
+    Regex::new(r"(?i)\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b")
         .expect("valid static regex")
 });
 static P9_NOTICE_DATED_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1454,12 +1454,15 @@ fn mask_dates_and_times(text: &str) -> String {
     let normalized = DASH_VARIANTS_RE.replace_all(&folded, "-");
     // Leave a separator when masking a date. Removing it completely could
     // attach an adjacent number to a label on the other side of the date.
-    let s0 = P9_REF_ORDINAL_RE.replace_all(&normalized, " | ");
-    let s1 = P9_REF_ISO_RE.replace_all(&s0, " | ");
+    // Mask full month-name dates (including optional ordinal suffixes like
+    // "June 18th, 2024" or "18th June, 2024") BEFORE standalone ordinals so
+    // replacing "18th" cannot leave the year unmasked as a spurious number.
+    let s1 = P9_REF_ISO_RE.replace_all(&normalized, " | ");
     let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " | ");
     let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " | ");
     let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " | ");
-    TIME_SPAN_RE.replace_all(&s4, " | ").into_owned()
+    let s5 = P9_REF_ORDINAL_RE.replace_all(&s4, " | ");
+    TIME_SPAN_RE.replace_all(&s5, " | ").into_owned()
 }
 
 fn verify_delay_days(delay_days: i64, text: &str) -> bool {
@@ -5660,5 +5663,41 @@ mod tests {
         let out_same = run_p9(&primary_only_flagged, &ctx_same).expect("p9 same url");
         assert_eq!(out_same.leads.len(), 1);
         assert_eq!(out_same.unevaluable_count, 0);
+    }
+
+    #[test]
+    fn p9_masks_ordinal_month_dates_before_standalone_ordinals() {
+        // Month-day-year with ordinal suffix must mask the whole date including the year
+        // so the year cannot match as a candidate count or delay duration.
+        assert!(!verify_affected_candidates(
+            2024,
+            "On June 18th, 2024 candidates appeared for the UGC-NET examination."
+        ));
+        assert!(!verify_affected_candidates(
+            2024,
+            "On 18th June, 2024 candidates appeared for the UGC-NET examination."
+        ));
+        assert!(!verify_affected_candidates(
+            2026,
+            "Results declared on 13th May, 2026 candidates may check portal."
+        ));
+        assert!(!verify_delay_days(
+            2024,
+            "The examination was postponed on June 18th, 2024 days notice."
+        ));
+        // Real counts and delays alongside ordinal dates still verify cleanly, and
+        // standalone ordinals remain masked.
+        assert!(verify_affected_candidates(
+            908_580,
+            "On June 18th, 2024, in the 2nd shift, 908,580 candidates appeared for UGC-NET."
+        ));
+        assert!(!verify_affected_candidates(
+            2,
+            "On 18th June, 2024, 2nd shift candidates appeared."
+        ));
+        assert!(verify_delay_days(
+            45,
+            "Scheduled on 18th June, 2024, the exam was postponed by 45 days."
+        ));
     }
 }

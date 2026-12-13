@@ -884,12 +884,12 @@ test('RTI drawer withholds filing actions on a draft or finding hold and keeps a
   const { normalizeFinding } = mods['src/api/client.ts'];
   api.recordFindingView = async () => {};
   try {
-    for (const [status, editorial, draftStatus, held] of [
-      ['verified', 'none', 'quarantined', true],
-      ['verified', 'none', 'editorial_hold', true],
-      ['verified', 'under_review', 'draft', true],
-      ['disputed', 'none', 'draft', true],
-      ['verified', 'restored', 'draft', false],
+    for (const [status, editorial, draftStatus, holdKind] of [
+      ['verified', 'none', 'quarantined', 'editorial'],
+      ['verified', 'none', 'editorial_hold', 'editorial'],
+      ['verified', 'under_review', 'draft', 'editorial'],
+      ['disputed', 'none', 'draft', 'disputed'],
+      ['verified', 'restored', 'draft', null],
     ]) {
       const finding = normalizeFinding({
         id: 'f-rti', status, editorial_status: editorial, title: 'Public record',
@@ -905,8 +905,13 @@ test('RTI drawer withholds filing actions on a draft or finding hold and keeps a
       try {
         await mounted.act(async () => { await flushMicrotasks(6); });
         const text = mounted.container.textContent || '';
-        if (held) {
-          assert.match(text, /Editorial Hold/i);
+        if (holdKind) {
+          if (holdKind === 'editorial') {
+            assert.match(text, /Editorial Hold:/);
+          } else {
+            assert.match(text, /Peer Dispute Hold:/);
+            assert.doesNotMatch(text, /Editorial Hold:/);
+          }
           assert.doesNotMatch(text, /Filing Guide|rtionline\.gov\.in|Refresh Draft|Copy Text|Download \.txt/);
           if (draftStatus === 'quarantined') assert.doesNotMatch(text, /Records request fixture/);
         } else {

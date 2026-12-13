@@ -51,6 +51,18 @@ fn read_digest(objects: &[&Value], keys: &[&str]) -> Result<Option<String>, HubE
     Ok(digest)
 }
 
+/// Read a validated 64-character lowercase hex SHA-256 strictly from top-level keys
+/// (never descending into unvalidated `context`), returning `None` if absent or malformed.
+pub(crate) fn top_level_digest(obj: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|&k| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+    })
+}
+
 pub(crate) struct Digests {
     pub primary: Option<String>,
     pub secondary: Option<String>,
@@ -65,6 +77,16 @@ impl Digests {
         })
     }
 
+    /// Best-effort variant used on `dispute` verdicts so a malformed pin stored on a DB task
+    /// row never blocks peers from disputing the finding.
+    pub fn task_lenient(payload: &Value) -> Self {
+        let objects = &[payload, &payload["context"]];
+        Self {
+            primary: read_digest(objects, PRIMARY_PINS).ok().flatten(),
+            secondary: read_digest(objects, SECONDARY_PINS).ok().flatten(),
+        }
+    }
+
     /// Expectations are never observations. Only accept a reviewer's own
     /// reported values here, including aliases from earlier CLI versions.
     pub fn observed(objects: &[&Value]) -> Result<Self, HubError> {
@@ -75,6 +97,7 @@ impl Digests {
                     "artifact_sha256",
                     "observed_artifact_sha256",
                     "observed_sha256",
+                    "sha256",
                 ],
             )?,
             secondary: read_digest(

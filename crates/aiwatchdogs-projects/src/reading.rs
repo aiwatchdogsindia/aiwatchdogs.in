@@ -37,10 +37,20 @@ pub fn discovery_reading_settings(payload: &Value) -> Map<String, Value> {
     if let Some(question) = discovery.get("audit_question").and_then(Value::as_str) {
         fields.insert("audit_question".into(), json!(question));
     }
-    fields
-        .entry("document_type")
-        .or_insert(json!("public_record"));
-    fields.entry("min_rows").or_insert(json!(1));
+    if fields
+        .get("document_type")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        fields.insert("document_type".into(), json!("public_record"));
+    }
+    if fields
+        .get("min_rows")
+        .and_then(Value::as_u64)
+        .is_none_or(|n| !(1..=MAX_EXTRACTION_ROWS as u64).contains(&n))
+    {
+        fields.insert("min_rows".into(), json!(1));
+    }
     fields
 }
 
@@ -105,6 +115,25 @@ mod tests {
             json!({
                 "min_rows":3, "numeric_fields":["wards"], "document_type":"public_record",
                 "audit_question":"Which districts are covered?"
+            })
+        );
+    }
+
+    #[test]
+    fn discovery_reading_settings_replaces_blank_document_type_and_nonpositive_min_rows() {
+        let payload = json!({"context":{"discovery":{
+            "audit_question":"Which districts are covered?",
+            "extraction_schema": {
+                "document_type": "   ",
+                "min_rows": 0
+            }
+        }}});
+        assert_eq!(
+            Value::Object(discovery_reading_settings(&payload)),
+            json!({
+                "document_type": "public_record",
+                "min_rows": 1,
+                "audit_question": "Which districts are covered?"
             })
         );
     }

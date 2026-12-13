@@ -154,6 +154,56 @@ fn normalize_clearance_metrics(
     ))
 }
 
+/// Deduplicate equivalent `evidence_path_key` entries inside `pages` for legacy pre-#345
+/// W1 CLI workers (e.g. `/` + `/en` or `/Contact` + `/contact/`), while keeping invalid/foreign
+/// URLs, >3-entry lists, and missing-homepage payloads intact so `validate_website_report`
+/// still rejects them.
+fn deduplicate_w1_observation_pages(obs: &mut Value) {
+    fn dedup_row(row: &mut Map<String, Value>) {
+        let Some(domain) = row
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(gigw_matrix::normalize_website_domain)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(pages) = row.get_mut("pages").and_then(Value::as_array_mut) else {
+            return;
+        };
+        if pages.len() <= 1 || pages.len() > 3 {
+            return;
+        }
+        let mut seen = HashSet::new();
+        pages.retain(|item| {
+            let Some(raw) = item.as_str() else {
+                return true;
+            };
+            if gigw_matrix::public_evidence_url(raw, &domain).as_deref() != Ok(raw) {
+                return true;
+            }
+            let Some(key) = gigw_matrix::evidence_path_key(raw) else {
+                return true;
+            };
+            seen.insert(key)
+        });
+    }
+
+    if let Some(arr) = obs.as_array_mut() {
+        for item in arr.iter_mut().filter_map(Value::as_object_mut) {
+            dedup_row(item);
+        }
+    } else if let Some(obj) = obs.as_object_mut() {
+        if let Some(arr) = obj.get_mut("observations").and_then(Value::as_array_mut) {
+            for item in arr.iter_mut().filter_map(Value::as_object_mut) {
+                dedup_row(item);
+            }
+        } else {
+            dedup_row(obj);
+        }
+    }
+}
+
 fn settlement_key(header: Option<&str>, payload: &Value) -> Result<Option<String>, HubError> {
     let header = header.map(str::trim).filter(|s| !s.is_empty());
     let body = match payload.get("idempotency_key") {
@@ -753,7 +803,7 @@ impl DeskService {
         financial_quantity_type: &str,
         source_release_task_id: Option<&str>,
         now: &str,
-    ) -> Result<(), DbError> {
+    ) -> Result<usize, DbError> {
         // VB-H15: Cap total spawned peer_verify tasks per finding to stop replacement-slot flooding.
         let capacity = PeerReviewCapacity::load(tx, finding_id, "").await?;
         let to_spawn = count.min(capacity.remaining);
@@ -796,7 +846,7 @@ impl DeskService {
             )
             .await?;
         }
-        Ok(())
+        Ok(to_spawn)
     }
 
     /// Cleanly cancel remaining open `peer_verify` tasks for a settled finding WITHOUT marking them
@@ -913,13 +963,17 @@ impl DeskService {
         let jurisdiction = finding_row.get_str("jurisdiction");
         let fiscal_year = finding_row.get_str("fiscal_year");
         let method = finding_row.get_str("methodology_code");
-        let exposure = finding_row.get_f64("monetary_exposure_inr");
-        let authority = finding_row.get_str("suggested_authority");
-        let source_url = finding_row.get_str("source_url");
         let metrics = loads_json(
             finding_row.get_opt_str("anomaly_metrics_json").as_deref(),
             json!({}),
         );
+        let exposure = public_exposure_inr(
+            &method,
+            finding_row.get_f64("monetary_exposure_inr"),
+            &metrics,
+        );
+        let authority = finding_row.get_str("suggested_authority");
+        let source_url = finding_row.get_str("source_url");
 
         let citations = loads_json(
             finding_row.get_opt_str("citations_json").as_deref(),
@@ -1072,6 +1126,7 @@ impl DeskService {
                             let p_slug = prow.get_str("mission_slug");
                             let p_pl = p_payload.clone();
                             let loaded = tokio::task::spawn_blocking(move || {
+                                let _ = gigw_matrix::is_non_union_domain("");
                                 load_w1_expected_domains_from_disk(&pdir, &p_slug, &p_pl)
                             })
                             .await
@@ -1081,6 +1136,11 @@ impl DeskService {
                                 ))
                             })?;
                             preloaded_w1_expected = Some(loaded);
+                        } else {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                let _ = gigw_matrix::is_non_union_domain("");
+                            })
+                            .await;
                         }
                     } else if outcome == "reading_extraction"
                         && p_ttype != "peer_verify"
@@ -1997,7 +2057,7 @@ impl DeskService {
                     )
                     .await?;
 
-                    Self::spawn_peer_verify_tasks(
+                    let _spawned = Self::spawn_peer_verify_tasks(
                         &mut tx,
                         &fid,
                         &mid,
@@ -2377,11 +2437,12 @@ impl DeskService {
                         "outcome='observations' is only valid for primary W1 website audit tasks (got task_type='{task_type_low}', methodology='{method}')."
                     )));
                 }
-                let obs = payload
+                let mut obs = payload
                     .get("observations")
                     .cloned()
                     .unwrap_or_else(|| json!([]));
                 validate_submission_neutrality_and_pii(&obs, "observations")?;
+                deduplicate_w1_observation_pages(&mut obs);
                 if let Err(err) = gigw_matrix::validate_website_report(&obs) {
                     return Err(HubError::unprocessable(format!(
                         "Website observation report invalid: {err}"
@@ -2812,7 +2873,11 @@ impl DeskService {
                         }
                     }
                 }
-                let pins = Digests::task(&parent_task_payload)?;
+                let pins = if verdict == "confirm" {
+                    Digests::task(&parent_task_payload)?
+                } else {
+                    Digests::task_lenient(&parent_task_payload)
+                };
                 let mut source_changed = false;
                 let finding_prov = loads_json(
                     finding_row.get_opt_str("provenance_json").as_deref(),
@@ -2833,8 +2898,10 @@ impl DeskService {
                             .filter(|s| !s.is_empty())
                     })
                     .or_else(|| {
-                        crate::evidence::task_field(&finding_prov, crate::evidence::SECONDARY_PINS)
-                            .map(str::to_ascii_lowercase)
+                        crate::evidence::top_level_digest(
+                            &finding_prov,
+                            crate::evidence::SECONDARY_PINS,
+                        )
                     });
                 let Digests {
                     primary: ver_sha,
@@ -3327,7 +3394,7 @@ impl DeskService {
                                 target_votes_for_split.saturating_sub(eval.effective_votes);
                             let deficit = needed_votes.saturating_sub(open_slots);
                             if deficit > 0 {
-                                Self::spawn_peer_verify_tasks(
+                                let spawned = Self::spawn_peer_verify_tasks(
                                     &mut tx,
                                     &finding_id,
                                     &mid,
@@ -3343,7 +3410,7 @@ impl DeskService {
                                     &now,
                                 )
                                 .await?;
-                                if prev_finding_status != "needs_adjudication" {
+                                if spawned > 0 && prev_finding_status != "needs_adjudication" {
                                     let mut adj_ev = Map::new();
                                     adj_ev.insert("finding_id".into(), json!(finding_id));
                                     adj_ev.insert("mission_slug".into(), json!(mslug));
@@ -3432,7 +3499,7 @@ impl DeskService {
                             let remaining_needed = req_quorum.saturating_sub(eval.effective_votes);
                             if open_slots < remaining_needed {
                                 let deficit = remaining_needed - open_slots;
-                                Self::spawn_peer_verify_tasks(
+                                let _spawned = Self::spawn_peer_verify_tasks(
                                     &mut tx,
                                     &finding_id,
                                     &mid,
@@ -3765,21 +3832,26 @@ impl DeskService {
             ));
         }
 
-        // Enforce source SHA-256 match whenever the R1 task pins an expected_sha256.
+        let obs_sha = [
+            canonical.get("document_sha256"),
+            canonical.get("artifact_sha256"),
+            canonical.get("source_sha256"),
+            submit_payload.get("artifact_sha256"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .find(|s| !s.is_empty());
+
+        // Enforce source SHA-256 match whenever the R1 task pins an expected_sha256,
+        // and still normalize legacy/alias digest fields into `document_sha256` on unpinned tasks.
         if let Some(exp_sha) = task_payload
             .get("expected_sha256")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
         {
-            let obs_sha = canonical
-                .get("document_sha256")
-                .or_else(|| canonical.get("artifact_sha256"))
-                .or_else(|| canonical.get("source_sha256"))
-                .or_else(|| submit_payload.get("artifact_sha256"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
             match obs_sha.as_deref() {
                 None => {
                     return Err(HubError::unprocessable(
@@ -3793,6 +3865,8 @@ impl DeskService {
                 }
                 _ => canonical["document_sha256"] = json!(exp_sha),
             }
+        } else if let Some(got) = obs_sha {
+            canonical["document_sha256"] = json!(got);
         }
 
         let ext = &canonical;
@@ -3861,12 +3935,15 @@ impl DeskService {
                 .and_then(Value::as_bool)
                 == Some(true);
         let negative = reading_verifier::is_no_qualifying_records_extraction(ext);
-        let page_count = reading_ctx
-            .get("max_page")
-            .or_else(|| reading_ctx.get("page_count"))
-            .or_else(|| task_payload.get("page_count"))
-            .or_else(|| ext_obj.get("page_count"))
-            .and_then(Value::as_u64);
+        let page_count = [
+            reading_ctx.get("max_page"),
+            reading_ctx.get("page_count"),
+            task_payload.get("page_count"),
+            ext_obj.get("page_count"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_u64);
 
         if has_schema || negative {
             if reading_ctx
@@ -3889,9 +3966,16 @@ impl DeskService {
                 }
             }
             // Legacy clients sent the page only on the individual rows.
-            if !negative && canonical.get("page").is_none() && canonical.get("pages").is_none() {
+            if !negative
+                && canonical.get("page").is_none_or(Value::is_null)
+                && canonical.get("pages").is_none_or(Value::is_null)
+            {
                 if let Some(rows) = canonical.get("rows").and_then(Value::as_array) {
-                    if !rows.is_empty() && rows.iter().all(|row| row.get("page").is_some()) {
+                    if !rows.is_empty()
+                        && rows
+                            .iter()
+                            .all(|row| row.get("page").is_some_and(|v| !v.is_null()))
+                    {
                         canonical["page"] = rows[0]["page"].clone();
                     }
                 }

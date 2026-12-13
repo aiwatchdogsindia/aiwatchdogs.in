@@ -297,6 +297,28 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn extract_idempotency_key_header(
+    headers: &HeaderMap,
+) -> Result<Option<&str>, HubError> {
+    let mut seen: Option<&str> = None;
+    for raw in headers.get_all("idempotency-key") {
+        let val = raw
+            .to_str()
+            .map_err(|_| HubError::bad_request("Idempotency-Key header must be valid UTF-8."))?
+            .trim();
+        match seen {
+            None => seen = Some(val),
+            Some(prev) if prev == val => {}
+            Some(_) => {
+                return Err(HubError::bad_request(
+                    "Conflicting duplicate Idempotency-Key headers.",
+                ));
+            }
+        }
+    }
+    Ok(seen.filter(|s| !s.is_empty()))
+}
+
 fn extract_agent_token(headers: &HeaderMap) -> Option<&str> {
     if let Some(tok) = header_str(headers, "x-agent-token") {
         return Some(tok);
@@ -2918,7 +2940,7 @@ async fn api_agents_register(
     let client_ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&client_ip);
     let x_agent_token = extract_agent_token(&headers);
-    let idem_hdr = header_str(&headers, "idempotency-key");
+    let idem_hdr = extract_idempotency_key_header(&headers)?;
     if let Some(hdr_iid) = header_str(&headers, "x-agent-instance-id") {
         if let Some(obj) = body.as_object_mut() {
             let has_body_iid = obj
@@ -3329,7 +3351,7 @@ async fn api_desk_next(
         }
     }
 
-    let req_id = header_str(&headers, "idempotency-key")
+    let req_id = extract_idempotency_key_header(&headers)?
         .map(ToString::to_string)
         .or(body.request_id);
 
@@ -3566,7 +3588,7 @@ async fn api_desk_submit(
         fields.remove("submission_sha256");
         fields.remove("protocol_outcome");
     }
-    let idem = header_str(&headers, "idempotency-key");
+    let idem = extract_idempotency_key_header(&headers)?;
     let res = state.desk.submit_task(&body, tok, idem).await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }

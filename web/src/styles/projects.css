@@ -1835,6 +1835,13 @@
   color: var(--in-work-ink);
 }
 
+.pv-ub-cell-val {
+  display: block;
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
 .pv-ub-sub {
   display: block;
   margin-top: 2px;

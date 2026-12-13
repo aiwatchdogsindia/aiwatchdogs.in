@@ -68,10 +68,24 @@ static ABBREV_DOT_RE: LazyLock<Regex> = LazyLock::new(|| {
 const RUPEE_AMOUNT: &str = r"(?:₹|\b(?:INR|Rs\.?))\s*([0-9](?:[0-9,]*[0-9])?(?:\.[0-9]+)?)(?:\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?|millions?|billions?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?)?";
 static RUPEE_AMOUNT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("(?i){RUPEE_AMOUNT}")).expect("valid"));
-static UNRESOLVED_AMOUNT_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    // A range, a cut-off number or an unsupported scale cannot establish a single amount.
-    Regex::new(r"(?i)^\s*(?:[%0-9]|per\s*cent\b|(?:to\b|[-–—])\s*(?:₹|rs|inr|[0-9])|(?:crore|lakh|lac|thousand|million|billion|trillion|hundred)\w*)").expect("valid")
+static AMOUNT_SPACE_OR_UNIT_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:[%0-9]|per\s*cent\b|(?:crore|lakh|lac|thousand|million|billion|trillion|hundred)\w*)").expect("valid")
 });
+static AMOUNT_RANGE_SEP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*(to\b|[-–—])\s*").expect("valid"));
+static CURRENCY_RANGE_HEAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:₹|(?:rs\.?|inr)\b)\s*[0-9]").expect("valid"));
+static FISCAL_YEAR_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:19|20)[0-9]{2}\s*[-–—/]\s*(?:(?:19|20)?[0-9]{2})\b").expect("valid")
+});
+static NUMBER_HEAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9](?:[0-9,]*[0-9])?(?:\.[0-9]+)?").expect("valid"));
+static SCALE_WORD_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:crores?|crs?\.?|lakhs?|lacs?|thousands?|millions?|billions?)\b")
+        .expect("valid")
+});
+static COUNT_NOUN_HEAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s+[a-z][a-z-]*\b").expect("valid"));
 
 static METHODOLOGY_BOILERPLATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -89,7 +103,7 @@ static LEGITIMATE_COFUNDING_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static STRONG_DUPLICATE_BILLING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)\b(?:double\s+payments?|duplicate\s+payments?|paid\s+twice|billed\s+twice|(?:paid|billed|reimbursed|claimed|drawn)\s+(?:[^\n.;,]{{1,45}}\s+)?(?:{RUPEE_AMOUNT}\s+)?twice|double\s+billing|duplicate\s+billing|duplicate\s+bills?|double\s+bills?|double\s+booking|booked\s+twice|twice\s+for\s+the\s+same|two\s+bills|two\s+vouchers|two\s+receipts|duplicate\s+vouchers?|double\s+vouchers?|duplicate\s+invoices?|same\s+invoice|same\s+bill|same\s+voucher|reimbursed\s+twice|claimed\s+twice|drawn\s+twice|double\s+drawal|duplicate\s+claims?|double\s+claims?|double\s+reimbursement|double\s+disbursement|paid\s+again|re[\s-]?billed|already\s+paid\b[^\n.]{{0,60}}\bagain)\b",
+        r"(?i)\b(?:double\s+payments?|duplicate\s+payments?|paid\s+twice|billed\s+twice|(?:paid|billed|reimbursed|claimed|drawn)\s+(?:(?:[^\n.;,]{{1,45}}\s+)?{RUPEE_AMOUNT}(?:\s+[^\n.;,]{{1,60}})?\s+|[^\n.;,]{{1,60}}\s+)twice|double\s+billing|duplicate\s+billing|duplicate\s+bills?|double\s+bills?|double\s+booking|booked\s+twice|twice\s+for\s+the\s+same|two\s+bills|two\s+vouchers|two\s+receipts|duplicate\s+vouchers?|double\s+vouchers?|duplicate\s+invoices?|same\s+invoice|same\s+bill|same\s+voucher|reimbursed\s+twice|claimed\s+twice|drawn\s+twice|double\s+drawal|duplicate\s+claims?|double\s+claims?|double\s+reimbursement|double\s+disbursement|paid\s+again|re[\s-]?billed|already\s+paid\b[^\n.]{{0,60}}\bagain)\b",
     ))
     .expect("valid")
 });
@@ -100,7 +114,7 @@ static TWICE_FREQ_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static NEGATED_SIGNAL_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:(?:did|does|do|could|would|should)\s+not\s+(?:find|notice|observe|detect|reveal|indicate|report|show|come\s+across|make|pay|bill|reimburse|claim|draw|book)\b(?:\s+(?:any|such|cases?\s+of|instances?\s+of|evidence\s+of|a|an|the|further|apparent|alleged|duplicate|double|billing|payment|payments|or|nor)){0,6}|(?:was|were|is|are|had\s+been|has\s+been|have\s+been|had|has|have)\s+not\b(?:\s+(?:been|any|such|made|found|noticed|observed|detected|reported|the|a|an)){0,4}|(?:no|neither|never|without)\b(?:\s+(?:any|such|further|apparent|alleged|cases?\s+of|instances?\s+of|evidence\s+of|duplicate|double|billing|payment|payments|or|nor)){0,6}|not\b(?:\s+(?:been|any|such|the|a|an|made|found|noticed|observed|detected|reported)){0,4})\s*$",
+        r"(?i)\b(?:(?:did|does|do|could|would|should)\s+not\s+(?:find|notice|observe|detect|reveal|indicate|report|show|come\s+across|make|pay|bill|reimburse|claim|draw|book)\b(?:\s+(?:any|such|cases?\s+of|instances?\s+of|evidence\s+of|a|an|the|further|apparent|alleged|duplicate|double|excess|avoidable|irregular|infructuous|wasteful|undue|additional|extra|inadmissible|billing|payment|payments|or|nor)){0,6}|(?:was|were|is|are|had\s+been|has\s+been|have\s+been|had|has|have)\s+not\b(?:\s+(?:been|any|such|made|found|noticed|observed|detected|reported|the|a|an|avoidable|excess|irregular|duplicate|double)){0,4}|(?:no|neither|never|without)\b(?:\s+(?:any|such|further|apparent|alleged|cases?\s+of|instances?\s+of|evidence\s+of|duplicate|double|excess|avoidable|irregular|infructuous|wasteful|undue|additional|extra|inadmissible|billing|payment|payments|or|nor)){0,6}|not\b(?:\s+(?:been|any|such|the|a|an|made|found|noticed|observed|detected|reported|avoidable|excess|irregular|duplicate|double)){0,4})\s*$",
     )
     .expect("valid")
 });
@@ -109,7 +123,12 @@ static PREVENTIVE_OR_CONDITIONAL_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:preventing|prevention\s+of|avoidance\s+of|avoiding|to\s+(?:detect|identify|rule\s+out)|(?:may|might|could|would|should|must)\s+(?:be|have\s+been))\s+(?:(?:a|any|further|possible)\s+)*$").expect("valid")
 });
 static REJECTED_PAYMENT_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"(?i)^(?:\s+of\s+{RUPEE_AMOUNT})?\s+(?:(?:(?:was|were|is|are|did|does|do|could|has|have|had)\s+not|never)\s+(?:(?:be|been)\s+)?(?:found|observed|noticed|identified|detected|established|confirmed|substantiated|made|reported|proved|occur|take\s+place|arise)|(?:was|were|is|are)\s+ruled\s+out)\b")).expect("valid")
+    let prep_phrase =
+        r"(?:to|for|from|under|in|on|by)\s+(?:[A-Za-z0-9.&-]+\s+){0,4}[A-Za-z0-9.&-]+";
+    Regex::new(&format!(
+        r"(?i)^(?:\s+of\s+{RUPEE_AMOUNT}|\s+{prep_phrase}){{0,2}}\s+(?:(?:(?:was|were|is|are|did|does|do|could|has|have|had)\s+not|never)\s+(?:(?:be|been)\s+)?(?:found|observed|established|confirmed|substantiated|made|admitted|approved|paid|disbursed|released|sanctioned|proved|occur|take\s+place|arise)|(?:was|were|is|are)\s+ruled\s+out)\b"
+    ))
+    .expect("valid")
 });
 
 static NEGATED_PAYMENT_VERB_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -126,9 +145,16 @@ static EXPLICIT_DOUBLE_FUNDING_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid")
 });
 
+static INHERENT_DUAL_OVERLAP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:(?:claimed|billed|paid|funded|sanctioned|disbursed|drawn|reimbursed)\s+(?:from|under|by|to)\s+another\s+(?:(?:funding|implementing|executing|nodal|central|state|government)\s+)?(?:agency|department|ministry|scheme)|overlapping\s+(?:works?|funding|claims?|sanctions?|schemes?|grants?)|duplicate\s+works?|already\s+(?:executed|constructed|completed)\b[^\n.]{0,60}\b(?:again|another|same)|double\s+funding|duplicate\s+funding|(?:claimed|billed|paid|drawn|reimbursed|funded|sanctioned)\s+(?:from|under|by)\s+both|funded\s+twice|sanctioned\s+twice)\b",
+    )
+    .expect("valid")
+});
+
 static DUAL_AGENCY_OVERLAP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:two\s+agencies|two\s+departments|two\s+ministries|two\s+schemes|both\s+agencies|both\s+departments|both\s+ministries|both\s+schemes|(?:claimed|billed|paid|funded|sanctioned|disbursed|drawn|reimbursed)\s+(?:from|under|by|to)\s+another\s+(?:agency|department|ministry|scheme)|overlapping\s+works?|duplicate\s+works?|already\s+(?:executed|constructed|completed)\b[^\n.]{0,60}\b(?:again|another|same)|double\s+funding|duplicate\s+funding|(?:claimed|billed|paid|drawn|reimbursed|funded|sanctioned)\s+(?:from|under|by)\s+both|funded\s+twice|sanctioned\s+twice)\b",
+        r"(?i)\b(?:(?:two|both)\s+(?:(?:funding|implementing|executing|nodal|central|state|government)\s+)?(?:agencies|departments|ministries|schemes)|(?:claimed|billed|paid|funded|sanctioned|disbursed|drawn|reimbursed)\s+(?:from|under|by|to)\s+another\s+(?:(?:funding|implementing|executing|nodal|central|state|government)\s+)?(?:agency|department|ministry|scheme)|overlapping\s+(?:works?|funding|claims?|sanctions?|schemes?|grants?)|duplicate\s+works?|already\s+(?:executed|constructed|completed)\b[^\n.]{0,60}\b(?:again|another|same)|double\s+funding|duplicate\s+funding|(?:claimed|billed|paid|drawn|reimbursed|funded|sanctioned)\s+(?:from|under|by)\s+both|funded\s+twice|sanctioned\s+twice)\b",
     )
     .expect("valid")
 });
@@ -136,19 +162,19 @@ static DUAL_AGENCY_OVERLAP_RE: LazyLock<Regex> = LazyLock::new(|| {
 static TAX_EWB_ONLY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:ewb|ewbs|e[\s-]*way\s+bills?)\b").expect("valid"));
 static GOV_DISBURSEMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:disburs(?:e|ed|ement)|reimburs(?:e|ed|ement)|drawback|grant|subsidy|contractor|work|works|bill\s+paid|paid\s+twice|double\s+payment)\b")
+    Regex::new(r"(?i)\b(?:disburs(?:e|ed|ement)|reimburs(?:e|ed|ement)|drawback|grant|subsidy|subsidies|refund|contractor|work|works|bill\s+paid|paid\s+twice|double\s+payment)\b")
         .expect("valid")
 });
 static IRREGULARITY_INDICATOR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:irregular(?:ly|ity|ities)?|excess\s+payment|overpayment|avoidable|infructuous|unfruitful|wasteful|undue\s+benefit|loss\s+to|recoverable|overlapping\s+works?|lack\s+of\s+reconciliation|without\s+verifying|inadmissible|duplicate\s+works?)\b")
+    Regex::new(r"(?i)\b(?:irregular(?:ly|ity|ities)?|excess\s+(?:payment|subsidy|refund|expenditure|claim|grant|disbursement|drawal)|overpayment|avoidable|infructuous|unfruitful|wasteful|undue\s+benefit|loss\s+to|recoverable|overlapping\s+(?:works?|funding|claims?|sanctions?|schemes?|grants?)|lack\s+of\s+reconciliation|without\s+verifying|inadmissible|duplicate\s+(?:works?|claims?|sanctions?|refunds?|subsidies?))\b")
         .expect("valid")
 });
 // Distinguish a project or payment from a reference to the participants alone.
 static SPENDING_SUBJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:works?|projects?|roads?|bridges?|highways?|buildings?|railway|construction|contracts?|vouchers?|bills?|invoices?|receipts?|claims?|grants?|reimbursements?|disbursements?|payments?|overpayments?|expenditure|paid|funded|sanctioned|claimed|billed)\b").expect("valid")
+    Regex::new(r"(?i)\b(?:works?|projects?|roads?|bridges?|highways?|buildings?|railways?|construction|constructed|executed|contracts?|vouchers?|bills?|invoices?|receipts?|claims?|grants?|subsid(?:y|ies)|refunds?|rebates?|drawbacks?|assistance|allocations?|outlay|funds?|funding|benefits?|allowances?|pensions?|scholarships?|procurement|reimbursements?|disbursements?|disbursed|payments?|overpayments?|expenditure|paid|funded|sanctioned|claimed|billed)\b").expect("valid")
 });
 static PROJECT_SPENDING_CONTEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:work|works|project|projects|road|roads|bridge|highway|building|railway|construction|contract|contractor|voucher|vouchers|bill|bills|invoice|invoices|receipt|receipts|claim|claims|grant|grants|scheme|schemes|reimbursement|disbursement|payment|payments|expenditure|agency|agencies|division|ministry|department|cpse|psu)\b")
+    Regex::new(r"(?i)\b(?:work|works|project|projects|road|roads|bridge|highway|building|railways?|construction|contract|contractor|voucher|vouchers|bill|bills|invoice|invoices|receipt|receipts|claim|claims|grant|grants|subsid(?:y|ies)|refunds?|rebates?|drawbacks?|funds?|funding|assistance|benefits?|procurement|scheme|schemes|reimbursement|disbursement|disbursed|payment|payments|expenditure|agency|agencies|division|ministry|department|authority|board|corporation|cpse|psu)\b")
         .expect("valid")
 });
 
@@ -201,9 +227,8 @@ static PAYMENT_ACTOR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&pat).expect("valid PAYMENT_ACTOR_RE")
 });
 static PAYMENT_BY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let amt = r"(?:₹|INR|Rs\.?)\s*[\d,]+(?:\.\d+)?\s*(?:crores?|crs?\.?|lakhs?|lacs?|thousands?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?";
     let pat = format!(
-        r"(?i)\b(?:paid|billed|reimbursed|(?:duplicate|double)\s+payments?|payments?(?:\s+of\s+{amt})?\s+(?:was|were|had been|has been|have been)\s+made)(?:\s+(?:twice|again))?(?:\s+to\s+[^.!?;]{{1,80}}?)?\s+by\s+"
+        r"(?i)\b(?:paid|billed|reimbursed|(?:duplicate|double)\s+payments?|payments?(?:\s+of\s+{RUPEE_AMOUNT})?\s+(?:was|were|had been|has been|have been)\s+made)(?:\s+(?:twice|again))?(?:\s+to\s+[^.!?;]{{1,80}}?)?\s+by\s+"
     );
     Regex::new(&pat).expect("valid PAYMENT_BY_RE")
 });
@@ -246,12 +271,16 @@ static MIXED_EXPOSURE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid")
 });
 // A contract value describes the scope of a review, even when a duplicate
-// payment is reported in the same clause.
+// payment is reported in the same clause. Bind branches 1–2 to an explicit
+// amount so phrases like "double payment of Rs. 2.50 crore beyond the contract
+// value" are not over-blocked.
 static PROJECT_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"(?ix)(?:
         \b(?:project|scheme|contract|road|bridge|works?|tender)\s+
-            (?:cost(?:ing)?|worth|value|budget|outlay|estimated\s+(?:at|to\s+cost))\b|
-        \b(?:cost|value|budget|outlay)\s+of\s+(?:the\s+)?(?:project|contract|scheme|road|works?)\b|
+            (?:cost(?:ing)?|worth|value|budget|outlay|estimated\s+(?:at|to\s+cost))
+            (?:\s+(?:of|at|was|were|is|are|amounted\s+to|estimated\s+at|stood\s+at))?[\s:]+{RUPEE_AMOUNT}|
+        \b(?:cost|value|budget|outlay)\s+of\s+(?:the\s+)?(?:project|contract|scheme|road|bridge|works?|tender)
+            (?:\s+(?:of|at|was|were|is|are|amounted\s+to|estimated\s+at|stood\s+at))?[\s:]+{RUPEE_AMOUNT}|
         {RUPEE_AMOUNT}\s+(?:(?:road|bridge|construction|highway|railway)\s+){{0,3}}(?:project|contract|scheme)\b
     )")).expect("valid")
 });
@@ -259,8 +288,11 @@ static FOLLOWUP_EXPOSURE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         r"(?ix)\b(?:
         (?:amounted\s+to|accounted\s+for)|
-        (?:loss|overpayment|excess\s+payment|extra\s+expenditure|undue\s+benefit)
-            \s+(?:of|was|amounted\s+to)
+        (?:loss(?:\s+to\s+(?:the\s+)?(?:public\s+)?(?:exchequer|government|state|railways?))?|
+           overpayment|excess\s+payment|
+           (?:avoidable|irregular|infructuous|unfruitful|wasteful|extra|inadmissible|duplicate|double)\s+(?:expenditure|payments?|loss)|
+           undue\s+benefit)
+            \s+(?:of|was|were|amounted\s+to|amounting\s+to)
     )\s+{RUPEE_AMOUNT}"
     ))
     .expect("valid")
@@ -553,26 +585,74 @@ fn window_sentences(
         .collect()
 }
 
+fn has_unresolved_amount_suffix(suffix: &str, has_unit: bool) -> bool {
+    if suffix.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        || (suffix.starts_with(['.', ','])
+            && suffix
+                .trim_start_matches(['.', ','])
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_digit()))
+        || AMOUNT_SPACE_OR_UNIT_SUFFIX_RE.is_match(suffix)
+    {
+        return true;
+    }
+    if let Some(sep_caps) = AMOUNT_RANGE_SEP_RE.captures(suffix) {
+        let sep_full = sep_caps.get(0).map_or(0, |m| m.end());
+        let sep = sep_caps.get(1).map_or("", |m| m.as_str());
+        let after_sep = &suffix[sep_full..];
+        if CURRENCY_RANGE_HEAD_RE.is_match(after_sep) {
+            return true;
+        }
+        if let Some(num_m) = NUMBER_HEAD_RE.find(after_sep) {
+            if FISCAL_YEAR_HEAD_RE.is_match(after_sep) {
+                return false;
+            }
+            let after_num = &after_sep[num_m.end()..];
+            if SCALE_WORD_HEAD_RE.is_match(after_num) {
+                return true;
+            }
+            if has_unit {
+                return false;
+            }
+            if sep.eq_ignore_ascii_case("to")
+                && !num_m.as_str().contains([',', '.'])
+                && COUNT_NOUN_HEAD_RE.is_match(after_num)
+            {
+                return false;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_project_value_amount(text: &str) -> bool {
+    let pv_spans: Vec<(usize, usize)> = PROJECT_VALUE_RE
+        .find_iter(text)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    RUPEE_AMOUNT_RE.find_iter(text).any(|m| {
+        !pv_spans
+            .iter()
+            .any(|&(ps, pe)| m.start() >= ps && m.end() <= pe)
+    })
+}
+
 // None means a currency figure was present but ambiguous. A second readable
 // amount in the same claim must not be treated as the only amount in that case.
 fn extract_amounts_inr(text: &str) -> Option<Vec<f64>> {
     let mut amounts = Vec::new();
     for caps in RUPEE_AMOUNT_RE.captures_iter(text) {
         let full = caps.get(0)?;
+        let before = &text[..full.start()];
         let suffix = &text[full.end()..];
-        if text[..full.start()].trim_end().ends_with(['-', '−'])
-            || suffix.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-            || (suffix.starts_with(['.', ','])
-                && suffix
-                    .trim_start_matches(['.', ','])
-                    .trim_start()
-                    .starts_with(|c: char| c.is_ascii_digit()))
-            || UNRESOLVED_AMOUNT_SUFFIX_RE.is_match(suffix)
-        {
+        let unit = caps.get(2).map(|m| m.as_str().to_ascii_lowercase());
+        let is_negative_prefix =
+            before.ends_with(['-', '−']) && !before.ends_with(":-") && !before.ends_with(":−");
+        if is_negative_prefix || has_unresolved_amount_suffix(suffix, unit.is_some()) {
             return None;
         }
         let number = caps.get(1)?.as_str();
-        let unit = caps.get(2).map(|m| m.as_str().to_ascii_lowercase());
         let mult = match unit.as_deref() {
             Some(u) if u.starts_with("cr") => INR_CRORE,
             Some(u) if u.starts_with("la") => INR_LAKH,
@@ -614,8 +694,10 @@ fn payment_clauses(sentence: &str) -> Vec<(usize, &str)> {
         let mut next_start = marker.end();
         let right = &sentence[marker.end()..];
         // Keep broken OCR grouping such as "2, 50 crore" in one clause so
-        // the parser cannot treat the first digits as a complete rupee figure.
-        if marker.as_str().starts_with(',')
+        // the parser cannot treat the first digits as a complete rupee figure,
+        // without blocking legitimate conjunction splits such as ", and 3 contractors".
+        if caps.name("conjunction").is_none()
+            && marker.as_str().starts_with(',')
             && right.starts_with(|c: char| c.is_ascii_digit())
             && sentence[..marker.start()].ends_with(|c: char| c.is_ascii_digit())
         {
@@ -660,20 +742,33 @@ fn affirmative_signal_matches_in_clause(clause: &str, kind: SignalKind) -> Vec<(
     if NEGATED_PAYMENT_VERB_RE.is_match(clause) {
         return Vec::new();
     }
-    // Two departments can legitimately coordinate. The irregularity must be
-    // asserted about this claim, not borrowed from another finding on the page.
-    if matches!(kind, SignalKind::DualAgencyOverlap)
-        && (!SPENDING_SUBJECT_RE.is_match(clause)
-            || !IRREGULARITY_INDICATOR_RE
-                .find_iter(clause)
-                .any(|m| asserted_in_clause(clause, m.start(), m.end())))
-    {
-        return Vec::new();
-    }
-    find_signal_matches(clause, kind)
+    let matches: Vec<(usize, usize)> = find_signal_matches(clause, kind)
         .into_iter()
         .filter(|&(start, end)| asserted_in_clause(clause, start, end))
-        .collect()
+        .collect();
+    if matches.is_empty() {
+        return matches;
+    }
+    // Two departments can legitimately coordinate. Inherent overlap phrases
+    // ("already constructed ... sanctioned again", "claimed from another agency",
+    // "overlapping works") assert duplication directly; generic participant pairs
+    // ("two agencies", "both departments") require an affirmative irregularity in
+    // the same claim alongside a spending subject.
+    if matches!(kind, SignalKind::DualAgencyOverlap) {
+        if !SPENDING_SUBJECT_RE.is_match(clause) {
+            return Vec::new();
+        }
+        let has_inherent = matches
+            .iter()
+            .any(|&(s, e)| INHERENT_DUAL_OVERLAP_RE.is_match(&clause[s..e]));
+        let has_irregularity = IRREGULARITY_INDICATOR_RE
+            .find_iter(clause)
+            .any(|m| asserted_in_clause(clause, m.start(), m.end()));
+        if !has_inherent && !has_irregularity {
+            return Vec::new();
+        }
+    }
+    matches
 }
 
 fn has_affirmative_signal(sentence: &str, kind: SignalKind) -> bool {
@@ -728,21 +823,29 @@ fn followup_exposure_amount(sentence: &str, kind: SignalKind) -> Option<f64> {
         return exposure_amount(sentence, kind);
     }
     // A connective like "thus" is not by itself an attribution of money.
-    if !FOLLOWUP_EXPOSURE_RE.is_match(sentence) || PROJECT_VALUE_RE.is_match(sentence) {
+    if PROJECT_VALUE_RE.is_match(sentence) {
         return None;
     }
     let mut unique_amounts: Vec<f64> = Vec::new();
+    let mut saw_affirmative_followup = false;
     for (_, clause) in payment_clauses(sentence) {
         if NEGATED_PAYMENT_VERB_RE.is_match(clause) {
             continue;
         }
+        let has_followup = FOLLOWUP_EXPOSURE_RE
+            .find_iter(clause)
+            .any(|m| asserted_in_clause(clause, m.start(), m.end()));
+        if !has_followup {
+            continue;
+        }
+        saw_affirmative_followup = true;
         for amt in extract_amounts_inr(clause)? {
             if !unique_amounts.iter().any(|&x| (x - amt).abs() < 1e-6) {
                 unique_amounts.push(amt);
             }
         }
     }
-    (unique_amounts.len() == 1).then(|| unique_amounts[0])
+    (saw_affirmative_followup && unique_amounts.len() == 1).then(|| unique_amounts[0])
 }
 
 fn continues_observation(first: &str, second: &str) -> bool {
@@ -1707,7 +1810,7 @@ fn evaluate_window(
     let mut followup_sentence: Option<&PageSentence> = None;
     let mut amount = exposure_amount(&observation.text, signal_kind);
     if amount.is_none()
-        && !RUPEE_AMOUNT_RE.is_match(&observation.text)
+        && !has_non_project_value_amount(&observation.text)
         && !has_actual_recovery(&observation.text)
         && !MIXED_EXPOSURE_RE.is_match(&observation.text)
     {
@@ -2959,5 +3062,105 @@ mod tests {
         assert!(!exc.contains("123456789012"), "bank account leaked: {exc}");
         assert!(!exc.contains("2345 6789"), "Aadhaar prefix leaked: {exc}");
         assert!(aiwatchdogs_core::safety::scan_forbidden_terms(exc).is_empty());
+    }
+
+    #[test]
+    fn pr354_355_356_or1_audit_regressions() {
+        // PR #355 CRITICAL: management/audit failure to detect/report a confirmed duplicate
+        // payment must NOT be false-rejected, while real denials with prepositional phrases are rejected.
+        for confirmed in [
+            "The duplicate payment of Rs. 2.50 crore was not detected by the division.",
+            "The duplicate payment of Rs. 2.50 crore was not reported to the Ministry.",
+        ] {
+            let leads = road_leads(confirmed);
+            assert_eq!(leads.len(), 1, "{confirmed}");
+            assert!((leads[0].monetary_exposure_inr - 25_000_000.0).abs() < 1.0);
+        }
+        for denied in [
+            "The duplicate payment of Rs. 2.50 crore was not paid to the contractor.",
+            "The duplicate claim of Rs. 2.50 crore was not admitted by the department.",
+            "Duplicate payment to the contractor was not found.",
+        ] {
+            assert!(road_leads(denied).is_empty(), "{denied}");
+        }
+
+        // PR #355 HIGH: DualAgencyOverlap across 17 sectors (already constructed ... sanctioned again,
+        // claimed from another agency, Indian Railways, subsidies, refunds, funding agencies).
+        for overlap in [
+            "The road was already constructed by PWD and sanctioned again by NHAI for Rs. 2.50 crore.",
+            "Audit observed that Rs. 2.50 crore was claimed from another agency for the same subsidy.",
+            "Audit observed irregular refund of Rs. 1.50 crore by two departments on Indian Railways.",
+            "Audit observed excess subsidy of Rs. 3.00 crore disbursed by two funding agencies.",
+        ] {
+            let leads = road_leads(overlap);
+            assert_eq!(leads.len(), 1, "{overlap}");
+            assert!(leads[0].monetary_exposure_inr > 0.0, "{overlap}");
+        }
+
+        // PR #354 HIGH+MEDIUM: whitespace-separated dashes, colon-dash, "to RSRDC", "to 3 contractors",
+        // "- 2024-25", ", and 3" clause split, and PAYMENT_BY_RE with unscaled RUPEE_AMOUNT.
+        for (text, expected) in [
+            (
+                "Double payment - Rs. 2.50 crore for road works.",
+                25_000_000.0,
+            ),
+            (
+                "Double payment :- Rs. 2.50 crore for road works.",
+                25_000_000.0,
+            ),
+            (
+                "Double payment of Rs. 2.50 crore to RSRDC for road works.",
+                25_000_000.0,
+            ),
+            (
+                "Double payment of Rs. 2.50 crore to 3 contractors for road works.",
+                25_000_000.0,
+            ),
+            (
+                "Double payment of Rs. 2.50 crore - 2024-25 for road works.",
+                25_000_000.0,
+            ),
+            (
+                "Phase I had 2 works, and 3 contractors were billed twice for Rs. 5 lakh.",
+                500_000.0,
+            ),
+        ] {
+            let leads = road_leads(text);
+            assert_eq!(leads.len(), 1, "{text}");
+            assert!(
+                (leads[0].monetary_exposure_inr - expected).abs() < 1.0,
+                "{text}: got {}",
+                leads[0].monetary_exposure_inr
+            );
+        }
+        assert!(PAYMENT_BY_RE.is_match("payment of Rs. 10,00,000 was made by NHAI"));
+
+        // PR #356 HIGH x2: "paid Rs. X to the contractor twice", bound PROJECT_VALUE_RE,
+        // broadened FOLLOWUP_EXPOSURE_RE, negated follow-ups, and sentence 1 PROJECT_VALUE_RE
+        // not blocking sentence 2 follow-up exposure.
+        for (text, expected) in [
+            ("Audit found that the division paid Rs. 4 lakh to the contractor twice.", 400_000.0),
+            ("Audit observed double payment of Rs. 2.50 crore beyond the contract value.", 25_000_000.0),
+            ("Audit observed duplicate payment on a road project costing Rs. 80 crore. This resulted in a loss to the exchequer of Rs. 4.20 crore.", 42_000_000.0),
+            ("Audit observed double billing for road works. This resulted in avoidable expenditure of Rs. 3.10 crore.", 31_000_000.0),
+            ("Audit observed double billing for road works. Consequently, irregular expenditure amounted to Rs. 2.75 crore.", 27_500_000.0),
+        ] {
+            let leads = road_leads(text);
+            assert_eq!(leads.len(), 1, "{text}");
+            assert!(
+                (leads[0].monetary_exposure_inr - expected).abs() < 1.0,
+                "{text}: got {}",
+                leads[0].monetary_exposure_inr
+            );
+        }
+        // Negated follow-up exposure must NOT attribute amount.
+        for neg_fu in [
+            "Audit noticed double billing on Phase I. Thus there was no excess payment of Rs. 4.20 crore.",
+            "Audit noticed double billing on Phase I. Thus there was no duplicate payment of Rs. 4.20 crore.",
+        ] {
+            let leads = road_leads(neg_fu);
+            assert_eq!(leads.len(), 1, "{neg_fu}");
+            assert_eq!(leads[0].monetary_exposure_inr, 0.0, "{neg_fu}");
+        }
     }
 }

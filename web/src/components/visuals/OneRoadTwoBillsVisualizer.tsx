@@ -16,7 +16,7 @@ const OR1_METHOD_URL =
 
 function citedInr(row?: { flagged_inr?: number; flagged_inr_cr: number }) {
   const value = row?.flagged_inr ?? safeNum(row?.flagged_inr_cr, 0) * 1e7;
-  return Number.isFinite(value) && value > 0 ? value : 0;
+  return Number.isFinite(value) && value >= 0.005 ? value : 0;
 }
 
 function displayAmount(inr: number) {
@@ -262,7 +262,7 @@ export function OneRoadTwoBillsVisualizer({
         <div className="pv-chart-subhead">
           <h3>Duplicate billing &amp; dual-claim findings reported so far</h3>
           {topLeads.length > 0 ? (
-            <span className="pv-chart-note">₹ crore cited in the CAG audit text</span>
+            <span className="pv-chart-note">Amount cited in the CAG audit text</span>
           ) : null}
         </div>
         {topLeads.length > 0 ? (

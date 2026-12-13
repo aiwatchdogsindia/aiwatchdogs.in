@@ -6,14 +6,14 @@ use aiwatchdogs_core::numbers::{parse_decimal, within_tolerance, METRIC_TOLERANC
 /// verification fields. Explicit rejections or withdrawals take precedence
 /// over stale amounts on public finding cards and dashboards.
 pub(super) fn public_exposure_inr(method: &str, stored: f64, metrics: &Value) -> f64 {
-    if method == "OR1"
+    if method.trim().eq_ignore_ascii_case("OR1")
         && metrics
             .get("amount_disclosed")
             .is_some_and(|v| v.as_bool() != Some(true))
     {
         return 0.0;
     }
-    if method == "P8" {
+    if method.trim().eq_ignore_ascii_case("P8") {
         let failed = metrics
             .get("estimated_exposure_inr_verified")
             .is_some_and(|flag| flag.as_bool() != Some(true));
@@ -27,7 +27,11 @@ pub(super) fn public_exposure_inr(method: &str, stored: f64, metrics: &Value) ->
             return 0.0;
         }
     }
-    stored.max(0.0)
+    if stored.is_finite() {
+        stored.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 /// Compare the original assignment with a deferred catalog revision. Engines,
@@ -41,7 +45,6 @@ pub(super) fn pending_sync_update_changes_execution_inputs(
         "methodology_code",
         "task_type",
         "mission_id",
-        "mission_slug",
         "instructions",
         "financial_quantity_type",
         "work_type",
@@ -511,17 +514,31 @@ pub(super) fn copy_peer_reproduction_inputs(target: &mut Map<String, Value>, par
         return;
     };
     copy_parent_provenance_into_payload(target, parent);
-    let inputs = payload
+    let legacy_peer_slot = payload
         .get("audit_context_fields")
         .and_then(Value::as_object)
-        .unwrap_or(payload);
-    let mut snapshot = Map::new();
-    for &key in aiwatchdogs_core::AUDIT_CONTEXT_FIELDS {
-        if let Some(value) = inputs.get(key) {
-            snapshot.insert(key.to_string(), value.clone());
+        .is_none()
+        && (payload
+            .get("review_type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || payload
+                .get("finding_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()));
+    if !legacy_peer_slot {
+        let inputs = payload
+            .get("audit_context_fields")
+            .and_then(Value::as_object)
+            .unwrap_or(payload);
+        let mut snapshot = Map::new();
+        for &key in aiwatchdogs_core::AUDIT_CONTEXT_FIELDS {
+            if let Some(value) = inputs.get(key) {
+                snapshot.insert(key.to_string(), value.clone());
+            }
         }
+        target.insert("audit_context_fields".into(), Value::Object(snapshot));
     }
-    target.insert("audit_context_fields".into(), Value::Object(snapshot));
 
     // The loader reads these aliases and archive alternatives directly
     // from the task, outside the promoted context.

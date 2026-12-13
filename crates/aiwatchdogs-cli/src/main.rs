@@ -2956,20 +2956,31 @@ fn resolve_w1_expected_domains(
     let primary = inputs
         .iter()
         .find(|input| input["name"] == "primary-source");
-    let payload_pin = payload
-        .get("expected_sha256")
-        .or_else(|| payload.get("artifact_sha256"));
+    fn extract_pin(val: Option<&Value>) -> Result<Option<&str>, String> {
+        match val {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                Ok((!trimmed.is_empty()).then_some(trimmed))
+            }
+            Some(_) => Err("Assigned W1 batch CSV checksum mismatch".to_owned()),
+        }
+    }
+    let mut payload_pin: Option<&str> = None;
+    for raw in [
+        payload.get("expected_sha256"),
+        payload.get("artifact_sha256"),
+    ] {
+        if let Some(pin) = extract_pin(raw)? {
+            payload_pin = Some(pin);
+            break;
+        }
+    }
     let check_batch = |bytes: &[u8], input: Option<&Value>| -> Result<HashSet<String>, String> {
         let got = compute_sha256(bytes);
-        for pin in [payload_pin, input.and_then(|v| v.get("sha256"))]
-            .into_iter()
-            .flatten()
-            .filter(|v| !v.is_null())
-        {
-            if !pin
-                .as_str()
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case(&got))
-            {
+        let input_pin = extract_pin(input.and_then(|v| v.get("sha256")))?;
+        for pin in [payload_pin, input_pin].into_iter().flatten() {
+            if !pin.eq_ignore_ascii_case(&got) {
                 return Err("Assigned W1 batch CSV checksum mismatch".to_owned());
             }
         }
@@ -2977,13 +2988,35 @@ fn resolve_w1_expected_domains(
     };
 
     // A named primary source can coexist with non-CSV supporting material.
-    for input in primary.map(std::slice::from_ref).unwrap_or(inputs) {
-        if let Some(inline) = input
+    // Without a named primary-source, skip non-CSV inline_text guidance entries
+    // so they do not abort resolution before a CSV input URL is checked.
+    let mut first_inline_err: Option<String> = None;
+    if let Some(primary_input) = primary {
+        if let Some(inline) = primary_input
             .get("inline_text")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            expected.extend(check_batch(inline.as_bytes(), Some(input))?);
+            expected.extend(check_batch(inline.as_bytes(), Some(primary_input))?);
+        }
+    } else {
+        for input in inputs {
+            if let Some(inline) = input
+                .get("inline_text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                match website_batch_domains(inline.as_bytes()) {
+                    Ok(_) => {
+                        expected.extend(check_batch(inline.as_bytes(), Some(input))?);
+                    }
+                    Err(err) => {
+                        if first_inline_err.is_none() {
+                            first_inline_err = Some(err);
+                        }
+                    }
+                }
+            }
         }
     }
     if !expected.is_empty() {
@@ -2991,11 +3024,30 @@ fn resolve_w1_expected_domains(
     }
 
     // UnitInput serializes url. Keep uri for older protocol files.
-    let csv_input = primary.or_else(|| {
-        inputs
-            .iter()
-            .find(|v| v["url"].is_string() || v["uri"].is_string())
-    });
+    let csv_input = primary
+        .or_else(|| {
+            inputs.iter().find(|v| {
+                ["url", "uri"]
+                    .into_iter()
+                    .filter_map(|k| v.get(k).and_then(Value::as_str))
+                    .map(str::trim)
+                    .any(|s| {
+                        s.split('?')
+                            .next()
+                            .unwrap_or(s)
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .ends_with(".csv")
+                    })
+            })
+        })
+        .or_else(|| {
+            inputs
+                .iter()
+                .find(|v| v["url"].is_string() || v["uri"].is_string())
+        });
     let retrieval_ref = [
         payload.get("retrieval_url"),
         payload.get("dataset_url"),
@@ -3008,8 +3060,10 @@ fn resolve_w1_expected_domains(
     .map(str::trim)
     .find(|s| !s.is_empty())
     .ok_or_else(|| {
-        "W1 unit has neither explicit expected_domains nor a pinned batch CSV retrieval_url"
-            .to_string()
+        first_inline_err.unwrap_or_else(|| {
+            "W1 unit has neither explicit expected_domains nor a pinned batch CSV retrieval_url"
+                .to_string()
+        })
     })?;
 
     let file_name = retrieval_ref
@@ -3943,12 +3997,14 @@ async fn release_claimed_lease_and_disconnect(
     released
 }
 
-async fn release_interrupted_claim(runner: &AgentRunner, lease_id: &str, context: &str) {
-    if runner.release_on_interrupt(lease_id).await {
+async fn release_interrupted_claim(runner: &AgentRunner, lease_id: &str, context: &str) -> bool {
+    let released = runner.release_on_interrupt(lease_id).await;
+    if released {
         eprintln!("{context}. Lease {lease_id} is no longer active.");
     } else {
         eprintln!("{context}. Release of lease {lease_id} is unconfirmed. Requesting cleanup on disconnect.");
     }
+    released
 }
 
 fn select_pages_to_render_scans_with_mode(
@@ -4137,8 +4193,10 @@ async fn cmd_read_claim_with_cancel(
         .unwrap_or("")
         .to_string();
     if *cancel_rx.borrow() {
-        release_interrupted_claim(&runner, &lease_id, "[read-claim] interrupted after claim").await;
-        runner.disconnect_best_effort(true).await;
+        let released =
+            release_interrupted_claim(&runner, &lease_id, "[read-claim] interrupted after claim")
+                .await;
+        runner.disconnect_best_effort(!released).await;
         return ExitCode::from(130);
     }
 
@@ -4183,13 +4241,13 @@ async fn cmd_read_claim_with_cancel(
     )
     .await
     else {
-        release_interrupted_claim(
+        let released = release_interrupted_claim(
             &runner,
             &lease_id,
             "[read-claim] interrupted while loading R1 document",
         )
         .await;
-        runner.disconnect_best_effort(true).await;
+        runner.disconnect_best_effort(!released).await;
         return ExitCode::from(130);
     };
     let dataset = match dataset_res {
@@ -4250,13 +4308,13 @@ async fn cmd_read_claim_with_cancel(
         )
         .await
         else {
-            release_interrupted_claim(
+            let released = release_interrupted_claim(
                 &runner,
                 &lease_id,
                 "[read-claim] interrupted during scan fetch",
             )
             .await;
-            runner.disconnect_best_effort(true).await;
+            runner.disconnect_best_effort(!released).await;
             return ExitCode::from(130);
         };
         let pdf_bytes = match pdf_res {
@@ -4312,13 +4370,13 @@ async fn cmd_read_claim_with_cancel(
             )
             .await
             else {
-                release_interrupted_claim(
+                let released = release_interrupted_claim(
                     &runner,
                     &lease_id,
                     "[read-claim] interrupted during scan render",
                 )
                 .await;
-                runner.disconnect_best_effort(true).await;
+                runner.disconnect_best_effort(!released).await;
                 return ExitCode::from(130);
             };
             match render_res {
@@ -4354,13 +4412,13 @@ async fn cmd_read_claim_with_cancel(
 
     if *cancel_rx.borrow() {
         cleanup_rendered_pngs(&rendered_pngs);
-        release_interrupted_claim(
+        let released = release_interrupted_claim(
             &runner,
             &lease_id,
             "[read-claim] interrupted before writing bundle",
         )
         .await;
-        runner.disconnect_best_effort(true).await;
+        runner.disconnect_best_effort(!released).await;
         return ExitCode::from(130);
     }
 
@@ -4397,8 +4455,9 @@ async fn cmd_read_claim_with_cancel(
     if *cancel_rx.borrow() {
         let _ = fs::remove_file(&written_path);
         cleanup_rendered_pngs(&rendered_pngs);
-        release_interrupted_claim(&runner, &lease_id, "[read-claim] interrupted").await;
-        runner.disconnect_best_effort(true).await;
+        let released =
+            release_interrupted_claim(&runner, &lease_id, "[read-claim] interrupted").await;
+        runner.disconnect_best_effort(!released).await;
         return ExitCode::from(130);
     }
 
@@ -4761,14 +4820,16 @@ async fn cmd_fetch_source(args: FetchSourceArgs) -> ExitCode {
 fn discovery_excerpt(text: &str) -> Option<String> {
     let preview: String = text.chars().take(4096).collect();
     let collapsed = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.contains(char::REPLACEMENT_CHARACTER)
-        || collapsed.chars().any(char::is_control)
-        || scrub_pii(&collapsed) != collapsed
+    let snippet: String = collapsed.chars().take(260).collect();
+    if snippet.chars().count() < 10
+        || snippet.contains(char::REPLACEMENT_CHARACTER)
+        || snippet.chars().any(char::is_control)
+        || scrub_pii(&snippet) != snippet
+        || !scrub_pii(&collapsed).starts_with(&snippet)
     {
         return None;
     }
-    let snippet: String = collapsed.chars().take(260).collect();
-    (snippet.chars().count() >= 10).then_some(snippet)
+    Some(snippet)
 }
 
 fn fetched_source_summary(bytes: &[u8], final_url: &str, content_type: &str) -> Value {
@@ -5139,11 +5200,15 @@ async fn cmd_swarm_claim_with_cancel(
             .unwrap_or("")
             .to_string();
         if *cancel_rx.borrow() {
-            release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted after claim")
-                .await;
+            let released = release_interrupted_claim(
+                &runner,
+                &lease_id,
+                "[swarm-claim] interrupted after claim",
+            )
+            .await;
             break ClaimLoopExit::Disconnect {
                 code: ExitCode::from(130),
-                release_leases: true,
+                release_leases: !released,
             };
         }
 
@@ -5329,10 +5394,11 @@ async fn cmd_swarm_claim_with_cancel(
 
         if cancelled_post_claim || *cancel_rx.borrow() {
             cleanup_rendered_pngs(&rendered_pngs);
-            release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted").await;
+            let released =
+                release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted").await;
             break ClaimLoopExit::Disconnect {
                 code: ExitCode::from(130),
-                release_leases: true,
+                release_leases: !released,
             };
         }
 
@@ -5512,10 +5578,11 @@ async fn cmd_swarm_claim_with_cancel(
 
         if cancelled_post_claim || *cancel_rx.borrow() {
             cleanup_rendered_pngs(&rendered_pngs);
-            release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted").await;
+            let released =
+                release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted").await;
             break ClaimLoopExit::Disconnect {
                 code: ExitCode::from(130),
-                release_leases: true,
+                release_leases: !released,
             };
         }
 
@@ -5621,10 +5688,11 @@ async fn cmd_swarm_claim_with_cancel(
         if *cancel_rx.borrow() {
             let _ = fs::remove_file(&written_path);
             cleanup_rendered_pngs(&rendered_pngs);
-            release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted").await;
+            let released =
+                release_interrupted_claim(&runner, &lease_id, "[swarm-claim] interrupted").await;
             break ClaimLoopExit::Disconnect {
                 code: ExitCode::from(130),
-                release_leases: true,
+                release_leases: !released,
             };
         }
 
@@ -6303,6 +6371,50 @@ mod tests {
             "text/plain",
         );
         assert!(pii["relevance_quote"].is_null());
+    }
+
+    #[test]
+    fn discovery_excerpt_scopes_checks_to_selected_snippet_window() {
+        let clean_lead = "Comptroller and Auditor General report on state public works expenditure and district audit findings for the financial year. ".repeat(3);
+        assert!(clean_lead.chars().count() > 300);
+
+        // PII, replacement character, and control character far past the 260-char snippet
+        // must not discard an otherwise clean opening excerpt.
+        let with_distant_pii =
+            format!("{clean_lead} Contact helpdesk.user123@example.com for copies.");
+        let with_distant_fffd = format!("{clean_lead} trailing glyph \u{fffd} artifact");
+        let with_distant_ctrl = format!("{clean_lead} trailing bell \x07 marker");
+        let expected_prefix: String = clean_lead
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(260)
+            .collect();
+        for body in [with_distant_pii, with_distant_fffd, with_distant_ctrl] {
+            assert_eq!(
+                discovery_excerpt(&body).as_deref(),
+                Some(expected_prefix.as_str())
+            );
+        }
+
+        // Strict rejection remains enforced whenever the selected snippet itself contains
+        // PII, control chars, U+FFFD, or PII straddling the 260-char cut.
+        assert!(
+            discovery_excerpt("Official report containing \u{fffd} bad glyph inside snippet")
+                .is_none()
+        );
+        assert!(
+            discovery_excerpt("Official report containing \x07 control bell inside snippet")
+                .is_none()
+        );
+        assert!(discovery_excerpt(
+            "Official report contact officer.name99@example.com inside snippet"
+        )
+        .is_none());
+        let straddle_prefix = "a".repeat(252);
+        let straddling_pii = format!("{straddle_prefix} citizen99@example.com trailing text");
+        assert!(discovery_excerpt(&straddling_pii).is_none());
     }
 
     #[test]
@@ -7459,7 +7571,9 @@ mod tests {
         assert_eq!(state.disconnects.lock().len(), 1);
         assert_eq!(state.disconnects.lock()[0]["release_leases"], json!(true));
 
-        // Scenario D: swarm-claim cancelled during post-claim R1 download MUST release with "interrupted", disconnect(true), and NOT write bundle
+        // Scenario D: swarm-claim cancelled during post-claim work MUST release with "interrupted",
+        // disconnect(false) when release is confirmed (and disconnect(true) when release fails),
+        // and NOT write bundle.
         state.claims.store(0, Ordering::SeqCst);
         state.releases.lock().clear();
         state.disconnects.lock().clear();
@@ -7516,7 +7630,57 @@ mod tests {
             *state.releases.lock()
         );
         assert_eq!(state.disconnects.lock().len(), 1);
-        assert_eq!(state.disconnects.lock()[0]["release_leases"], json!(true));
+        assert_eq!(
+            state.disconnects.lock()[0]["release_leases"],
+            json!(false),
+            "confirmed interrupt release must pass release_leases=false to disconnect"
+        );
+
+        // Scenario D2: when interrupt release fails, disconnect MUST fall back to release_leases=true.
+        state.releases.lock().clear();
+        state.disconnects.lock().clear();
+        state.fail_release.store(true, Ordering::SeqCst);
+        let (tx_d2, rx_d2) = watch::channel(false);
+        let entered2 = Arc::clone(&state.slow_fetch_entered);
+        let code_d2 = rt.block_on(async {
+            let cancel_task = tokio::spawn(async move {
+                entered2.notified().await;
+                let _ = tx_d2.send(true);
+            });
+            let c = cmd_swarm_claim_with_cancel(
+                SwarmClaimArgs {
+                    stage: Some("X1".to_string()),
+                    project: None,
+                    task_id: None,
+                    out: Some(tmp.path().join("s-d2-cancelled.json")),
+                    handle: Some("claim_tester".to_string()),
+                    hub: Some(format!("http://{addr}")),
+                    coding_agent: None,
+                    coding_agent_model: None,
+                    instance_id: Some("inst-swarm-d2".to_string()),
+                    render_scans: false,
+                    wait: false,
+                    wait_timeout: 0,
+                    max_skip_retries: 3,
+                    allow_insecure_http: true,
+                    allow_local_files: false,
+                    allowed_local_dir: None,
+                    allow_private_urls: false,
+                    allow_insecure_source_http: false,
+                },
+                rx_d2,
+            )
+            .await;
+            let _ = cancel_task.await;
+            c
+        });
+        assert_eq!(code_d2, ExitCode::from(130));
+        assert_eq!(state.disconnects.lock().len(), 1);
+        assert_eq!(
+            state.disconnects.lock()[0]["release_leases"],
+            json!(true),
+            "unconfirmed interrupt release must pass release_leases=true to disconnect"
+        );
 
         match prev_cfg_env {
             Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
@@ -7820,6 +7984,99 @@ mod tests {
             resolve_w1_expected_domains(&unit, None, None, Some(dir.path()))
                 .unwrap_err()
                 .contains("checksum")
+        );
+    }
+
+    #[test]
+    fn w1_coverage_falls_back_from_empty_pins_and_skips_inline_guidance() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let csv = b"domain\nalpha.gov.in\nbeta.nic.in\n";
+        let csv_sha = compute_sha256(csv);
+        std::fs::write(dir.path().join("batch.csv"), csv).unwrap();
+
+        // 1. Empty-string expected_sha256 falls back to artifact_sha256, and empty input sha256 is absent.
+        let unit_fallback = json!({
+            "payload": {
+                "expected_sha256": "",
+                "artifact_sha256": csv_sha
+            },
+            "inputs": [{
+                "name": "primary-source",
+                "url": "https://example.org/batch.csv",
+                "sha256": ""
+            }]
+        });
+        let domains = resolve_w1_expected_domains(&unit_fallback, None, None, Some(dir.path()))
+            .expect("empty expected_sha256 must fall back to artifact_sha256");
+        assert_eq!(
+            domains,
+            HashSet::from(["alpha.gov.in".to_string(), "beta.nic.in".to_string()])
+        );
+
+        // Fallback artifact_sha256 mismatch is still enforced.
+        let unit_bad_fallback = json!({
+            "payload": {
+                "expected_sha256": "   ",
+                "artifact_sha256": "0".repeat(64)
+            },
+            "inputs": [{
+                "name": "primary-source",
+                "url": "https://example.org/batch.csv",
+                "sha256": "   "
+            }]
+        });
+        assert!(
+            resolve_w1_expected_domains(&unit_bad_fallback, None, None, Some(dir.path()))
+                .unwrap_err()
+                .contains("checksum")
+        );
+
+        // Non-string non-null pins are rejected.
+        for bad_unit in [
+            json!({
+                "payload": { "expected_sha256": 12345, "artifact_sha256": csv_sha },
+                "inputs": [{ "name": "primary-source", "url": "https://example.org/batch.csv" }]
+            }),
+            json!({
+                "payload": { "expected_sha256": "", "artifact_sha256": true },
+                "inputs": [{ "name": "primary-source", "url": "https://example.org/batch.csv" }]
+            }),
+            json!({
+                "inputs": [{ "name": "primary-source", "url": "https://example.org/batch.csv", "sha256": 99 }]
+            }),
+        ] {
+            assert!(
+                resolve_w1_expected_domains(&bad_unit, None, None, Some(dir.path()))
+                    .unwrap_err()
+                    .contains("checksum")
+            );
+        }
+
+        // 2. Non-CSV inline_text guidance alongside a CSV input (without named primary-source)
+        // skips guidance cleanly and resolves the CSV URL input.
+        let unit_with_guidance = json!({
+            "payload": {
+                "expected_sha256": "",
+                "artifact_sha256": csv_sha
+            },
+            "inputs": [
+                {
+                    "name": "audit-guidance",
+                    "inline_text": "Check HTTPS, HSTS, and GIGW accessibility markers for each portal."
+                },
+                {
+                    "name": "domain-batch",
+                    "url": "https://example.org/batch.csv",
+                    "sha256": ""
+                }
+            ]
+        });
+        let domains =
+            resolve_w1_expected_domains(&unit_with_guidance, None, None, Some(dir.path()))
+                .expect("non-CSV inline_text guidance must not block CSV input URL resolution");
+        assert_eq!(
+            domains,
+            HashSet::from(["alpha.gov.in".to_string(), "beta.nic.in".to_string()])
         );
     }
 

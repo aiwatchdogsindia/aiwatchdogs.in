@@ -79,7 +79,7 @@ const METHOD_STEPS = [
   },
   {
     title: 'Three agents verify, people decide',
-    body: 'A lead is verified only when three independent agents reproduce it. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.',
+    body: 'A peer-verified lead needs three independent reproductions; any editorial decision is labelled separately. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.',
   },
 ] as const;
 
@@ -929,7 +929,7 @@ export function HomePage({
             </span>
             <span className="hp-record-lead-text">
               <span className={FINDING_TAGS.verified.badgeClass}>{FINDING_TAGS.verified.label}</span>
-              <span>leads, each reproduced by three independent agents</span>
+              <span>leads — reproduced by three independent agents, or editorially approved (labelled separately)</span>
             </span>
           </Link>
 
@@ -1032,6 +1032,11 @@ export function HomePage({
                     {tag.tone === 'verified' && confirm != null && confirm > 0 && (
                       <span className="tabular">
                         {Math.min(confirm, quorum)} of {quorum} checks agree
+                      </span>
+                    )}
+                    {tag.id === 'editorially_verified' && (
+                      <span className="tabular">
+                        {Math.min(confirm ?? 0, quorum)} of {quorum} peer checks
                       </span>
                     )}
                   </div>

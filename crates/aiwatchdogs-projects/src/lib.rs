@@ -2824,4 +2824,215 @@ mod tests {
             "null optional URL field should remain untouched"
         );
     }
+
+    #[test]
+    fn catalog_index_stays_fresh_when_archived_manifest_exists() {
+        let tmp = TempDir::new().expect("tmp");
+        let pdir = tmp.path();
+        fs::write(
+            pdir.join("active-proj.json"),
+            make_valid_project("active-proj", "M5", "active").to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("paused-proj.json"),
+            make_valid_project("paused-proj", "M5", "paused").to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("old-archived.json"),
+            make_valid_project("old-archived", "M5", "archived").to_string(),
+        )
+        .unwrap();
+
+        let direct_fp = try_files_fingerprint(pdir).expect("direct fp");
+        let direct_headers = list_project_headers(pdir);
+        assert_eq!(direct_headers.len(), 2);
+
+        let written = write_catalog_index(pdir).expect("write index");
+        assert_eq!(written.fingerprint_hex, direct_fp);
+        assert_eq!(written.headers, direct_headers);
+        assert_eq!(written.archived_slugs, vec!["old-archived".to_string()]);
+
+        let paths = try_project_paths(pdir).expect("paths");
+        assert_eq!(paths.len(), 3);
+        let cached = catalog::try_load_fresh_catalog_index(pdir, &paths);
+        assert_eq!(
+            cached,
+            Some((direct_fp.clone(), direct_headers.clone())),
+            "_catalog_index.json must load as fresh when archived manifests exist"
+        );
+
+        let (idx_fp, idx_headers) = try_fingerprint_and_headers(pdir).expect("from index");
+        assert_eq!(idx_fp, direct_fp);
+        assert_eq!(idx_headers, direct_headers);
+
+        // Dropping an active header or duplicating an archived slug must still fail closed.
+        for tamper in ["drop_header", "drop_archived", "dup_archived"] {
+            let mut bad = written.clone();
+            match tamper {
+                "drop_header" => {
+                    bad.headers.pop();
+                }
+                "drop_archived" => {
+                    bad.archived_slugs.clear();
+                }
+                _ => {
+                    bad.archived_slugs.push("active-proj".to_string());
+                }
+            }
+            fs::write(
+                pdir.join(CATALOG_INDEX_FILENAME),
+                serde_json::to_vec(&bad).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                catalog::try_load_fresh_catalog_index(pdir, &paths).is_none(),
+                "tampered index ({tamper}) must not load as fresh"
+            );
+        }
+    }
+
+    #[test]
+    fn s1_and_r1_validators_check_forwarded_fields_and_unmasked_raw_reading_fields() {
+        // S1: reject blank document_type, zero min_rows, and malformed extraction_goal,
+        // spawn_cross_check, expected_grand_total in discovery.extraction_schema.
+        let base_s1 = || {
+            let mut p = make_valid_project("s1-schema-audit", "S1", "active");
+            p["tasks"][0]["payload"]["context"] = json!({
+                "discovery": {
+                    "audit_question": "Which districts are covered in the official roster?",
+                    "seed_urls": ["https://www.indiabudget.gov.in/"],
+                    "extraction_schema": {
+                        "document_type": "district_roster",
+                        "min_rows": 2,
+                        "extraction_goal": "Extract district rows.",
+                        "spawn_cross_check": true,
+                        "expected_grand_total": {"total_inr": 1000.0}
+                    }
+                }
+            });
+            p
+        };
+        assert!(validate_project(&base_s1(), Some("s1-schema-audit")).is_empty());
+
+        for (field, bad_val) in [
+            ("document_type", json!("")),
+            ("min_rows", json!(0)),
+            ("extraction_goal", json!("   ")),
+            ("extraction_goal", json!(123)),
+            ("spawn_cross_check", json!("true")),
+            ("expected_grand_total", json!({})),
+            ("expected_grand_total", json!({"total_inr": "not-a-num"})),
+        ] {
+            let mut p = base_s1();
+            p["tasks"][0]["payload"]["context"]["discovery"]["extraction_schema"][field] = bad_val;
+            let errs = validate_project(&p, Some("s1-schema-audit"));
+            assert!(
+                errs.iter().any(|e| e.contains(field)),
+                "S1 extraction_schema.{field} must reject malformed value: {errs:?}"
+            );
+        }
+
+        // S1: direct malformed document_type / min_rows on discovery itself is also rejected.
+        let mut p_direct_s1 = base_s1();
+        p_direct_s1["tasks"][0]["payload"]["context"]["discovery"]["document_type"] = json!("");
+        p_direct_s1["tasks"][0]["payload"]["context"]["discovery"]["min_rows"] = json!(0);
+        let errs_direct_s1 = validate_project(&p_direct_s1, Some("s1-schema-audit"));
+        assert!(
+            errs_direct_s1.iter().any(|e| e.contains("document_type"))
+                && errs_direct_s1.iter().any(|e| e.contains("min_rows")),
+            "{errs_direct_s1:?}"
+        );
+
+        // R1: non-object extraction_schema, shadowed invalid extraction_schema.min_rows, and
+        // blank direct fields must all be caught before resolved_fields masks them.
+        for (reading_ctx, expected_key) in [
+            (
+                json!({"document_type": "sbe", "extraction_schema": "not-an-object"}),
+                "extraction_schema",
+            ),
+            (
+                json!({"document_type": "sbe", "min_rows": 5, "extraction_schema": {"min_rows": 0}}),
+                "min_rows",
+            ),
+            (
+                json!({"min_rows": "", "extraction_schema": {"document_type": "sbe", "min_rows": 5}}),
+                "min_rows",
+            ),
+            (
+                json!({"document_type": "", "extraction_schema": {"document_type": "sbe"}}),
+                "document_type",
+            ),
+            (
+                json!({"expected_grand_total": {}, "extraction_schema": {"document_type": "sbe", "expected_grand_total": {"total": 10.0}}}),
+                "expected_grand_total",
+            ),
+            (
+                json!({"document_type": "sbe", "extraction_schema": {"spawn_cross_check": "yes"}}),
+                "spawn_cross_check",
+            ),
+        ] {
+            let mut r1 = make_valid_project("r1-schema-audit", "R1", "active");
+            r1["tasks"][0]["payload"]["context"] = json!({"reading": reading_ctx});
+            let errs = validate_project(&r1, Some("r1-schema-audit"));
+            assert!(
+                errs.iter().any(|e| e.contains(expected_key)),
+                "R1 must catch unmasked {expected_key}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn police_context_treats_explicit_null_optional_fields_as_absent() {
+        let mut project = make_valid_project("police-null-optionals", "P1", "active");
+        project["tasks"][0]["payload"]["context"] = json!({
+            "flag_re_equals_be": null,
+            "comparisons": null,
+            "budget_lines": [{
+                "key": "head-a",
+                "parts": [{
+                    "page": 1,
+                    "document": null,
+                    "pattern": "^2055 Police",
+                    "year_header": null,
+                    "lines_before": null,
+                    "lines_after": null,
+                    "values": {"be": 0, "re": 1}
+                }]
+            }]
+        });
+        let errs = validate_project(&project, Some("police-null-optionals"));
+        assert!(errs.is_empty(), "{errs:?}");
+
+        let ctx_map = project["tasks"][0]["payload"]["context"]
+            .as_object()
+            .unwrap();
+        let comps = police::comparisons(ctx_map).expect("null comparisons defaults cleanly");
+        assert_eq!(comps.len(), 1);
+        assert_eq!(
+            (comps[0].a, comps[0].b, comps[0].threshold),
+            ("re", "be", 10.0)
+        );
+
+        let head_map = ctx_map["budget_lines"][0].as_object().unwrap();
+        let parts = police::budget_parts(head_map).expect("null part optionals default cleanly");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].year_header, None);
+        assert_eq!((parts[0].before, parts[0].after), (0, 0));
+
+        // Explicit null threshold_pct inside a comparison row defaults to 10.0.
+        project["tasks"][0]["payload"]["context"]["comparisons"] = json!([
+            {"a": "re", "b": "be", "threshold_pct": null}
+        ]);
+        let errs_thresh = validate_project(&project, Some("police-null-optionals"));
+        assert!(errs_thresh.is_empty(), "{errs_thresh:?}");
+        let comps_thresh = police::comparisons(
+            project["tasks"][0]["payload"]["context"]
+                .as_object()
+                .unwrap(),
+        )
+        .expect("null threshold_pct defaults cleanly");
+        assert_eq!(comps_thresh[0].threshold, 10.0);
+    }
 }

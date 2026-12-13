@@ -175,7 +175,7 @@ static ADDRESS_ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PIN_CODE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[1-9][0-9]{2}\s?[0-9]{3}\b").expect("valid static regex"));
 static UPDATED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:last\s+(?:updated|reviewed)|(?:अंतिम|अन्तिम)\s+(?:अद्यतन|अपडेट))\s*(?:on|दिनांक)?\s*[:\-]?\s*(\w{1,16})[- ./,]+(\w{1,16})[- ./,]+([0-9०-९]{1,4})\b")
+    Regex::new(r"(?i)(?:last\s+(?:updated|reviewed)|(?:अंतिम|अन्तिम)\s+(?:अद्यतन|अपडेट))\s*(?:on|दिनांक)?\s*[:\-]?\s*(\w{1,16})[- ./,]+(\w{1,16})[- ./,]+([0-9०-९]{1,4})(?:\b|T(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]+)?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?\b)")
         .expect("valid static regex")
 });
 
@@ -188,6 +188,30 @@ fn has_update_date(body: &str) -> bool {
                 _ => ch.to_ascii_lowercase(),
             })
             .collect()
+    }
+    fn parse_day(token: &str) -> Option<u32> {
+        let digits = token
+            .strip_suffix("st")
+            .or_else(|| token.strip_suffix("nd"))
+            .or_else(|| token.strip_suffix("rd"))
+            .or_else(|| token.strip_suffix("th"))
+            .unwrap_or(token);
+        if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let day: u32 = digits.parse().ok()?;
+        if token.len() != digits.len() {
+            let expected = match day {
+                1 | 21 | 31 => "st",
+                2 | 22 => "nd",
+                3 | 23 => "rd",
+                _ => "th",
+            };
+            if !token.ends_with(expected) {
+                return None;
+            }
+        }
+        Some(day)
     }
     fn month(token: &str) -> Option<u32> {
         Some(match token {
@@ -216,11 +240,10 @@ fn has_update_date(body: &str) -> bool {
         } else {
             (&last, &first, &second)
         };
-        if d.len() > 2 || !matches!(y.len(), 2 | 4) {
+        if !matches!(y.len(), 2 | 4) {
             return false;
         }
-        let (Ok(year), Some(month), Ok(day)) = (y.parse::<i32>(), month(m), d.parse::<u32>())
-        else {
+        let (Ok(year), Some(month), Some(day)) = (y.parse::<i32>(), month(m), parse_day(d)) else {
             return false;
         };
         let year = if y.len() == 2 { 2000 + year } else { year };
@@ -1561,6 +1584,25 @@ fn record_evidence(pages: &mut Vec<String>, url: &str, domain: &str) -> Result<(
     Ok(())
 }
 
+/// Live homepage fetches start at the assigned landing URL and may legitimately redirect
+/// (e.g. `/` -> `/about` or `/welcome-to-dept`). If the redirected URL's public path is not
+/// classified as a landing root (`evidence_path_key != Some("/")`), redact the recorded homepage
+/// evidence URL to `https://{host}/` instead of failing the whole site as `unsupported_page`.
+fn record_live_homepage_evidence(
+    pages: &mut Vec<String>,
+    home_url: &str,
+    domain: &str,
+) -> Result<(), &'static str> {
+    let mut public = public_evidence_url(home_url, domain)?;
+    let key = evidence_path_key(&public).ok_or("unsupported_page")?;
+    if key != "/" {
+        let mut parsed = Url::parse(&public).map_err(|_| "unsupported_page")?;
+        parsed.set_path("/");
+        public = parsed.to_string();
+    }
+    record_evidence(pages, &public, domain)
+}
+
 fn canonical_page_key(url: &str) -> String {
     Url::parse(url)
         .ok()
@@ -2719,7 +2761,7 @@ async fn observe_live(
         .unwrap_or_default();
     let mut state = EvalState::from_homepage(domain, &home_url, &home, &home_headers);
     let mut evidence_pages = Vec::new();
-    record_evidence(&mut evidence_pages, &home_url, domain)?;
+    record_live_homepage_evidence(&mut evidence_pages, &home_url, domain)?;
 
     let home_key = canonical_page_key(&home_url);
     let contact_key = state.contact_url.as_deref().map(canonical_page_key);
@@ -2749,8 +2791,13 @@ async fn observe_live(
                 } else {
                     match tokio::time::timeout(budget, reader.fetch_page(&cu)).await {
                         Ok(Ok((resolved_contact, contact_page))) => {
-                            record_evidence(&mut evidence_pages, &resolved_contact, domain)?;
-                            state.merge_subpage(&contact_page, &cu);
+                            if record_evidence(&mut evidence_pages, &resolved_contact, domain)
+                                .is_ok()
+                            {
+                                state.merge_subpage(&contact_page, &cu);
+                            } else {
+                                contact_failed = true;
+                            }
                         }
                         _ => contact_failed = true,
                     }
@@ -2780,8 +2827,11 @@ async fn observe_live(
                 } else {
                     match tokio::time::timeout(rem, reader.fetch_page(&ru)).await {
                         Ok(Ok((resolved_rti, rti_page))) => {
-                            record_evidence(&mut evidence_pages, &resolved_rti, domain)?;
-                            state.merge_subpage(&rti_page, &ru);
+                            if record_evidence(&mut evidence_pages, &resolved_rti, domain).is_ok() {
+                                state.merge_subpage(&rti_page, &ru);
+                            } else {
+                                rti_failed = true;
+                            }
                         }
                         _ => rti_failed = true,
                     }
@@ -3051,6 +3101,12 @@ mod tests {
         }
         for date in [
             "Last Updated: 2024-02-29",
+            "Last Updated: 2024-05-15T10:30:00Z",
+            "Last Updated: 2024-05-15T10:30:00+05:30",
+            "Last Updated: 15th Aug 2024",
+            "Last Updated: 1st Jan, 2026",
+            "Last Updated: August 22nd, 2025",
+            "Last Updated: 3rd March 2025",
             "Last reviewed on 9 Sept 2025",
             "Last updated March 4, 2026",
             "अंतिम अद्यतन दिनांक २९ फ़रवरी २०२४",
@@ -3060,6 +3116,49 @@ mod tests {
             let report = observe_fixture(date, &[]);
             assert_eq!(report["checks"]["updated_date"], "observed", "{date}");
         }
+        // Invalid calendar date and mismatched ordinal suffixes must stay rejected.
+        for bad in [
+            "32/01/2025",
+            "15nd Aug 2024",
+            "32nd Jan 2025",
+            "2024-05-15T99:99:00Z",
+        ] {
+            let report = observe_fixture(&format!("Last Updated: {bad}"), &[]);
+            assert_eq!(report["checks"]["updated_date"], "not_observed", "{bad}");
+        }
+    }
+
+    #[test]
+    fn live_homepage_redirect_evidence_redacts_non_root_path_to_root() {
+        let mut pages = Vec::new();
+        record_live_homepage_evidence(&mut pages, "https://dept.gov.in/about", "dept.gov.in")
+            .expect("redirected / -> /about must redact to root");
+        assert_eq!(pages, vec!["https://dept.gov.in/".to_string()]);
+
+        let mut pages_www = Vec::new();
+        record_live_homepage_evidence(
+            &mut pages_www,
+            "https://www.dept.gov.in/welcome-to-dept",
+            "dept.gov.in",
+        )
+        .expect("redirected / -> /welcome-to-dept must redact to root");
+        assert_eq!(pages_www, vec!["https://www.dept.gov.in/".to_string()]);
+
+        let mut pages_en = Vec::new();
+        record_live_homepage_evidence(&mut pages_en, "https://dept.gov.in/en", "dept.gov.in")
+            .expect("assigned /en landing path remains intact");
+        assert_eq!(pages_en, vec!["https://dept.gov.in/en".to_string()]);
+
+        // Off-domain redirect must still fail closed.
+        let mut pages_bad = Vec::new();
+        assert_eq!(
+            record_live_homepage_evidence(
+                &mut pages_bad,
+                "https://other.gov.in/about",
+                "dept.gov.in"
+            ),
+            Err("unsupported_page")
+        );
     }
 
     #[test]

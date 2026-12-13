@@ -532,8 +532,15 @@ pub fn public_evidence_url(url: &str, domain: &str) -> Result<String, &'static s
 pub fn evidence_path_key(page: &str) -> Option<String> {
     static LANDING: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^(?:/(?:en(?:-in|-us)?|eng|english|hi|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur))?",
-            r"(?:/(?:home(?:page)?|index|default|welcome|main|portal)(?:\.(?:html?|aspx?|php|jsp))?)?\z",
+            r"^(?:",
+            r"(?:/(?:en(?:-in|-us|-gb)?|eng|english|hi(?:-in)?|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur))?",
+            r"(?:/(?:home(?:page)?|index|default|welcome|main|portal)(?:\.(?:html?|aspx?|php|jsp))?)?",
+            r"|(?:/(?:en(?:-in|-us|-gb)?|eng|english|hi(?:-in)?|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur))?",
+            r"/(?:web|site|content|pages?|portal|home(?:page)?|welcome|main)",
+            r"(?:/(?:en(?:-in|-us|-gb)?|eng|english|hi(?:-in)?|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur))?",
+            r"(?:/(?:home(?:page)?|welcome|main|portal))?",
+            r"/(?:home(?:page)?|index|default|welcome|main|portal)(?:\.(?:html?|aspx?|php|jsp))?",
+            r")\z",
         ))
         .expect("valid landing paths")
     });
@@ -823,7 +830,7 @@ pub struct WebsiteObservation<'a> {
     pub domain: String,
     pub outcome: &'static str,
     pub reason: Option<&'a str>,
-    checks: &'a Map<String, Value>,
+    checks: Option<&'a Map<String, Value>>,
     row: &'a Value,
 }
 
@@ -838,7 +845,6 @@ impl<'a> WebsiteObservation<'a> {
         if !is_valid_gov_domain(&domain) {
             return None;
         }
-        let checks = row.get("checks")?.as_object()?;
         let outcome = match row
             .get("outcome")
             .or_else(|| row.get("status"))?
@@ -849,6 +855,11 @@ impl<'a> WebsiteObservation<'a> {
         {
             "observed" => "observed",
             "unassessable" | "unreachable" => "unassessable",
+            _ => return None,
+        };
+        let checks = match row.get("checks") {
+            Some(Value::Object(map)) => Some(map),
+            None | Some(Value::Null) if outcome == "unassessable" => None,
             _ => return None,
         };
         let reason = row
@@ -866,26 +877,29 @@ impl<'a> WebsiteObservation<'a> {
     }
 
     pub fn indicators(&self) -> impl Iterator<Item = (&str, &'static str)> + '_ {
-        self.checks.iter().filter_map(|(key, value)| {
-            // Two pre-matrix names are still in historical reports.
-            if !W1_CHECKS.contains(&key.as_str())
-                && !matches!(key.as_str(), "hindi_version" | "https_enabled")
-            {
-                return None;
-            }
-            let state = match value {
-                Value::Bool(true) => "observed",
-                Value::Bool(false) => "not_observed",
-                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                    "observed" | "present" | "pass" | "true" => "observed",
-                    "not_observed" | "missing" | "absent" | "fail" | "false" => "not_observed",
-                    "not_applicable" | "na" | "n/a" => "not_applicable",
+        self.checks
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| {
+                // Two pre-matrix names are still in historical reports.
+                if !W1_CHECKS.contains(&key.as_str())
+                    && !matches!(key.as_str(), "hindi_version" | "https_enabled")
+                {
+                    return None;
+                }
+                let state = match value {
+                    Value::Bool(true) => "observed",
+                    Value::Bool(false) => "not_observed",
+                    Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                        "observed" | "present" | "pass" | "true" => "observed",
+                        "not_observed" | "missing" | "absent" | "fail" | "false" => "not_observed",
+                        "not_applicable" | "na" | "n/a" => "not_applicable",
+                        _ => "unassessable",
+                    },
                     _ => "unassessable",
-                },
-                _ => "unassessable",
-            };
-            Some((key.as_str(), state))
-        })
+                };
+                Some((key.as_str(), state))
+            })
     }
 
     fn public_value(&self) -> Value {
@@ -1445,5 +1459,80 @@ mod tests {
         let arc1 = load_conformity_matrix_arc();
         let arc2 = load_conformity_matrix_arc();
         assert!(Arc::ptr_eq(&arc1, &arc2));
+    }
+
+    #[test]
+    fn evidence_path_key_normalizes_gov_landing_redirects_and_preserves_subpages_pr345_c1() {
+        for landing_url in [
+            "https://dept.gov.in/",
+            "https://dept.gov.in/web/home",
+            "https://dept.gov.in/site/index.aspx",
+            "https://dept.gov.in/content/home",
+            "https://dept.gov.in/portal/index.php",
+            "https://dept.gov.in/pages/home",
+            "https://dept.gov.in/en/portal",
+            "https://dept.gov.in/home/index.php",
+            "https://dept.gov.in/en-gb/",
+            "https://dept.gov.in/hi-in/",
+            "https://dept.gov.in/en-in/web/home",
+            "https://dept.gov.in/en-us/portal/default.aspx",
+        ] {
+            assert_eq!(
+                evidence_path_key(landing_url).as_deref(),
+                Some("/"),
+                "landing redirect must normalize to '/': {landing_url}"
+            );
+        }
+
+        for (subpage_url, expected) in [
+            ("https://dept.gov.in/contact", "/contact"),
+            ("https://dept.gov.in/rti", "/rti"),
+            ("https://dept.gov.in/about", "/about"),
+            ("https://dept.gov.in/tenders", "/tenders"),
+            ("https://dept.gov.in/pages", "/pages"),
+            ("https://dept.gov.in/web/contact", "/web/contact"),
+            ("https://dept.gov.in/pages/rti/", "/pages/rti"),
+            ("https://dept.gov.in/en-gb/contact", "/en-gb/contact"),
+        ] {
+            assert_eq!(
+                evidence_path_key(subpage_url).as_deref(),
+                Some(expected),
+                "non-landing subpage must preserve path: {subpage_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn website_observation_read_preserves_legacy_unassessable_without_checks_pr345_l2() {
+        let missing_checks = json!({
+            "domain": "legacy.gov.in",
+            "outcome": "unassessable",
+            "reason": "fetch_failed"
+        });
+        let rows_missing = website_rows(&missing_checks);
+        assert_eq!(rows_missing.len(), 1);
+        assert_eq!(rows_missing[0].domain, "legacy.gov.in");
+        assert_eq!(rows_missing[0].outcome, "unassessable");
+        assert_eq!(rows_missing[0].reason, Some("fetch_failed"));
+        assert_eq!(rows_missing[0].indicators().count(), 0);
+
+        let null_checks = json!([{
+            "host": "old.nic.in",
+            "status": "unreachable",
+            "reason": "timeout",
+            "checks": null
+        }]);
+        let rows_null = website_rows(&null_checks);
+        assert_eq!(rows_null.len(), 1);
+        assert_eq!(rows_null[0].domain, "old.nic.in");
+        assert_eq!(rows_null[0].outcome, "unassessable");
+        assert_eq!(rows_null[0].reason, Some("timeout"));
+
+        // Observed rows without `checks` are still dropped.
+        let observed_missing_checks = json!({
+            "domain": "observed-bad.gov.in",
+            "outcome": "observed"
+        });
+        assert!(website_rows(&observed_missing_checks).is_empty());
     }
 }

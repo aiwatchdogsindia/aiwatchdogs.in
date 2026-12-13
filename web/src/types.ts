@@ -248,10 +248,15 @@ export interface VisualWebsiteCheckpoint {
   not_observed: number;
   unassessable: number;
   not_applicable?: number;
-  observed_pct: number;
-  not_observed_pct: number;
-  unassessable_pct: number;
-  not_applicable_pct?: number;
+  applicable_count?: number;
+  assessed_count?: number;
+  assessed_observed_pct?: number | null;
+  assessed_not_observed_pct?: number | null;
+  measured?: boolean;
+  observed_pct: number | null;
+  not_observed_pct: number | null;
+  unassessable_pct: number | null;
+  not_applicable_pct?: number | null;
 }
 
 export interface VisualWebsiteMatrixSummary {
@@ -1365,6 +1370,7 @@ export interface CustodyVerificationFlags {
 export interface VisualInnocentButLockedUpAnchor extends CustodyVerificationFlags {
   task_id?: string;
   finding_id?: string | null;
+  status?: string | null;
   case_title: string;
   portal_category: InnocentButLockedUpPortalCategory | string;
   court_tier?: InnocentButLockedUpCourtTier | string;
@@ -1401,6 +1407,7 @@ export interface VisualInnocentButLockedUpAnchor extends CustodyVerificationFlag
 }
 
 export interface VisualInnocentButLockedUpLead extends CustodyVerificationFlags {
+  task_id?: string;
   finding_id: string;
   title: string;
   case_key?: string;
@@ -1705,7 +1712,7 @@ export interface FindingCorrection {
 
 export interface ReproductionSummary {
   computational_confirm_count: number;
-  editorial_review_count: number;
+  editorial_review_count?: number;
   required_quorum: number;
   quorum_stale?: boolean;
 }

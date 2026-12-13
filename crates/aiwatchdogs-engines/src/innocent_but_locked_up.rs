@@ -188,7 +188,7 @@ struct StagePassageEvidence {
 
 static STAGE_1_PASSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:acquit(?:ted|tal)|released?\s+forthwith|direct(?:ed|s|ing)?\s+(?:the\s+)?(?:prisoner|petitioner|appellant|accused|detenu|detenue|convict|applicant|he|she|him|her)\s+(?:to\s+)?be\s+released|enlarged?\s+on\s+bail|grant(?:ed|ing)?\s+(?:anticipatory\s+|interim\s+|regular\s+)?bail|bail\s+order|release\s+(?:order|warrant)|quash(?:ed|es)\s+(?:the\s+)?detention|detention\s+order[^.\n]{0,60}quashed|set\s+at\s+liberty|premature\s+release|completed\s+(?:the\s+)?(?:actual\s+)?(?:imprisonment|sentence)|sentence\s+completed|remission\s+(?:order|register|granted)|discharge(?:d)?\s+from\s+custody)\b",
+        r"(?i)\b(?:acquit(?:ted|tal)|released?\s+forthwith|direct(?:ed|s|ing)?\s+(?:the\s+)?(?:prisoner|petitioner|appellant|accused|detenu|detenue|convict|applicant|he|she|him|her)\s+(?:to\s+)?be\s+released|enlarged?\s+on\s+bail|grant(?:ed|ing)?\s+(?:anticipatory\s+|interim\s+|regular\s+)?bail|bail\s+order|release\s+(?:order|warrant)|quash(?:ed|es)\s+(?:the\s+)?detention|detention\s+order(?:[^.\n]|\.\d|\b(?:no|nos|dt|dtd)\.){0,80}quashed|set\s+at\s+liberty|premature\s+release|completed\s+(?:the\s+)?(?:actual\s+)?(?:imprisonment|sentence)|sentence\s+completed|remission\s+(?:order|register|granted)|discharge(?:d)?\s+from\s+custody)\b",
     )
     .expect("valid STAGE_1_PASSAGE_RE")
 });
@@ -232,22 +232,41 @@ static STAGE_3_PASSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static STAGE_4_PASSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:actually\s+released|actual\s+release\s+(?:was\s+)?(?:confirmed|recorded)|has\s+been\s+released|was\s+(?:subsequently\s+|finally\s+|eventually\s+|duly\s+)?released|been\s+released|released\s+from\s+(?:prison|jail|custody|detention)|released\s+on\s+(?:bail|\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}-\d{2}-\d{2})|released\s+(?:the\s+)?(?:petitioner|appellant|prisoner|detenu|detenue|accused|convict)|set\s+at\s+liberty|handed\s+over\s+to\s+(?:(?:his|her|the)\s+)?(?:parents|family|relatives|legal\s+heirs)|release\s+(?:confirmed|complied)|discharged\s+from\s+(?:prison|jail|custody)|complied\s+with\s+(?:the\s+)?(?:release|bail|acquittal)\s+order)\b",
-    )
+    Regex::new(&format!(
+        r"(?i)\b(?:actually\s+released|actual\s+release\s+(?:was\s+)?(?:confirmed|recorded)|has\s+been\s+released|was\s+(?:subsequently\s+|finally\s+|eventually\s+|duly\s+)?released|been\s+released|released\s+from\s+{RELEASE_LOCATION_CLAUSE}|released\s+on\s+(?:(?:(?:regular|interim|default|statutory|anticipatory|temporary|short[\s-]?term)\s+)?bail|\d{{1,2}}[./-]\d{{1,2}}[./-]\d{{2,4}}|\d{{4}}-\d{{2}}-\d{{2}})|released\s+(?:the\s+)?(?:petitioner|appellant|prisoner|detenu|detenue|accused|convict)|set\s+at\s+liberty|handed\s+over\s+to\s+(?:(?:his|her|the)\s+)?(?:parents|family(?:\s+members)?|relatives|legal\s+heirs)|release\s+(?:confirmed|complied)|discharged\s+from\s+{RELEASE_LOCATION_CLAUSE}|complied\s+with\s+(?:the\s+)?(?:release|bail|acquittal)\s+order)\b"
+    ))
     .expect("valid STAGE_4_PASSAGE_RE")
 });
 
 // A remedial order can support Stage 4, but its date alone does not
 // establish the day the prisoner left custody.
 static RELEASE_REMEDY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:(?:issued|served|received|passed|sent)\s+(?:(?:the|a)\s+)?release\s+order|release\s+order\s+dated\s+[0-9./-]+\s+(?:(?:was|has\s+been)\s+)?(?:issued|served|received|passed|sent)|until\s+(?:the\s+)?release\s+order\s+dated)\b")
-        .expect("valid remedial order")
+    Regex::new(&format!(
+        r"(?i)\b(?:(?:issued|served|received|passed|sent)\s+(?:(?:the|a)\s+)?release\s+order|release\s+order\s+(?:dated\s+{EVENT_DATE}\s+)?(?:(?:was|has\s+been)\s+)?(?:issued|served|received|passed|sent)(?:\s+(?:on|dated)\s+{EVENT_DATE})?|until\s+(?:the\s+)?release\s+order(?:\s+(?:dated|of|issued\s+on)\s+{EVENT_DATE})?)\b"
+    ))
+    .expect("valid remedial order")
+});
+
+static RELEASE_REMEDY_PREFIX_NEG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:no|not|never|cannot|can\s+not|fail(?:ed|s|ing)?\s+to|refus(?:ed|es|ing)?\s+to|yet\s+to(?:\s+be)?|shall(?:\s+be)?|will(?:\s+be)?|must(?:\s+be)?|should(?:\s+be)?|to\s+be)\s*$")
+        .expect("valid release remedy prefix negation")
+});
+
+static RELEASE_REMEDY_TRAIL_NEG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:(?:was|is|has\s+been)\s+)?(?:not|never)\s+(?:issued|passed|served|received|sent)\b")
+        .expect("valid release remedy trail negation")
 });
 
 static PROSPECTIVE_RELEASE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:be|shall|will|must|should|may|would|could|can|pending|await(?:s|ed|ing)?|(?:to|should|would|could|must)\s+have(?:\s+been)?|(?:if|unless)\s+(?:he|she|(?:the\s+)?(?:detenue?|prisoner|accused|appellant|petitioner))\s+(?:is|was|has\s+been))\s+(?:(?:immediately|actually|forthwith|promptly|duly)\s+)?$")
         .expect("valid prospective release")
+});
+
+static CUSTODIAL_ORDER_ADJUNCT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)\b(?:pursuant\s+to|in\s+(?:pursuance|compliance|terms|execution|obedience)\s+(?:of|with|to)|(?:after|upon|on)\s+(?:receipt\s+of|production\s+of|furnishing|executing|execution\s+of|the\s+strength\s+of)|by\s+virtue\s+of|following|vide|under)\s+(?:(?:the|a|an|this|said|court(?:'s)?|hon'?ble|bail|release|acquittal|quashment|personal|surety)\s+){{0,4}}(?:orders?|warrants?|parwanas?|bonds?|directions?|judgments?|copies|copy)(?:\s+dated\s+{EVENT_DATE})?\b"
+    ))
+    .expect("valid custodial order adjunct")
 });
 
 static NON_CUSTODIAL_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
@@ -285,17 +304,21 @@ static CURRENCY_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static COMPENSATION_CONTEXT_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:compensation|damages|ex[\s-]?gratia|monetary\s+relief|interim\s+relief|solatium|reparation|restitution|recompense)\b",
+        r"(?i)\b(?:compensation|damages|ex[\s-]?gratia|monetary\s+relief|interim\s+relief|solatium|reparation|restitution|recompense|exemplary\s+costs?)\b",
     )
     .expect("valid COMPENSATION_CONTEXT_CUE_RE")
 });
 
 static COMPENSATION_ACTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:award(?:s|ed|ing)?|order(?:s|ed|ing)|direct(?:s|ed|ing)|grant(?:s|ed|ing)|sanctioned|paid|payable|disbursed|reduced|enhanced|(?:shall|must|will|to)\s+(?:pay|receive|be\s+paid))\b")
+    Regex::new(r"(?i)\b(?:award(?:s|ed|ing)?|order(?:s|ed|ing)|direct(?:s|ed|ing)|grant(?:s|ed|ing)|recommend(?:s|ed|ing)?|impos(?:e|es|ed|ing)|sanctioned|paid|payable|disbursed|reduced|enhanced|(?:shall|must|will|to|should|may)\s+(?:pay|receive|be\s+paid|be\s+disbursed))\b")
         .expect("valid compensation action")
 });
+static OBJECTION_REJECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(?:state(?:'s)?|respondents?(?:'s|')?|government(?:'s)?|authorities(?:'s|')?|counsel(?:'s)?|preliminary)\s+){0,2}(?:objections?|contentions?|pleas?|submissions?|defen[cs]es?|arguments?|stands?)\s+(?:(?:is|are|was|were|stands?)\s+)?(?:hereby\s+)?(?:rejected|dismissed|refused|declined|denied|disallowed|overruled|negatived)\b")
+        .expect("valid opposing objection rejection")
+});
 static REQUEST_OR_DENIAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:sought|seek(?:s|ing)?|request(?:s|ed|ing)?|ask(?:s|ed|ing)?|pray(?:s|ed|ing|er)?|claim(?:ed|s|ing)?|proposed|recommended|demand(?:ed)?|whether|no\s+(?:award|direction|grant|payment)|(?:may|would|should|could|might)\s+(?:be|pay|receive)|refused|declined|denied|rejected|dismissed|disallowed|set\s+aside|not\s+(?:to\s+|be\s+|been\s+)?(?:award|order|grant|pay|paid|entitled)\w*)\b")
+    Regex::new(r"(?i)\b(?:sought|seek(?:s|ing)?|request(?:s|ed|ing)?|ask(?:s|ed|ing)?|pray(?:s|ed|ing|er)?|claim(?:ed|s|ing)?|proposed|demand(?:ed)?|whether|no\s+(?:award|direction|grant|payment)|(?:would|could|might)\s+(?:be|pay|receive)|refused|declined|denied|rejected|dismissed|disallowed|(?:compensation|award|direction|grant|monetary\s+relief|exemplary\s+costs?)\b[^;\n]{0,60}\bset\s+aside|set\s+aside\s+(?:the\s+)?(?:award|order|direction|grant)\s+(?:of|for)\s+(?:compensation|damages|monetary\s+relief|exemplary\s+costs?)|not\s+(?:to\s+|be\s+|been\s+)?(?:award|order|grant|pay|paid|entitled)\w*)\b")
         .expect("valid compensation request or denial")
 });
 static DECISION_BREAK: LazyLock<Regex> = LazyLock::new(|| {
@@ -303,12 +326,15 @@ static DECISION_BREAK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid decision boundary")
 });
 static OTHER_AMOUNT_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:[$€£]|\b(?:usd|eur|gbp|aud|cad|from|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|crores?|lakhs?|lacs?))\s*$")
+    Regex::new(r"(?i)(?:[$€£]|\b(?:usd|eur|gbp|aud|cad|from|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|crores?|lakhs?|lacs?))\s*$")
         .expect("valid foreign, previous or compound amount")
 });
 static OTHER_AMOUNT_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:[.,][0-9]|\s*(?:%|usd\b|eur\b|gbp\b|(?:and\s+)?(?:[0-9]+|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty)\s*(?:lakhs?|lacs?|thousands?|hundred)\b))")
-        .expect("valid non-INR or compound suffix")
+    Regex::new(r"(?i)^(?:[.,][0-9]|\s*(?:%|usd\b|eur\b|gbp\b))").expect("valid non-INR suffix")
+});
+static COMPOUND_SUBUNIT_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:and\s+)?(?:[0-9]+|one|two|three|four|five|six|seven|eight|nine|ten|twenty|twenty[- ]five|thirty|forty|fifty)\s*(lakhs?|lacs?|thousands?|hundred)\b")
+        .expect("valid compound sub-unit suffix")
 });
 
 static NON_COMPENSATION_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -444,18 +470,20 @@ static DOC_DATE_MON_D_Y_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 const EVENT_DATE: &str = r"(\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?,?\s+\d{4}|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})\b";
 
+const RELEASE_LOCATION_CLAUSE: &str = r"(?:(?:the\s+)?(?:(?:judicial|police|preventive|protective|illegal|unlawful|wrongful|continued|jail|prison)\s+)?(?:custody|detention|confinement)|(?:the\s+)?(?:(?:central|district|sub[\s-]?district|model|special|circle|open|women'?s|juvenile)\s+(?:jail|prison|correctional\s+home)(?:\s*,?\s+(?:at\s+)?(?-i:[A-Z][A-Za-z0-9.'-]*(?:\s+[A-Z][A-Za-z0-9.'-]*){0,2})|\s*,\s*[a-zA-Z0-9.'-]+(?:\s+[a-zA-Z0-9.'-]+){0,2})?|(?:(?-i:[A-Z][A-Za-z0-9.'-]*)\s+){1,2}(?:(?:central|district|sub[\s-]?district|model|special|circle|open)\s+)?(?:jail|prison|correctional\s+home)|(?:jail|prison|correctional\s+home)(?:\s*,\s*(?-i:[A-Z][A-Za-z0-9.'-]*(?:\s+[A-Z][A-Za-z0-9.'-]*){0,2}))?))";
+
 static EXPLICIT_RELEASE_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     // Require the date adjunct to attach to release itself. An arbitrary
     // intervening phrase can supply a hearing or report date instead.
     Regex::new(&format!(
-        r"(?i)\b(?:released(?:\s+(?:on\s+bail|from\s+(?:prison|jail|custody|detention)|(?:the\s+)?(?:petitioner|appellant|prisoner|detenue?|accused|convict)))?|set\s+at\s+liberty|discharged\s+from\s+(?:prison|jail|custody))\s+on\s+(?:dated\s+)?{EVENT_DATE}"
+        r"(?i)\b(?:released(?:\s+(?:on\s+(?:(?:regular|interim|default|statutory|anticipatory|temporary|short[\s-]?term)\s+)?bail(?:\s+from\s+{RELEASE_LOCATION_CLAUSE})?|from\s+{RELEASE_LOCATION_CLAUSE}(?:\s+on\s+(?:(?:regular|interim|default|statutory|anticipatory|temporary|short[\s-]?term)\s+)?bail)?|(?:the\s+)?(?:petitioner|appellant|prisoner|detenue?|accused|convict)(?:\s+from\s+{RELEASE_LOCATION_CLAUSE})?))?|set\s+at\s+liberty|discharged\s+from\s+{RELEASE_LOCATION_CLAUSE}|handed\s+over\s+to\s+(?:(?:his|her|the)\s+)?(?:parents|family(?:\s+members)?|relatives|legal\s+heirs))\s+on\s+(?:dated\s+)?{EVENT_DATE}"
     ))
     .expect("valid EXPLICIT_RELEASE_DATE_RE")
 });
 
 static DETENTION_UNTIL_ORDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)\b(?:remained|continued|kept)\s+in\s+(?:illegal\s+|unlawful\s+)?(?:custody|confinement|detention|prison|jail)\s+until\s+(?:the\s+)?release\s+order\s+dated\s+{EVENT_DATE}"
+        r"(?i)\b(?:remained|continued|kept)\s+(?:in|under)\s+(?:illegal\s+|unlawful\s+)?(?:custody|confinement|detention|prison|jail)\s+until\s+(?:the\s+)?release\s+order\s+dated\s+{EVENT_DATE}"
     )).expect("valid detention endpoint")
 });
 
@@ -628,9 +656,10 @@ fn is_stage_3_match_disqualified(raw_text: &str, match_start: usize, match_end: 
     if raw_text[match_start..match_end].eq_ignore_ascii_case("compensation") {
         let (left, right) = compensation_clause(raw_text, match_start, match_end);
         let context = format!("{left}compensation{right}");
-        if !COMPENSATION_ACTION.is_match(&context)
-            || REQUEST_OR_DENIAL.is_match(&context)
-            || COMPENSATION_NEGATION_RE.is_match(&context)
+        let cleaned_ctx = OBJECTION_REJECTION_RE.replace_all(&context, " ");
+        if !COMPENSATION_ACTION.is_match(&cleaned_ctx)
+            || REQUEST_OR_DENIAL.is_match(&cleaned_ctx)
+            || COMPENSATION_NEGATION_RE.is_match(&cleaned_ctx)
         {
             return true;
         }
@@ -643,21 +672,41 @@ fn is_stage_3_match_disqualified(raw_text: &str, match_start: usize, match_end: 
     STAGE_3_DISMISSAL_TRAIL_RE.is_match(trail)
 }
 
+fn has_smaller_compound_subunit(unit: Option<&str>, trail: &str) -> bool {
+    let base_mult = unit_multiplier(unit);
+    if base_mult <= 1.0 {
+        return false;
+    }
+    let Some(caps) = COMPOUND_SUBUNIT_SUFFIX_RE.captures(trail) else {
+        return false;
+    };
+    let sub_unit = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+    let sub_mult = if sub_unit.to_ascii_lowercase().starts_with("hundred") {
+        100.0
+    } else {
+        unit_multiplier(Some(sub_unit))
+    };
+    sub_mult < base_mult
+}
+
 fn is_compensation_match_disqualified(
     raw_text: &str,
     match_start: usize,
     match_end: usize,
+    matched_unit: Option<&str>,
 ) -> bool {
     let (sent, trail) = compensation_clause(raw_text, match_start, match_end);
     let matched = &raw_text[match_start..match_end];
     let context = format!("{sent}{matched}{trail}");
-    if !COMPENSATION_CONTEXT_CUE_RE.is_match(&context)
-        || !COMPENSATION_ACTION.is_match(&context)
-        || REQUEST_OR_DENIAL.is_match(&context)
-        || COMPENSATION_NEGATION_RE.is_match(&context)
+    let cleaned_ctx = OBJECTION_REJECTION_RE.replace_all(&context, " ");
+    if !COMPENSATION_CONTEXT_CUE_RE.is_match(&cleaned_ctx)
+        || !COMPENSATION_ACTION.is_match(&cleaned_ctx)
+        || REQUEST_OR_DENIAL.is_match(&cleaned_ctx)
+        || COMPENSATION_NEGATION_RE.is_match(&cleaned_ctx)
         || COMPENSATION_DISMISSAL_TRAIL_RE.is_match(trail)
         || OTHER_AMOUNT_PREFIX.is_match(sent)
         || OTHER_AMOUNT_SUFFIX.is_match(trail)
+        || has_smaller_compound_subunit(matched_unit, trail)
     {
         return true;
     }
@@ -692,14 +741,35 @@ fn is_stage_4_match_disqualified_with(
     }
     let clause = preceding_local_clause(raw_text, match_start, 120);
     let clause_no_arraignment = PLEADED_GUILT_PLEA_RE.replace_all(&clause, " ");
+    let clause_for_subject = CUSTODIAL_ORDER_ADJUNCT_RE.replace_all(&clause_no_arraignment, " ");
     if neg_re.is_match(&clause_no_arraignment)
         || PROSPECTIVE_RELEASE.is_match(&clause_no_arraignment)
-        || NON_CUSTODIAL_SUBJECT.is_match(&clause_no_arraignment)
+        || NON_CUSTODIAL_SUBJECT.is_match(&clause_for_subject)
     {
         return true;
     }
     let trail = trailing_sentence(raw_text, match_end, 180);
     STAGE_4_CONDITIONAL_RE.is_match(trail)
+}
+
+fn is_release_remedy_disqualified(raw_text: &str, match_start: usize, match_end: usize) -> bool {
+    let matched = &raw_text[match_start..match_end];
+    let trail = trailing_sentence(raw_text, match_end, 120);
+    if RELEASE_REMEDY_TRAIL_NEG_RE.is_match(trail) {
+        return true;
+    }
+    if matched.len() >= 5 && matched[..5].eq_ignore_ascii_case("until") {
+        // "not released until the release order dated ..." confirms a delayed release
+        // remedy; do NOT run STAGE_4_NEGATION_RE against the preceding delay clause.
+        return false;
+    }
+    let sent = preceding_sentence(raw_text, match_start, 220);
+    let sent_no_arraignment = PLEADED_GUILT_PLEA_RE.replace_all(sent, " ");
+    if STAGE_1_PRAYER_RE.is_match(&sent_no_arraignment) {
+        return true;
+    }
+    let clause = preceding_local_clause(raw_text, match_start, 80);
+    RELEASE_REMEDY_PREFIX_NEG_RE.is_match(&clause)
 }
 
 fn is_stage_4_match_disqualified(raw_text: &str, match_start: usize, match_end: usize) -> bool {
@@ -932,12 +1002,23 @@ fn mask_dates_and_times_for_duration(text: &str) -> String {
 // Keep the duration adjacent to the asserted overrun in the same sentence.
 // A deadline or a term of imprisonment elsewhere in the judgment is not evidence.
 static DURATION_LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[\s:'-]|\b(?:for|of|by|a|an|the|period|further|additional|extra|lasting|another|more|long|total|in)\b){0,48}$")
+    Regex::new(r"^(?:\s*(?:at|in)\s+(?:the\s+)?(?:(?:[a-z0-9.'-]+\s+){0,2}(?:central|district|sub[\s-]?district|model|special|circle|open|women'?s|juvenile)\s+(?:jail|prison|correctional\s+home)(?:\s*,?\s+(?:at\s+)?[a-z0-9.'-]+(?:\s+[a-z0-9.'-]+){0,2})?|(?:[a-z0-9.'-]+\s+){1,2}(?:jail|prison|correctional\s+home)))?(?:[\s:'-]|\b(?:for|of|by|over\s+a\s+period\s+of|over\s+the\s+period\s+of|a|an|the|period|further|additional|extra|lasting|another|more|long|total|in)\b){0,48}$")
         .expect("valid duration link")
 });
-static DURATION_EXCLUSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:no|not|without|denied|denies|disputed|alleged|about|approximately|nearly|over|under|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\s+(?:(?:an?|the|any|further|additional|extra|such)\s+)?$")
-        .expect("valid duration exclusion")
+static DURATION_NEGATION_EXCLUSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:no|not|without|denied|denies|disputed|alleged)\s+(?:(?:an?|the|any|further|additional|extra|such)\s+)?$")
+        .expect("valid duration negation exclusion")
+});
+static DURATION_NUMBER_EXCLUSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:about|approximately|nearly|almost|over|under|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\s+(?:(?:an?|the)\s+)?$")
+        .expect("valid duration number exclusion")
+});
+static SPLIT_DELAY_BEFORE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bdelay(?:ed)?\s+(?:of|by|for)\s+(?:(?:a|an)\s+(?:further\s+|additional\s+|extra\s+)?period\s+of\s+)?$")
+        .expect("valid split delay before")
+});
+static SPLIT_DELAY_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*in\s+(?:the\s+)?releas(?:e|ing)\b").expect("valid split delay after")
 });
 
 static PRE_ORDER_DURATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -945,13 +1026,22 @@ static PRE_ORDER_DURATION: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid pre-order duration")
 });
 static OTHER_EVENT_DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:filed|filing|submitted|registered|hearing|adjourned|listed|served|petition|application|fir|chargesheet|report|notice|incident)\s+(?:(?:was|is|dated?|on|for|of|as\s+of)\s+){0,3}(?:[0-9]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)")
-        .expect("valid unrelated event date")
+    Regex::new(&format!(
+        r"(?i)\b(?:(?:filed|filing|submitted|registered|hearing|adjourned|listed|served|incident|impugned\s+(?:detention\s+)?order)\s+(?:(?:was|is|dated?|on|for|of|as\s+of)\s+){{0,3}}{EVENT_DATE}|(?:petition|application|fir|chargesheet|report|notice)\s+(?:(?:was|is)\s+)?(?:filed|submitted|registered|dated|on)\s+(?:on\s+)?{EVENT_DATE})"
+    ))
+    .expect("valid unrelated event date")
+});
+static TIMELY_ZERO_OVERRUN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:timely\s+release|same[\s-]?day\s+release|released\s+on\s+(?:the\s+)?same\s+day|zero\s+(?:delay|overrun)|no\s+delay(?:\s+in\s+release)?|nil[\s-]?backlog|0\s+days?\s+(?:delay|overrun)|without\s+(?:any\s+)?delay)\b")
+        .expect("valid timely zero overrun cue")
 });
 
 fn duration_has_custody_context(text: &str, start: usize, end: usize) -> bool {
     let before = preceding_sentence(text, start, 180);
-    if NON_OVERRUN_DURATION_PREFIX_RE.is_match(before) || DURATION_EXCLUSION.is_match(before) {
+    if NON_OVERRUN_DURATION_PREFIX_RE.is_match(before)
+        || DURATION_NEGATION_EXCLUSION.is_match(before)
+        || DURATION_NUMBER_EXCLUSION.is_match(before)
+    {
         return false;
     }
     let after = trailing_sentence(text, end, 180);
@@ -959,6 +1049,14 @@ fn duration_has_custody_context(text: &str, start: usize, end: usize) -> bool {
         return false;
     }
     let before_start = start - before.len();
+    if let Some(dm) = SPLIT_DELAY_BEFORE_RE.find(before) {
+        if SPLIT_DELAY_AFTER_RE.is_match(after)
+            && !DURATION_NEGATION_EXCLUSION.is_match(&before[..dm.start()])
+            && !is_stage_2_match_disqualified(text, before_start + dm.start(), end)
+        {
+            return true;
+        }
+    }
     STAGE_2_PASSAGE_RE.find_iter(before).any(|m| {
         DURATION_LINK.is_match(&before[m.end()..])
             && !is_stage_2_match_disqualified(
@@ -966,7 +1064,7 @@ fn duration_has_custody_context(text: &str, start: usize, end: usize) -> bool {
                 before_start + m.start(),
                 before_start + m.end(),
             )
-            && !DURATION_EXCLUSION.is_match(&before[..m.start()])
+            && !DURATION_NEGATION_EXCLUSION.is_match(&before[..m.start()])
     }) || STAGE_2_PASSAGE_RE.find_iter(after).any(|m| {
         DURATION_LINK.is_match(&after[..m.start()])
             && !is_stage_2_match_disqualified(text, end + m.start(), end + m.end())
@@ -1037,8 +1135,23 @@ fn order_date_is_documented(segments: &[TextSegment], date: NaiveDate) -> bool {
             let before = preceding_sentence(&folded, m.start(), 140);
             let after = trailing_sentence(&folded, m.end(), 140);
             let local = &folded[m.start() - before.len()..m.end() + after.len()];
-            // If the passage mentions several dates, do not guess which belongs to the order.
-            !OTHER_EVENT_DATE.is_match(local) && extract_all_dates(local).as_slice() == [date]
+            let other_dates: Vec<NaiveDate> = OTHER_EVENT_DATE
+                .captures_iter(local)
+                .filter_map(|c| {
+                    c.get(1)
+                        .or_else(|| c.get(2))
+                        .and_then(|d| parse_flexible_date(d.as_str()))
+                })
+                .collect();
+            if other_dates.contains(&date) {
+                return false;
+            }
+            let candidate_dates: Vec<NaiveDate> = extract_all_dates(local)
+                .into_iter()
+                .filter(|d| !other_dates.contains(d))
+                .collect();
+            // If the passage mentions several non-excluded dates, do not guess which belongs to the order.
+            candidate_dates.as_slice() == [date]
         })
     })
 }
@@ -1064,13 +1177,33 @@ fn verify_overrun_days_in_segments(
         let span = (release - order).num_days();
         // Keep the existing one-day convention for inclusive counting. Both
         // endpoints must be independently established in their respective roles.
-        return if days == 0 {
-            span == 0
-        } else {
-            span > 0 && (span - days).abs() <= 1
-        };
+        if days == 0 {
+            return span == 0;
+        }
+        if span > 0 {
+            return (span - days).abs() <= 1;
+        }
+        // When span == 0 and days == 1, fall through to require explicit
+        // text verification of "1 day" / "one day" in the document segments.
+        if days != 1 {
+            return false;
+        }
     }
-    if days <= 0 {
+    if days == 0 {
+        if segments.is_empty() {
+            return false;
+        }
+        let has_unnegated_stage_2 =
+            verify_stage_passage(2, true, &[], segments, None, None).verified;
+        if has_unnegated_stage_2 {
+            return false;
+        }
+        return segments.iter().any(|seg| {
+            let folded = strip_invisible_and_nfkc(&seg.raw_text);
+            TIMELY_ZERO_OVERRUN_RE.is_match(&folded)
+        });
+    }
+    if days < 0 {
         return false;
     }
     let mut forms = vec![days.to_string()];
@@ -1149,21 +1282,22 @@ fn verify_compensation_inr_in_segments(comp_inr: f64, segments: &[TextSegment]) 
         let folded = strip_invisible_and_nfkc(&seg.raw_text);
         for caps in CURRENCY_AMOUNT_RE.captures_iter(&folded) {
             let Some(full) = caps.get(0) else { continue };
-            if is_compensation_match_disqualified(&folded, full.start(), full.end()) {
+            let unit = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
+            if is_compensation_match_disqualified(&folded, full.start(), full.end(), unit) {
                 continue;
             }
             let base = caps
                 .get(1)
                 .or_else(|| caps.get(3))
                 .and_then(|m| parse_decimal(m.as_str()));
-            let unit = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
             if base.is_some_and(|v| matches_amount(v * unit_multiplier(unit))) {
                 return true;
             }
         }
         for caps in WORD_UNIT_AMOUNT_RE.captures_iter(&folded) {
             let Some(full) = caps.get(0) else { continue };
-            if is_compensation_match_disqualified(&folded, full.start(), full.end()) {
+            let unit = caps.get(2).map(|m| m.as_str());
+            if is_compensation_match_disqualified(&folded, full.start(), full.end(), unit) {
                 continue;
             }
             if let (Some(w), Some(u)) = (caps.get(1), caps.get(2)) {
@@ -1212,9 +1346,11 @@ fn verify_stage_passage(
         preferred_page,
         acq_dt,
         stage_re,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_passage(
     stage: u8,
     claimed: bool,
@@ -1223,6 +1359,7 @@ fn verify_passage(
     preferred_page: Option<u32>,
     acq_dt: Option<NaiveDate>,
     stage_re: &Regex,
+    is_release_remedy: bool,
 ) -> StagePassageEvidence {
     if !claimed || segments.is_empty() {
         return StagePassageEvidence {
@@ -1264,6 +1401,10 @@ fn verify_passage(
                 1 => !is_stage_1_match_disqualified(&folded, m.start(), m.end()),
                 2 => !is_stage_2_match_disqualified(&folded, m.start(), m.end()),
                 3 => !is_stage_3_match_disqualified(&folded, m.start(), m.end()),
+                4 if is_release_remedy => {
+                    !is_release_remedy_disqualified(&folded, m.start(), m.end())
+                        && !is_stage_4_match_pre_acquittal(&folded, m.start(), m.end(), acq_dt)
+                }
                 4 => {
                     !is_stage_4_match_disqualified(&folded, m.start(), m.end())
                         && !is_stage_4_match_pre_acquittal(&folded, m.start(), m.end(), acq_dt)
@@ -3069,6 +3210,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             contempt_page_hint,
             acq_dt,
             &RELEASE_REMEDY,
+            true,
         );
     }
     let stage_4 = s4_ev.verified && claimed_stage_4;
@@ -3152,8 +3294,20 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let (overrun_days, overrun_days_verified, unverified_overrun_days_claimed) =
         match explicit_overrun_days {
             Some(0) => {
+                let interval_conflict = documented_interval
+                    .is_some_and(|(o, r)| (r - o).num_days() != 0)
+                    || derived_overrun_days.is_some_and(|d| d != 0);
+                let compliant_zero_supported = overrun_mechanism == "timely_release_or_compliant"
+                    && !stage_2
+                    && !interval_conflict
+                    && !all_stage_segments.is_empty();
                 if !stage_2
-                    && verify_overrun_days_in_segments(0, &all_stage_segments, documented_interval)
+                    && (compliant_zero_supported
+                        || verify_overrun_days_in_segments(
+                            0,
+                            &all_stage_segments,
+                            documented_interval,
+                        ))
                 {
                     (Some(0), true, None)
                 } else {
@@ -3333,10 +3487,39 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let audited_inr = clamp_nonneg_finite(compensation_inr.unwrap_or(0.0));
     let supplied_direction =
         clean_primary_quote_text(spec.get("judicial_direction_summary"), Some(600));
-    let use_document_text = unverified_compensation_inr_claimed.is_some()
+    let has_unverified_amount = |text: &str| -> bool {
+        let verified_paise = compensation_inr
+            .filter(|&c| compensation_inr_verified && c.is_finite() && c > 0.0)
+            .map(|c| (c * 100.0).round());
+        let amount_is_verified = |val: f64| {
+            verified_paise.is_some_and(|vp| val.is_finite() && (val * 100.0).round() == vp)
+        };
+        for caps in CURRENCY_AMOUNT_RE.captures_iter(text) {
+            let base = caps
+                .get(1)
+                .or_else(|| caps.get(3))
+                .and_then(|m| parse_decimal(m.as_str()));
+            let unit = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
+            if !base.is_some_and(|v| amount_is_verified(v * unit_multiplier(unit))) {
+                return true;
+            }
+        }
+        for caps in WORD_UNIT_AMOUNT_RE.captures_iter(text) {
+            let base = caps
+                .get(1)
+                .and_then(|w| parse_indian_word_number(w.as_str()));
+            let unit = caps.get(2).map(|u| u.as_str());
+            if !base.is_some_and(|v| amount_is_verified(v * unit_multiplier(unit))) {
+                return true;
+            }
+        }
+        false
+    };
+    let rejected_claims = unverified_compensation_inr_claimed.is_some()
         || unverified_release_date_claimed.is_some()
         || (claimed_release && !release_verified)
-        || unverified_overrun_days_claimed.is_some()
+        || unverified_overrun_days_claimed.is_some();
+    let use_document_text = rejected_claims
         || [
             &acquittal_quote,
             &non_release_reason,
@@ -3344,37 +3527,53 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             &supplied_direction,
         ]
         .into_iter()
-        .any(|text| CURRENCY_AMOUNT_RE.is_match(text) || WORD_UNIT_AMOUNT_RE.is_match(text));
+        .any(&has_unverified_amount);
     // Public prose and citation fallbacks must obey the same rejection as the
-    // evidence fields. A supplied paraphrase can repeat a rejected amount or date.
+    // evidence fields. Never wipe verified non_release_reason on verified
+    // compensation or release-order-only cases when the reason itself has no
+    // unverified currency figure or rejected duration claim.
     let acquittal_quote = if !stage_1 {
         String::new()
-    } else if use_document_text {
+    } else if rejected_claims || has_unverified_amount(&acquittal_quote) {
         s1_ev.excerpt.clone().unwrap_or_default()
     } else {
         acquittal_quote
     };
-    let non_release_reason = if stage_2 && !use_document_text {
-        non_release_reason
-    } else {
+    let non_release_reason = if !stage_2 {
         String::new()
+    } else if unverified_compensation_inr_claimed.is_some()
+        || unverified_overrun_days_claimed.is_some()
+        || has_unverified_amount(&non_release_reason)
+    {
+        if has_unverified_amount(&non_release_reason) {
+            String::new()
+        } else {
+            s2_ev.excerpt.clone().unwrap_or_default()
+        }
+    } else {
+        non_release_reason
     };
     let contempt_quote = if !stage_3 {
         None
-    } else if use_document_text {
+    } else if rejected_claims
+        || contempt_quote
+            .as_deref()
+            .is_some_and(&has_unverified_amount)
+    {
         s3_ev.excerpt.clone()
     } else {
         contempt_quote
     };
-    let judicial_direction_summary = if use_document_text {
-        s4_ev
-            .excerpt
-            .clone()
-            .or_else(|| s3_ev.excerpt.clone())
-            .unwrap_or_default()
-    } else {
-        supplied_direction
-    };
+    let judicial_direction_summary =
+        if rejected_claims || has_unverified_amount(&supplied_direction) {
+            s4_ev
+                .excerpt
+                .clone()
+                .or_else(|| s3_ev.excerpt.clone())
+                .unwrap_or_default()
+        } else {
+            supplied_direction
+        };
     let statutory_anchor = {
         let s = clean_custody_text(spec.get("statutory_anchor"), Some(240));
         if s.is_empty() {
@@ -6716,5 +6915,246 @@ mod tests {
         let out_same = run_p10(&primary_only_flagged, &ctx_same).expect("p10 same url");
         assert_eq!(out_same.leads.len(), 1);
         assert_eq!(out_same.unevaluable_count, 0);
+    }
+
+    #[test]
+    fn dec13_audit_p10_pr275_276_278_real_indian_custody_cases() {
+        // 1. PR #275: Flagship Anchor Case #1 phrasing ("remained under illegal confinement over a period of 98 days"),
+        //    "kept under illegal confinement for 15 days", named prisons, and "delay of N days in releasing".
+        for (days, text) in [
+            (
+                98,
+                "Court recorded that detenu admittedly remained under illegal confinement over a period of 98 days and granted liberty to avail appropriate remedy.",
+            ),
+            (
+                15,
+                "The petitioner was kept under illegal confinement for 15 days after the bail order.",
+            ),
+            (
+                28,
+                "The prisoner remained in custody at Central Jail Tihar for 28 days after acquittal.",
+            ),
+            (
+                28,
+                "The detenu remained in custody at District Jail, Ghaziabad for 28 days.",
+            ),
+            (
+                28,
+                "There was a delay of 28 days in releasing the prisoner despite service of order.",
+            ),
+        ] {
+            assert!(
+                verify_overrun_days_in_segments(days, &[custody_segment(text)], None),
+                "expected duration match ({days}d): {text}"
+            );
+        }
+
+        // PR #275: OTHER_EVENT_DATE must NOT reject Indian case/FIR/petition numbers.
+        let order_dt = NaiveDate::from_ymd_opt(2023, 12, 26).unwrap();
+        for text in [
+            "In Writ Petition 498/2022, the detention order was quashed on 26.12.2023.",
+            "In CRL.A. 123/2021 arising from FIR No. 45/2020, the appellant was acquitted on 26.12.2023.",
+            "In Writ Petition 498/2022, the impugned detention order dated 10.05.2023 was quashed on 26.12.2023.",
+        ] {
+            assert!(
+                order_date_is_documented(&[custody_segment(text)], order_dt),
+                "expected order date verified: {text}"
+            );
+        }
+
+        // PR #275: span == 0 / days == 1 allows explicit "1 day" text fallback.
+        let same_day = NaiveDate::from_ymd_opt(2025, 5, 1).unwrap();
+        assert!(verify_overrun_days_in_segments(
+            1,
+            &[custody_segment("Delayed release for 1 day was recorded.")],
+            Some((same_day, same_day))
+        ));
+
+        // PR #275: timely_release_or_compliant with overrun_days: 0 verifies cleanly even
+        // when acq_dt / release_dt are omitted (124/134 real manifest control tasks).
+        let mut timely_spec = base_spec("timely_release_or_compliant");
+        timely_spec.insert("overrun_days".into(), json!(0));
+        timely_spec.insert("acquittal_order_date".into(), Value::Null);
+        timely_spec.insert("release_date".into(), json!("2024-11-27"));
+        timely_spec.insert("stage_1_acquittal_verified".into(), json!(false));
+        timely_spec.insert("stage_2_continued_detention_verified".into(), json!(false));
+        timely_spec.insert("stage_3_contempt_verified".into(), json!(false));
+        timely_spec.insert("stage_4_release_verified".into(), json!(true));
+        timely_spec.insert("release_verified".into(), json!(true));
+        timely_spec.insert("compensation_inr".into(), Value::Null);
+        timely_spec.insert(
+            "judicial_direction_summary".into(),
+            json!("Accordingly, he has been released on bail in compliance with court order."),
+        );
+        timely_spec.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["HCP 2805/2024", "released on bail"]),
+        );
+        timely_spec.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["27.11.2024", "released on bail"]),
+        );
+        let mut ctx_timely = Map::new();
+        ctx_timely.insert("innocent_but_locked_up".into(), Value::Object(timely_spec));
+        let recs_timely = vec![make_rec(
+            "primary",
+            "In HCP 2805/2024 the detenu was released on bail on 27.11.2024 without delay.",
+            None,
+            None,
+        )];
+        let out_timely = run_p10(&recs_timely, &ctx_timely).expect("p10 timely od 0");
+        assert_eq!(out_timely.cleared_count, 1);
+        assert_eq!(out_timely.unevaluable_count, 0);
+        assert!(
+            out_timely.engine_meta["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Accordingly, he has been released on bail"),
+            "timely summary prose must not be wiped by overrun_days: 0: {}",
+            out_timely.engine_meta["summary"]
+        );
+
+        // 2. PR #276: NHRC/SHRC "recommended", SC/HC "set aside", "should be"/"may be" paid,
+        //    "State's objection was rejected and compensation awarded", "exemplary costs",
+        //    co-located separate awards, and "twenty" in OTHER_AMOUNT_PREFIX.
+        for (amt, text) in [
+            (
+                200_000.0,
+                "The NHRC recommended monetary relief of Rs. 2,00,000 to the victim of unlawful detention.",
+            ),
+            (
+                500_000.0,
+                "The detention order is set aside and the State is directed to pay compensation of Rs. 5 lakh.",
+            ),
+            (
+                200_000.0,
+                "Compensation of Rs. 2,00,000 should be paid to the petitioner within four weeks.",
+            ),
+            (
+                100_000.0,
+                "Interim relief of Rs. 1,00,000 may be paid by the State to the detenu.",
+            ),
+            (
+                500_000.0,
+                "The State's objection was rejected and compensation of Rs. 5 lakh was awarded.",
+            ),
+            (
+                200_000.0,
+                "The High Court imposed exemplary costs of Rs. 2,00,000 on the State for illegal custody.",
+            ),
+            (
+                150_000.0,
+                "The court awarded compensation of Rs. 1,50,000 and one lakh costs to the petitioner.",
+            ),
+        ] {
+            assert!(
+                check_award(amt, text),
+                "expected compensation verified ({amt}): {text}"
+            );
+        }
+        assert!(
+            !check_award(
+                200_000.0,
+                "The court awarded compensation of twenty two lakh rupees."
+            ),
+            "twenty two lakh must not match two lakh"
+        );
+        assert!(
+            !check_award(
+                500_000.0,
+                "The award of compensation of Rs. 5 lakh is hereby set aside."
+            ),
+            "setting aside the compensation award itself must remain rejected"
+        );
+
+        // PR #276: verified compensation case must preserve non_release_reason!
+        let mut comp_spec = base_spec("post_acquittal_contempt_overrun");
+        comp_spec.insert("compensation_inr".into(), json!(500_000));
+        let expected_reason = comp_spec["non_release_reason"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut ctx_comp = Map::new();
+        ctx_comp.insert("innocent_but_locked_up".into(), Value::Object(comp_spec));
+        let recs_comp = vec![make_rec(
+            "primary",
+            "Supreme Court order dated 2025-05-27 in Crl.A. 1234/2025 directed prisoner be released forthwith. District Jail Ghaziabad delayed release for 28 days; Court ordered Rs 5 lakh compensation and recorded prisoner was subsequently released on 2025-06-24.",
+            None,
+            None,
+        )];
+        let out_comp = run_p10(&recs_comp, &ctx_comp).expect("p10 verified comp reason");
+        assert_eq!(out_comp.leads.len(), 1);
+        assert_eq!(
+            out_comp.leads[0].anomaly_metrics["compensation_inr_verified"],
+            json!(true)
+        );
+        assert_eq!(
+            out_comp.leads[0].anomaly_metrics["non_release_reason"],
+            json!(expected_reason)
+        );
+
+        // 3. PR #278: Named prisons, judicial custody, preventive detention, regular/interim bail,
+        //    handed over, pursuant to the bail order, and RELEASE_REMEDY without STAGE_4_NEGATION_RE
+        //    plus textual dates and passive "release order was issued on <DATE>".
+        let rel_dt = NaiveDate::from_ymd_opt(2025, 6, 24).unwrap();
+        for text in [
+            "The detenu was released from Central Jail, Ghaziabad on 24.06.2025.",
+            "The prisoner was released from District Jail Aurangabad on 24.06.2025.",
+            "He was released from judicial custody on 24 June 2025.",
+            "The petitioner was released from preventive detention on 24.06.2025.",
+            "He was released on regular bail on 24.06.2025.",
+            "She was released on interim bail on 24th June 2025.",
+            "The detenu was handed over to his legal heirs on 24.06.2025.",
+            "The accused pursuant to the bail order was released on 2025-06-24.",
+        ] {
+            let segs = [custody_segment(text)];
+            assert!(
+                verify_stage_passage(4, true, &[], &segs, None, None).verified,
+                "expected Stage 4 physical release verified: {text}"
+            );
+            assert_eq!(
+                extract_explicit_release_dates(&segs, None),
+                vec![rel_dt],
+                "expected release date extracted: {text}"
+            );
+        }
+
+        for remedy_text in [
+            "The prisoner was not released until the release order dated 03.04.2024.",
+            "Prison authorities failed to release him until the release order dated 15th August 2024.",
+            "The release order was issued on 15th August 2024.",
+            "The release order dated 15 August 2024 was issued.",
+        ] {
+            let ev = verify_passage(
+                4,
+                true,
+                &[],
+                &[custody_segment(remedy_text)],
+                None,
+                None,
+                &RELEASE_REMEDY,
+                true,
+            );
+            assert!(
+                ev.verified,
+                "expected RELEASE_REMEDY verified: {remedy_text}"
+            );
+        }
+        assert!(
+            !verify_passage(
+                4,
+                true,
+                &[],
+                &[custody_segment(
+                    "No release order was issued on 15 August 2024."
+                )],
+                None,
+                None,
+                &RELEASE_REMEDY,
+                true,
+            )
+            .verified,
+            "negated release order must remain rejected"
+        );
     }
 }

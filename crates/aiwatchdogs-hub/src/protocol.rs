@@ -1220,14 +1220,11 @@ async fn v1_register(
         .trim_start_matches('@')
         .to_ascii_lowercase();
     let existing_tok = extract_protocol_token(&headers);
-    let clean_idem = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(128)
-        .collect::<String>();
+    let clean_idem = match crate::router::extract_idempotency_key_header(&headers) {
+        Ok(Some(v)) => v.chars().take(128).collect::<String>(),
+        Ok(None) => String::new(),
+        Err(e) => return protocol_error_response(e),
+    };
 
     let burst_limit = std::env::var("AIWATCHDOGS_REGISTER_RATE_LIMIT")
         .ok()
@@ -1925,9 +1922,11 @@ async fn v1_claim(
         .as_ref()
         .map(|m| m.keys().filter(|k| k.as_str() != "*").cloned().collect())
         .unwrap_or_default();
-    let req_id = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
+    let idem_hdr = match crate::router::extract_idempotency_key_header(&headers) {
+        Ok(v) => v,
+        Err(e) => return protocol_error_response(e),
+    };
+    let req_id = idem_hdr
         .map(ToString::to_string)
         .or(req.request_id)
         .map(|s| s.trim().chars().take(128).collect::<String>())
@@ -2885,7 +2884,10 @@ async fn v1_submit(
         Err(e) => return protocol_error_response(e),
     };
 
-    let idem = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+    let idem = match crate::router::extract_idempotency_key_header(&headers) {
+        Ok(v) => v,
+        Err(e) => return protocol_error_response(e),
+    };
     // Desk verifies replays while the task is locked, including the canonical
     // artifact hash and original protocol outcome in submit_payload.
     match state

@@ -30,6 +30,7 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  formatIndexDateNote,
   plainFiscalYear,
   resolveMissionDataUrl,
 } from './shared';
@@ -768,12 +769,14 @@ export function OnlyOneBidVisualiser({
               Method <ExternalLink size={11} aria-hidden="true" className="pv-ub-ext" />
             </a>
           </div>
-          {p7?.generated_on ? (
-            <p className="pv-chart-note">
-              Procurement index built {p7.generated_on}
-              {p7.as_of_date && p7.as_of_date !== p7.generated_on ? ` · as of ${p7.as_of_date}` : ''}.
-            </p>
-          ) : null}
+          {(() => {
+            const note = formatIndexDateNote(
+              'Procurement index built',
+              p7?.generated_on,
+              p7?.as_of_date,
+            );
+            return note ? <p className="pv-chart-note">{note}</p> : null;
+          })()}
         </div>
       </div>
 

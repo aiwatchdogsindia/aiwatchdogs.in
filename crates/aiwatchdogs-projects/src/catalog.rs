@@ -379,6 +379,8 @@ pub struct CatalogIndex {
     pub fingerprint_hex: String,
     pub files: Vec<CatalogIndexFileMeta>,
     pub headers: Vec<ProjectHeader>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived_slugs: Vec<String>,
 }
 
 /// Lightweight project header extracted without loading full task payloads into memory.
@@ -1216,7 +1218,7 @@ fn collect_manifest_file_meta(paths: &[PathBuf]) -> Vec<CatalogIndexFileMeta> {
         .collect()
 }
 
-fn try_load_fresh_catalog_index(
+pub(crate) fn try_load_fresh_catalog_index(
     projects_dir: &Path,
     paths: &[PathBuf],
 ) -> Option<(String, Vec<ProjectHeader>)> {
@@ -1248,16 +1250,24 @@ fn try_load_fresh_catalog_index(
         }
     }
     // A valid header in isolation does not prove it belongs to this catalog.
-    // Fall back to a scan if the index is partial or repeats/substitutes a slug.
+    // Every manifest file on disk must be accounted for once as either a non-archived
+    // header or an explicitly indexed archived slug.
     let mut expected: HashSet<_> = paths
         .iter()
         .filter_map(|p| p.file_stem()?.to_str())
         .collect();
     if expected.len() != paths.len()
-        || idx.headers.len() != expected.len()
+        || idx.headers.len().checked_add(idx.archived_slugs.len()) != Some(expected.len())
         || !idx.headers.iter().all(|h| {
             is_valid_project_header(h) && h.status != "archived" && expected.remove(h.slug.as_str())
         })
+        || !idx.archived_slugs.iter().all(|slug| {
+            (3..=64).contains(&slug.chars().count())
+                && SLUG_RE.is_match(slug)
+                && !RESERVED_MISSION_SLUGS.contains(&slug.as_str())
+                && expected.remove(slug.as_str())
+        })
+        || !expected.is_empty()
     {
         return None;
     }
@@ -1284,11 +1294,19 @@ pub fn try_fingerprint_and_headers(
 pub fn write_catalog_index(projects_dir: &Path) -> Result<CatalogIndex, String> {
     let paths = try_project_paths(projects_dir)?;
     let (fingerprint_hex, files, headers) = fingerprint_manifest_paths(&paths, true);
+    let mut archived_slugs: Vec<String> = headers
+        .iter()
+        .filter(|h| h.status == "archived")
+        .map(|h| h.slug.clone())
+        .collect();
+    archived_slugs.sort();
+    archived_slugs.dedup();
     let index = CatalogIndex {
         version: 1,
         fingerprint_hex,
         files,
         headers: finalize_project_headers(headers),
+        archived_slugs,
     };
     let serialized = serde_json::to_vec_pretty(&index)
         .map_err(|e| format!("Failed to serialize catalog index: {e}"))?;

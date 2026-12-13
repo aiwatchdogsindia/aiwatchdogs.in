@@ -163,20 +163,85 @@ pub fn parse_number(token: &str) -> Option<f64> {
     None
 }
 
+fn is_non_amount_code_token(token: &str) -> bool {
+    let norm: String = token
+        .chars()
+        .map(|c| match c {
+            '\u{2212}' => '-',
+            c => unicode_nd_digit(c).unwrap_or(c),
+        })
+        .collect();
+    if norm.contains(',') || norm.contains('+') {
+        return false;
+    }
+    // Trailing-dot section or item numbers (e.g., "5.", "1.1.", "1.2.3.") at any column position.
+    if let Some(stem) = norm.strip_suffix('.') {
+        if !stem.is_empty() && !stem.contains('-') {
+            let segs: Vec<&str> = stem.split('.').collect();
+            if segs
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return true;
+            }
+        }
+    }
+    // Fiscal years ("2024-25", "2025-26", "2024-2025") and hyphenated Indian budget head codes
+    // ("2055-00-109", "2055-00-109-01", "4055-00-207", "2055-00").
+    if norm.contains('-') && !norm.contains('.') {
+        let segs: Vec<&str> = norm.split('-').collect();
+        if segs.len() >= 2
+            && segs
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            if segs.len() == 2 {
+                let is_fy = segs[0].len() == 4
+                    && (segs[0].starts_with("19") || segs[0].starts_with("20"))
+                    && (segs[1].len() == 2 || segs[1].len() == 4);
+                let is_short_head = (segs[0].len() == 4 && (2..=3).contains(&segs[1].len()))
+                    || (segs[0].len() == 2 && segs[1].len() == 3);
+                if is_fy || is_short_head {
+                    return true;
+                }
+            } else if segs[0].len() >= 2 && segs[1].len() >= 2 {
+                return true;
+            }
+        }
+    }
+    // Dotted Indian Major/Sub-Major/Minor budget head codes ("2055.00.109", "00.109.01",
+    // "2055.00.109.01"), excluding malformed decimal figures like "120.0.0".
+    if norm.contains('.') && !norm.contains('-') {
+        let segs: Vec<&str> = norm.split('.').collect();
+        if segs.len() >= 3
+            && segs
+                .iter()
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let is_major_dotted = segs[0].len() == 4
+                && (segs[1].len() == 2 || segs[1].len() == 3)
+                && segs[2..].iter().all(|s| (2..=3).contains(&s.len()));
+            let is_submajor_dotted = segs[0].len() == 2
+                && segs[1].len() == 3
+                && segs[2..].iter().all(|s| (2..=3).contains(&s.len()));
+            if is_major_dotted || is_submajor_dotted {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn checked_numbers(line: &str) -> Option<Vec<f64>> {
     let mut values = Vec::new();
-    for (i, token) in line.split_whitespace().enumerate() {
+    for token in line.split_whitespace() {
         if let Some(n) = parse_number(token) {
             values.push(n);
             continue;
         }
-        // Section numbers such as "5." and empty "..." cells do not
-        // occupy figure positions in the Notes on Demands.
-        if i == 0
-            && token
-                .strip_suffix('.')
-                .is_some_and(|s| s.chars().all(|c| unicode_nd_digit(c).is_some()))
-        {
+        // Section/item numbers ("5.", "1.1."), fiscal years ("2024-25"), and Indian
+        // Major/Minor head codes ("2055-00-109", "2055.00.109") do not occupy figure positions.
+        if is_non_amount_code_token(token) {
             continue;
         }
         let digit = |c: char| unicode_nd_digit(c).is_some();
@@ -1333,6 +1398,53 @@ mod tests {
             );
             assert_eq!(out.monetary_audited_inr, 0.0);
         }
+    }
+
+    #[test]
+    fn fiscal_years_budget_head_codes_and_section_numbers_do_not_reject_valid_rows() {
+        for (line, expected) in [
+            ("2055-00-109 District Police 100 130", vec![100.0, 130.0]),
+            ("2055-00-109-01 District Police 100 130", vec![100.0, 130.0]),
+            ("4055-00-207 Capital Outlay 50.5 75.5", vec![50.5, 75.5]),
+            ("Total 2024-25 100 130", vec![100.0, 130.0]),
+            ("Total 2024-2025 100 130", vec![100.0, 130.0]),
+            ("2055.00.109 Police 100 130", vec![100.0, 130.0]),
+            ("00.109.01 Police 100 130", vec![100.0, 130.0]),
+            ("Police 1.1. 100 130", vec![100.0, 130.0]),
+            ("Major Head 5. Police 100 130", vec![100.0, 130.0]),
+        ] {
+            assert_eq!(checked_numbers(line), Some(expected), "{line}");
+        }
+        // Genuine malformed amount figures must still return None.
+        for bad in [
+            "Police 1,2,30 100",
+            "Police 120.0.0 100",
+            "Police 1,,2 100",
+            "Police 1.0,0 100",
+            "Police 10,,110.00 100",
+            "Police ,100 100",
+            "Police 1, 100",
+            "Police 17,.10 100",
+            "Police 2,3456.00 100",
+            "Police 100-130 150",
+        ] {
+            assert_eq!(checked_numbers(bad), None, "{bad}");
+        }
+        // End-to-end run_p1 verification with head code and FY on the line.
+        let ctx = serde_json::from_value(json!({"budget_lines":[
+            {"key":"head_code","page":1,"pattern":"2055-00-109 District Police","values":{"be":0,"re":1}},
+            {"key":"fy_line","page":1,"pattern":"Total 2024-25","values":{"be":0,"re":1}},
+            {"key":"dotted_head","page":1,"pattern":"2055\\.00\\.109 Police","values":{"be":0,"re":1}}
+        ]}))
+        .unwrap();
+        let rows: Vec<Record> = serde_json::from_value(json!([{
+            "page": 1,
+            "raw_text": "2055-00-109 District Police 100 130\nTotal 2024-25 100 130\n2055.00.109 Police 100 130"
+        }]))
+        .unwrap();
+        let out = run_p1(&rows, &ctx).unwrap();
+        assert_eq!(out.unevaluable_count, 0);
+        assert_eq!(out.leads.len(), 3);
     }
 
     #[test]

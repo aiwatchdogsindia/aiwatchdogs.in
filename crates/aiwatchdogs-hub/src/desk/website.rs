@@ -2,7 +2,7 @@
 //! checkpoint but be out of scope for another that uses the same indicator.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     All,
     Union,
@@ -127,6 +127,7 @@ impl MatrixScores {
                 .collect()
         };
         let mut scopes = HashMap::new();
+        let mut section_scopes: HashMap<&str, Option<Scope>> = HashMap::new();
         let checkpoints = matrix["checkpoints"]
             .as_array()
             .into_iter()
@@ -135,8 +136,18 @@ impl MatrixScores {
                 let scope = Scope::read(item);
                 let section = item["section_id"].as_str().unwrap_or_default();
                 let score = Score::new(item, |_| scope);
-                for check in &score.indicators {
-                    scopes.insert((section, check.key.clone()), scope);
+                if !score.indicators.is_empty() {
+                    section_scopes
+                        .entry(section)
+                        .and_modify(|existing| {
+                            if *existing != Some(scope) {
+                                *existing = None;
+                            }
+                        })
+                        .or_insert(Some(scope));
+                    for check in &score.indicators {
+                        scopes.insert((section, check.key.clone()), scope);
+                    }
                 }
                 score
             })
@@ -147,11 +158,16 @@ impl MatrixScores {
             .flatten()
             .map(|section| {
                 let id = section["id"].as_str().unwrap_or_default();
+                let fallback = section_scopes
+                    .get(id)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(Scope::All);
                 Score::new(section, |key| {
                     scopes
                         .get(&(id, key.to_owned()))
                         .copied()
-                        .unwrap_or(Scope::All)
+                        .unwrap_or(fallback)
                 })
             })
             .collect();
@@ -244,5 +260,45 @@ mod tests {
         {
             assert!(item["observed_pct"].is_null());
         }
+    }
+
+    #[test]
+    fn rti_act_section_excludes_sec24_exempt_agencies_on_unmapped_checks() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/gov-in-public-information");
+        let load = |name: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+        };
+        let scopes = load("host-scopes.json");
+        let mut matrix = load("conformity-matrix.json");
+        let mut scores = MatrixScores::new(&matrix, &scopes);
+        for (domain, acts_state) in [
+            ("bsf.gov.in", "observed"),
+            ("drdo.gov.in", "observed"),
+            ("meity.gov.in", "not_observed"),
+        ] {
+            let row = json!({
+                "domain": domain,
+                "outcome": "observed",
+                "checks": {
+                    "acts_tenders_link": acts_state,
+                    "rti_link": "observed",
+                    "pio_faa_disclosure": "observed",
+                    "bilingual_unicode": "observed"
+                }
+            });
+            scores.observe(&gigw_matrix::website_rows(&row)[0]);
+        }
+        scores.apply(&mut matrix);
+        let rti_section = matrix["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "rti_act")
+            .expect("rti_act section");
+        // Only non-exempt meity.gov.in should be assessed in `rti_act` (never bsf.gov.in or drdo.gov.in).
+        assert_eq!(rti_section["applicable_hosts_assessed"], json!(1));
+        // 3 of 4 indicators observed for meity.gov.in -> 75.0%
+        assert_eq!(rti_section["avg_observed_pct"], json!(75.0));
     }
 }

@@ -532,11 +532,22 @@ pub struct SupplierAllocation {
     pub amount_inr: Option<f64>,
     pub share: Option<f64>,
     pub percentage: bool,
+    assumed_inr: bool,
 }
 
 impl SupplierAllocation {
     /// Read either a nested supplier object or a flat supplier from an award.
     pub fn from_supplier(supplier: &Map<String, Value>, award_currency: &str) -> Self {
+        Self::from_supplier_with_currency_policy(supplier, award_currency, true)
+    }
+
+    /// Read a nested or flat supplier allocation while respecting whether an
+    /// unspecified currency may be assumed to be INR.
+    pub fn from_supplier_with_currency_policy(
+        supplier: &Map<String, Value>,
+        award_currency: &str,
+        assume_inr: bool,
+    ) -> Self {
         Self::read(
             |key| {
                 supplier.get(key).or_else(|| {
@@ -545,10 +556,15 @@ impl SupplierAllocation {
                 })
             },
             award_currency,
+            assume_inr,
         )
     }
 
-    fn read<'a>(field: impl Fn(&str) -> Option<&'a Value>, award_currency: &str) -> Self {
+    fn read<'a>(
+        field: impl Fn(&str) -> Option<&'a Value>,
+        award_currency: &str,
+        assume_inr: bool,
+    ) -> Self {
         let mut amount_inr = [
             "award_amount_inr",
             "amount_inr",
@@ -559,6 +575,7 @@ impl SupplierAllocation {
         ]
         .into_iter()
         .find_map(|key| to_float_opt_strict(field(key)).filter(|&v| v >= 0.0));
+        let mut assumed_inr = false;
         if amount_inr.is_none() {
             let currency = normalize_currency(
                 field("value/currency")
@@ -570,8 +587,11 @@ impl SupplierAllocation {
             } else {
                 &currency
             };
-            if currency.is_empty() || currency == "INR" {
+            if currency == "INR" || (currency.is_empty() && assume_inr) {
                 amount_inr = to_float_opt_strict(field("value/amount")).filter(|&v| v >= 0.0);
+                if amount_inr.is_some() && currency.is_empty() {
+                    assumed_inr = true;
+                }
             }
         }
         let share = ["share_pct", "share_percent", "percentage", "share"]
@@ -595,6 +615,7 @@ impl SupplierAllocation {
             amount_inr,
             share: share.map(|(v, _)| v),
             percentage: share.is_some_and(|(_, pct)| pct),
+            assumed_inr,
         }
     }
 
@@ -759,7 +780,14 @@ pub fn flatten_ocds_release(
             if sname.is_empty() && sid.is_empty() {
                 continue;
             }
-            let allocation = SupplierAllocation::from_supplier(sup, &aw_effective_cur);
+            let allocation = SupplierAllocation::from_supplier_with_currency_policy(
+                sup,
+                &aw_effective_cur,
+                assume_inr,
+            );
+            if allocation.assumed_inr {
+                currency_assumed_inr = true;
+            }
             aw_suppliers.push(allocation.into_supplier(&sid, &sname));
             let skey = (sid.to_ascii_lowercase(), sname.to_ascii_lowercase());
             if seen_supplier_keys.insert(skey) {
@@ -1152,7 +1180,12 @@ impl BidDetailCounts {
 }
 
 fn bid_qualified(raw: &str) -> Option<bool> {
-    let status = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    let status: String = raw
+        .to_ascii_lowercase()
+        .split(|c: char| c.is_whitespace() || matches!(c, '_' | '-' | '\u{2013}' | '\u{2014}'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
     // A financial-stage rejection has already passed technical evaluation.
     // Match complete stage names so an unfamiliar status stays unknown.
     let stage = |name: &str| {
@@ -1187,8 +1220,9 @@ fn bid_qualified(raw: &str) -> Option<bool> {
         "not-admitted",
         "rejected-prequal",
         "rejected-prequalification",
+        "rejected-pre-qual",
+        "rejected-pre-qualification",
         "rejected-eligibility",
-        "rejected-eligib",
     ]
     .into_iter()
     .any(stage)
@@ -1401,7 +1435,11 @@ pub fn normalize_ocds_flat_row(
                 let allocation = SupplierAllocation::read(
                     |key| row.get(&format!("{prefix}/suppliers/{sidx}/{key}")),
                     &aw_effective_cur,
+                    assume_inr,
                 );
+                if allocation.assumed_inr {
+                    currency_assumed_inr = true;
+                }
                 aw_suppliers.push(allocation.into_supplier(&sid, &sname));
                 let skey = (sid.to_ascii_lowercase(), sname.to_ascii_lowercase());
                 if seen_supplier_keys.insert(skey) {
@@ -2415,5 +2453,73 @@ mod tests {
                 "longer publication ID must not falsely assume INR: {url}"
             );
         }
+    }
+
+    #[test]
+    fn supplier_value_inr_not_emitted_when_assume_inr_false_and_currency_unspecified_pr273() {
+        let foreign_rel = as_map(json!({
+            "ocid": "ocds-foreign-sup-1",
+            "tender": {"id": "TF-SUP-1"},
+            "awards": [{
+                "id": "AW-1",
+                "status": "active",
+                "value": {"amount": 45000},
+                "suppliers": [
+                    {"id": "S1", "name": "Foreign Co", "value": {"amount": 45000}},
+                    {"id": "S2", "name": "Explicit INR Co", "value": {"amount": 12000, "currency": "INR"}}
+                ]
+            }]
+        }));
+        let foreign_meta = as_map(json!({"source_url": "https://data.example.org/tenders.json"}));
+        let rec = flatten_ocds_release(&foreign_rel, &foreign_meta, 1);
+        assert_eq!(rec.get("award_value_inr"), Some(&Value::Null));
+        let suppliers = rec["awards"][0]["suppliers"].as_array().unwrap();
+        assert_eq!(suppliers[0].get("value_inr"), None);
+        assert_eq!(suppliers[1].get("value_inr"), Some(&json!(12000.0)));
+
+        // Flat row with non-Indian source and unspecified currency must also omit supplier value_inr.
+        let flat_row = as_map(json!({
+            "ocid": "ocds-foreign-sup-flat",
+            "tender/id": "TF-FLAT-1",
+            "awards/0/id": "AW-1",
+            "awards/0/status": "active",
+            "awards/0/suppliers/0/id": "S1",
+            "awards/0/suppliers/0/name": "Foreign Flat Co",
+            "awards/0/suppliers/0/value/amount": "45000"
+        }));
+        let flat_foreign = normalize_ocds_flat_row(&flat_row, "https://example.org/flat.csv", 1);
+        assert_eq!(
+            flat_foreign["awards"][0]["suppliers"][0].get("value_inr"),
+            None
+        );
+        assert_eq!(
+            flat_foreign.get("currency_assumed_inr"),
+            Some(&json!(false))
+        );
+
+        // Indian provenance still assumes INR for supplier value/amount when currency is blank.
+        let flat_indian = normalize_ocds_flat_row(&flat_row, "https://eprocure.gov.in/flat.csv", 1);
+        assert_eq!(
+            flat_indian["awards"][0]["suppliers"][0].get("value_inr"),
+            Some(&json!(45000.0))
+        );
+        assert_eq!(flat_indian.get("currency_assumed_inr"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn bid_qualified_collapses_repeated_whitespace_and_hyphens_pr274() {
+        assert_eq!(bid_qualified("Rejected - Technical"), Some(false));
+        assert_eq!(
+            bid_qualified("Rejected  -  Technical Evaluation"),
+            Some(false)
+        );
+        assert_eq!(bid_qualified("Rejected - Pre-Qualification"), Some(false));
+        assert_eq!(bid_qualified("Rejected - Eligibility"), Some(false));
+        assert_eq!(bid_qualified("Not  Admitted"), Some(false));
+        assert_eq!(bid_qualified("Technically  Qualified"), Some(true));
+        assert_eq!(bid_qualified("Rejected - Financial"), Some(true));
+        assert_eq!(bid_qualified("Rejected__Finance  L2"), Some(true));
+        assert_eq!(bid_qualified("rejected-eligible"), None);
+        assert_eq!(bid_qualified("Rejected - Eligible"), None);
     }
 }

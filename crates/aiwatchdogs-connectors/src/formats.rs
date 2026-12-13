@@ -2,7 +2,7 @@
 //! OOXML XLSX, XML, HTML, PDF (pure Rust via `lopdf` with optional `pdftotext` fallback),
 //! and World Bank STEP procurement notices.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,8 +31,8 @@ use zip::ZipArchive;
 use crate::decompress::{read_zip_member_by_name_bounded, DecompressionBudget};
 use crate::ocds::{
     flatten_ocds_release, infer_ocds_jurisdiction, is_http_url, is_ocds_flat_row,
-    looks_like_ocds_release, normalize_fy, normalize_ocds_flat_row, normalize_procurement_method,
-    parse_datetime_flex, to_float_safe, to_int_opt, val_to_str,
+    looks_like_ocds_release, normalize_currency, normalize_fy, normalize_ocds_flat_row,
+    normalize_procurement_method, parse_datetime_flex, to_float_safe, to_int_opt, val_to_str,
 };
 use crate::ConnectorError;
 
@@ -482,22 +482,36 @@ pub fn is_xlsx_zip_bytes(raw_bytes: &[u8]) -> bool {
     has_content_types && has_xl_prefix
 }
 
-fn count_record_delims(bytes: &[u8], start: usize) -> (usize, usize, usize, usize) {
+struct RecordDelimCounts {
+    raw: [usize; 3],
+    trimmed: [usize; 3],
+    end: usize,
+    blank: bool,
+}
+
+fn count_record_delims(bytes: &[u8], start: usize) -> RecordDelimCounts {
     let mut i = start;
     while i < bytes.len() && matches!(bytes[i], b'\r' | b'\n') {
         i += 1;
     }
     if i >= bytes.len() {
-        return (0, 0, 0, i);
+        return RecordDelimCounts {
+            raw: [0; 3],
+            trimmed: [0; 3],
+            end: i,
+            blank: true,
+        };
     }
     let mut in_quotes = false;
-    let mut comma = 0usize;
-    let mut semi = 0usize;
-    let mut tab = 0usize;
+    let mut raw = [0usize; 3];
+    let mut trimmed = [0usize; 3];
+    let mut blank = true;
 
     while i < bytes.len() {
         let ch = bytes[i];
         if ch == b'"' {
+            blank = false;
+            trimmed = raw;
             if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
                 i += 2;
                 continue;
@@ -508,55 +522,114 @@ fn count_record_delims(bytes: &[u8], start: usize) -> (usize, usize, usize, usiz
                 break;
             }
             match ch {
-                b',' => comma += 1,
-                b';' => semi += 1,
-                b'\t' => tab += 1,
-                _ => {}
+                b',' => {
+                    raw[0] += 1;
+                    // For `;` and `\t`, a comma is non-empty content inside a field.
+                    trimmed[1] = raw[1];
+                    trimmed[2] = raw[2];
+                    blank = false;
+                }
+                b';' => {
+                    raw[1] += 1;
+                    trimmed[0] = raw[0];
+                    trimmed[2] = raw[2];
+                    blank = false;
+                }
+                b'\t' => {
+                    raw[2] += 1;
+                }
+                b' ' => {}
+                _ => {
+                    blank = false;
+                    trimmed = raw;
+                }
             }
+        } else {
+            if !ch.is_ascii_whitespace() {
+                blank = false;
+            }
+            trimmed = raw;
         }
         i += 1;
     }
-    (comma, semi, tab, i)
+    RecordDelimCounts {
+        raw,
+        trimmed,
+        end: i,
+        blank,
+    }
 }
 
 /// Choose among separators in the header by matching the number of
-/// unquoted fields in following records. Grouping commas in a rupee amount
-/// are common and do not turn a two-column semicolon file into comma CSV.
+/// unquoted fields in following records. Grouping commas in Indian rupee
+/// amounts and trailing empty delimiters do not turn TSV/semicolon exports
+/// into comma CSV.
 pub fn sniff_csv_delimiter_from_sample(sample: &str) -> u8 {
     let bytes = sample.as_bytes();
-    let (comma, semi, tab, mut start) = count_record_delims(bytes, 0);
-    let header = [comma, semi, tab];
+    let mut header = count_record_delims(bytes, 0);
+    while header.blank && header.end < bytes.len() {
+        let next = count_record_delims(bytes, header.end);
+        if next.end <= header.end {
+            break;
+        }
+        header = next;
+    }
+    let mut start = header.end;
     let mut matches = [0usize; 3];
-    for _ in 0..4 {
-        if start >= bytes.len() {
+    let mut sampled = 0usize;
+    while sampled < 4 && start < bytes.len() {
+        let rec = count_record_delims(bytes, start);
+        if rec.end <= start {
             break;
         }
-        let (c, s, t, end) = count_record_delims(bytes, start);
-        if end <= start {
-            break;
+        start = rec.end;
+        if rec.blank {
+            continue;
         }
-        start = end;
-        for (i, count) in [c, s, t].into_iter().enumerate() {
-            if count == header[i] {
+        sampled += 1;
+        for i in 0..3 {
+            if header.raw[i] > 0
+                && (rec.raw[i] == header.raw[i]
+                    || (header.trimmed[i] > 0 && rec.trimmed[i] == header.trimmed[i]))
+            {
                 matches[i] += 1;
             }
         }
     }
-    // Preserve comma on ties, followed by semicolon and tab.
-    let mut best = 0;
-    for i in 1..3 {
-        if header[i] > 0
-            && (header[best] == 0 || (matches[i], header[i]) > (matches[best], header[best]))
-        {
-            best = i;
+    // On equal match consistency, prefer `\t` over `;` over `,` because tabs
+    // and semicolons rarely appear inside formatted numbers like `12,345` or
+    // prose labels like `Department, State`.
+    let mut best: Option<usize> = None;
+    for i in 0..3 {
+        if header.raw[i] == 0 {
+            continue;
+        }
+        let score = (matches[i], i == 2, header.trimmed[i], i);
+        let better = match best {
+            None => true,
+            Some(prev) => {
+                let prev_score = (matches[prev], prev == 2, header.trimmed[prev], prev);
+                score > prev_score
+            }
+        };
+        if better {
+            best = Some(i);
         }
     }
-    b",;\t"[best]
+    b",;\t"[best.unwrap_or(0)]
 }
 
 /// Return `true` for leading `#` metadata banner/comment lines, and `false` for real CSV headers
 /// starting with `#` (such as `#,Name,Amount`, `#ID,Name,Amount`, `# ID,Name,Amount`).
 pub fn is_csv_comment_line(line: &str, next_line: Option<&str>) -> bool {
+    is_csv_comment_line_with_delim(line, next_line, None)
+}
+
+fn is_csv_comment_line_with_delim(
+    line: &str,
+    next_line: Option<&str>,
+    explicit_delim: Option<u8>,
+) -> bool {
     let stripped = line.trim_start();
     let Some(after_hash) = stripped.strip_prefix('#') else {
         return false;
@@ -564,7 +637,14 @@ pub fn is_csv_comment_line(line: &str, next_line: Option<&str>) -> bool {
     if after_hash.starts_with([',', ';', '\t']) {
         return false;
     }
-    let delim = sniff_csv_delimiter_from_sample(stripped);
+    let delim = explicit_delim.unwrap_or_else(|| {
+        if let Some(nxt) = next_line {
+            let pair = format!("{stripped}\n{}", nxt.trim_start());
+            sniff_csv_delimiter_from_sample(&pair)
+        } else {
+            sniff_csv_delimiter_from_sample(stripped)
+        }
+    });
     let Some(first_sep) = find_unquoted_delim(stripped, delim) else {
         return true;
     };
@@ -610,12 +690,29 @@ fn separator_directive(line: &str) -> Option<u8> {
     }
 }
 
+/// Trim a trailing incomplete UTF-8 multi-byte sequence caused by fixed-size
+/// prefix slicing so valid Indic/UTF-8 text does not fall back to Windows-1252.
+fn trim_trailing_incomplete_utf8(slice: &[u8]) -> &[u8] {
+    let body = slice.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(slice);
+    match std::str::from_utf8(body) {
+        Ok(_) => slice,
+        Err(err) if err.error_len().is_none() => {
+            let bom_len = slice.len() - body.len();
+            &slice[..bom_len + err.valid_up_to()]
+        }
+        Err(_) => slice,
+    }
+}
+
 /// Heuristically detect comma/semicolon/tab-delimited tabular data in extensionless files.
 pub fn looks_like_csv_bytes(raw_bytes: &[u8]) -> bool {
-    let sample_slice = &raw_bytes[..raw_bytes.len().min(16_384)];
+    let mut sample_slice = &raw_bytes[..raw_bytes.len().min(16_384)];
     let utf16 = sample_slice.starts_with(&[0xff, 0xfe]) || sample_slice.starts_with(&[0xfe, 0xff]);
     if sample_slice.is_empty() || (!utf16 && sample_slice.contains(&0)) {
         return false;
+    }
+    if !utf16 && raw_bytes.len() > sample_slice.len() {
+        sample_slice = trim_trailing_incomplete_utf8(sample_slice);
     }
     let sample = decode_text_bytes(sample_slice);
     if sample.contains('\0') {
@@ -639,6 +736,11 @@ pub fn looks_like_csv_bytes(raw_bytes: &[u8]) -> bool {
     let explicit = separator_directive(lines[idx]);
     if explicit.is_some() {
         idx += 1;
+        while idx < lines.len()
+            && is_csv_comment_line_with_delim(lines[idx], lines.get(idx + 1).copied(), explicit)
+        {
+            idx += 1;
+        }
         if idx >= lines.len() {
             return false;
         }
@@ -671,12 +773,22 @@ pub fn looks_like_csv_bytes(raw_bytes: &[u8]) -> bool {
     if rows.is_empty() {
         return false;
     }
+    let effective_len = |r: &[String]| {
+        r.iter()
+            .rposition(|c| !c.trim().is_empty())
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    };
     let col_count = rows[0].len();
-    if col_count < 2 {
+    let eff_col_count = effective_len(&rows[0]);
+    if col_count < 2 || eff_col_count < 2 {
         return false;
     }
     if rows.len() >= 2 {
-        let matching = rows[1..].iter().filter(|r| r.len() == col_count).count();
+        let matching = rows[1..]
+            .iter()
+            .filter(|r| r.len() == col_count || effective_len(r) == eff_col_count)
+            .count();
         return matching >= 1;
     }
     rows[0].iter().all(|c| c.trim().len() <= 80)
@@ -898,6 +1010,28 @@ pub(crate) fn parse_csv_bytes_with_opts(
     let explicit = separator_directive(line_slices[skip_lines]);
     if explicit.is_some() {
         byte_offset += line_slices[skip_lines].len();
+        skip_lines += 1;
+        while skip_lines < line_slices.len() {
+            let cur = line_slices[skip_lines];
+            if cur.trim().is_empty() {
+                byte_offset += cur.len();
+                skip_lines += 1;
+                continue;
+            }
+            let nxt_non_empty = line_slices[skip_lines + 1..]
+                .iter()
+                .copied()
+                .find(|ln| !ln.trim().is_empty());
+            if is_csv_comment_line_with_delim(cur, nxt_non_empty, explicit) {
+                byte_offset += cur.len();
+                skip_lines += 1;
+                continue;
+            }
+            break;
+        }
+        if skip_lines >= line_slices.len() {
+            return Ok((Vec::new(), preview));
+        }
     }
     let remaining = &full_text[byte_offset..];
     let delimiter = explicit.unwrap_or_else(|| {
@@ -935,6 +1069,11 @@ pub(crate) fn parse_csv_bytes_with_opts(
     if header_set.is_empty() {
         return Ok((Vec::new(), preview));
     }
+    let effective_header_len = header_names
+        .iter()
+        .rposition(|h| !h.is_empty())
+        .map(|i| i + 1)
+        .unwrap_or(0);
     let is_ocds = is_ocds_flat_row(&header_set);
     let source_is_url = is_http_url(source_ref);
 
@@ -955,17 +1094,17 @@ pub(crate) fn parse_csv_bytes_with_opts(
             )));
         }
 
-        // Short rows and trailing empty cells are common in exports. Extra
-        // populated fields can mean every value after an unquoted grouping
-        // comma has shifted one or more columns. Never audit a truncated row.
+        // Short rows and trailing empty cells (including trailing empty header
+        // columns like `a,b,c,`) are common in exports. Extra populated fields
+        // beyond the last named header can mean an unquoted grouping comma has
+        // shifted one or more columns. Never audit a truncated/shifted row.
         if rec
             .iter()
-            .skip(header_names.len())
+            .skip(effective_header_len)
             .any(|v| !v.trim().is_empty())
         {
             return Err(ConnectorError::Parse(format!(
-                "CSV dataset {source_ref} row {row_idx} has data beyond the {} header columns.",
-                header_names.len()
+                "CSV dataset {source_ref} row {row_idx} has data beyond the {effective_header_len} header columns.",
             )));
         }
         let has_non_empty_val = header_names.iter().enumerate().any(|(col_idx, hdr)| {
@@ -1991,6 +2130,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
     let mut pending_single_rows: Vec<(usize, String, usize)> = Vec::new();
     let mut records: Vec<Map<String, Value>> = Vec::new();
 
+    let mut in_sheet_data = false;
     let mut in_row = false;
     let mut excel_row_num: Option<usize> = None;
     let mut previous_row = 0usize;
@@ -2086,7 +2226,9 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
             Ok(Event::Start(e)) => {
                 let qname = e.name();
                 let name = local_xml_name(qname.as_ref());
-                if name == b"row" {
+                if name == b"sheetData" {
+                    in_sheet_data = true;
+                } else if in_sheet_data && name == b"row" {
                     if in_row {
                         return Err(ConnectorError::Parse(format!(
                             "Nested rows in XLSX sheet '{sheet_path}'."
@@ -2212,7 +2354,14 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
             Ok(Event::End(e)) => {
                 let qname = e.name();
                 let name = local_xml_name(qname.as_ref());
-                if name == b"rPh" {
+                if name == b"sheetData" {
+                    if in_row {
+                        return Err(ConnectorError::Parse(format!(
+                            "Incomplete row in XLSX sheet '{sheet_path}'."
+                        )));
+                    }
+                    in_sheet_data = false;
+                } else if name == b"rPh" {
                     in_rph = false;
                 } else if name == b"t" {
                     in_t = false;
@@ -2599,6 +2748,70 @@ fn charge_xlsx_join_map(
     Ok(())
 }
 
+fn split_flat_supplier_suffix(suffix: &str) -> Option<(usize, &str)> {
+    let rest = suffix.strip_prefix("suppliers/")?;
+    let slash = rest.find('/')?;
+    let idx = rest[..slash].parse::<usize>().ok()?;
+    let field = &rest[slash + 1..];
+    if field.is_empty() {
+        return None;
+    }
+    Some((idx, field))
+}
+
+fn award_values_equivalent(suffix: &str, prior: &str, incoming: &str) -> bool {
+    let a = prior.trim();
+    let b = incoming.trim();
+    if a == b {
+        return true;
+    }
+    if suffix == "id" || suffix.ends_with("/id") {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if suffix == "currency" || suffix.ends_with("/currency") {
+        let ca = normalize_currency(Some(&Value::String(a.to_string())));
+        let cb = normalize_currency(Some(&Value::String(b.to_string())));
+        if !ca.is_empty() && ca == cb {
+            return true;
+        }
+    }
+    if let (Some(fa), Some(fb)) = (parse_decimal(a), parse_decimal(b)) {
+        return (fa - fb).abs() <= 1e-9 * fa.abs().max(fb.abs()).max(1.0);
+    }
+    false
+}
+
+fn base_award_prior_values(base: &Map<String, Value>, slot: usize, suffix: &str) -> Vec<String> {
+    let mut priors = Vec::new();
+    let primary = val_to_str(base.get(&format!("awards/{slot}/{suffix}")));
+    if !primary.is_empty() {
+        priors.push(primary);
+    }
+    if slot == 0 {
+        match suffix {
+            "status" => {
+                for alias in ["award_status", "award/status"] {
+                    let val = val_to_str(base.get(alias));
+                    if !val.is_empty() {
+                        priors.push(val);
+                    }
+                }
+            }
+            "date" => {
+                let val = val_to_str(base.get("award/date"));
+                if !val.is_empty() {
+                    priors.push(val);
+                }
+            }
+            _ => {}
+        }
+    }
+    priors
+}
+
 fn merge_award_rows_into_base(
     base: &mut Map<String, Value>,
     aw_rows: &[&Map<String, Value>],
@@ -2617,18 +2830,51 @@ fn merge_award_rows_into_base(
     // Scope IDs to this procurement. Equal amounts alone never identify an award.
     let mut used = HashSet::new();
     let mut by_id = HashMap::new();
+    let mut suppliers_by_slot: HashMap<usize, BTreeMap<usize, (String, String)>> = HashMap::new();
     for (key, value) in base.iter() {
         let Some((slot, suffix)) = split_flat_award_key(key) else {
             continue;
         };
-        if val_to_str(Some(value)).is_empty() {
+        let text = val_to_str(Some(value));
+        if text.is_empty() {
             continue;
         }
         used.insert(slot);
-        if suffix == "id" && by_id.insert(val_to_str(Some(value)), slot).is_some() {
+        if suffix == "id" && by_id.insert(text.clone(), slot).is_some() {
             return Err(ConnectorError::Parse(
                 "Duplicated award ID in one tender row.".into(),
             ));
+        }
+        if let Some((sidx, field)) = split_flat_supplier_suffix(suffix) {
+            let entry = suppliers_by_slot
+                .entry(slot)
+                .or_default()
+                .entry(sidx)
+                .or_default();
+            if field == "id" {
+                entry.0 = text;
+            } else if field == "name" {
+                entry.1 = text;
+            }
+        }
+    }
+    // Check base alias consistency (`awards/0/status` vs `award_status` / `award/status`,
+    // and `awards/0/date` vs `award/date`).
+    for (suffix, priors) in [
+        ("status", base_award_prior_values(base, 0, "status")),
+        ("date", base_award_prior_values(base, 0, "date")),
+    ] {
+        if let Some(first) = priors.first() {
+            if priors
+                .iter()
+                .skip(1)
+                .any(|other| !award_values_equivalent(suffix, first, other))
+            {
+                return Err(ConnectorError::Parse(
+                    "Conflicting values for the same award in the XLSX tenders and awards join."
+                        .into(),
+                ));
+            }
         }
     }
     if used.len() > MAX_XLSX_AWARDS_PER_OCID {
@@ -2640,15 +2886,22 @@ fn merge_award_rows_into_base(
     for aw in aw_rows {
         let mut slots = BTreeMap::new();
         let mut ids = HashMap::new();
+        let mut seen_aw_ids = HashSet::new();
         let mut aliases = false;
         for (key, value) in *aw {
-            if val_to_str(Some(value)).is_empty() {
+            let text = val_to_str(Some(value));
+            if text.is_empty() {
                 continue;
             }
             if let Some((idx, suffix)) = split_flat_award_key(key) {
                 slots.insert(idx, 0usize);
                 if suffix == "id" {
-                    ids.insert(idx, val_to_str(Some(value)));
+                    if !seen_aw_ids.insert(text.clone()) {
+                        return Err(ConnectorError::Parse(
+                            "Duplicated award ID in one awards row.".into(),
+                        ));
+                    }
+                    ids.insert(idx, text);
                 }
             } else if matches!(key.as_str(), "award/date" | "award/status" | "award_status") {
                 aliases = true;
@@ -2677,13 +2930,22 @@ fn merge_award_rows_into_base(
                 by_id.insert(id, next_slot);
             }
         }
+        let mut incoming_suppliers: BTreeMap<(usize, usize), Vec<(&str, &Value)>> = BTreeMap::new();
         for (k, v) in *aw {
             let text = val_to_str(Some(v));
             if k == "source_row_index" || text.is_empty() {
                 continue;
             }
             let target = if let Some((idx, suffix)) = split_flat_award_key(k) {
-                Some((slots[&idx], suffix))
+                let slot = slots[&idx];
+                if let Some((aw_sidx, field)) = split_flat_supplier_suffix(suffix) {
+                    incoming_suppliers
+                        .entry((slot, aw_sidx))
+                        .or_default()
+                        .push((field, v));
+                    continue;
+                }
+                Some((slot, suffix))
             } else {
                 match k.as_str() {
                     "award/date" => slots.values().next().map(|&idx| (idx, "date")),
@@ -2695,13 +2957,27 @@ fn merge_award_rows_into_base(
             };
             if let Some((slot, suffix)) = target {
                 let out_key = format!("awards/{slot}/{suffix}");
-                let prior = val_to_str(base.get(&out_key));
-                if !prior.is_empty() {
-                    if prior == text {
+                let priors = base_award_prior_values(base, slot, suffix);
+                if !priors.is_empty() {
+                    if priors
+                        .iter()
+                        .all(|prior| award_values_equivalent(suffix, prior, &text))
+                    {
+                        if val_to_str(base.get(&out_key)).is_empty() {
+                            charge_xlsx_join_entry(
+                                total_join_entries,
+                                join_materialized_bytes,
+                                max_materialized_bytes,
+                                out_key.len(),
+                                v,
+                            )?;
+                            base.insert(out_key, v.clone());
+                        }
                         continue;
                     }
                     return Err(ConnectorError::Parse(
-                        "Conflicting values for the same award in the XLSX tenders and awards join.".into()
+                        "Conflicting values for the same award in the XLSX tenders and awards join."
+                            .into(),
                     ));
                 }
                 charge_xlsx_join_entry(
@@ -2730,6 +3006,75 @@ fn merge_award_rows_into_base(
                     v,
                 )?;
                 base.insert(k.clone(), v.clone());
+            }
+        }
+        for ((slot, aw_sidx), fields) in incoming_suppliers {
+            let inc_id = fields
+                .iter()
+                .find(|(f, _)| *f == "id")
+                .map(|(_, v)| val_to_str(Some(v)))
+                .unwrap_or_default();
+            let inc_name = fields
+                .iter()
+                .find(|(f, _)| *f == "name")
+                .map(|(_, v)| val_to_str(Some(v)))
+                .unwrap_or_default();
+            let slot_sups = suppliers_by_slot.entry(slot).or_default();
+            let target_sidx = if inc_id.is_empty() && inc_name.is_empty() {
+                aw_sidx
+            } else if let Some(existing) = slot_sups.iter().find_map(|(&b_sidx, (bid, bname))| {
+                let id_match = !inc_id.is_empty() && !bid.is_empty() && inc_id == *bid;
+                let id_conflict = !inc_id.is_empty() && !bid.is_empty() && inc_id != *bid;
+                let name_match = !inc_name.is_empty()
+                    && !bname.is_empty()
+                    && inc_name.eq_ignore_ascii_case(bname);
+                if id_match || (name_match && !id_conflict) {
+                    Some(b_sidx)
+                } else {
+                    None
+                }
+            }) {
+                existing
+            } else {
+                let mut next_sidx = 0usize;
+                while slot_sups.contains_key(&next_sidx) {
+                    next_sidx += 1;
+                }
+                if slot_sups.len() >= MAX_XLSX_AWARDS_PER_OCID {
+                    return Err(ConnectorError::SizeLimitExceeded(format!(
+                        "XLSX join exceeds {MAX_XLSX_AWARDS_PER_OCID} suppliers per award."
+                    )));
+                }
+                next_sidx
+            };
+            let entry = slot_sups.entry(target_sidx).or_default();
+            if entry.0.is_empty() && !inc_id.is_empty() {
+                entry.0 = inc_id;
+            }
+            if entry.1.is_empty() && !inc_name.is_empty() {
+                entry.1 = inc_name;
+            }
+            for (field, v) in fields {
+                let text = val_to_str(Some(v));
+                let out_key = format!("awards/{slot}/suppliers/{target_sidx}/{field}");
+                let prior = val_to_str(base.get(&out_key));
+                if !prior.is_empty() {
+                    if award_values_equivalent(field, &prior, &text) {
+                        continue;
+                    }
+                    return Err(ConnectorError::Parse(
+                        "Conflicting values for the same award in the XLSX tenders and awards join."
+                            .into(),
+                    ));
+                }
+                charge_xlsx_join_entry(
+                    total_join_entries,
+                    join_materialized_bytes,
+                    max_materialized_bytes,
+                    out_key.len(),
+                    v,
+                )?;
+                base.insert(out_key, v.clone());
             }
         }
     }
@@ -2914,8 +3259,13 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
         // this key alone no longer identifies a single tender.
         let mut tender_by_ocid = HashMap::new();
         let mut tender_by_id = HashMap::new();
+        let mut tender_ids_all: HashMap<String, HashSet<usize>> = HashMap::new();
         for (i, t) in tenders.iter().enumerate() {
             let ocid = val_to_str(t.get("ocid"));
+            let id = val_to_str(t.get("tender/id"));
+            if !id.is_empty() {
+                tender_ids_all.entry(id.clone()).or_default().insert(i);
+            }
             if ocid.is_empty() {
                 continue;
             }
@@ -2923,7 +3273,6 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
                 .entry(ocid.clone())
                 .and_modify(|v| *v = None)
                 .or_insert(Some(i));
-            let id = val_to_str(t.get("tender/id"));
             if !id.is_empty() {
                 tender_by_id
                     .entry((ocid, id))
@@ -2933,8 +3282,12 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
         }
 
         let mut awards_by_tender: HashMap<usize, Vec<&Map<String, Value>>> = HashMap::new();
-        let mut orphan_ocid_order: Vec<String> = Vec::new();
-        let mut orphan_awards_by_ocid: HashMap<String, Vec<&Map<String, Value>>> = HashMap::new();
+        let mut tender_attached_id: HashMap<usize, String> = HashMap::new();
+        let mut orphan_key_order: Vec<(String, String)> = Vec::new();
+        let mut orphan_awards_by_key: HashMap<(String, String), Vec<&Map<String, Value>>> =
+            HashMap::new();
+        let mut orphan_tender_ids_by_ocid: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut orphan_has_empty_id: HashSet<String> = HashSet::new();
         let mut unkeyed_awards: Vec<&Map<String, Value>> = Vec::new();
 
         for aw in &awards {
@@ -2943,26 +3296,75 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
                 unkeyed_awards.push(aw);
             } else if let Some(unique) = tender_by_ocid.get(&ocid) {
                 let id = val_to_str(aw.get("tender/id"));
-                let index=match unique {
+                let index = match unique {
                     Some(i) => {
-                        let tender_id=val_to_str(tenders[*i].get("tender/id"));
-                        if !id.is_empty() && !tender_id.is_empty() && id!=tender_id {
+                        let tender_id = val_to_str(tenders[*i].get("tender/id"));
+                        if !id.is_empty() && !tender_id.is_empty() && id != tender_id {
                             return Err(ConnectorError::Parse(
-                                "XLSX award and tender reference different tender IDs.".into()
+                                "XLSX award and tender reference different tender IDs.".into(),
                             ));
+                        }
+                        if !id.is_empty() && tender_id.is_empty() {
+                            if tender_ids_all
+                                .get(&id)
+                                .is_some_and(|owners| owners.iter().any(|&owner| owner != *i))
+                            {
+                                return Err(ConnectorError::Parse(
+                                    "XLSX award references a tender ID belonging to another tender."
+                                        .into(),
+                                ));
+                            }
+                            if let Some(prev_id) = tender_attached_id.get(i) {
+                                if prev_id != &id {
+                                    return Err(ConnectorError::Parse(
+                                        "XLSX awards attached to one tender reference conflicting tender IDs."
+                                            .into(),
+                                    ));
+                                }
+                            } else {
+                                tender_attached_id.insert(*i, id.clone());
+                            }
                         }
                         *i
                     }
-                    None => tender_by_id.get(&(ocid,id)).copied().flatten().ok_or_else(||
-                        ConnectorError::Parse("Ambiguous XLSX award join: shared OCID requires one matching tender ID.".into())
-                    )?,
+                    None => tender_by_id
+                        .get(&(ocid, id))
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| {
+                            ConnectorError::Parse(
+                                "Ambiguous XLSX award join: shared OCID requires one matching tender ID."
+                                    .into(),
+                            )
+                        })?,
                 };
                 awards_by_tender.entry(index).or_default().push(aw);
             } else {
-                if !orphan_awards_by_ocid.contains_key(&ocid) {
-                    orphan_ocid_order.push(ocid.clone());
+                let id = val_to_str(aw.get("tender/id"));
+                if id.is_empty() {
+                    orphan_has_empty_id.insert(ocid.clone());
+                } else {
+                    orphan_tender_ids_by_ocid
+                        .entry(ocid.clone())
+                        .or_default()
+                        .insert(id.clone());
                 }
-                orphan_awards_by_ocid.entry(ocid).or_default().push(aw);
+                let key = (ocid, id);
+                if !orphan_awards_by_key.contains_key(&key) {
+                    orphan_key_order.push(key.clone());
+                }
+                orphan_awards_by_key.entry(key).or_default().push(aw);
+            }
+        }
+        for ocid in &orphan_has_empty_id {
+            if orphan_tender_ids_by_ocid
+                .get(ocid)
+                .is_some_and(|ids| ids.len() > 1)
+            {
+                return Err(ConnectorError::Parse(
+                    "Ambiguous orphan XLSX awards: shared OCID has multiple tender IDs and an award without tender ID."
+                        .into(),
+                ));
             }
         }
 
@@ -3001,8 +3403,8 @@ pub(crate) fn parse_xlsx_bytes_with_opts(
             joined.push(normalize_ocds_flat_row(&base, source_ref, ridx));
         }
 
-        for ocid in orphan_ocid_order {
-            if let Some(aws) = orphan_awards_by_ocid.get(&ocid) {
+        for orphan_key in orphan_key_order {
+            if let Some(aws) = orphan_awards_by_key.get(&orphan_key) {
                 if joined.len() >= max_parse_rows {
                     return Err(ConnectorError::RowLimitExceeded(format!(
                         "XLSX tenders+awards join exceeded maximum allowed row cap ({max_parse_rows} rows)."
@@ -3163,12 +3565,15 @@ fn build_package_meta(
 
 /// A record is one procurement with a compiled version or a history. A
 /// release package can contain many procurements, so only interpret a
-/// history as such in a record slot or when the parent supplies an OCID.
+/// history as such in a record slot or when the parent supplies an OCID,
+/// and require OCDS identity (`ocid` or `looks_like_ocds_release`) even in
+/// a record slot so non-OCDS fund-release tables are never wiped.
 fn record_snapshot(record: &Map<String, Value>, record_slot: bool) -> Option<&Map<String, Value>> {
+    let has_ocid = !val_to_str(record.get("ocid")).is_empty();
     if let Some(compiled) = record.get("compiledRelease").and_then(Value::as_object) {
-        return Some(compiled);
+        return (has_ocid || looks_like_ocds_release(compiled)).then_some(compiled);
     }
-    if !record_slot && val_to_str(record.get("ocid")).is_empty() {
+    if !record_slot && !has_ocid {
         return None;
     }
     let history = record.get("releases")?.as_array()?;
@@ -3177,19 +3582,43 @@ fn record_snapshot(record: &Map<String, Value>, record_slot: bool) -> Option<&Ma
     let versions = history.iter().filter_map(Value::as_object);
     let last = versions.clone().next_back()?;
     let mut latest = None;
-    for version in versions {
-        let Some(date) = version
-            .get("date")
-            .and_then(Value::as_str)
-            .and_then(parse_datetime_flex)
-        else {
-            return Some(last);
-        };
-        if latest.is_none_or(|(prior, _)| date >= prior) {
-            latest = Some((date, version));
+    let chosen = 'pick: {
+        for version in versions {
+            let Some(date) = version
+                .get("date")
+                .and_then(Value::as_str)
+                .and_then(parse_datetime_flex)
+            else {
+                break 'pick last;
+            };
+            if latest.is_none_or(|(prior, _)| date >= prior) {
+                latest = Some((date, version));
+            }
         }
-    }
-    latest.map(|(_, version)| version)
+        latest.map(|(_, version)| version)?
+    };
+    (has_ocid || looks_like_ocds_release(chosen)).then_some(chosen)
+}
+
+fn is_empty_record_package_envelope(obj: &Map<String, Value>) -> bool {
+    obj.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "records"
+                | "version"
+                | "uri"
+                | "publishedDate"
+                | "publisher"
+                | "license"
+                | "publicationPolicy"
+                | "extensions"
+                | "packages"
+                | "jurisdiction"
+                | "fiscal_year"
+                | "source_url"
+                | "assume_currency_inr"
+        )
+    })
 }
 
 fn flatten_record_snapshot(
@@ -3230,6 +3659,7 @@ fn append_ocds_records(
     meta: &Map<String, Value>,
     source_ref: &str,
     limit: usize,
+    index_cursor: &mut usize,
     out: &mut Vec<Map<String, Value>>,
 ) -> Result<bool, ConnectorError> {
     if !rows
@@ -3239,17 +3669,17 @@ fn append_ocds_records(
     {
         return Ok(false);
     }
-    let offset = out.len();
-    if rows.len() > limit.saturating_sub(offset) {
+    if rows.len() > limit.saturating_sub(out.len()) {
         return Err(ConnectorError::RowLimitExceeded(format!(
             "OCDS record package exceeds maximum allowed row cap ({limit})."
         )));
     }
+    let base_offset = *index_cursor;
     for (i, value) in rows.iter().enumerate() {
         let Some(item) = value.as_object() else {
             continue;
         };
-        let index = offset + i + 1;
+        let index = base_offset + i + 1;
         let row = if let Some(snapshot) = record_snapshot(item, record_slots) {
             flatten_record_snapshot(item, snapshot, meta, index)?
         } else if looks_like_ocds_release(item) {
@@ -3266,6 +3696,7 @@ fn append_ocds_records(
         };
         out.push(row);
     }
+    *index_cursor = base_offset + rows.len();
     Ok(true)
 }
 
@@ -3365,6 +3796,8 @@ pub(crate) fn parse_jsonl_bytes_with_opts(
     );
     let source_is_url = is_http_url(source_ref);
 
+    let mut row_index_cursor: usize = 0;
+
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -3380,6 +3813,7 @@ pub(crate) fn parse_jsonl_bytes_with_opts(
             continue;
         };
 
+        row_index_cursor = row_index_cursor.max(idx);
         check_ckan_response(obj)?;
         if let Some(snapshot) = record_snapshot(obj, false) {
             if records.len() >= max_parse_rows {
@@ -3389,12 +3823,29 @@ pub(crate) fn parse_jsonl_bytes_with_opts(
             }
             detected_format = "ocds_jsonl".into();
             let meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
-            records.push(flatten_record_snapshot(obj, snapshot, &meta, line_no)?);
+            row_index_cursor += 1;
+            records.push(flatten_record_snapshot(
+                obj,
+                snapshot,
+                &meta,
+                row_index_cursor,
+            )?);
             continue;
         }
         if let Some(Value::Array(rows)) = obj.get("records") {
+            if rows.is_empty() && is_empty_record_package_envelope(obj) {
+                continue;
+            }
             let meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
-            if append_ocds_records(rows, true, &meta, source_ref, max_parse_rows, &mut records)? {
+            if append_ocds_records(
+                rows,
+                true,
+                &meta,
+                source_ref,
+                max_parse_rows,
+                &mut row_index_cursor,
+                &mut records,
+            )? {
                 detected_format = "ocds_jsonl".into();
                 continue;
             }
@@ -3402,7 +3853,8 @@ pub(crate) fn parse_jsonl_bytes_with_opts(
         if let Some(Value::Array(releases)) = obj.get("releases") {
             detected_format = "ocds_jsonl".to_string();
             let pkg_meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
-            for rel in releases {
+            let base_offset = row_index_cursor;
+            for (i, rel) in releases.iter().enumerate() {
                 let Some(rel_obj) = rel.as_object() else {
                     continue;
                 };
@@ -3411,8 +3863,13 @@ pub(crate) fn parse_jsonl_bytes_with_opts(
                         "JSONL dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows})."
                     )));
                 }
-                records.push(flatten_ocds_release(rel_obj, &pkg_meta, records.len() + 1));
+                records.push(flatten_ocds_release(
+                    rel_obj,
+                    &pkg_meta,
+                    base_offset + i + 1,
+                ));
             }
+            row_index_cursor = base_offset + releases.len();
             continue;
         }
 
@@ -3422,13 +3879,14 @@ pub(crate) fn parse_jsonl_bytes_with_opts(
             )));
         }
 
+        row_index_cursor += 1;
         if looks_like_ocds_release(obj) {
             detected_format = "ocds_jsonl".to_string();
-            records.push(flatten_ocds_release(obj, &default_meta, line_no));
+            records.push(flatten_ocds_release(obj, &default_meta, row_index_cursor));
         } else {
             let mut row = obj.clone();
             row.entry("source_row_index".to_string())
-                .or_insert_with(|| Value::Number((line_no as u64).into()));
+                .or_insert_with(|| Value::Number((row_index_cursor as u64).into()));
             if source_is_url {
                 row.entry("source_url".to_string())
                     .or_insert_with(|| Value::String(source_ref.to_string()));
@@ -3507,12 +3965,14 @@ pub(crate) fn parse_json_bytes_with_opts(
             assume_currency_inr,
         );
         let mut flattened = Vec::new();
+        let mut index_cursor = 0usize;
         if append_ocds_records(
             arr,
             false,
             &pkg_meta,
             source_ref,
             max_parse_rows,
+            &mut index_cursor,
             &mut flattened,
         )? {
             return Ok(ParsedJson {
@@ -3580,12 +4040,14 @@ pub(crate) fn parse_json_bytes_with_opts(
         if let Some(Value::Array(ocds_records)) = obj.get("records") {
             let meta = ocds_package_metadata(obj, source_ref, assume_currency_inr);
             let mut records = Vec::new();
+            let mut index_cursor = 0usize;
             if append_ocds_records(
                 ocds_records,
                 true,
                 &meta,
                 source_ref,
                 max_parse_rows,
+                &mut index_cursor,
                 &mut records,
             )? {
                 return Ok(ParsedJson {
@@ -4357,14 +4819,43 @@ pub fn is_access_denied_block_page(raw_bytes: &[u8], snippet_lower: &str) -> boo
 
 // A missing date can still support an observed overrun. Contradictory
 // dates cannot support comparing the amounts in the first place.
+#[derive(Clone)]
 struct CgaPeriod {
+    fy_start: Option<u32>,
     fiscal_year: String,
     months_elapsed: Option<u32>,
     report_label: Option<String>,
 }
 
+fn cga_cell_fy_start(text: &str) -> Option<u32> {
+    if let Some(c) = CGA_FY_RE.captures(text) {
+        let start = c[1].parse::<u32>().ok()?;
+        let end = c[2].parse::<u32>().ok()?;
+        let expected = if c[2].len() == 2 {
+            (start + 1) % 100
+        } else {
+            start + 1
+        };
+        if end == expected {
+            return Some(start);
+        }
+    }
+    if let Some(c) = CGA_UPTO_RE.captures(text) {
+        let name = if c[1].eq_ignore_ascii_case("Sept") {
+            "Sep"
+        } else {
+            &c[1]
+        };
+        let month = name.parse::<chrono::Month>().ok()?;
+        let year = c[2].parse::<u32>().ok()?;
+        let calendar_month = month.number_from_month();
+        return Some(if calendar_month >= 4 { year } else { year - 1 });
+    }
+    None
+}
+
 fn cga_period(header: &str) -> Result<CgaPeriod, ConnectorError> {
-    let mut fy_start = None;
+    let mut fy_starts: BTreeSet<u32> = BTreeSet::new();
     for c in CGA_FY_RE.captures_iter(header) {
         let start = c[1].parse::<u32>().expect("four ASCII digits");
         let end = c[2].parse::<u32>().expect("two or four ASCII digits");
@@ -4373,15 +4864,23 @@ fn cga_period(header: &str) -> Result<CgaPeriod, ConnectorError> {
         } else {
             start + 1
         };
-        if end != expected || fy_start.is_some_and(|prev| prev != start) {
+        if end != expected {
             return Err(ConnectorError::Parse(
                 "Inconsistent CGA budget years in one table".into(),
             ));
         }
-        fy_start = Some(start);
+        fy_starts.insert(start);
     }
-    let mut months_elapsed = None;
-    let mut report_label = None;
+    if fy_starts.len() > 2
+        || (fy_starts.len() == 2
+            && *fy_starts.iter().next_back().unwrap() != *fy_starts.iter().next().unwrap() + 1)
+    {
+        return Err(ConnectorError::Parse(
+            "Inconsistent CGA budget years in one table".into(),
+        ));
+    }
+
+    let mut upto_by_fy: BTreeMap<u32, (u32, String)> = BTreeMap::new();
     for c in CGA_UPTO_RE.captures_iter(header) {
         let name = if c[1].eq_ignore_ascii_case("Sept") {
             "Sep"
@@ -4395,24 +4894,451 @@ fn cga_period(header: &str) -> Result<CgaPeriod, ConnectorError> {
         let calendar_month = month.number_from_month();
         let start = if calendar_month >= 4 { year } else { year - 1 };
         let elapsed = (calendar_month + 8) % 12 + 1;
-        if fy_start.is_some_and(|prev| prev != start)
-            || months_elapsed.is_some_and(|prev| prev != elapsed)
-        {
+        let label = format!("{} {year}", month.name());
+        if let Some((prev_elapsed, _)) = upto_by_fy.get(&start) {
+            if *prev_elapsed != elapsed {
+                return Err(ConnectorError::Parse(
+                    "Inconsistent CGA reporting periods in one table".into(),
+                ));
+            }
+        } else {
+            upto_by_fy.insert(start, (elapsed, label));
+        }
+    }
+
+    if upto_by_fy.len() > 2 {
+        return Err(ConnectorError::Parse(
+            "Inconsistent CGA reporting periods in one table".into(),
+        ));
+    }
+    if upto_by_fy.len() == 2 {
+        let mut iter = upto_by_fy.iter();
+        let (&fy1, (e1, _)) = iter.next().unwrap();
+        let (&fy2, (e2, _)) = iter.next().unwrap();
+        if fy2 != fy1 + 1 || e1 != e2 {
             return Err(ConnectorError::Parse(
                 "Inconsistent CGA reporting periods in one table".into(),
             ));
         }
-        fy_start = Some(start);
-        months_elapsed = Some(elapsed);
-        report_label = Some(format!("{} {year}", month.name()));
     }
+
+    let chosen_fy = if let Some(&latest_upto_fy) = upto_by_fy.keys().next_back() {
+        if let Some(&latest_fy) = fy_starts.iter().next_back() {
+            if latest_upto_fy != latest_fy {
+                return Err(ConnectorError::Parse(
+                    "Inconsistent CGA reporting periods in one table".into(),
+                ));
+            }
+        }
+        Some(latest_upto_fy)
+    } else {
+        fy_starts.iter().next_back().copied()
+    };
+
+    let (months_elapsed, report_label) = chosen_fy
+        .and_then(|fy| upto_by_fy.get(&fy))
+        .map(|(elapsed, label)| (Some(*elapsed), Some(label.clone())))
+        .unwrap_or((None, None));
+
     Ok(CgaPeriod {
-        fiscal_year: fy_start
+        fy_start: chosen_fy,
+        fiscal_year: chosen_fy
             .map(|start| format!("FY {start}-{:02}", (start + 1) % 100))
             .unwrap_or_else(|| "Unspecified".to_string()),
         months_elapsed,
         report_label,
     })
+}
+
+fn cga_header_has_token(lower: &str, token: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == token)
+}
+
+fn cga_header_mentions_be(lower: &str) -> bool {
+    lower.contains("budget estimate") || lower.contains("b.e.") || cga_header_has_token(lower, "be")
+}
+
+fn cga_header_mentions_re(lower: &str) -> bool {
+    lower.contains("revised estimate")
+        || lower.contains("r.e.")
+        || cga_header_has_token(lower, "re")
+}
+
+fn parse_cga_decimal(raw: &str) -> Option<f64> {
+    let cleaned = raw.trim().trim_end_matches(['*', '†', '‡', '#']).trim();
+    parse_decimal(cleaned)
+}
+
+#[derive(Clone)]
+struct CgaColumnMap {
+    be_rel: usize,
+    re_rel: Option<usize>,
+    actual_rel: usize,
+    coppy_rel: Option<usize>,
+    header_value_cols: usize,
+    header_rows: usize,
+    header_empty_cols: HashSet<usize>,
+}
+
+impl CgaColumnMap {
+    fn default_layout() -> Self {
+        Self {
+            be_rel: 0,
+            re_rel: None,
+            actual_rel: 1,
+            coppy_rel: Some(3),
+            header_value_cols: 4,
+            header_rows: 0,
+            header_empty_cols: HashSet::new(),
+        }
+    }
+}
+
+fn row_looks_like_cga_header(row: &HtmlTableRow) -> bool {
+    if row.all_th || row.in_thead {
+        return true;
+    }
+    let numeric_cells = row
+        .cells
+        .iter()
+        .filter(|c| parse_cga_decimal(c).is_some())
+        .count();
+    if numeric_cells >= 2 {
+        return false;
+    }
+    let joined = row.cells.join(" ").to_ascii_lowercase();
+    cga_header_mentions_be(&joined)
+        || cga_header_mentions_re(&joined)
+        || joined.contains("actual")
+        || joined.contains("coppy")
+        || joined.contains("rs.")
+        || joined.contains("crore")
+        || joined.contains('%')
+}
+
+fn detect_cga_columns(
+    table: &[HtmlTableRow],
+    target_fy_start: Option<u32>,
+) -> Option<CgaColumnMap> {
+    let mut header_rows = 0usize;
+    for row in table.iter().take(6) {
+        if row_looks_like_cga_header(row) {
+            header_rows += 1;
+        } else {
+            break;
+        }
+    }
+    if header_rows == 0 {
+        return None;
+    }
+    let max_cols = table[..header_rows]
+        .iter()
+        .map(|r| r.cells.len())
+        .max()
+        .unwrap_or(0);
+    if max_cols < 2 {
+        return None;
+    }
+    let mut combined = vec![String::new(); max_cols];
+    for row in &table[..header_rows] {
+        for (c, cell) in row.cells.iter().enumerate() {
+            let trimmed = cell.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !combined[c].is_empty() {
+                combined[c].push(' ');
+            }
+            combined[c].push_str(trimmed);
+        }
+    }
+
+    let mut be_candidates: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut re_candidates: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut actual_candidates: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut pct_candidates: Vec<usize> = Vec::new();
+    let mut coppy_candidates: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut header_empty_cols: HashSet<usize> = HashSet::new();
+
+    for (c, text) in combined.iter().enumerate() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            header_empty_cols.insert(c);
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        let fy = cga_cell_fy_start(trimmed);
+        if low.contains("coppy")
+            || low.contains("corresponding")
+            || low.contains("previous year")
+            || low.contains("prior year")
+        {
+            coppy_candidates.push((c, fy));
+        } else if low.contains('%') || low.contains("percent") {
+            pct_candidates.push(c);
+        } else if cga_header_mentions_re(&low) {
+            re_candidates.push((c, fy));
+        } else if cga_header_mentions_be(&low) {
+            be_candidates.push((c, fy));
+        } else if low.contains("actual") {
+            actual_candidates.push((c, fy));
+        }
+    }
+
+    let pick_col = |candidates: &[(usize, Option<u32>)]| -> Option<usize> {
+        if let Some(target) = target_fy_start {
+            if let Some((c, _)) = candidates.iter().find(|(_, fy)| *fy == Some(target)) {
+                return Some(*c);
+            }
+        }
+        candidates.first().map(|(c, _)| *c)
+    };
+
+    let be_col = pick_col(&be_candidates)?;
+    let actual_col = pick_col(&actual_candidates)?;
+    if be_col == actual_col {
+        return None;
+    }
+    let re_col = pick_col(&re_candidates).filter(|&c| c != be_col && c != actual_col);
+    let coppy_col = pick_col(&coppy_candidates);
+
+    let first_val_col = be_candidates
+        .iter()
+        .map(|(c, _)| *c)
+        .chain(re_candidates.iter().map(|(c, _)| *c))
+        .chain(actual_candidates.iter().map(|(c, _)| *c))
+        .chain(pct_candidates.iter().copied())
+        .chain(coppy_candidates.iter().map(|(c, _)| *c))
+        .min()?;
+
+    let be_rel = be_col.checked_sub(first_val_col)?;
+    let actual_rel = actual_col.checked_sub(first_val_col)?;
+    let re_rel = re_col.and_then(|c| c.checked_sub(first_val_col));
+    let coppy_rel = coppy_col
+        .and_then(|c| c.checked_sub(first_val_col))
+        .or(Some(actual_rel + 2));
+    let header_value_cols = max_cols.saturating_sub(first_val_col);
+
+    Some(CgaColumnMap {
+        be_rel,
+        re_rel,
+        actual_rel,
+        coppy_rel,
+        header_value_cols,
+        header_rows,
+        header_empty_cols,
+    })
+}
+
+fn find_cga_row_desc(cells: &[String]) -> Option<(usize, String)> {
+    if cells.len() < 4 {
+        return None;
+    }
+    for (ci, cell) in cells.iter().take(3).enumerate() {
+        let low = cell.to_ascii_lowercase();
+        if ALPHA3_RE.is_match(cell)
+            && !matches!(low.as_str(), "(details)" | "rs." | "current" | "coppy**")
+        {
+            if low.starts_with("budget estimates")
+                || low.starts_with("revised estimates")
+                || low.starts_with("actuals")
+            {
+                return None;
+            }
+            return Some((ci, cell.clone()));
+        }
+    }
+    None
+}
+
+fn extract_cga_rows_from_table(
+    table: &[HtmlTableRow],
+    first_row: usize,
+    period: &CgaPeriod,
+    col_map: &CgaColumnMap,
+    source_url: &str,
+    out: &mut Vec<Map<String, Value>>,
+) -> bool {
+    let start_idx = col_map.header_rows.min(table.len());
+    let data_candidates: Vec<(usize, usize, String)> = table
+        .iter()
+        .enumerate()
+        .skip(start_idx)
+        .filter_map(|(local_idx, row)| {
+            let (di, desc) = find_cga_row_desc(&row.cells)?;
+            Some((local_idx, di, desc))
+        })
+        .collect();
+    if data_candidates.is_empty() {
+        return false;
+    }
+
+    // Identify columns that are empty across every data row in this table so
+    // persistent blank layout/spacer `<td></td>` cells can be skipped without
+    // shifting genuinely missing BE cells on individual rows.
+    let max_data_cols = data_candidates
+        .iter()
+        .map(|(li, _, _)| table[*li].cells.len())
+        .max()
+        .unwrap_or(0);
+    let mut table_wide_empty_cols: HashSet<usize> = HashSet::new();
+    for col in 0..max_data_cols {
+        if data_candidates.iter().all(|(li, _, _)| {
+            table[*li]
+                .cells
+                .get(col)
+                .map(|c| c.trim().is_empty())
+                .unwrap_or(true)
+        }) {
+            table_wide_empty_cols.insert(col);
+        }
+    }
+
+    for (local_idx, di, desc) in data_candidates {
+        let idx = first_row + local_idx;
+        let cells = &table[local_idx].cells;
+        let raw_after: Vec<(usize, &str)> = cells
+            .iter()
+            .enumerate()
+            .skip(di + 1)
+            .map(|(c, cell)| (c, cell.trim()))
+            .filter(|(_, s)| !s.eq_ignore_ascii_case("(details)"))
+            .collect();
+
+        // Skip leading layout spacer cells right after the description column:
+        // either explicitly empty in the header row, or empty across all data
+        // rows when the row carries more cells than the header value columns.
+        let mut lead_skip = 0usize;
+        while lead_skip < raw_after.len() {
+            let (col_idx, text) = raw_after[lead_skip];
+            if !text.is_empty() {
+                break;
+            }
+            let remaining_after_skip = raw_after.len() - lead_skip - 1;
+            let header_spacer = col_map.header_empty_cols.contains(&col_idx);
+            let extra_table_spacer = table_wide_empty_cols.contains(&col_idx)
+                && raw_after.len() - lead_skip > col_map.header_value_cols
+                && remaining_after_skip > col_map.actual_rel;
+            if header_spacer || extra_table_spacer {
+                lead_skip += 1;
+            } else {
+                break;
+            }
+        }
+        let values: Vec<&str> = raw_after[lead_skip..].iter().map(|(_, s)| *s).collect();
+        let (Some(be_cr), Some(actual_cr)) = (
+            values
+                .get(col_map.be_rel)
+                .and_then(|s| parse_cga_decimal(s)),
+            values
+                .get(col_map.actual_rel)
+                .and_then(|s| parse_cga_decimal(s)),
+        ) else {
+            continue;
+        };
+        let re_cr = col_map
+            .re_rel
+            .and_then(|rel| values.get(rel))
+            .and_then(|s| parse_cga_decimal(s));
+        let actual_pct = (be_cr > 0.0)
+            .then(|| actual_cr / be_cr * 100.0)
+            .filter(|pct| pct.is_finite());
+        let coppy_pct = col_map
+            .coppy_rel
+            .and_then(|rel| values.get(rel))
+            .and_then(|s| {
+                let value = s
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(s);
+                value.trim().strip_suffix('%').and_then(parse_cga_decimal)
+            });
+
+        let demand_suffix = if !cells[0].is_empty() && cells[0] != "." {
+            cells[0].clone()
+        } else {
+            (idx + 1).to_string()
+        };
+
+        let mut rec = Map::new();
+        rec.insert(
+            "record_type".into(),
+            Value::String("cga_monthly_account".into()),
+        );
+        rec.insert(
+            "demand_no".into(),
+            Value::String(format!("CGA-{demand_suffix}")),
+        );
+        rec.insert("ministry_name".into(), Value::String(desc.clone()));
+        rec.insert("entity_name".into(), Value::String(desc));
+        rec.insert(
+            "be_crore".into(),
+            Number::from_f64(be_cr)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "re_crore".into(),
+            re_cr
+                .and_then(Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "actual_crore".into(),
+            Number::from_f64(actual_cr)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "actual_to_be_pct".into(),
+            actual_pct
+                .and_then(|pct| Number::from_f64((pct * 100.0).round() / 100.0))
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "coppy_pct".into(),
+            coppy_pct
+                .and_then(|v| Number::from_f64((v * 100.0).round() / 100.0))
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "months_elapsed_fy".into(),
+            period
+                .months_elapsed
+                .map(|m| Value::Number(m.into()))
+                .unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "report_period".into(),
+            period
+                .report_label
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "fiscal_year".into(),
+            Value::String(period.fiscal_year.clone()),
+        );
+        rec.insert(
+            "jurisdiction".into(),
+            Value::String("Union of India".into()),
+        );
+        if !source_url.is_empty() {
+            rec.insert("source_url".into(), Value::String(source_url.to_string()));
+        }
+        rec.insert(
+            "source_row_index".into(),
+            Value::Number(((idx + 1) as u64).into()),
+        );
+        out.push(rec);
+    }
+    true
 }
 
 struct HtmlTableRow {
@@ -4748,7 +5674,8 @@ pub fn parse_html_bytes(
     };
     let mut cga_records = Vec::new();
     let mut row_offset = 0;
-    let mut has_cga_table = false;
+    let mut has_cga_data_table = false;
+    let mut pending_banner: Option<(CgaPeriod, Option<CgaColumnMap>)> = None;
     for table in &tables {
         let first_row = row_offset;
         row_offset += table.len();
@@ -4759,150 +5686,69 @@ pub fn parse_html_bytes(
             .collect::<Vec<_>>()
             .join(" ");
         let lower = header.to_ascii_lowercase();
-        let has_budget =
-            lower.contains("budget estimates") || lower.split_whitespace().any(|word| word == "be");
+        let has_budget = cga_header_mentions_be(&lower);
         let accounts_table = cga_host
             || lower.contains("coppy")
             || (CGA_FY_RE.is_match(&header) && lower.contains("revenue expenditure"));
-        if !accounts_table || !has_budget || !lower.contains("actuals") {
-            continue;
-        }
-        has_cga_table = true;
-        let period = cga_period(&header)?;
-        for (local_idx, row) in table.iter().enumerate() {
-            let idx = first_row + local_idx;
-            let cells = &row.cells;
-            if cells.len() < 4 {
-                continue;
-            }
-            let mut desc = String::new();
-            let mut desc_idx: Option<usize> = None;
-            for (ci, cell) in cells.iter().take(3).enumerate() {
-                let low = cell.to_ascii_lowercase();
-                if ALPHA3_RE.is_match(cell)
-                    && !matches!(low.as_str(), "(details)" | "rs." | "current" | "coppy**")
-                {
-                    desc = cell.clone();
-                    desc_idx = Some(ci);
-                    break;
+        if accounts_table && has_budget && lower.contains("actuals") {
+            let mut period = cga_period(&header)?;
+            if period.fiscal_year == "Unspecified" && period.months_elapsed.is_none() {
+                if let Some((ref banner_period, _)) = pending_banner {
+                    period = banner_period.clone();
                 }
             }
-            let Some(di) = desc_idx else {
-                continue;
-            };
-            let desc_low = desc.to_ascii_lowercase();
-            if desc_low.starts_with("budget estimates") || desc_low.starts_with("actuals") {
-                continue;
-            }
-
-            // BE, actuals, current share and previous-year share have
-            // fixed positions. A missing amount must not shift a later
-            // numeric column into its place. Some pages add a Details link.
-            let mut values = cells[di + 1..]
-                .iter()
-                .map(|cell| cell.trim())
-                .filter(|s| !s.eq_ignore_ascii_case("(details)"));
-            let (Some(be_cr), Some(actual_cr)) = (
-                values.next().and_then(parse_decimal),
-                values.next().and_then(parse_decimal),
-            ) else {
-                continue;
-            };
-            let actual_pct = (be_cr > 0.0)
-                .then(|| actual_cr / be_cr * 100.0)
-                .filter(|pct| pct.is_finite());
-            let coppy_pct = values.nth(1).and_then(|s| {
-                let value = s
-                    .strip_prefix('(')
-                    .and_then(|s| s.strip_suffix(')'))
-                    .unwrap_or(s);
-                value.trim().strip_suffix('%').and_then(parse_decimal)
-            });
-
-            let demand_suffix = if !cells[0].is_empty() && cells[0] != "." {
-                cells[0].clone()
+            let col_map = detect_cga_columns(table, period.fy_start)
+                .unwrap_or_else(CgaColumnMap::default_layout);
+            let saw_data = extract_cga_rows_from_table(
+                table,
+                first_row,
+                &period,
+                &col_map,
+                source_url,
+                &mut cga_records,
+            );
+            if saw_data {
+                has_cga_data_table = true;
+                pending_banner = None;
             } else {
-                (idx + 1).to_string()
-            };
-
-            let mut rec = Map::new();
-            rec.insert(
-                "record_type".into(),
-                Value::String("cga_monthly_account".into()),
-            );
-            rec.insert(
-                "demand_no".into(),
-                Value::String(format!("CGA-{demand_suffix}")),
-            );
-            rec.insert("ministry_name".into(), Value::String(desc.clone()));
-            rec.insert("entity_name".into(), Value::String(desc));
-            rec.insert(
-                "be_crore".into(),
-                Number::from_f64(be_cr)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null),
-            );
-            rec.insert("re_crore".into(), Value::Null);
-            rec.insert(
-                "actual_crore".into(),
-                Number::from_f64(actual_cr)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null),
-            );
-            rec.insert(
-                "actual_to_be_pct".into(),
-                actual_pct
-                    .and_then(|pct| Number::from_f64((pct * 100.0).round() / 100.0))
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null),
-            );
-            rec.insert(
-                "coppy_pct".into(),
-                coppy_pct
-                    .and_then(|v| Number::from_f64((v * 100.0).round() / 100.0))
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null),
-            );
-            rec.insert(
-                "months_elapsed_fy".into(),
-                period
-                    .months_elapsed
-                    .map(|m| Value::Number(m.into()))
-                    .unwrap_or(Value::Null),
-            );
-            rec.insert(
-                "report_period".into(),
-                period
-                    .report_label
-                    .clone()
-                    .map(Value::String)
-                    .unwrap_or(Value::Null),
-            );
-            rec.insert(
-                "fiscal_year".into(),
-                Value::String(period.fiscal_year.clone()),
-            );
-            rec.insert(
-                "jurisdiction".into(),
-                Value::String("Union of India".into()),
-            );
-            if !source_url.is_empty() {
-                rec.insert("source_url".into(), Value::String(source_url.to_string()));
+                // Header/banner-only table with no data rows: retain its period
+                // and column map so a following split data table can use them
+                // without failing the entire page.
+                let mut banner_cols = detect_cga_columns(table, period.fy_start);
+                if let Some(ref mut cm) = banner_cols {
+                    cm.header_rows = 0;
+                }
+                pending_banner = Some((period, banner_cols));
             }
-            rec.insert(
-                "source_row_index".into(),
-                Value::Number(((idx + 1) as u64).into()),
+            continue;
+        }
+        if let Some((ref banner_period, ref banner_cols)) = pending_banner {
+            let local_cols = detect_cga_columns(table, banner_period.fy_start);
+            let col_map = local_cols
+                .or_else(|| banner_cols.clone())
+                .unwrap_or_else(CgaColumnMap::default_layout);
+            let before = cga_records.len();
+            let _ = extract_cga_rows_from_table(
+                table,
+                first_row,
+                banner_period,
+                &col_map,
+                source_url,
+                &mut cga_records,
             );
-            cga_records.push(rec);
+            if cga_records.len() > before {
+                has_cga_data_table = true;
+                pending_banner = None;
+            }
         }
     }
-    if has_cga_table {
-        if cga_records.is_empty() {
-            return Err(ConnectorError::Parse(
-                "CGA tables contain no complete budget and spending pairs".into(),
-            ));
-        }
+    if !cga_records.is_empty() {
         return Ok((cga_records, preview, "html_table".to_string()));
+    }
+    if has_cga_data_table {
+        return Err(ConnectorError::Parse(
+            "CGA tables contain no complete budget and spending pairs".into(),
+        ));
     }
 
     let mut generic_records = Vec::new();
@@ -14776,5 +15622,364 @@ mod tests {
         )
         .expect("4 joined rows within max_parse_rows = 4 must succeed");
         assert_eq!(ok_joined.records.len(), 4);
+    }
+
+    #[test]
+    fn csv_sniffer_tie_breaking_trailing_semi_and_trailing_empty_header_pr292() {
+        // 1. 1-comma Indian numbers (`12,345`) in TSV must NOT tie-break to `,`
+        let tsv = b"Department, State\tamount_inr\nAssam PWD\t12,345\nKerala PWD\t23,456\n";
+        assert_eq!(
+            sniff_csv_delimiter_from_sample(std::str::from_utf8(tsv).unwrap()),
+            b'\t'
+        );
+        assert!(looks_like_csv_bytes(tsv));
+        let (rows, _) = parse_csv_bytes(tsv, "indian.tsv", 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["Department, State"], "Assam PWD");
+        assert_eq!(rows[0]["amount_inr"], "12,345");
+
+        // 2. 1-comma Indian numbers in semicolon CSV must NOT tie-break to `,`
+        let semi_1comma = b"Department, State;amount_inr\nAssam PWD;12,345\nKerala PWD;23,456\n";
+        assert_eq!(
+            sniff_csv_delimiter_from_sample(std::str::from_utf8(semi_1comma).unwrap()),
+            b';'
+        );
+        let (srows, _) = parse_csv_bytes(semi_1comma, "indian.csv", 10).unwrap();
+        assert_eq!(srows[0]["amount_inr"], "12,345");
+
+        // 3. Semicolon CSV with trailing empty `;` on data rows must still sniff `;`
+        let trailing_semi =
+            b"Dept, Region;Facility;Amount\nHealth, Urban;Clinic;500;\nEdu, Rural;School;400;\n";
+        assert_eq!(
+            sniff_csv_delimiter_from_sample(std::str::from_utf8(trailing_semi).unwrap()),
+            b';'
+        );
+        assert!(looks_like_csv_bytes(trailing_semi));
+        let (trows, _) = parse_csv_bytes(trailing_semi, "semi.csv", 10).unwrap();
+        assert_eq!(trows.len(), 2);
+        assert_eq!(trows[0]["Facility"], "Clinic");
+        assert_eq!(trows[0]["Amount"], "500");
+
+        // 4. Valid CSV with trailing empty header column parses cleanly when trailing cell is empty,
+        //    and fails closed when unquoted grouping commas shift data into that unnamed column.
+        let valid_trailing_hdr = b"buyer,amount_inr,bid_count,\nOffice,1000,2,\nDept,2000,3\n";
+        let (vrows, _) = parse_csv_bytes(valid_trailing_hdr, "trailing.csv", 10).unwrap();
+        assert_eq!(vrows.len(), 2);
+        assert_eq!(vrows[0]["amount_inr"], "1000");
+        assert_eq!(vrows[0]["bid_count"], "2");
+
+        let shifted_trailing_hdr = b"buyer,amount_inr,bid_count,\nOffice,12,345,2\n";
+        assert!(matches!(
+            parse_csv_bytes(shifted_trailing_hdr, "shifted.csv", 10),
+            Err(ConnectorError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn csv_sep_directive_post_comments_blanks_and_indic_utf8_16k_boundary_pr293() {
+        // 1. `sep=;` followed by `#` comment line
+        let sep_comment =
+            b"sep=;\r\n# Generated by Treasury Portal\r\nBuyer;Amount\r\nHealth;1,23,456\r\n";
+        assert!(looks_like_csv_bytes(sep_comment));
+        let (rows, _) = parse_csv_bytes(sep_comment, "export.csv", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["Buyer"], "Health");
+        assert_eq!(rows[0]["Amount"], "1,23,456");
+
+        // 2. `sep=;` followed by whitespace-only blank line
+        let sep_blank = b"sep=;\r\n   \r\nBuyer;Amount\r\nPWD;9,87,654\r\n";
+        assert!(looks_like_csv_bytes(sep_blank));
+        let (brows, _) = parse_csv_bytes(sep_blank, "export_blank.csv", 10).unwrap();
+        assert_eq!(brows.len(), 1);
+        assert_eq!(brows[0]["Buyer"], "PWD");
+        assert_eq!(brows[0]["Amount"], "9,87,654");
+
+        // 3. >16 KiB UTF-8 Devanagari CSV whose 16_384-byte boundary splits a 3-byte char
+        //    must trim the trailing incomplete UTF-8 sequence instead of mojibake fallback.
+        for pad in 0..3 {
+            let mut big = String::from("#विभाग");
+            big.push_str(&"a".repeat(pad));
+            big.push_str(",राशि\n");
+            while big.len() < 17_000 {
+                big.push_str("लोक निर्माण विभाग,125000\n");
+            }
+            assert!(
+                looks_like_csv_bytes(big.as_bytes()),
+                "UTF-8 Indic CSV must be detected even when 16 KiB cuts mid-codepoint (pad={pad})"
+            );
+        }
+    }
+
+    #[test]
+    fn non_ocds_records_with_releases_empty_jsonl_records_and_row_index_pr294() {
+        // 1. Non-OCDS `{"records": [{"releases": [...]}]}` must NOT be misclassified as OCDS and wiped
+        let non_ocds = json!({
+            "records": [{
+                "scheme": "PMGSY",
+                "state": "Assam",
+                "amount": 500,
+                "releases": [{"tranche": 1, "date": "2024-05-01"}]
+            }]
+        });
+        let raw = serde_json::to_vec(&non_ocds).unwrap();
+        let parsed = parse_json_bytes(&raw, "funds.json", 10).unwrap();
+        assert_eq!(parsed.format, "json");
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.records[0]["scheme"], "PMGSY");
+        assert_eq!(parsed.records[0]["state"], "Assam");
+        assert_eq!(parsed.records[0]["amount"], 500);
+
+        let (jsonl_rows, _, jsonl_fmt) = parse_jsonl_bytes(&raw, "funds.jsonl", 10).unwrap();
+        assert_eq!(jsonl_fmt, "jsonl");
+        assert_eq!(jsonl_rows.len(), 1);
+        assert_eq!(jsonl_rows[0]["records"][0]["scheme"], "PMGSY");
+
+        // 2. Empty `{"records": []}` in JSONL yields 0 rows instead of emitting a garbage envelope row
+        let empty_jsonl = b"{\"version\":\"1.1\",\"records\":[]}\n{\"records\":[]}\n";
+        let (empty_rows, _, _) = parse_jsonl_bytes(empty_jsonl, "empty.jsonl", 10).unwrap();
+        assert!(empty_rows.is_empty());
+
+        // 3. Multi-line JSONL packages with `null` placeholders and blank lines keep unique, monotonic source_row_index
+        let multi_jsonl = concat!(
+            "\n",
+            "{\"records\":[null,{\"ocid\":\"ocds-1\",\"tender\":{\"id\":\"T1\"}}]}\n",
+            "{\"records\":[{\"ocid\":\"ocds-2\",\"tender\":{\"id\":\"T2\"}}]}\n",
+            "{\"ocid\":\"ocds-3\",\"tender\":{\"id\":\"T3\"}}\n"
+        );
+        let (mrows, _, fmt) = parse_jsonl_bytes(multi_jsonl.as_bytes(), "multi.jsonl", 10).unwrap();
+        assert_eq!(fmt, "ocds_jsonl");
+        assert_eq!(mrows.len(), 3);
+        let indices: Vec<i64> = mrows
+            .iter()
+            .map(|r| r["source_row_index"].as_i64().unwrap())
+            .collect();
+        assert!(
+            indices.windows(2).all(|w| w[0] < w[1]),
+            "source_row_index must be strictly increasing without collisions: {indices:?}"
+        );
+    }
+
+    #[test]
+    fn xlsx_extlst_row_elements_outside_sheetdata_do_not_fail_pr296() {
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">
+            <sheetData>
+                <row r="1"><c r="A1" t="inlineStr"><is><t>Dept</t></is></c><c r="B1" t="inlineStr"><is><t>Amount</t></is></c></row>
+                <row r="2"><c r="A2" t="inlineStr"><is><t>Health</t></is></c><c r="B2"><v>4500</v></c></row>
+            </sheetData>
+            <extLst><ext uri="{00000000-0000-0000-0000-000000000000}"><x14:row r="1"/></ext></extLst>
+        </worksheet>"#;
+        let xlsx = make_xlsx(&[("Data", sheet)], "worksheets/");
+        let parsed = parse_xlsx_bytes(
+            &xlsx,
+            "extlst.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            100,
+            None,
+        )
+        .expect("<x14:row/> inside <extLst> outside <sheetData> must be ignored");
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.records[0]["Dept"], "Health");
+        assert_eq!(parsed.records[0]["Amount"], "4500");
+    }
+
+    #[test]
+    fn spreadsheet_award_base_status_multi_supplier_and_formatting_equivalence_pr298() {
+        // 1. `award_status` and `award/status` on base must conflict with opposing `awards/0/status`
+        for alias in ["award_status", "award/status"] {
+            let mut base = json!({"ocid": "ocds-stat-1", "awards/0/id": "A1"});
+            base[alias] = json!("cancelled");
+            let incoming =
+                json!({"ocid": "ocds-stat-1", "awards/0/id": "A1", "awards/0/status": "active"});
+            assert!(
+                matches!(
+                    joined_awards(base, &[incoming]),
+                    Err(ConnectorError::Parse(_))
+                ),
+                "{alias} on base must conflict with awards/0/status"
+            );
+        }
+
+        // 2. Numeric & case formatting equivalence (`250` vs `250.00`, `active` vs `Active`)
+        let base_fmt = json!({
+            "ocid": "ocds-fmt-1",
+            "awards/0/id": "A1",
+            "awards/0/value/amount": "250",
+            "awards/0/value/currency": "INR",
+            "award_status": "Active"
+        });
+        let row_fmt = json!({
+            "ocid": "ocds-fmt-1",
+            "awards/0/id": "A1",
+            "awards/0/value/amount": "250.00",
+            "awards/0/value/currency": "inr",
+            "awards/0/status": "active",
+            "awards/0/suppliers/0/id": "S1",
+            "awards/0/suppliers/0/name": "Alpha Infra"
+        });
+        let out_fmt = joined_awards(base_fmt, &[row_fmt]).expect("equivalent formats must merge");
+        assert_eq!(out_fmt["total_award_value_inr"], 250.0);
+
+        // 3. Multi-supplier OCDS award rows sharing the same award ID preserve all distinct suppliers
+        let s1 = json!({
+            "ocid": "ocds-cons-1",
+            "awards/0/id": "A1",
+            "awards/0/value/amount": "250",
+            "awards/0/value/currency": "INR",
+            "awards/0/status": "active",
+            "awards/0/suppliers/0/id": "S1",
+            "awards/0/suppliers/0/name": "Alpha Infra",
+            "awards/0/suppliers/0/value/amount": "150"
+        });
+        let s2 = json!({
+            "ocid": "ocds-cons-1",
+            "awards/0/id": "A1",
+            "awards/0/value/amount": "250.00",
+            "awards/0/value/currency": "INR",
+            "awards/0/status": "Active",
+            "awards/0/suppliers/0/id": "S2",
+            "awards/0/suppliers/0/name": "Beta Builders",
+            "awards/0/suppliers/0/value/amount": "100"
+        });
+        let out_cons =
+            joined_awards(json!({}), &[s1, s2]).expect("multi-supplier award must merge");
+        assert_eq!(out_cons["total_award_value_inr"], 250.0);
+        let sups = out_cons["awards"][0]["suppliers"].as_array().unwrap();
+        assert_eq!(sups.len(), 2);
+        assert_eq!(sups[0]["name"], "Alpha Infra");
+        assert_eq!(sups[1]["name"], "Beta Builders");
+    }
+
+    #[test]
+    fn orphan_awards_keyed_by_tender_id_and_empty_tender_id_conflict_guarded_pr299() {
+        // 1. Orphan awards sharing an OCID with distinct tender/id must NOT merge into one tender
+        let tenders_empty = r#"<worksheet><sheetData>
+            <row><c t="inlineStr"><is><t>ocid</t></is></c><c t="inlineStr"><is><t>tender/id</t></is></c></row>
+        </sheetData></worksheet>"#;
+        let awards_orphan = r#"<worksheet><sheetData>
+            <row><c t="inlineStr"><is><t>ocid</t></is></c><c t="inlineStr"><is><t>tender/id</t></is></c><c t="inlineStr"><is><t>awards/0/id</t></is></c><c t="inlineStr"><is><t>awards/0/value/amount</t></is></c><c t="inlineStr"><is><t>awards/0/value/currency</t></is></c></row>
+            <row><c t="inlineStr"><is><t>ocds-orph</t></is></c><c t="inlineStr"><is><t>T1</t></is></c><c t="inlineStr"><is><t>A1</t></is></c><c><v>100</v></c><c t="inlineStr"><is><t>INR</t></is></c></row>
+            <row><c t="inlineStr"><is><t>ocds-orph</t></is></c><c t="inlineStr"><is><t>T2</t></is></c><c t="inlineStr"><is><t>A2</t></is></c><c><v>200</v></c><c t="inlineStr"><is><t>INR</t></is></c></row>
+        </sheetData></worksheet>"#;
+        let wb_orphan = make_xlsx(
+            &[("tenders", tenders_empty), ("awards", awards_orphan)],
+            "worksheets/",
+        );
+        let parsed = parse_xlsx_bytes(
+            &wb_orphan,
+            "orphans.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            100,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed.records.len(), 2);
+        assert_eq!(parsed.records[0]["tender_id"], "T1");
+        assert_eq!(parsed.records[0]["total_award_value_inr"], 100.0);
+        assert_eq!(parsed.records[1]["tender_id"], "T2");
+        assert_eq!(parsed.records[1]["total_award_value_inr"], 200.0);
+
+        // 2. Unique-OCID tender with empty tender/id must reject awards with conflicting tender/ids
+        let tenders_blank_id = r#"<worksheet><sheetData>
+            <row><c t="inlineStr"><is><t>ocid</t></is></c><c t="inlineStr"><is><t>tender/id</t></is></c></row>
+            <row><c t="inlineStr"><is><t>ocds-uniq</t></is></c><c t="inlineStr"><is><t></t></is></c></row>
+        </sheetData></worksheet>"#;
+        let awards_conflict = r#"<worksheet><sheetData>
+            <row><c t="inlineStr"><is><t>ocid</t></is></c><c t="inlineStr"><is><t>tender/id</t></is></c><c t="inlineStr"><is><t>awards/0/id</t></is></c><c t="inlineStr"><is><t>awards/0/value/amount</t></is></c></row>
+            <row><c t="inlineStr"><is><t>ocds-uniq</t></is></c><c t="inlineStr"><is><t>T1</t></is></c><c t="inlineStr"><is><t>A1</t></is></c><c><v>100</v></c></row>
+            <row><c t="inlineStr"><is><t>ocds-uniq</t></is></c><c t="inlineStr"><is><t>T2</t></is></c><c t="inlineStr"><is><t>A2</t></is></c><c><v>200</v></c></row>
+        </sheetData></worksheet>"#;
+        let wb_conflict = make_xlsx(
+            &[("tenders", tenders_blank_id), ("awards", awards_conflict)],
+            "worksheets/",
+        );
+        assert!(matches!(
+            parse_xlsx_bytes(
+                &wb_conflict,
+                "conflict.xlsx",
+                DEFAULT_MAX_DECOMPRESSED_BYTES,
+                DEFAULT_MAX_COMPRESSION_RATIO,
+                DEFAULT_MAX_ZIP_MEMBERS,
+                100,
+                None,
+            ),
+            Err(ConnectorError::Parse(_))
+        ));
+
+        // 3. Unique-OCID tender with empty tender/id must reject an award whose tender/id belongs to another tender
+        let tenders_other_owner = r#"<worksheet><sheetData>
+            <row><c t="inlineStr"><is><t>ocid</t></is></c><c t="inlineStr"><is><t>tender/id</t></is></c></row>
+            <row><c t="inlineStr"><is><t>ocds-uniq</t></is></c><c t="inlineStr"><is><t></t></is></c></row>
+            <row><c t="inlineStr"><is><t>ocds-other</t></is></c><c t="inlineStr"><is><t>T-OTHER</t></is></c></row>
+        </sheetData></worksheet>"#;
+        let awards_steal = r#"<worksheet><sheetData>
+            <row><c t="inlineStr"><is><t>ocid</t></is></c><c t="inlineStr"><is><t>tender/id</t></is></c><c t="inlineStr"><is><t>awards/0/id</t></is></c><c t="inlineStr"><is><t>awards/0/value/amount</t></is></c></row>
+            <row><c t="inlineStr"><is><t>ocds-uniq</t></is></c><c t="inlineStr"><is><t>T-OTHER</t></is></c><c t="inlineStr"><is><t>A1</t></is></c><c><v>500</v></c></row>
+        </sheetData></worksheet>"#;
+        let wb_steal = make_xlsx(
+            &[("tenders", tenders_other_owner), ("awards", awards_steal)],
+            "worksheets/",
+        );
+        assert!(matches!(
+            parse_xlsx_bytes(
+                &wb_steal,
+                "steal.xlsx",
+                DEFAULT_MAX_DECOMPRESSED_BYTES,
+                DEFAULT_MAX_COMPRESSION_RATIO,
+                DEFAULT_MAX_ZIP_MEMBERS,
+                100,
+                None,
+            ),
+            Err(ConnectorError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn cga_revised_estimates_spacer_cells_split_banner_and_yoy_tables_pr320_pr321() {
+        // 1. Post-Union-Budget CGA table with Revised Estimates, blank layout spacer, and footnote marker
+        let re_html = br#"<table>
+            <tr><th>Sr.</th><th>Heads</th><th></th><th>Budget Estimates 2024-25</th><th>Revised Estimates 2024-25</th><th>Actuals up to February, 2025</th><th>%</th><th>COPPY**</th></tr>
+            <tr><td>1</td><td>Revenue Expenditure</td><td></td><td>10,00,000*</td><td>10,50,000</td><td>8,20,000</td><td>82.0%</td><td>78.5%</td></tr>
+        </table>"#;
+        let (re_rows, _, _) =
+            parse_html_bytes(re_html, "https://cga.nic.in/feb2025.html", 50).unwrap();
+        assert_eq!(re_rows.len(), 1);
+        assert_eq!(re_rows[0]["be_crore"], json!(1_000_000.0));
+        assert_eq!(re_rows[0]["re_crore"], json!(1_050_000.0));
+        assert_eq!(re_rows[0]["actual_crore"], json!(820_000.0));
+        assert_eq!(re_rows[0]["coppy_pct"], json!(78.5));
+        assert_eq!(re_rows[0]["months_elapsed_fy"], json!(11));
+
+        // 2. Split banner + data CGA tables on cga.nic.in must succeed instead of hard-failing
+        let split_html = br#"
+            <table><tr><td>Union Government Monthly Accounts: Budget Estimates 2024-25 vs Actuals up to December, 2024</td></tr></table>
+            <table>
+                <tr><td>1</td><td>Revenue Expenditure</td><td>10,00,000</td><td>7,50,000</td><td>75.0%</td><td>72.0%</td></tr>
+            </table>"#;
+        let (split_rows, _, _) =
+            parse_html_bytes(split_html, "https://cga.nic.in/split.html", 50).unwrap();
+        assert_eq!(split_rows.len(), 1);
+        assert_eq!(split_rows[0]["fiscal_year"], "FY 2024-25");
+        assert_eq!(split_rows[0]["months_elapsed_fy"], json!(9));
+        assert_eq!(split_rows[0]["be_crore"], json!(1_000_000.0));
+        assert_eq!(split_rows[0]["actual_crore"], json!(750_000.0));
+
+        // 3. Valid YoY comparative CGA table with 2 consecutive fiscal years & matching month periods
+        let yoy_html = br#"<table>
+            <tr><th>Sr.</th><th>Heads</th><th>Budget Estimates 2023-24</th><th>Actuals up to December, 2023</th><th>Budget Estimates 2024-25</th><th>Actuals up to December, 2024</th><th>%</th><th>COPPY**</th></tr>
+            <tr><td>1</td><td>Revenue Expenditure</td><td>9,00,000</td><td>6,50,000</td><td>10,00,000</td><td>7,50,000</td><td>75.0%</td><td>72.2%</td></tr>
+        </table>"#;
+        let (yoy_rows, _, _) =
+            parse_html_bytes(yoy_html, "https://cga.nic.in/yoy.html", 50).unwrap();
+        assert_eq!(yoy_rows.len(), 1);
+        assert_eq!(yoy_rows[0]["fiscal_year"], "FY 2024-25");
+        assert_eq!(yoy_rows[0]["months_elapsed_fy"], json!(9));
+        assert_eq!(yoy_rows[0]["report_period"], "December 2024");
+        assert_eq!(yoy_rows[0]["be_crore"], json!(1_000_000.0));
+        assert_eq!(yoy_rows[0]["actual_crore"], json!(750_000.0));
+        assert_eq!(yoy_rows[0]["coppy_pct"], json!(72.2));
     }
 }

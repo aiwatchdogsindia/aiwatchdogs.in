@@ -96,6 +96,7 @@ struct TaskRecord {
 struct FindingRecord {
     id: String,
     task_id: String,
+    created_at: String,
     entity_name: String,
     jurisdiction: String,
     title: String,
@@ -233,8 +234,7 @@ fn merge_anchor_case(
     if let Some(existing) = slot.as_ref() {
         let ex_task_id = jstr(existing, "task_id");
         let ex_has_finding = jopt_str(existing, "finding_id").is_some();
-        let is_different_task =
-            !ex_task_id.is_empty() && !upd_task_id.is_empty() && ex_task_id != upd_task_id;
+        let is_different_task = !ex_task_id.is_empty() && ex_task_id != upd_task_id;
         if is_different_task {
             if ex_has_finding || !allow_replace_task {
                 return;
@@ -908,12 +908,12 @@ async fn load_visual_corpus(
     // leak into published_leads/verified/visual metrics even if legacy finding rows remain.
     let f_rows = read
         .query_all(
-            &format!("SELECT f.id, f.task_id, f.entity_name, f.jurisdiction, f.title, f.summary, f.status, \
+            &format!("SELECT f.id, f.task_id, f.created_at, f.entity_name, f.jurisdiction, f.title, f.summary, f.status, \
              f.severity, f.fiscal_year, f.rule_triggered, f.source_url, f.monetary_exposure_inr, \
              f.anomaly_metrics_json \
              FROM findings f \
              WHERE f.mission_id = ? AND {} \
-             ORDER BY COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at ASC", super::reads::PROJECT_RESULT_SQL),
+             ORDER BY COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at ASC, f.id ASC", super::reads::PROJECT_RESULT_SQL),
             &[DbValue::from(mid)],
         )
         .await?;
@@ -937,6 +937,7 @@ async fn load_visual_corpus(
         let rec = FindingRecord {
             id: r.get_str("id"),
             task_id: tid.clone(),
+            created_at: r.get_str("created_at"),
             entity_name: r.get_str("entity_name"),
             jurisdiction: r.get_str("jurisdiction"),
             title: r.get_str("title"),
@@ -972,7 +973,12 @@ async fn load_visual_corpus(
     }
     // Ranking uses the same exposure that is shown in the response.
     if matches!(method, "P8" | "OR1") {
-        active_findings.sort_by(|a, b| b.exposure_inr.total_cmp(&a.exposure_inr));
+        active_findings.sort_by(|a, b| {
+            b.exposure_inr
+                .total_cmp(&a.exposure_inr)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
     }
     for (idx, f) in active_findings.iter().enumerate() {
         if !f.task_id.is_empty() {
@@ -1108,9 +1114,40 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
     }
 
     let mut exposure = RoadExposure::default();
+    let mut seen_details: HashSet<(String, i128)> = HashSet::new();
     let mut top_leads = Vec::new();
     for f in &c.active_findings {
-        exposure.record(f.exposure_inr, f.metrics.as_object());
+        let include_in_exposure = if is_verified_finding_status(&f.status) {
+            let detail_key = f
+                .metrics
+                .get("exposure_reference_kind")
+                .and_then(Value::as_str)
+                .filter(|&k| k == "detail")
+                .and_then(|_| {
+                    f.metrics
+                        .get("exposure_reference_key")
+                        .and_then(Value::as_str)
+                })
+                .filter(|key| {
+                    key.len() == 64
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                .and_then(|key| {
+                    aiwatchdogs_core::road_exposure::amount_to_paise(f.exposure_inr)
+                        .map(|paise| (key.to_owned(), paise))
+                });
+            match detail_key {
+                Some(dk) => seen_details.insert(dk),
+                None => true,
+            }
+        } else {
+            false
+        };
+        if include_in_exposure {
+            exposure.record(f.exposure_inr, f.metrics.as_object());
+        }
         let t_spec = task_for_finding(c, f)
             .map(|t| extract_task_ctx(&t.payload, "one_road_two_bills"))
             .unwrap_or(&Value::Null);
@@ -1122,7 +1159,9 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
         if !yr_raw.is_empty() {
             let y = by_year.entry(yr_raw.clone()).or_default();
             y.leads += 1;
-            y.exposure.record(f.exposure_inr, f.metrics.as_object());
+            if include_in_exposure {
+                y.exposure.record(f.exposure_inr, f.metrics.as_object());
+            }
         }
         if top_leads.len() < 25 {
             top_leads.push(json!({
@@ -1231,9 +1270,22 @@ impl SchoolCounts {
         }
         let (single, pupils) = single_teacher_counts(metrics)?;
         let total = school_count(metrics, "total_schools").filter(|&n| n > 0)?;
-        let gov_primary = school_count(metrics, "gov_primary_1_5_schools")
-            .zip(school_count(metrics, "gov_primary_1_5_teachers"))
-            .filter(|&(s, t)| s <= total && (s > 0 || t == 0));
+        let has_gp_schools = metrics
+            .get("gov_primary_1_5_schools")
+            .is_some_and(|v| !v.is_null());
+        let has_gp_teachers = metrics
+            .get("gov_primary_1_5_teachers")
+            .is_some_and(|v| !v.is_null());
+        let gov_primary = if !has_gp_schools && !has_gp_teachers {
+            None
+        } else {
+            let s = school_count(metrics, "gov_primary_1_5_schools")?;
+            let t = school_count(metrics, "gov_primary_1_5_teachers")?;
+            if s > total || (s == 0 && t > 0) {
+                return None;
+            }
+            Some((s, t))
+        };
         Some(Self {
             total,
             single,
@@ -1342,13 +1394,13 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
         let share = pct_of(counts.single, counts.total);
         flagged_students_total = flagged_students_total.saturating_add(counts.pupils);
         let y = by_year.entry(yr.clone()).or_default();
-        y.reviewed += 1;
-        y.single_schools += counts.single;
-        y.single_enrolments += counts.pupils;
-        y.total_schools += counts.total;
+        y.reviewed = y.reviewed.saturating_add(1);
+        y.single_schools = y.single_schools.saturating_add(counts.single);
+        y.single_enrolments = y.single_enrolments.saturating_add(counts.pupils);
+        y.total_schools = y.total_schools.saturating_add(counts.total);
         if let Some((schools, teachers)) = counts.gov_primary {
-            y.gov_primary_schools += schools;
-            y.gov_primary_teachers += teachers;
+            y.gov_primary_schools = y.gov_primary_schools.saturating_add(schools);
+            y.gov_primary_teachers = y.gov_primary_teachers.saturating_add(teachers);
         } else {
             y.incomplete_primary = true;
         }
@@ -1375,11 +1427,7 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| b.2.cmp(&a.2))
     });
-    let top_states_vals: Vec<Value> = top_states
-        .into_iter()
-        .take(40)
-        .map(|(_, _, _, v)| v)
-        .collect();
+    let top_states_vals: Vec<Value> = top_states.into_iter().map(|(_, _, _, v)| v).collect();
 
     let academic_years: Vec<String> = by_year.keys().filter(|k| !k.is_empty()).cloned().collect();
     // Never fill a missing national field with the flagged subset, or
@@ -1454,26 +1502,14 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
 }
 
 fn p6_status(spec: &Value, metrics: &Value) -> &'static str {
-    let status = metrics
-        .get("recorded_status")
-        .or_else(|| spec.get("recorded_status"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    match aiwatchdogs_core::parliament::normalize_recorded_status(status).as_str() {
+    let status = jopt_str(metrics, "recorded_status")
+        .or_else(|| jopt_str(spec, "recorded_status"))
+        .unwrap_or_default();
+    match aiwatchdogs_core::parliament::canonical_recorded_status(&status) {
         "fully_implemented" => "fully_implemented",
-        "partly_implemented"
-        | "partially_implemented"
-        | "partly_fulfilled"
-        | "partially_fulfilled" => "partly_implemented",
-        "dropped" | "dropped_without_fulfillment" => "dropped",
-        // Older summaries also used these labels for open assurances.
-        "pending"
-        | "overdue_pending"
-        | "overdue_pending_assurance"
-        | "not_fulfilled"
-        | "not_implemented"
-        | "unfulfilled"
-        | "unimplemented" => "pending",
+        "partly_implemented" => "partly_implemented",
+        "dropped" => "dropped",
+        "pending" => "pending",
         _ => "other",
     }
 }
@@ -1502,7 +1538,7 @@ fn p6_group(spec: &Value, metrics: &Value) -> (String, String, String) {
 }
 
 fn reviewed_assurances(c: &LoadedVisualCorpus) -> HashMap<&str, &FindingRecord> {
-    let mut selected = HashMap::new();
+    let mut selected: HashMap<&str, &FindingRecord> = HashMap::new();
     for f in &c.active_findings {
         if !is_verified_finding_status(&f.status) {
             continue;
@@ -1532,10 +1568,14 @@ fn reviewed_assurances(c: &LoadedVisualCorpus) -> HashMap<&str, &FindingRecord> 
                 continue;
             }
         }
-        let current = selected.entry(f.task_id.as_str()).or_insert(f);
-        if f.status == "corrected" && current.status != "corrected" {
-            *current = f;
-        }
+        selected
+            .entry(f.task_id.as_str())
+            .and_modify(|current| {
+                if prefers_reviewed_finding(f, current) {
+                    *current = f;
+                }
+            })
+            .or_insert(f);
     }
     selected
 }
@@ -2719,6 +2759,10 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
         if is_trusted_anchor_case(t_spec, f, "is_sgb_anchor")
             && is_verified_finding_status(&f.status)
             && !c.cleared_by_task_id.contains_key(&f.task_id)
+            && !(f.task_id.is_empty()
+                && sgb_anchor_case
+                    .as_ref()
+                    .is_some_and(|ex| !jstr(ex, "task_id").is_empty()))
             && reviewed
                 .get(f.task_id.as_str())
                 .is_none_or(|r| r.id == f.id)
@@ -2726,7 +2770,7 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
             merge_anchor_case(
                 &mut sgb_anchor_case,
                 t_opt,
-                true,
+                !f.task_id.is_empty(),
                 json!({
                     "task_id": f.task_id,
                     "finding_id": f.id,
@@ -2778,8 +2822,9 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
                 "revised_metric": field("revised_metric"),
                 "metric_unit": field("metric_unit"),
                 "affected_group": field("affected_group"),
-                // VB2-AWD-M13 / HR-11: Enforce `is_trusted_anchor_case` on P8 `top_leads`.
-                "is_sgb_anchor": is_trusted_anchor_case(t_spec, f, "is_sgb_anchor"),
+                // VB2-AWD-M13 / HR-11: Enforce `is_trusted_anchor_case` and verified status on P8 `top_leads`.
+                "is_sgb_anchor": is_trusted_anchor_case(t_spec, f, "is_sgb_anchor")
+                    && is_verified_finding_status(&f.status),
                 "monetary_exposure_inr": f.exposure_inr,
                 "flagged_inr_cr": round2(f.exposure_inr / 1e7),
                 "source_url": src_url,
@@ -3189,13 +3234,41 @@ impl P9Agg {
     }
 }
 
+fn reviewed_status_rank(status: &str) -> u8 {
+    match status {
+        "corrected" | "official_response_logged" | "rti_filed" => 2,
+        "verified" => 1,
+        _ => 0,
+    }
+}
+
+fn prefers_reviewed_finding(candidate: &FindingRecord, current: &FindingRecord) -> bool {
+    (
+        reviewed_status_rank(&candidate.status),
+        candidate.created_at.as_str(),
+        candidate.id.as_str(),
+    ) > (
+        reviewed_status_rank(&current.status),
+        current.created_at.as_str(),
+        current.id.as_str(),
+    )
+}
+
 fn reviewed_findings_by_task(c: &LoadedVisualCorpus) -> HashMap<&str, &FindingRecord> {
-    // A pending submission can have a higher exposure than the verified finding.
-    // Do not let sort order put it in charge of the task or its curated anchor.
-    let mut reviewed = HashMap::new();
+    // Prefer curated editorial/post-verification statuses (`corrected`,
+    // `official_response_logged`, `rti_filed`) over `verified`, then newest
+    // `created_at` and highest `id`, completely independent of exposure ordering.
+    let mut reviewed: HashMap<&str, &FindingRecord> = HashMap::new();
     for f in &c.active_findings {
         if !f.task_id.is_empty() && is_verified_finding_status(&f.status) {
-            reviewed.entry(f.task_id.as_str()).or_insert(f);
+            reviewed
+                .entry(f.task_id.as_str())
+                .and_modify(|current| {
+                    if prefers_reviewed_finding(f, current) {
+                        *current = f;
+                    }
+                })
+                .or_insert(f);
         }
     }
     reviewed
@@ -3221,13 +3294,12 @@ impl ExamMeasures {
             aiwatchdogs_core::numbers::to_int_opt(spec.get(key).or_else(|| metrics.get(key)))
                 .filter(|n| (0..=max).contains(n))
         };
-        let rejected = finding.is_some_and(|f| {
-            f.metrics
-                .get("affected_candidates_count_verified")
-                .is_some_and(|v| v.as_bool() != Some(true))
-        }) || metrics
-            .get("affected_candidates_count")
-            .is_some_and(Value::is_null);
+        let rejected = metrics
+            .get("affected_candidates_count_verified")
+            .is_some_and(|v| v.as_bool() != Some(true))
+            || metrics
+                .get("affected_candidates_count")
+                .is_some_and(Value::is_null);
         let candidates = if cleared || rejected {
             None
         } else {
@@ -4195,7 +4267,7 @@ impl CustodyEvidence {
             outcome.or(release).unwrap_or(false),
         ];
         let days = assessed("overrun_days", "overrun_days_verified")
-            .and_then(Value::as_i64)
+            .and_then(|v| aiwatchdogs_core::numbers::to_int_opt(Some(v)))
             .filter(|d| (0..=MAX_OVERRUN_DAYS).contains(d))
             .filter(|d| *d == 0 || detention != Some(false))
             .filter(|_| flag("overrun_days_verified") != Some(false));
@@ -4250,6 +4322,33 @@ impl CustodyEvidence {
             row[key] = json!(jopt_str(details, key).filter(|_| show));
         }
     }
+}
+
+fn has_custody_detail_assessment(metrics: &Value) -> bool {
+    [
+        "stage_1_acquittal_verified",
+        "stage_2_continued_detention_verified",
+        "stage_3_contempt_verified",
+        "stage_4_release_verified",
+        "release_verified",
+        "overrun_days_verified",
+        "compensation_inr_verified",
+        "acquittal_order_date_verified",
+        "release_date_verified",
+        "acquittal_order_date",
+        "release_date",
+        "overrun_window",
+        "acquittal_quote",
+        "non_release_reason",
+        "contempt_case_number",
+        "contempt_court",
+        "contempt_filing_date",
+        "contempt_order_date",
+        "contempt_quote",
+        "judicial_direction_summary",
+    ]
+    .iter()
+    .any(|k| metrics.get(*k).is_some())
 }
 
 fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
@@ -4443,7 +4542,18 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "portal_url": sanitize_visual_url(jopt_str(&t.payload, "source_landing_page")),
                 "source_sha256": jopt_str(&t.payload, "expected_sha256"),
             });
-            evidence.add_details(&mut anchor, metrics.unwrap_or(spec));
+            let detail_src = metrics
+                .filter(|m| has_custody_detail_assessment(m))
+                .unwrap_or(spec);
+            evidence.add_details(&mut anchor, detail_src);
+            if let Some(m) = metrics.filter(|m| !has_custody_detail_assessment(m)) {
+                if m.get("overrun_days").is_some()
+                    && evidence.days
+                        != aiwatchdogs_core::numbers::to_int_opt(spec.get("overrun_days"))
+                {
+                    anchor["overrun_window"] = Value::Null;
+                }
+            }
             anchor_case = Some(anchor);
         }
     }
@@ -4520,27 +4630,45 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
         let mech = jopt_str(&f.metrics, "overrun_mechanism")
             .or_else(|| jopt_str(t_spec, "overrun_mechanism"))
             .unwrap_or_else(|| "post_acquittal_contempt_overrun".to_string());
-        let cstat = is_verified_finding_status(&f.status)
-            .then(|| {
-                jopt_str(&f.metrics, "chain_status")
-                    .and_then(|s| canonical_p10_chain_status(&s).map(ToString::to_string))
-            })
-            .flatten()
-            .unwrap_or_default();
-        if !cstat.is_empty() && !c.task_by_id.contains_key(&f.task_id) {
-            *by_chain.entry(cstat.clone()).or_insert(0) += 1;
-        }
         // WV-16 & VB-M23: Accumulate flagged compensation strictly over active findings with domain cap.
         let evidence = CustodyEvidence::read(t_spec, &f.metrics);
-        // Older reports only recorded exposure. Never restore it over an
-        // explicit rejection, null or invalid amount.
-        flagged_comp_inr += if f.metrics.get("compensation_inr").is_none()
-            && f.metrics.get("compensation_inr_verified").is_none()
-        {
-            clamp_f64_nonneg(f.exposure_inr, MAX_MONETARY_INR)
+        let has_stage_metrics = [
+            "stage_1_acquittal_verified",
+            "stage_2_continued_detention_verified",
+            "stage_3_contempt_verified",
+            "stage_4_release_verified",
+            "release_verified",
+        ]
+        .iter()
+        .any(|k| f.metrics.get(*k).is_some());
+        let orphan_chain = if t_opt.is_none() && is_verified_finding_status(&f.status) {
+            if has_stage_metrics {
+                Some(evidence.chain(&mech).to_string())
+            } else {
+                jopt_str(&f.metrics, "chain_status")
+                    .and_then(|s| canonical_p10_chain_status(&s).map(ToString::to_string))
+                    .or_else(|| Some(evidence.chain(&mech).to_string()))
+            }
         } else {
-            evidence.compensation.unwrap_or(0.0)
+            None
         };
+        if let Some(ref cstat) = orphan_chain {
+            *by_chain.entry(cstat.clone()).or_insert(0) += 1;
+        }
+        // Keep `flagged_comp_inr` aligned with `CustodyEvidence::compensation` (used by
+        // `top_leads` and `total_compensation_ordered_inr`); fall back to legacy `exposure_inr`
+        // only when neither `t_spec` nor `f.metrics` mentions `compensation_inr*`.
+        flagged_comp_inr += evidence.compensation.unwrap_or_else(|| {
+            if t_spec.get("compensation_inr").is_none()
+                && t_spec.get("compensation_inr_verified").is_none()
+                && f.metrics.get("compensation_inr").is_none()
+                && f.metrics.get("compensation_inr_verified").is_none()
+            {
+                clamp_f64_nonneg(f.exposure_inr, MAX_MONETARY_INR)
+            } else {
+                0.0
+            }
+        });
 
         if let Some(a) = by_portal.get_mut(&pcat) {
             a.leads += 1;
@@ -4588,7 +4716,7 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 .get(f.task_id.as_str())
                 .is_none_or(|r| r.id == f.id);
         if top_leads.len() < 25 || update_anchor {
-            let lead_chain_status = if t_opt.is_none() && !cstat.is_empty() {
+            let lead_chain_status = if let Some(ref cstat) = orphan_chain {
                 cstat.as_str()
             } else {
                 evidence.chain(&mech)
@@ -4621,9 +4749,21 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
                 "severity": f.severity,
                 "status": f.status,
             });
-            evidence.add_details(&mut row, &f.metrics);
+            let detail_src = if has_custody_detail_assessment(&f.metrics) {
+                &f.metrics
+            } else {
+                t_spec
+            };
+            evidence.add_details(&mut row, detail_src);
+            if !has_custody_detail_assessment(&f.metrics)
+                && f.metrics.get("overrun_days").is_some()
+                && evidence.days
+                    != aiwatchdogs_core::numbers::to_int_opt(t_spec.get("overrun_days"))
+            {
+                row["overrun_window"] = Value::Null;
+            }
             if update_anchor {
-                merge_anchor_case(&mut anchor_case, t_opt, true, row.clone());
+                merge_anchor_case(&mut anchor_case, t_opt, !f.task_id.is_empty(), row.clone());
             }
             if top_leads.len() < 25 {
                 top_leads.push(row);

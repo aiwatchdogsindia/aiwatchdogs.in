@@ -19,7 +19,7 @@ pub struct BudgetPart<'a> {
 
 fn window(raw: Option<&Value>) -> Result<usize, &'static str> {
     match raw {
-        None => Ok(0),
+        None | Some(Value::Null) => Ok(0),
         Some(v) => v
             .as_i64()
             .filter(|v| (0..=MAX_PART_WINDOW_LINES).contains(v))
@@ -110,7 +110,11 @@ pub fn budget_parts(spec: &Map<String, Value>) -> Result<Vec<BudgetPart<'_>>, &'
                 .get("pattern")
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
-            year_header: part.get("year_header").map(year_header).transpose()?,
+            year_header: part
+                .get("year_header")
+                .filter(|v| !v.is_null())
+                .map(year_header)
+                .transpose()?,
             before: window(part.get("lines_before"))?,
             after: window(part.get("lines_after"))?,
             positions,
@@ -132,12 +136,12 @@ pub struct Comparison<'a> {
 pub fn comparisons(ctx: &Map<String, Value>) -> Result<Vec<Comparison<'_>>, &'static str> {
     if ctx
         .get("flag_re_equals_be")
-        .is_some_and(|v| !v.is_boolean())
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
     {
         return Err("requires a boolean flag_re_equals_be");
     }
     let rows = match ctx.get("comparisons") {
-        None => &[][..],
+        None | Some(Value::Null) => &[][..],
         Some(Value::Array(rows)) => rows.as_slice(),
         _ => return Err("must be a list of comparisons"),
     };
@@ -164,7 +168,7 @@ pub fn comparisons(ctx: &Map<String, Value>) -> Result<Vec<Comparison<'_>>, &'st
             return Err("each pair must be unique and compare distinct figures");
         }
         let threshold = match row.get("threshold_pct") {
-            None => Some(10.0),
+            None | Some(Value::Null) => Some(10.0),
             Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
             Some(v) => v.as_f64(),
         }

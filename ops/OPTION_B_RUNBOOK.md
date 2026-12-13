@@ -139,7 +139,7 @@ export DEPLOY_PROFILE="tunnel"   # "tunnel" (Mode B2, recommended) or "tls" (Mod
    ```bash
    cd /opt/aiwatchdogs
    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${DEPLOY_PROFILE}" pull
-   MIGRATION_DIR="$(mktemp -d /tmp/awd-migrate.XXXXXXXX)"
+   MIGRATION_DIR="$(mktemp -d /var/tmp/awd-migrate.XXXXXXXX)"
    sudo chown 1000:1000 "$MIGRATION_DIR"
    docker run --rm --user 1000:1000 \
      -v "$MIGRATION_DIR:/data" \
@@ -214,7 +214,7 @@ export DEPLOY_PROFILE="tunnel"   # Match active VPS profile ("tunnel" or "tls")
    ```
 2. **Take a clean checkpointed snapshot of the frozen SQLite DB on the host**. The restore drill removes its temporary copy on exit. Reconcile from the frozen database or a separately restored and verified snapshot.
    ```bash
-   ROLLBACK_DIR="$(mktemp -d /tmp/awd-rollback.XXXXXXXX)"
+   ROLLBACK_DIR="$(mktemp -d /var/tmp/awd-rollback.XXXXXXXX)"
    sudo sqlite3 "$(docker volume inspect -f '{{.Mountpoint}}' aiwatchdogs_aiwatchdogs_data)/aiwatchdogs.db" ".backup $ROLLBACK_DIR/aiwatchdogs.db"
    sudo chown "$(id -u):$(id -g)" "$ROLLBACK_DIR/aiwatchdogs.db" && chmod 0600 "$ROLLBACK_DIR/aiwatchdogs.db"
    ```
@@ -226,6 +226,7 @@ export DEPLOY_PROFILE="tunnel"   # Match active VPS profile ("tunnel" or "tls")
    # reversed score awards. A collision in the append-only event log aborts the run.
    DATABASE_URL_UNPOOLED="$NEON_DATABASE_URL_UNPOOLED" \
      python3 ops/rollback-sqlite-to-neon.py --sqlite-in "$ROLLBACK_DIR/aiwatchdogs.db" --apply
+   rm -rf -- "${ROLLBACK_DIR:?}"
    ```
 4. **Revert Cloudflare DNS / Tunnel back to Vercel** (propagates in ~30–60s under proxied Cloudflare DNS).
 5. **Remove `AIWATCHDOGS_READ_ONLY=1` on Vercel** so writes resume on Neon with 100% of post-cutover VPS data intact.

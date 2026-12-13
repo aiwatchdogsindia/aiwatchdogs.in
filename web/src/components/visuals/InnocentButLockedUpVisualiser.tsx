@@ -23,6 +23,7 @@ import {
   formatJurisdictionLabel,
   formatOverrunDays,
   formatPortalCategory,
+  isVerifiedStatus,
   safeExternalUrl,
   safeInternalPath,
 } from '../../utils';
@@ -32,6 +33,7 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  formatIndexDateNote,
   resolveMissionDataUrl,
 } from './shared';
 import {
@@ -246,6 +248,23 @@ export function InnocentButLockedUpVisualiser({
   const anchorChain = anchorCase
     ? formatChainStatus(anchorCase.chain_status, anchorCase.stages_verified_count)
     : null;
+  const anchorVerifiedStages = anchorStages.filter((step) => step.verified).length;
+  const anchorStatusAllows4Stage =
+    anchorCase?.status == null || isVerifiedStatus(anchorCase.status);
+  const anchorIsFull4Stage =
+    anchorStatusAllows4Stage &&
+    anchorChain?.key === 'full_4_stage_chain' &&
+    anchorVerifiedStages === 4;
+  const anchorChipLabel = anchorIsFull4Stage
+    ? 'Flagship Anchor · 4-Stage Custody Chain'
+    : anchorChain?.key === 'compliant_control'
+      ? 'Flagship Anchor · Timely Release Record'
+      : 'Flagship Anchor · Custody Record';
+  const indexDateNote = formatIndexDateNote(
+    'P10 custody audit index built',
+    p10?.generated_on,
+    p10?.as_of_date,
+  );
   const anchorPrimaryUrl = safeExternalUrl(anchorCase?.source_url);
   const anchorSecondaryUrl = safeExternalUrl(anchorCase?.secondary_url);
   const anchorPortalUrl = safeExternalUrl(anchorCase?.portal_url);
@@ -402,15 +421,19 @@ export function InnocentButLockedUpVisualiser({
           </div>
         </div>
 
-        {/* Flagship 4-Stage Anchor Case Spotlight */}
+        {/* Flagship Anchor Case Spotlight */}
         {anchorCase ? (
           <article
             className="pv-p10-anchor"
-            aria-label="Flagship 4-stage post-acquittal custody overrun anchor case"
+            aria-label={
+              anchorIsFull4Stage
+                ? 'Flagship 4-stage post-acquittal custody overrun anchor case'
+                : 'Flagship custody audit anchor case'
+            }
           >
             <div className="pv-p6-anchor-head">
               <div className="pv-p6-anchor-meta">
-                <span className="p10-anchor-chip">Flagship Anchor · 4-Stage Custody Chain</span>
+                <span className="p10-anchor-chip">{anchorChipLabel}</span>
                 {anchorTier ? <span className={anchorTier.chipClass}>{anchorTier.shortLabel}</span> : null}
                 {anchorPortal ? (
                   <span className={anchorPortal.chipClass}>{anchorPortal.shortLabel}</span>
@@ -985,14 +1008,8 @@ export function InnocentButLockedUpVisualiser({
               Method <ExternalLink size={11} aria-hidden="true" className="pv-ub-ext" />
             </a>
           </div>
-          {p10?.generated_on ? (
-            <p className="pv-chart-note">
-              P10 custody audit index built {p10.generated_on}
-              {p10.as_of_date && p10.as_of_date !== p10.generated_on
-                ? ` · as of ${p10.as_of_date}`
-                : ''}
-              .
-            </p>
+          {indexDateNote ? (
+            <p className="pv-chart-note">{indexDateNote}</p>
           ) : null}
         </div>
       </div>

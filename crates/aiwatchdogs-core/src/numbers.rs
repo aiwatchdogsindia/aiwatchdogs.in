@@ -70,26 +70,88 @@ pub fn parse_decimal(s: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-/// Accept an optional INR, Rs., Rs or ₹ prefix, or an INR suffix, on a monetary scalar.
+/// Accept an optional sign, an optional INR, Rs., Rs or ₹ prefix, an optional INR or ₹ suffix
+/// (including dual `₹ ... INR`), on a monetary scalar.
 pub fn to_float_opt_strict(value: Option<&Value>) -> Option<f64> {
     let v = value?;
     if let Some(number) = v.as_f64() {
         return number.is_finite().then_some(number);
     }
-    let s = v.as_str()?.trim();
-    for prefix in ["₹", "INR", "Rs.", "Rs"] {
-        if s.get(..prefix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-        {
-            return parse_decimal(&s[prefix.len()..]);
+    let mut s = v.as_str()?.trim();
+
+    let (leading_sign, raw_after_sign) = if let Some(rest) = s.strip_prefix(['-', '\u{2212}']) {
+        s = rest.trim_start();
+        (Some(-1.0_f64), Some(rest))
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest.trim_start();
+        (Some(1.0_f64), Some(rest))
+    } else {
+        (None, None)
+    };
+
+    let mut prefix_kind: Option<&str> = None;
+    if let Some(rest) = s.strip_prefix('₹') {
+        s = rest.trim_start();
+        prefix_kind = Some("₹");
+    } else {
+        for prefix in ["INR", "Rs.", "Rs"] {
+            if s.get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            {
+                s = s[prefix.len()..].trim_start();
+                prefix_kind = Some(prefix);
+                break;
+            }
         }
     }
-    if let Some((body, suffix)) = s.split_at_checked(s.len().saturating_sub(3)) {
+
+    // Do not accept whitespace between a leading sign and bare digits (e.g. "- 500").
+    if prefix_kind.is_none()
+        && raw_after_sign.is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    {
+        return None;
+    }
+
+    if let Some(rest) = s.strip_suffix('₹') {
+        if prefix_kind.is_some() {
+            return None;
+        }
+        s = rest.trim_end();
+    } else if let Some((body, suffix)) = s.split_at_checked(s.len().saturating_sub(3)) {
         if suffix.eq_ignore_ascii_case("INR") {
-            return parse_decimal(body);
+            if !matches!(prefix_kind, None | Some("₹")) {
+                return None;
+            }
+            s = body.trim_end();
         }
     }
-    parse_decimal(s)
+
+    let sign = if let Some(sig) = leading_sign {
+        if s.starts_with(['-', '+', '\u{2212}']) {
+            return None;
+        }
+        sig
+    } else if let Some(rest) = s.strip_prefix('\u{2212}') {
+        if rest.starts_with(char::is_whitespace) || rest.starts_with(['-', '+', '\u{2212}']) {
+            return None;
+        }
+        s = rest;
+        -1.0
+    } else {
+        1.0
+    };
+
+    let parsed = parse_decimal(s)?;
+    let out = if sign < 0.0 {
+        if parsed == 0.0 {
+            0.0
+        } else {
+            -parsed
+        }
+    } else {
+        parsed
+    };
+    out.is_finite().then_some(out)
 }
 
 // Avoid passing counts through f64. Even 1.0000000000000001 rounds to 1 there.
@@ -210,6 +272,64 @@ mod tests {
             "NaN",
         ] {
             assert_eq!(to_float_opt_strict(Some(&json!(raw))), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn monetary_scalars_accept_negative_prefixes_trailing_rupee_and_dual_rupee_inr() {
+        for (raw, expected) in [
+            ("-₹1,234.50", -1234.5),
+            ("- ₹ 1,234.50", -1234.5),
+            ("-INR 500", -500.0),
+            ("-inr 500.25", -500.25),
+            ("-Rs. 1,234", -1234.0),
+            ("-Rs 1,234", -1234.0),
+            ("\u{2212}₹1,234", -1234.0),
+            ("\u{2212}INR 500", -500.0),
+            ("₹ \u{2212}1,234.50", -1234.5),
+            ("₹ -1,234.50", -1234.5),
+            ("+₹1,234.50", 1234.5),
+            ("1,234.50₹", 1234.5),
+            ("1,234.50 ₹", 1234.5),
+            ("-1,234.50 ₹", -1234.5),
+            ("\u{2212}1,234.50₹", -1234.5),
+            ("₹ 1,234.50 INR", 1234.5),
+            ("₹1,234.50 INR", 1234.5),
+            ("-₹ 1,234.50 INR", -1234.5),
+            ("₹ -1,234.50 INR", -1234.5),
+            ("\u{2212}₹ 1,234.50 INR", -1234.5),
+        ] {
+            assert_eq!(
+                to_float_opt_strict(Some(&json!(raw))),
+                Some(expected),
+                "{raw}"
+            );
+        }
+
+        for bad in [
+            "12,3,45",
+            "0,00",
+            "12,,345",
+            "-₹12,3,45",
+            "-INR 0,00",
+            "12,,345 ₹",
+            "-₹-1,234",
+            "+₹-1,234",
+            "-₹+1,234",
+            "-\u{2212}1,234",
+            "- 500",
+            "₹ 1,234 ₹",
+            "INR 1,234 ₹",
+            "Rs. 1,234 INR",
+            "INR 2 INR",
+            "-₹",
+            "-INR",
+            "₹ INR",
+            "-₹inf",
+            "-₹NaN",
+            "garbage",
+        ] {
+            assert_eq!(to_float_opt_strict(Some(&json!(bad))), None, "{bad}");
         }
     }
 

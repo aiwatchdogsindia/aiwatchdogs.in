@@ -701,6 +701,9 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     parser.add_argument("--batch-size", type=int, default=1000)
     args = parser.parse_args(argv)
 
+    if args.batch_size <= 0:
+        parser.error("--batch-size must be a positive integer")
+
     if args.postgres_url is not None:
         print(
             "ERROR: --postgres-url on CLI argv is disabled because it leaks DB passwords to "
@@ -718,7 +721,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         )
         return 2
 
-    reconcile(args.sqlite_in, pg_url, apply_changes=args.apply, batch_size=max(100, args.batch_size))
+    reconcile(args.sqlite_in, pg_url, apply_changes=args.apply, batch_size=args.batch_size)
     return 0
 
 

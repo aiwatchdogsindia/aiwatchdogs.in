@@ -214,7 +214,8 @@ function PulseItem({
       ? `Mirror (${finding.provenance.mirror_name})`
       : 'Source mirror';
   const showQuorum =
-    ACTIVE_REVIEW_STATUSES.has((finding.status || '').toLowerCase()) &&
+    (ACTIVE_REVIEW_STATUSES.has((finding.status || '').toLowerCase()) ||
+      status.id === 'editorially_verified') &&
     Boolean(finding.required_quorum);
   const checks = showQuorum ? ` ${finding.confirm_count ?? 0}/${finding.required_quorum}` : '';
 

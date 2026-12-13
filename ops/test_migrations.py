@@ -606,6 +606,22 @@ class MigrateNeonToSqliteTests(unittest.TestCase):
             "pg://neon",
         )
 
+    def test_rejects_non_positive_cli_batch_size(self) -> None:
+        for bad in ("0", "-5"):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as ctx:
+                migrate_mod.main(
+                    ["--sqlite-out", self.sq_path, "--batch-size", bad],
+                    env={"DATABASE_URL_UNPOOLED": "postgresql://user:pw@host/db"},
+                )
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--batch-size", err_buf.getvalue())
+
+        with self.assertRaises(ValueError):
+            migrate_mod.migrate(None, self.sq_path, batch_size=0, pg_conn=self.pg_conn)
+        with self.assertRaises(ValueError):
+            migrate_mod.migrate(None, self.sq_path, batch_size=-5, pg_conn=self.pg_conn)
+
     def test_identifier_quoting_escapes_quotes_and_rejects_nul(self) -> None:
         self.assertEqual(migrate_mod.quote_sqlite_ident('weird"tbl'), '"weird""tbl"')
         self.assertEqual(migrate_mod.quote_pg_ident('weird"col'), '"weird""col"')
@@ -928,6 +944,26 @@ class RollbackSqliteToNeonTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         rc_missing = rollback_mod.main(["--sqlite-in", self.sq_path], env={})
         self.assertEqual(rc_missing, 2)
+
+    def test_rejects_non_positive_cli_batch_size(self) -> None:
+        for bad in ("0", "-5"):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as ctx:
+                rollback_mod.main(
+                    ["--sqlite-in", self.sq_path, "--batch-size", bad],
+                    env={"DATABASE_URL_UNPOOLED": "postgresql://user:pw@host/db"},
+                )
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--batch-size", err_buf.getvalue())
+
+        with self.assertRaises(ValueError):
+            rollback_mod.reconcile(
+                self.sq_path, None, apply_changes=False, batch_size=0, pg_conn=self.pg_conn
+            )
+        with self.assertRaises(ValueError):
+            rollback_mod.reconcile(
+                self.sq_path, None, apply_changes=False, batch_size=-5, pg_conn=self.pg_conn
+            )
 
 
 class VerifyRestoreScriptTests(unittest.TestCase):

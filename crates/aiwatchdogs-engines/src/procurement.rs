@@ -11,13 +11,12 @@ use std::sync::LazyLock;
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
 use aiwatchdogs_core::numbers::{to_float_opt_strict as to_float_opt, to_int_opt};
 use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
-use chrono::NaiveDate;
+use chrono::{FixedOffset, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
-    digest_gate_failure_engine_output, first_non_blank_value, parse_rfc3339_date_ist,
-    validate_safe_citation_url,
+    digest_gate_failure_engine_output, first_non_blank_value, validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
@@ -321,40 +320,79 @@ fn norm_key_str(raw: &str, fallback: &str) -> String {
         .join(" ")
 }
 
-fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
+const IST_OFFSET_SECS: i32 = 5 * 3600 + 30 * 60;
+
+fn ist_offset() -> FixedOffset {
+    FixedOffset::east_opt(IST_OFFSET_SECS).expect("valid IST +05:30 offset")
+}
+
+fn parse_datetime(val: Option<&Value>) -> Option<NaiveDateTime> {
     let raw = val_to_clean_str(val);
-    if raw.is_empty() || matches!(raw.as_str(), "--" | "-" | "NA" | "N/A") {
+    let low = raw.to_lowercase();
+    if raw.is_empty() || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none") {
         return None;
     }
-    if let Some(dt) = parse_rfc3339_date_ist(&raw) {
-        return Some(dt);
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&raw) {
+        return Some(dt.with_timezone(&ist_offset()).naive_local());
     }
-    if let Some((iso_part, _)) = raw.split_once('T') {
-        if let Ok(dt) = NaiveDate::parse_from_str(iso_part, "%Y-%m-%d") {
-            return Some(dt);
+    if let Some(prefix) = raw.strip_suffix('z') {
+        let cand = format!("{prefix}+00:00");
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&cand) {
+            return Some(dt.with_timezone(&ist_offset()).naive_local());
         }
     }
-    const FMTS: &[&str] = &[
-        "%Y-%m-%d",
+    for tz_fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(&raw, tz_fmt) {
+            return Some(dt.with_timezone(&ist_offset()).naive_local());
+        }
+    }
+    const DT_FMTS: &[&str] = &[
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
         "%d-%b-%Y %I:%M %p",
         "%d-%b-%Y %H:%M",
-        "%d-%b-%Y",
         "%d/%b/%Y %I:%M %p",
-        "%d/%b/%Y",
+        "%d/%b/%Y %H:%M",
         "%d-%m-%Y %H:%M:%S",
         "%d-%m-%Y %H:%M",
-        "%d-%m-%Y",
-        "%d/%m/%Y",
-        "%Y/%m/%d",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
     ];
-    for fmt in FMTS {
-        if let Ok(dt) = NaiveDate::parse_from_str(&raw, fmt) {
-            return Some(dt);
+    for fmt in DT_FMTS {
+        if let Ok(dtm) = NaiveDateTime::parse_from_str(&raw, fmt) {
+            return Some(dtm);
         }
-        if let Ok(dtm) = chrono::NaiveDateTime::parse_from_str(&raw, fmt) {
-            return Some(dtm.date());
+    }
+    const D_FMTS: &[&str] = &[
+        "%Y-%m-%d", "%d-%b-%Y", "%d/%b/%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d",
+    ];
+    for fmt in D_FMTS {
+        if let Ok(dt) = NaiveDate::parse_from_str(&raw, fmt) {
+            return dt.and_hms_opt(0, 0, 0);
+        }
+    }
+    if let Some((iso_part, _)) = raw.split_once('T') {
+        if let Ok(dt) = NaiveDate::parse_from_str(iso_part.trim(), "%Y-%m-%d") {
+            return dt.and_hms_opt(0, 0, 0);
+        }
+    }
+    None
+}
+
+fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
+    parse_datetime(val).map(|dt| dt.date())
+}
+
+fn first_datetime(rec: &Record, keys: &[&str]) -> Option<NaiveDateTime> {
+    for key in keys {
+        if let Some(dt) = parse_datetime(rec.get(*key)) {
+            return Some(dt);
         }
     }
     None
@@ -1068,7 +1106,7 @@ fn extract_proc_value(rec: &Record) -> f64 {
 }
 
 fn extract_bid_window_days(rec: &Record) -> Option<i64> {
-    let start = first_date(
+    let start = first_datetime(
         rec,
         &[
             "tender_start_date",
@@ -1078,7 +1116,7 @@ fn extract_bid_window_days(rec: &Record) -> Option<i64> {
             "tender/datePublished",
         ],
     );
-    let end = first_date(
+    let end = first_datetime(
         rec,
         &[
             "tender_end_date",
@@ -1086,17 +1124,16 @@ fn extract_bid_window_days(rec: &Record) -> Option<i64> {
             "closing_date",
         ],
     );
+    let explicit_window = first_int_opt(rec, &["bid_window_days"]).filter(|&d| d >= 0);
+    let duration_fallback =
+        first_int_opt(rec, &["tender/tenderPeriod/durationInDays"]).filter(|&d| d >= 0);
     if let (Some(s), Some(e)) = (start, end) {
         if e < s {
             return None;
         }
-        return Some((e - s).num_days());
+        return explicit_window.or_else(|| Some((e - s).num_days()));
     }
-    first_int_opt(
-        rec,
-        &["bid_window_days", "tender/tenderPeriod/durationInDays"],
-    )
-    .filter(|&d| d >= 0)
+    explicit_window.or(duration_fallback)
 }
 
 fn row_index_for(rec: &Record, idx: usize) -> i64 {
@@ -4977,5 +5014,38 @@ mod tests {
         assert!(out_pure_ov.leads.is_empty());
         assert_eq!(out_pure_ov.cleared_count, 0);
         assert_eq!(out_pure_ov.unevaluable_count, pure_ov.len());
+    }
+
+    #[test]
+    fn pr297_bid_window_preserves_datetime_time_of_day_and_precomputed_window() {
+        // 16 hours = 0.67 days -> 0 full days (NOT 1).
+        let sub_day = rec(json!({
+            "tender_start_date": "2025-01-01T17:00:00Z",
+            "tender_end_date": "2025-01-02T09:00:00Z"
+        }));
+        assert_eq!(extract_bid_window_days(&sub_day), Some(0));
+
+        // 13.5 days (naive ISO datetime from Excel serial) -> 13 full days (NOT 14).
+        let thirteen_half = rec(json!({
+            "tender_start_date": "2025-01-01T12:00:00",
+            "tender_end_date": "2025-01-15T00:00:00"
+        }));
+        assert_eq!(extract_bid_window_days(&thirteen_half), Some(13));
+
+        // Reversed same-day timestamps -> None (NOT 0), even if bid_window_days is present.
+        let reversed = rec(json!({
+            "tender_start_date": "2025-01-01T17:00:00Z",
+            "tender_end_date": "2025-01-01T09:00:00Z",
+            "bid_window_days": 0
+        }));
+        assert_eq!(extract_bid_window_days(&reversed), None);
+
+        // Pre-computed bid_window_days honored alongside date-only endpoints.
+        let precomputed = rec(json!({
+            "tender_start_date": "2025-01-01",
+            "tender_end_date": "2025-01-15",
+            "bid_window_days": 13
+        }));
+        assert_eq!(extract_bid_window_days(&precomputed), Some(13));
     }
 }

@@ -17,7 +17,8 @@ pub fn amount_to_paise(amt: f64) -> Option<i128> {
     if !rounded.is_finite() || rounded >= 1e36 {
         return None;
     }
-    Some(rounded as i128)
+    let paise = rounded as i128;
+    (paise > 0).then_some(paise)
 }
 
 /// Separate detailed payments remain additive, even when their values match.
@@ -100,5 +101,25 @@ mod tests {
             }
             assert_eq!(total.total_inr(), 8.51);
         }
+    }
+
+    #[test]
+    fn amount_to_paise_rejects_sub_half_paisa_amounts_that_round_to_zero() {
+        assert_eq!(amount_to_paise(0.0), None);
+        assert_eq!(amount_to_paise(-1.0), None);
+        assert_eq!(amount_to_paise(0.001), None);
+        assert_eq!(amount_to_paise(0.0049), None);
+        assert_eq!(amount_to_paise(0.005), Some(1));
+        assert_eq!(amount_to_paise(0.01), Some(1));
+        assert_eq!(amount_to_paise(12.34), Some(1234));
+        assert_eq!(amount_to_paise(f64::NAN), None);
+        assert_eq!(amount_to_paise(f64::INFINITY), None);
+
+        let summary =
+            json!({"exposure_reference_key":"a".repeat(64),"exposure_reference_kind":"summary"});
+        let mut exposure = RoadExposure::default();
+        exposure.record(0.001, summary.as_object());
+        assert_eq!(exposure.total_inr(), 0.0);
+        assert!(exposure.summaries.is_empty());
     }
 }

@@ -21,7 +21,7 @@ Usage:
   # 2. Freeze writes on Vercel (`AIWATCHDOGS_READ_ONLY=1`), then run:
   DATABASE_URL_UNPOOLED="$NEON_DATABASE_URL_UNPOOLED" \
       python3 ops/migrate-neon-to-sqlite.py \
-      --sqlite-out /tmp/awd-migrate/aiwatchdogs.db
+      --sqlite-out /var/tmp/awd-migrate/aiwatchdogs.db
 """
 
 from __future__ import annotations
@@ -435,6 +435,9 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     parser.add_argument("--batch-size", type=int, default=2000)
     args = parser.parse_args(argv)
 
+    if args.batch_size <= 0:
+        parser.error("--batch-size must be a positive integer")
+
     if args.postgres_url is not None:
         print(
             "ERROR: --postgres-url on CLI argv is disabled because it leaks DB passwords to "
@@ -452,7 +455,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         )
         return 2
 
-    migrate(pg_url, args.sqlite_out, batch_size=max(100, args.batch_size))
+    migrate(pg_url, args.sqlite_out, batch_size=args.batch_size)
     _enforce_sqlite_file_permissions(args.sqlite_out)
     print(f"Migration verified successfully: {args.sqlite_out} (mode 0600)")
     return 0

@@ -1689,18 +1689,29 @@ fn extract_col_sums(val: Option<&Value>) -> BTreeMap<String, f64> {
     out
 }
 
-fn row_page_opt(row: &Map<String, Value>, sub: &Value) -> Option<i64> {
-    let raw = row
-        .get("page")
-        .or_else(|| sub.get("page"))
-        .or_else(|| sub.get("evidence_page"))
-        .or_else(|| sub.get("pages")?.as_array()?.first())?;
-    if raw.is_boolean() {
+fn positive_page_value(raw: Option<&Value>) -> Option<i64> {
+    let val = raw?;
+    if val.is_boolean() || val.is_null() {
         return None;
     }
-    let p = raw.as_i64()?;
-    let _ = usize::try_from(p).ok().filter(|&v| v >= 1)?;
+    let p = val.as_i64()?;
+    usize::try_from(p).ok().filter(|&v| v >= 1)?;
     Some(p)
+}
+
+fn single_page_array_value(raw: Option<&Value>) -> Option<i64> {
+    let arr = raw?.as_array()?;
+    if arr.len() != 1 {
+        return None;
+    }
+    positive_page_value(arr.first())
+}
+
+fn row_page_opt(row: &Map<String, Value>, sub: &Value) -> Option<i64> {
+    positive_page_value(row.get("page"))
+        .or_else(|| positive_page_value(sub.get("page")))
+        .or_else(|| positive_page_value(sub.get("evidence_page")))
+        .or_else(|| single_page_array_value(sub.get("pages")))
 }
 
 fn decode_unreserved_percent(input: &str) -> String {
@@ -2751,7 +2762,7 @@ pub fn verify_generalized_reading_agreement(
                         // encloses the other, preventing uncorroborated suffix stuffing.
                         let nq1 = &keys_1[i1].1;
                         let nq2 = &keys_2[m_idx].1;
-                        if nq1 != nq2 {
+                        if !nq1.is_empty() && !nq2.is_empty() && nq1 != nq2 {
                             if nq1.contains(nq2.as_str()) {
                                 corroborated_quote_override = Some(q2_raw.to_string());
                             } else if nq2.contains(nq1.as_str()) {
@@ -2913,6 +2924,53 @@ fn extract_configured_seed_urls(context: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+fn landing_matches_default(landing_raw: &str, default_landing: &str) -> bool {
+    let canon_raw = canonical_dedup_url(landing_raw);
+    let canon_default = canonical_dedup_url(default_landing);
+    if canon_raw == canon_default {
+        return true;
+    }
+    let (Ok(raw_url), Ok(def_url)) = (Url::parse(&canon_raw), Url::parse(&canon_default)) else {
+        return false;
+    };
+    if raw_url.scheme() != def_url.scheme()
+        || !raw_url.username().is_empty()
+        || raw_url.password().is_some()
+        || raw_url.port_or_known_default() != def_url.port_or_known_default()
+        || raw_url.query().is_some()
+        || raw_url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(raw_host) = raw_url.host_str().map(canonical_github_host) else {
+        return false;
+    };
+    let Some(def_host) = def_url.host_str().map(canonical_github_host) else {
+        return false;
+    };
+    if def_host != "github.com" || raw_host != "github.com" {
+        return false;
+    }
+    let Some((scope_host, raw_owner, raw_repo)) = extract_github_repo_scope(landing_raw) else {
+        return false;
+    };
+    if scope_host != "github.com" {
+        return false;
+    }
+    let raw_segs: Vec<&str> = raw_url
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_segs.len() != 2 {
+        return false;
+    }
+    def_url
+        .path()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(&format!("/{raw_owner}/{raw_repo}"))
 }
 
 /// Default landing page for an already validated source. Repository
@@ -3405,22 +3463,23 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
             .unwrap_or("");
         let default_landing = discovery_landing_page(&url);
         // A validated, pinned source may point back to its own repository.
-        // Only the exact derived metadata URL gets this treatment. The file
+        // Only the canonical derived metadata URL gets this treatment. The file
         // and every other supplied landing URL still require their usual checks.
-        let landing = if landing_raw.is_empty() || landing_raw == default_landing {
-            default_landing
-        } else {
-            if let Err(land_reason) =
-                check_official_public_record_url(landing_raw, &allowed_domains)
-            {
-                domain_failed = true;
-                errors.push(format!(
-                    "{where_str}.source_landing_page rejected: {land_reason}"
-                ));
-                continue;
-            }
-            landing_raw.to_string()
-        };
+        let landing =
+            if landing_raw.is_empty() || landing_matches_default(landing_raw, &default_landing) {
+                default_landing
+            } else {
+                if let Err(land_reason) =
+                    check_official_public_record_url(landing_raw, &allowed_domains)
+                {
+                    domain_failed = true;
+                    errors.push(format!(
+                        "{where_str}.source_landing_page rejected: {land_reason}"
+                    ));
+                    continue;
+                }
+                landing_raw.to_string()
+            };
 
         let doc_type = item
             .get("document_type")
@@ -4916,13 +4975,15 @@ fn index_verified_readings(verified_readings: &[Value]) -> BTreeMap<String, Inde
         let url = first_nonempty_str(obj, &["source_url", "retrieval_url"])
             .unwrap_or("")
             .to_string();
-        let default_page = extraction
-            .get("page")
-            .or_else(|| extraction.get("evidence_page"))
-            .or_else(|| extraction.get("pages")?.as_array()?.first())
-            .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
-            .filter(|&p| p >= 1)
-            .unwrap_or(1);
+        let pages_len = extraction
+            .get("pages")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let default_page = positive_page_value(extraction.get("page"))
+            .or_else(|| positive_page_value(extraction.get("evidence_page")))
+            .or_else(|| single_page_array_value(extraction.get("pages")))
+            .or_else(|| (pages_len <= 1).then_some(1));
 
         let mut rows_by_page: PageIndexedRows = BTreeMap::new();
         if let Some(rows) = extraction.get("rows").and_then(Value::as_array) {
@@ -4930,11 +4991,9 @@ fn index_verified_readings(verified_readings: &[Value]) -> BTreeMap<String, Inde
                 let Some(row) = rval.as_object() else {
                     continue;
                 };
-                let rp = row
-                    .get("page")
-                    .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
-                    .filter(|&p| p >= 1)
-                    .unwrap_or(default_page);
+                let Some(rp) = positive_page_value(row.get("page")).or(default_page) else {
+                    continue;
+                };
                 // Ground `evidence_quotes[*].verbatim_quote` strictly against each row's
                 // `verbatim_quote` (falling back to `label` ONLY when `verbatim_quote` is absent),
                 // never concatenating all BTreeMap values to synthesize fake quotes (`VB-H40`).
@@ -4958,6 +5017,16 @@ fn index_verified_readings(verified_readings: &[Value]) -> BTreeMap<String, Inde
         );
     }
     map
+}
+
+fn cross_check_doc_key(sha: &str, source_url: &str, rtid: &str) -> String {
+    if !sha.is_empty() {
+        format!("sha:{sha}")
+    } else if !source_url.is_empty() {
+        format!("url:{}", canonical_dedup_url(source_url))
+    } else {
+        format!("task:{rtid}")
+    }
 }
 
 /// Deterministically verify a Stage 3 (X1) cross-check submission against verified Stage 2 readings.
@@ -5756,8 +5825,12 @@ pub fn verify_cross_check_submission(
         let mut f_doc_pairs: Vec<(String, String)> = Vec::new();
         // Independent readers of the same source do not represent additional
         // expenditure. The hub aligns paired rows. For older bundles, use
-        // the complete printed quote, never the submitted excerpt.
+        // the complete printed quote (or normalized row fields when quote is
+        // absent), distinguish same-label rows within one reading, and never
+        // collapse distinct SHA-less documents onto "".
         let mut matched_rows_by_key = BTreeMap::new();
+        let mut unpaired_sig_rank: BTreeMap<(String, String, i64, String), BTreeMap<usize, usize>> =
+            BTreeMap::new();
 
         let rows_carry_entity = quote_records.iter().any(|qr| {
             qr.hits.iter().any(|(_, r)| {
@@ -5800,14 +5873,39 @@ pub fn verify_cross_check_submission(
                 }
                 any_entity_match = true;
                 for (r_idx, r_dict) in kept_hits {
+                    let doc_key = cross_check_doc_key(&qr.doc_pair.0, &qr.doc_pair.1, &qr.rtid);
                     let source_row = if qr.paired {
-                        (Some(r_idx), String::new())
+                        (Some(r_idx), String::new(), 0usize)
                     } else {
-                        let text =
-                            first_nonempty_str(r_dict, &["verbatim_quote", "label"]).unwrap_or("");
-                        (None, norm_text_for_quote(text))
+                        let sig = if let Some(vq) = first_nonempty_str(r_dict, &["verbatim_quote"])
+                        {
+                            norm_text_for_quote(vq)
+                        } else {
+                            let mut parts: Vec<String> = r_dict
+                                .iter()
+                                .filter(|(k, _)| !matches!(k.as_str(), "page" | "verbatim_quote"))
+                                .filter_map(|(k, v)| match v {
+                                    Value::Null => None,
+                                    Value::String(s) => {
+                                        let n = norm_text_for_quote(s);
+                                        (!n.is_empty()).then(|| format!("{k}={n}"))
+                                    }
+                                    Value::Number(n) => Some(format!("{k}={n}")),
+                                    Value::Bool(b) => Some(format!("{k}={b}")),
+                                    _ => None,
+                                })
+                                .collect();
+                            parts.sort();
+                            parts.join("|")
+                        };
+                        let seen_for_reading = unpaired_sig_rank
+                            .entry((qr.rtid.clone(), doc_key.clone(), qr.page, sig.clone()))
+                            .or_default();
+                        let next_rank = seen_for_reading.len();
+                        let occ = *seen_for_reading.entry(r_idx).or_insert(next_rank);
+                        (None, sig, occ)
                     };
-                    let key = (qr.doc_pair.0.clone(), qr.page, source_row);
+                    let key = (doc_key, qr.page, source_row);
                     matched_rows_by_key.entry(key).or_insert(r_dict);
                 }
                 clean_quotes.push(qr.clean_quote);
@@ -8485,5 +8583,203 @@ mod tests {
             "W3-AWD-H10 genuine total_expenditure_lakh_crore=5.0 must pass: {:?}",
             res_tril.errors
         );
+    }
+
+    #[test]
+    fn default_page_null_fallthrough_and_multipage_guard_pr270() {
+        // 1. Explicit `page: null` must fall through to `evidence_page` and 1-element `pages`.
+        let r_null_ev = json!({
+            "reading_task_id": "r-null-ev",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/rep.pdf",
+            "extraction": {
+                "page": null,
+                "evidence_page": 4,
+                "rows": [{
+                    "page": null,
+                    "entity_name": "Water Board",
+                    "label": "Shortfall",
+                    "amount_printed": 5.0,
+                    "unit": "crore",
+                    "verbatim_quote": "Water Board Shortfall Rs 5 crore"
+                }]
+            }
+        });
+        let indexed_ev = index_verified_readings(&[r_null_ev]);
+        assert!(indexed_ev["r-null-ev"].rows_by_page.contains_key(&4));
+        assert!(!indexed_ev["r-null-ev"].rows_by_page.contains_key(&1));
+
+        // 2. Multi-page `pages: [2, 5]` without row-level `page` must NOT default rows to page 1 or 2.
+        let r_multi = json!({
+            "reading_task_id": "r-multi",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/rep.pdf",
+            "extraction": {
+                "page": null,
+                "evidence_page": null,
+                "pages": [2, 5],
+                "rows": [
+                    {"label": "Ambiguous Row", "verbatim_quote": "Ambiguous Row Rs 5 crore"},
+                    {"page": 5, "label": "Explicit Page Row", "verbatim_quote": "Explicit Page Row Rs 7 crore"}
+                ]
+            }
+        });
+        let indexed_multi = index_verified_readings(&[r_multi]);
+        assert!(!indexed_multi["r-multi"].rows_by_page.contains_key(&1));
+        assert!(!indexed_multi["r-multi"].rows_by_page.contains_key(&2));
+        assert_eq!(indexed_multi["r-multi"].rows_by_page[&5].len(), 1);
+
+        // 3. `row_page_opt` is order-independent on multi-page `pages: [2, 5]` vs `[5, 2]`.
+        let sub_a =
+            json!({"page": null, "pages": [2, 5], "rows": [{"label": "District A", "count": 11}]});
+        let sub_b =
+            json!({"page": null, "pages": [5, 2], "rows": [{"label": "District A", "count": 11}]});
+        assert!(verify_generalized_reading_agreement(&sub_a, &sub_b, &json!({})).accepted);
+    }
+
+    #[test]
+    fn punctuation_quote_does_not_wipe_valid_quote_and_unpaired_dedup_keys_pr271() {
+        // 1. Punctuation-only `verbatim_quote: "---"` must NOT overwrite a valid quote on agreement.
+        let r1 = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "status": "Active",
+                "verbatim_quote": "Scheme Alpha active district status"
+            }]
+        });
+        let r2 = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "status": "Active",
+                "verbatim_quote": "---"
+            }]
+        });
+        let agree = verify_generalized_reading_agreement(&r1, &r2, &json!({}));
+        assert!(agree.accepted, "errors: {:?}", agree.errors);
+        assert_eq!(
+            agree.sanitized["corroborated_rows"][0]["verbatim_quote"],
+            json!("Scheme Alpha active district status")
+        );
+
+        // 2. Distinct same-label rows within one unpaired reading must NOT collapse,
+        //    and SHA-less readings from different URLs must NOT collide on `""`.
+        let one_reading_two_rows = json!({
+            "reading_task_id": "r-same-lbl",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/rep.pdf",
+            "extraction": {
+                "rows": [
+                    {"page": 1, "entity_name": "State Power Board", "label": "Shortfall", "year": "2023-24", "amount_printed": 5, "unit": "crore"},
+                    {"page": 1, "entity_name": "State Power Board", "label": "Shortfall", "year": "2024-25", "amount_printed": 7, "unit": "crore"}
+                ]
+            }
+        });
+        let sum_report = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Combined two-year shortfall for State Power Board",
+                "summary": "The published report records Rs 5 crore and Rs 7 crore shortfalls totaling Rs 12 crore.",
+                "severity": "medium",
+                "entity_name": "State Power Board",
+                "monetary_exposure_inr": 120_000_000,
+                "anomaly_metrics": {"amount_crore": 12},
+                "benign_explanations": [
+                    "Timing differences across fiscal years.",
+                    "Pending reconciliation with state accounts."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-same-lbl",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Shortfall"
+                }]
+            }]
+        });
+        let res_two_rows =
+            verify_cross_check_submission(&sum_report, &[one_reading_two_rows], &json!({}));
+        assert!(
+            res_two_rows.accepted,
+            "distinct same-label rows in one reading must sum to 12 crore: {:?}",
+            res_two_rows.errors
+        );
+
+        // SHA-less documents from different URLs or tasks must NOT collide on empty SHA `""`.
+        assert_ne!(
+            cross_check_doc_key("", "https://cag.gov.in/report-2023.pdf", "r-nolink-1"),
+            cross_check_doc_key("", "https://cag.gov.in/report-2024.pdf", "r-nolink-2"),
+            "distinct SHA-less URLs must not collide on empty SHA"
+        );
+        assert_eq!(
+            cross_check_doc_key("", "https://CAG.GOV.IN/report-2023.pdf", "r-nolink-1"),
+            cross_check_doc_key("", "https://cag.gov.in/report-2023.pdf", "r-nolink-2"),
+            "same SHA-less canonical URL across two readers must still dedup"
+        );
+        assert_ne!(
+            cross_check_doc_key("", "", "r-nolink-1"),
+            cross_check_doc_key("", "", "r-nolink-2"),
+            "SHA-less and URL-less tasks must not collide on empty string"
+        );
+    }
+
+    #[test]
+    fn discovery_raw_github_only_seed_accepts_canonical_repo_landing_variants_pr301() {
+        let raw_seed = format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/data.csv");
+        let ctx = json!({"discovery": {"max_sources": 5, "seed_urls": [raw_seed]}});
+        for landing in [
+            "https://github.com/orgA/repoA",
+            "https://github.com/orga/repoa/",
+            "https://GITHUB.COM/OrgA/RepoA/",
+            "https://www.github.com/orgA/repoA",
+        ] {
+            let res = verify_source_discovery(
+                &json!([{
+                    "url": format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/data.csv"),
+                    "sha256": SHA_A,
+                    "byte_length": 4096,
+                    "content_type": "text/csv",
+                    "title": "Official Dataset Mirror CSV",
+                    "official_publisher": "CAG of India",
+                    "relevance_quote": "Official dataset mirror containing FY 2024-25 records",
+                    "source_landing_page": landing
+                }]),
+                &ctx,
+            );
+            assert!(
+                res.accepted,
+                "raw.githubusercontent.com-only seed must accept canonical landing {landing}: {:?}",
+                res.errors
+            );
+            assert_eq!(
+                res.sanitized[0]["source_landing_page"],
+                json!("https://github.com/orga/repoa")
+            );
+        }
+
+        // Non-root or different-repo GitHub landing URLs must still be rejected on raw-only allowlist.
+        for bad_landing in [
+            "https://github.com/orgA/repoA/issues",
+            "https://github.com/orgA/otherRepo",
+            "https://github.com/orgA/repoA/foo/..",
+        ] {
+            let res = verify_source_discovery(
+                &json!([{
+                    "url": format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/data.csv"),
+                    "sha256": SHA_A,
+                    "byte_length": 4096,
+                    "content_type": "text/csv",
+                    "title": "Official Dataset Mirror CSV",
+                    "official_publisher": "CAG of India",
+                    "relevance_quote": "Official dataset mirror containing FY 2024-25 records",
+                    "source_landing_page": bad_landing
+                }]),
+                &ctx,
+            );
+            assert!(
+                !res.accepted,
+                "out-of-scope landing {bad_landing} must still be rejected on raw-only seed"
+            );
+        }
     }
 }

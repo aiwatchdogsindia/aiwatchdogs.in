@@ -98,7 +98,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
 
   const p8Record =
     finding.methodology_code === 'P8' && !isQuarantined
-      ? extractSovereignLiesMetrics(finding.anomaly_metrics)
+      ? extractSovereignLiesMetrics(finding.anomaly_metrics, finding.monetary_exposure_inr)
       : null;
   const p8Mechanism = p8Record?.walkbackMechanism || p8Record?.signalCategory
     ? formatWalkbackMechanism(p8Record.walkbackMechanism || p8Record.signalCategory)

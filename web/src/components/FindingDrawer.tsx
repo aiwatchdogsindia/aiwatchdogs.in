@@ -1,4 +1,4 @@
-import { findingReview, isRtiHeld } from '../lib/findingReview';
+import { findingReview, isRtiHeld, rtiHoldKind } from '../lib/findingReview';
 import {
   AlertTriangle,
   Check,
@@ -71,6 +71,8 @@ import {
   publishedSchemeExposure,
   resolveFindingDrawerMetric,
   safeExternalUrl,
+  sanitizeSchemeElapsedDays,
+  sanitizeSchemeExposureBasis,
 } from '../utils';
 import { useToast } from './Toast';
 
@@ -318,7 +320,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     }
   };
 
-  const isRtiOnEditorialHold = isRtiHeld(finding, rtiDraft);
+  const rtiHold = rtiHoldKind(finding, rtiDraft);
+  const isRtiOnEditorialHold = rtiHold !== null;
   const handleGenerateRti = async () => {
     if (!finding || isRtiOnEditorialHold) return;
     const trimmedAuthority = rtiAuthority.trim();
@@ -392,7 +395,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const handleCopyRti = () => {
     if (!rtiDraft) return;
     if (isRtiOnEditorialHold) {
-      toast('RTI copy is disabled while this draft is under editorial hold.');
+      toast(
+        rtiHold === 'disputed'
+          ? 'RTI copy is disabled while this finding is disputed in peer review.'
+          : 'RTI copy is disabled while this draft is under editorial hold.',
+      );
       return;
     }
     const notice = rtiDraft.editorial_warning?.trim();
@@ -406,7 +413,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const handleDownloadRti = () => {
     if (!rtiDraft || !finding) return;
     if (isRtiOnEditorialHold) {
-      toast('RTI download is disabled while this draft is under editorial hold.');
+      toast(
+        rtiHold === 'disputed'
+          ? 'RTI download is disabled while this finding is disputed in peer review.'
+          : 'RTI download is disabled while this draft is under editorial hold.',
+      );
       return;
     }
     const kind = resolveRtiJurisdictionKind(rtiDraft, finding);
@@ -519,7 +530,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
 
   const p8Record =
     finding?.methodology_code === 'P8' && !isQuarantined
-      ? extractSovereignLiesMetrics(finding.anomaly_metrics)
+      ? extractSovereignLiesMetrics(finding.anomaly_metrics, finding.monetary_exposure_inr)
       : null;
   const p8Mechanism =
     p8Record && (p8Record.walkbackMechanism || p8Record.signalCategory)
@@ -541,7 +552,14 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const p8ElapsedLabel = p8Record
     ? formatElapsedPromiseSpan(p8Record.daysFromPromiseToWalkback)
     : null;
-  const p8PublishedExposure = finding && p8Record ? publishedSchemeExposure(finding) : null;
+  const p8PublishedExposure =
+    finding?.methodology_code === 'P8' && !isQuarantined
+      ? publishedSchemeExposure(finding)
+      : null;
+  const p8ExposureBasis =
+    finding?.methodology_code === 'P8' && !isQuarantined
+      ? (p8Record?.exposureBasis ?? sanitizeSchemeExposureBasis(finding, p8PublishedExposure))
+      : null;
   const p8PromiseCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'original_promise' || r === 'promise_document';
@@ -647,13 +665,18 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   // Retain the diagnostic fields supplied by the engine. Apply the same
   // evidence checks to existing display keys without adding inferred ones.
   const custodyMetrics: Record<string, unknown> | null =
-    p10Record && finding?.anomaly_metrics ? normalizeCustodyEvidence(finding.anomaly_metrics) : null;
+    (p10Record || (finding?.methodology_code === 'P10' && !isQuarantined)) && finding?.anomaly_metrics
+      ? normalizeCustodyEvidence(finding.anomaly_metrics)
+      : null;
   const schemeMetrics: Record<string, unknown> | null =
-    finding?.methodology_code === 'P8' ? {
+    finding?.methodology_code === 'P8' && !isQuarantined ? {
       ...finding.anomaly_metrics,
       estimated_exposure_inr: p8PublishedExposure,
-      exposure_basis: p8PublishedExposure != null ? p8Record?.exposureBasis : null,
-      days_from_promise_to_walkback: p8Record?.daysFromPromiseToWalkback,
+      exposure_basis: p8ExposureBasis,
+      days_from_promise_to_walkback:
+        p8Record != null
+          ? p8Record.daysFromPromiseToWalkback
+          : sanitizeSchemeElapsedDays(finding.anomaly_metrics),
     } : null;
   const displayMetricEntries = finding
     ? Object.entries(finding.anomaly_metrics ?? {}).map(([key, value]) =>
@@ -681,6 +704,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       )
     : [];
 
+  const hasRtiDraftBody = Boolean(
+    rtiDraft && rtiDraft.status !== 'quarantined' && rtiDraft.body_text.trim().length > 0,
+  );
   const rtiJurisdictionKind = resolveRtiJurisdictionKind(rtiDraft, finding);
   const isStateRti = rtiJurisdictionKind === 'state';
   const isUnresolvedRti = rtiJurisdictionKind === 'unresolved';
@@ -1432,8 +1458,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               <span className="drawer-p8-delta-val">
                                 {formatInr(p8PublishedExposure)}
                               </span>
-                              {p8Record.exposureBasis && (
-                                <span className="drawer-p8-delta-sub">{p8Record.exposureBasis}</span>
+                              {p8ExposureBasis && (
+                                <span className="drawer-p8-delta-sub">{p8ExposureBasis}</span>
                               )}
                             </div>
                           )}
@@ -2895,13 +2921,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       </div>
 
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {rtiDraft?.is_preview && (
+                        {hasRtiDraftBody && rtiDraft?.is_preview && (
                           <span className="badge badge-review">Preview only</span>
                         )}
-                        {rtiDraft?.version != null && (
+                        {hasRtiDraftBody && rtiDraft?.version != null && (
                           <span className="tag-mono">v{rtiDraft.version}</span>
                         )}
-                        {rtiDraft && !isRtiOnEditorialHold && (
+                        {hasRtiDraftBody && rtiDraft && !isRtiOnEditorialHold && (
                           <span
                             className={`font-mono tabular ${
                               rtiDraft.word_count <= 500 ? 'badge badge-verified' : 'badge badge-disputed'
@@ -2927,14 +2953,18 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         }}
                       >
                         <strong>
-                          {isRtiOnEditorialHold
+                          {rtiHold === 'editorial'
                             ? 'Editorial Hold:'
-                            : 'Editorial Caution:'}
+                            : rtiHold === 'disputed'
+                              ? 'Peer Dispute Hold:'
+                              : 'Editorial Caution:'}
                         </strong>{' '}
                         {rtiDraft?.editorial_warning ||
-                          (isRtiOnEditorialHold
+                          (rtiHold === 'editorial'
                             ? 'This record is on hold. Draft generation, copy and download are unavailable until the review is resolved.'
-                            : 'This dossier carries an active editorial review or correction notice. Read the Correction History above before filing any RTI based on this record.')}
+                            : rtiHold === 'disputed'
+                              ? 'This finding is disputed in peer review. Draft generation, copy and download are unavailable until the dispute is resolved.'
+                              : 'This dossier carries an active editorial review or correction notice. Read the Correction History above before filing any RTI based on this record.')}
                       </div>
                     )}
 
@@ -2966,7 +2996,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               ? 'Drafting…'
                               : rtiAuthorityEdited && rtiAuthority.trim() !== defaultRtiAuthority.trim()
                                 ? 'Preview Personal Draft'
-                                : rtiDraft
+                                : hasRtiDraftBody
                                   ? 'Refresh Draft'
                                   : 'Generate RTI Act 2005 Draft'}
                           </span>
@@ -2974,7 +3004,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       </div>
                     )}
 
-                    {rtiDraft && rtiDraft.status !== 'quarantined' ? (
+                    {hasRtiDraftBody && rtiDraft ? (
                       <>
                         <div
                           style={{
@@ -2997,9 +3027,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               className="btn btn-secondary btn-xs"
                               disabled={isRtiOnEditorialHold}
                               title={
-                                isRtiOnEditorialHold
-                                  ? 'Copy is disabled while this RTI draft is under editorial hold'
-                                  : undefined
+                                rtiHold === 'disputed'
+                                  ? 'Copy is disabled while this finding is disputed in peer review'
+                                  : isRtiOnEditorialHold
+                                    ? 'Copy is disabled while this RTI draft is under editorial hold'
+                                    : undefined
                               }
                               onClick={handleCopyRti}
                             >
@@ -3017,9 +3049,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               className="btn btn-secondary btn-xs"
                               disabled={isRtiOnEditorialHold}
                               title={
-                                isRtiOnEditorialHold
-                                  ? 'Download is disabled while this RTI draft is under editorial hold'
-                                  : undefined
+                                rtiHold === 'disputed'
+                                  ? 'Download is disabled while this finding is disputed in peer review'
+                                  : isRtiOnEditorialHold
+                                    ? 'Download is disabled while this RTI draft is under editorial hold'
+                                    : undefined
                               }
                               onClick={handleDownloadRti}
                             >
@@ -3029,7 +3063,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           </div>
                         </div>
 
-                        {rtiDraft.body_text && <div className="rti-paper">{rtiDraft.body_text}</div>}
+                        <div className="rti-paper">{rtiDraft.body_text}</div>
 
                         {!isRtiOnEditorialHold && (
                           <div

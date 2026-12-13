@@ -1879,6 +1879,7 @@ impl DeskService {
                      WHERE f.mission_id = ? \
                        AND f.status IN {VERIFIED_FINDING_STATUSES_SQL} \
                        AND COALESCE(f.quarantined, 0) = 0 \
+                       AND COALESCE(f.is_demo_sample, 0) = 0 \
                        AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
                        AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
                            SELECT tq.id FROM tasks tq WHERE tq.status IN ('retired', 'quarantined') \
@@ -1895,6 +1896,7 @@ impl DeskService {
                  WHERE f.mission_id = ? \
                    AND f.status = 'cleared' \
                    AND COALESCE(f.quarantined, 0) = 0 \
+                   AND COALESCE(f.is_demo_sample, 0) = 0 \
                    AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
                    AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
                        SELECT tq.id FROM tasks tq WHERE tq.status IN ('retired', 'quarantined') \
