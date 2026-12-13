@@ -41,26 +41,32 @@ static NON_ALNUM_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9\s]+").expect("valid static regex"));
 static MINISTRY_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:ministry|department)\s+of\s+").expect("valid static regex"));
-static LS_IMP_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\s*$").expect("valid static regex")
+// Keep the entire date token. A suffix of an invalid day must never match.
+const FOLLOWUP_DATE: &str =
+    r"([0-9]{1,2}[./-][0-9]{1,2}[./-]20[0-9]{2}|20[0-9]{2}-[0-9]{2}-[0-9]{2})\b";
+static LS_IMP_DATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?:^|[^0-9]){FOLLOWUP_DATE}$")).unwrap());
+static FULFILMENT_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let event = r"(?ix)\b(?:
+        laid (?: \s+ (?: before | on\s+the\s+table\s+of ) \s+ (?:the\s+)? (?:house|lok\s+sabha|rajya\s+sabha) )?
+        | fulfilled | implemented | complied | action\s+taken
+        | date\s+of\s+(?:fulfill?ment|implementation)
+        | (?:implementation\s+(?:report|statement)|fulfill?ment\s+report|reply)\s+(?:dated|on)
+    )\b (?:\s+(?:on|dated|was|is))? [\s:–-]*";
+    Regex::new(&format!("{event}{FOLLOWUP_DATE}")).unwrap()
 });
-static ANY_ISO_DATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(20\d{2})-(\d{2})-(\d{2})\b").expect("valid static regex"));
-static REMARKS_FULFILMENT_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:laid(?:\s+on|\s+before\s+(?:the\s+)?(?:house|lok\s+sabha|rajya\s+sabha))?|fulfil(?:led|ment)(?:\s+(?:on|report|date))?|implement(?:ed|ation)(?:\s+(?:on|report|statement|dated))?|complied(?:\s+on)?|action\s+taken(?:\s+on)?|reply\s+(?:dated|on)|dropped(?:\s+on)?|closed(?:\s+on)?|disposed(?:\s+on)?)\b[^\n.;]{0,40}?(?:(\d{1,2})[./-](\d{1,2})[./-](20\d{2})|(20\d{2})-(\d{2})-(\d{2}))",
-    )
-    .expect("valid static regex")
+static CLOSURE_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)\b(?:dropped|closed|disposed(?:\s+of)?)\b(?:\s+on)?[\s:–-]*{FOLLOWUP_DATE}"
+    ))
+    .unwrap()
+});
+static INCOMPLETE_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:not|never|cannot|without|to\s+be|will|shall|would|might|may|should|expected|proposed|target|deadline|due|scheduled|planned|tentative(?:ly)?|requested|pending)\b(?:\s+\S+){0,5}\s*$").unwrap()
 });
 static MINISTER_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)ANSWER[\s\S]{0,260}?\(\s*((?:SHRI|SMT\.?|SHRIMATI|DR\.?|PROF\.?|MS\.?|MR\.?|KM\.?|KUMARI|SUSHRI)\s+[A-Za-z][A-Za-z.\s'\-]{2,80}?)\s*\)",
-    )
-    .expect("valid static regex")
-});
-static IR_FULFILMENT_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:laid\s+on|fulfilled\s+on|date\s+of\s+(?:fulfilment|fulfillment|implementation)|implementation\s+report\s*(?:dated|on)?)[^\n]{0,40}?(?:(\d{1,2})[./-](\d{1,2})[./-](20\d{2})|(20\d{2})-(\d{2})-(\d{2}))",
     )
     .expect("valid static regex")
 });
@@ -258,60 +264,41 @@ fn parse_ls_imp_record_no(val: Option<&Value>) -> (Option<String>, Option<NaiveD
     {
         return (None, None);
     }
-    if let Some(caps) = LS_IMP_DATE_RE.captures(&raw) {
-        let d = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
-        let mo = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
-        let y = caps.get(3).and_then(|m| m.as_str().parse::<i32>().ok());
-        let dt = match (y, mo, d) {
-            (Some(yr), Some(m), Some(day)) => NaiveDate::from_ymd_opt(yr, m, day),
-            _ => None,
-        };
-        return (Some(raw), dt);
-    }
-    if let Some(caps) = ANY_ISO_DATE_RE.captures(&raw) {
-        let y = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok());
-        let mo = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
-        let d = caps.get(3).and_then(|m| m.as_str().parse::<u32>().ok());
-        let dt = match (y, mo, d) {
-            (Some(yr), Some(m), Some(day)) => NaiveDate::from_ymd_opt(yr, m, day),
-            _ => None,
-        };
-        return (Some(raw), dt);
-    }
-    (Some(raw), None)
+    let date = LS_IMP_DATE_RE
+        .captures(&raw)
+        .and_then(|caps| parse_followup_date(&caps[1]));
+    (Some(raw), date)
+}
+
+fn parse_followup_date(raw: &str) -> Option<NaiveDate> {
+    ["%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%Y-%m-%d"]
+        .iter()
+        .find_map(|fmt| NaiveDate::parse_from_str(raw, fmt).ok())
+}
+
+fn recorded_action_date(
+    text: &str,
+    event: &Regex,
+    promise: Option<NaiveDate>,
+) -> Option<NaiveDate> {
+    event.captures_iter(text).find_map(|caps| {
+        let start = caps.get(0)?.start();
+        // Inspect only nearby words, even on long unpunctuated PDF pages.
+        let from = text[..start]
+            .char_indices()
+            .rev()
+            .nth(120)
+            .map_or(0, |(i, _)| i);
+        let clause = text[from..start].rsplit(['.', ';', '!', '?', ',']).next()?;
+        if INCOMPLETE_ACTION_RE.is_match(clause) {
+            return None;
+        }
+        parse_followup_date(&caps[1]).filter(|&date| Some(date) != promise)
+    })
 }
 
 fn parse_remarks_date(remarks: Option<&str>, promise_dt: Option<NaiveDate>) -> Option<NaiveDate> {
-    let raw = remarks?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    for caps in REMARKS_FULFILMENT_DATE_RE.captures_iter(raw) {
-        let candidate = if caps.get(1).is_some() {
-            let d = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
-            let mo = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
-            let y = caps.get(3).and_then(|m| m.as_str().parse::<i32>().ok());
-            match (y, mo, d) {
-                (Some(yr), Some(m), Some(day)) => NaiveDate::from_ymd_opt(yr, m, day),
-                _ => None,
-            }
-        } else {
-            let y = caps.get(4).and_then(|m| m.as_str().parse::<i32>().ok());
-            let mo = caps.get(5).and_then(|m| m.as_str().parse::<u32>().ok());
-            let d = caps.get(6).and_then(|m| m.as_str().parse::<u32>().ok());
-            match (y, mo, d) {
-                (Some(yr), Some(m), Some(day)) => NaiveDate::from_ymd_opt(yr, m, day),
-                _ => None,
-            }
-        };
-        if let Some(dt) = candidate {
-            if promise_dt.is_some_and(|pd| dt == pd) {
-                continue;
-            }
-            return Some(dt);
-        }
-    }
-    None
+    recorded_action_date(remarks?, &FULFILMENT_DATE_RE, promise_dt)
 }
 
 fn indian_fy_from_date(dt: Option<NaiveDate>, fallback_session: &str) -> String {
@@ -517,26 +504,10 @@ fn extract_ir_pdf_summary(
     }
 
     let combined = cleaned_pages.join(" ");
-    let mut extracted_date: Option<NaiveDate> = None;
-    if let Some(caps) = IR_FULFILMENT_DATE_RE.captures(&combined) {
-        if let (Some(d), Some(mo), Some(y)) = (caps.get(1), caps.get(2), caps.get(3)) {
-            if let (Ok(yr), Ok(m), Ok(day)) = (
-                y.as_str().parse::<i32>(),
-                mo.as_str().parse::<u32>(),
-                d.as_str().parse::<u32>(),
-            ) {
-                extracted_date = NaiveDate::from_ymd_opt(yr, m, day);
-            }
-        } else if let (Some(y), Some(mo), Some(d)) = (caps.get(4), caps.get(5), caps.get(6)) {
-            if let (Ok(yr), Ok(m), Ok(day)) = (
-                y.as_str().parse::<i32>(),
-                mo.as_str().parse::<u32>(),
-                d.as_str().parse::<u32>(),
-            ) {
-                extracted_date = NaiveDate::from_ymd_opt(yr, m, day);
-            }
-        }
-    }
+    // Page boundaries also separate unrelated captions and dates.
+    let extracted_date = cleaned_pages
+        .iter()
+        .find_map(|page| recorded_action_date(page, &FULFILMENT_DATE_RE, None));
 
     let scrubbed_combined = scrub_pii(&combined);
     let snippet = if let Some(m_sec) = IR_SECTION_RE.find(&scrubbed_combined) {
@@ -1390,6 +1361,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             (!is_placeholder_extension_text(&s)).then_some(s)
         })
     };
+    let remarks = row.get("remarks").and_then(Value::as_str);
     let remarks_clean = {
         let s = clean_parliament_text(&val_to_str(row.get("remarks")), Some(280));
         if s.is_empty() {
@@ -1465,7 +1437,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else if recorded_status == "partly_implemented" {
         followup_date = imp_laid_date
             .or(ir_extracted_date)
-            .or_else(|| parse_remarks_date(remarks_clean.as_deref(), promise_dt));
+            .or_else(|| parse_remarks_date(remarks, promise_dt));
         fulfillment_days = compute_fulfillment_days(followup_date, &mut chronology_error);
         if secondary_role == Some("implementation_report_pdf") && !secondary_pages.is_empty() {
             if ir_text_status == "readable_ir_pdf" && !ir_excerpt.is_empty() {
@@ -1529,7 +1501,8 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             )
         }
     } else if recorded_status == "dropped" {
-        followup_date = parse_remarks_date(remarks_clean.as_deref(), promise_dt);
+        followup_date =
+            remarks.and_then(|text| recorded_action_date(text, &CLOSURE_DATE_RE, promise_dt));
         fulfillment_days = compute_fulfillment_days(followup_date, &mut chronology_error);
         let remark_clause = remarks_clean
             .as_deref()
@@ -1565,7 +1538,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         followup_date = imp_laid_date
             .or(explicit_rs_date)
             .or(ir_extracted_date)
-            .or_else(|| parse_remarks_date(remarks_clean.as_deref(), promise_dt));
+            .or_else(|| parse_remarks_date(remarks, promise_dt));
         fulfillment_days = compute_fulfillment_days(followup_date, &mut chronology_error);
 
         if secondary_role == Some("implementation_report_pdf") && !secondary_pages.is_empty() {
@@ -2357,6 +2330,79 @@ mod tests {
             json!({"as_of_date":"2025-01-01","parliaments_to_do_list":{"assurance_ref":"LS-100","house_code":"LS","ministry":"Finance"}}),
         );
         assert_eq!(run_p6(&[row], &ctx).unwrap().unevaluable_count, 1);
+    }
+
+    #[test]
+    fn parliamentary_dates_require_an_affirmative_completed_action() {
+        for text in [
+            "The statement was not laid on 06/02/2024.",
+            "The assurance will be fulfilled on 2024-03-10.",
+            "Implementation Report: original question dated 01/03/2024.",
+            "To be laid on 20/02/2024 after approval.",
+            "Action taken is pending until 20/02/2024.",
+            "Implementation statement not issued as of 20/02/2024.",
+            "The statement was laid on 100/03/2024.",
+        ] {
+            assert_eq!(parse_remarks_date(Some(text), None), None, "{text}");
+            let page = rec(json!({"text":format!("House committee progress note. {text}")}));
+            assert_eq!(extract_ir_pdf_summary(&[page]).4, None, "{text}");
+        }
+        let expected = NaiveDate::from_ymd_opt(2024, 3, 10);
+        assert_eq!(
+            parse_remarks_date(
+                Some("Not laid on 01/03/2024. Laid before the House on 10/03/2024."),
+                None
+            ),
+            expected
+        );
+        assert_eq!(
+            parse_remarks_date(Some("Implemented on 2024-03-10"), None),
+            expected
+        );
+        assert_eq!(
+            parse_ls_imp_record_no(Some(&json!("SS-1/28/10.03.2024"))).1,
+            expected
+        );
+        assert_eq!(
+            parse_ls_imp_record_no(Some(&json!("SS-1/28/110.03.2024"))).1,
+            None
+        );
+        assert_eq!(
+            parse_ls_imp_record_no(Some(&json!("SS-1/28/2024-03-10"))).1,
+            expected
+        );
+    }
+
+    #[test]
+    fn an_ir_caption_cannot_borrow_a_date_from_the_next_page() {
+        let pages = [
+            rec(json!({"text":"Ministry of Health, statement before the House. Laid on"})),
+            rec(json!({"text":"02/02/2024. Original question and background."})),
+        ];
+        assert_eq!(extract_ir_pdf_summary(&pages).4, None);
+    }
+
+    #[test]
+    fn proposed_or_dropped_dates_cannot_clear_a_fully_implemented_entry() {
+        let ctx = rec(
+            json!({"as_of_date":"2025-01-01","parliaments_to_do_list":{"assurance_ref":"LS-1","house_code":"LS","ministry":"Finance"}}),
+        );
+        for remarks in [
+            "The statement was not laid on 10/01/2024.",
+            "Dropped on 10/01/2024.",
+        ] {
+            let row = rec(
+                json!({"assuNo":"LS-1","date":"2024-01-01","status":"FULLY IMPLEMENTED","impRecordNo":"SS-1/12","remarks":remarks}),
+            );
+            let out = run_p6(&[row], &ctx).unwrap();
+            assert_eq!(out.cleared_count, 0);
+            assert_eq!(out.unevaluable_count, 1);
+        }
+        let row = rec(
+            json!({"assuNo":"LS-1","date":"2024-01-01","status":"FULLY IMPLEMENTED","impRecordNo":"SS-1/12","remarks":format!("{} Laid on 10/01/2024.", "Background. ".repeat(30))}),
+        );
+        let out = run_p6(&[row], &ctx).unwrap();
+        assert_eq!(out.cleared_count, 1);
     }
 
     #[test]
