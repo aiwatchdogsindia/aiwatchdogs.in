@@ -127,10 +127,6 @@ fn title_case(s: &str) -> String {
         .join(" ")
 }
 
-fn to_float(val: Option<&Value>, default: f64) -> f64 {
-    to_float_opt(val).unwrap_or(default)
-}
-
 fn first_num_opt(rec: &Record, keys: &[&str]) -> Option<f64> {
     for key in keys {
         if let Some(v) = to_float_opt(rec.get(*key)) {
@@ -138,10 +134,6 @@ fn first_num_opt(rec: &Record, keys: &[&str]) -> Option<f64> {
         }
     }
     None
-}
-
-fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
-    first_num_opt(rec, keys).unwrap_or(default)
 }
 
 fn safe_int(val: Option<&Value>, default: i64) -> i64 {
@@ -181,10 +173,6 @@ fn to_bool_opt(val: Option<&Value>) -> Option<bool> {
         }
         _ => None,
     }
-}
-
-fn to_bool(val: Option<&Value>, default: bool) -> bool {
-    to_bool_opt(val).unwrap_or(default)
 }
 
 fn val_to_clean_str(val: Option<&Value>) -> String {
@@ -350,15 +338,14 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     };
     let expenditure = expenditure_opt.unwrap_or(0.0);
 
-    let dpr_cost = first_num(rec, &["dpr_cost_inr"], sanctioned_cost);
-    let awarded_cost = first_num(rec, &["awarded_cost_inr"], sanctioned_cost);
+    let dpr_cost = to_float_opt(rec.get("dpr_cost_inr")).filter(|v| *v > 0.0);
+    let awarded_cost = to_float_opt(rec.get("awarded_cost_inr")).filter(|v| *v > 0.0);
 
     let sanctioned_km = first_num_opt(rec, &["sanctioned_km", "LENGTH_OF_ROAD_WORK_SANCTIONED"]);
     let completed_km = first_num_opt(rec, &["completed_km", "LENGTH_OF_ROAD_WORK_COMPLETED"]);
-    let delay_months = to_float(rec.get("delay_months"), 0.0);
-    let dlp_unsat = to_bool(rec.get("dlp_quality_unsatisfactory"), false);
-
-    let audited = clamp_nonneg_finite(sanctioned_cost.max(expenditure).max(dpr_cost).max(0.0));
+    let delay_months = to_float_opt(rec.get("delay_months")).filter(|v| *v >= 0.0);
+    let quality = to_bool_opt(rec.get("dlp_quality_unsatisfactory"));
+    let dlp_unsat = quality == Some(true);
 
     let explicit_fin_pct = to_float_opt(rec.get("financial_progress_pct"));
     let fin_pct: Option<f64> = if let Some(ef) = explicit_fin_pct {
@@ -389,16 +376,16 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     };
 
     let physical_progress_observed = phys_pct.is_some();
-    let low_bid_discount_pct = if dpr_cost > 0.0 && awarded_cost > 0.0 {
-        let disc = ((dpr_cost - awarded_cost) / dpr_cost) * 100.0;
-        if disc.is_finite() {
-            disc
-        } else {
-            0.0
-        }
+    let low_bid_discount_pct = dpr_cost
+        .zip(awarded_cost)
+        .map(|(dpr, award)| ((dpr - award) / dpr) * 100.0)
+        .filter(|d| d.is_finite());
+    let reviewed_dpr = if low_bid_discount_pct.is_some() && delay_months.is_some() {
+        dpr_cost.unwrap_or_default()
     } else {
         0.0
     };
+    let audited = clamp_nonneg_finite(sanctioned_cost.max(expenditure).max(reviewed_dpr));
 
     let mut triggers: Vec<String> = Vec::new();
     let mut gap_fired = false;
@@ -411,14 +398,22 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
             ));
         }
     }
-    if low_bid_discount_pct > 25.0 && delay_months >= 6.0 {
+    let mut extra_evidence = String::new();
+    if let Some((discount, delay)) = low_bid_discount_pct
+        .zip(delay_months)
+        .filter(|(discount, delay)| *discount > 25.0 + 1e-9 && *delay >= 6.0)
+    {
         low_bid_delay_fired = true;
         triggers.push(format!(
-            "low_bid={low_bid_discount_pct:.1}%_below_DPR_with_{delay_months:.0}m_delay"
+            "low_bid={discount:.1}%_below_DPR_with_{delay}m_delay"
+        ));
+        extra_evidence.push_str(&format!(
+            ", award {discount:.1}% below DPR, delay {delay} months"
         ));
     }
     if dlp_unsat {
         triggers.push("NQM/SQM_DLP_quality_unsatisfactory".to_string());
+        extra_evidence.push_str(", DLP quality unsatisfactory");
     }
 
     if triggers.is_empty() {
@@ -483,7 +478,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     let fiscal_year = norm_str(rec.get("fiscal_year"), "Cumulative OMMAS");
 
     let gap_fraction = match (fin_pct, phys_pct) {
-        (Some(fp), Some(pp)) => ((fp - pp) / 100.0).clamp(0.0, 1.0),
+        (Some(fp), Some(pp)) if gap_fired => ((fp - pp) / 100.0).clamp(0.0, 1.0),
         _ => 0.0,
     };
     let exposure = clamp_nonneg_finite(
@@ -600,12 +595,14 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         "physical_progress_observed".into(),
         json!(physical_progress_observed),
     );
+    metrics.insert("dpr_cost_inr".into(), json!(dpr_cost));
+    metrics.insert("awarded_cost_inr".into(), json!(awarded_cost));
     metrics.insert(
         "low_bid_discount_pct".into(),
-        json!(round_dp(low_bid_discount_pct, 2)),
+        json!(low_bid_discount_pct.map(|v| round_dp(v, 2))),
     );
     metrics.insert("delay_months".into(), json!(delay_months));
-    metrics.insert("dlp_quality_unsatisfactory".into(), json!(dlp_unsat));
+    metrics.insert("dlp_quality_unsatisfactory".into(), json!(quality));
     metrics.insert(
         "amount_type".into(),
         json!("cumulative_scheme_expenditure_vs_sanctioned_cost"),
@@ -656,7 +653,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         citations: vec![Citation {
             source_url: safe_citation_url(rec.get("source_url"), "https://ommas.nic.in"),
             excerpt: Some(format!(
-                "PMGSY {work_id} ({aggregate_level}, {entity}): fin={fin_ex}, phys={phys_ex} ({ckm_ex}/{skm_ex} km)"
+                "PMGSY {work_id} ({aggregate_level}, {entity}): fin={fin_ex}, phys={phys_ex} ({ckm_ex}/{skm_ex} km){extra_evidence}"
             )),
             extra: cit_extra,
             ..Default::default()
@@ -1538,6 +1535,56 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn pmgsy_low_bid_requires_the_printed_dpr_and_award_costs() {
+        let rows = [
+            rec(json!({"scheme":"PMGSY","sanctioned_cost_inr":7_000_000,
+                "dpr_cost_inr":10_000_000,"delay_months":8})),
+            rec(json!({"scheme":"PMGSY","sanctioned_cost_inr":10_000_000,
+                "awarded_cost_inr":7_000_000,"delay_months":8})),
+        ];
+        let out = run_m7(&rows, &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 0);
+        assert_eq!(out.unevaluable_count, 2);
+        assert_eq!(out.monetary_audited_inr, 0.0);
+
+        let out = run_m7(
+            &[rec(json!({"scheme":"PMGSY","dpr_cost_inr":10_000_000,
+            "awarded_cost_inr":7_000_000,"delay_months":6,
+            "expenditure_inr":6_000_000,"physical_progress_pct":25,"financial_progress_pct":60}))],
+            &Context::new(),
+        )
+        .unwrap();
+        let lead = &out.leads[0];
+        assert!(lead.title.contains("Low-Bid"));
+        assert_eq!(lead.monetary_exposure_inr, 0.0);
+        assert_eq!(lead.anomaly_metrics["low_bid_discount_pct"], 30.0);
+        assert_eq!(lead.anomaly_metrics["dpr_cost_inr"], 10_000_000.0);
+        assert_eq!(lead.anomaly_metrics["awarded_cost_inr"], 7_000_000.0);
+        assert!(lead.anomaly_metrics["dlp_quality_unsatisfactory"].is_null());
+        let excerpt = lead.citations[0].excerpt.as_deref().unwrap();
+        assert!(
+            excerpt.contains("DPR") && excerpt.contains("30.0%") && excerpt.contains("6 months"),
+            "{excerpt}"
+        );
+    }
+
+    #[test]
+    fn pmgsy_evidence_separates_quality_from_a_non_triggering_progress_gap() {
+        let out=run_m7(&[rec(json!({"scheme":"PMGSY","work_id":"q1","sanctioned_cost_inr":10_000_000,
+            "expenditure_inr":8_000_000,"physical_progress_pct":10,"dlp_quality_unsatisfactory":true}))],
+            &Context::new()).unwrap();
+        let lead = &out.leads[0];
+        assert_eq!(lead.monetary_exposure_inr, 2_000_000.0);
+        assert!(lead.anomaly_metrics["low_bid_discount_pct"].is_null());
+        assert!(lead.anomaly_metrics["delay_months"].is_null());
+        assert!(lead.citations[0]
+            .excerpt
+            .as_deref()
+            .unwrap()
+            .contains("unsatisfactory"));
     }
 
     #[test]
