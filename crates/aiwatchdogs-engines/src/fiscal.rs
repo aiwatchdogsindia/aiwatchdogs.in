@@ -759,6 +759,52 @@ fn treasury_subhead(row: &Record) -> TreasurySubhead {
     ]
 }
 
+// A repeated annual field must agree within the account. Choosing its
+// largest monthly value can turn an uncertain comparison into a lead.
+fn observe_consistent<T: PartialEq>(seen: &mut Option<T>, value: Option<T>) -> bool {
+    match (seen.as_ref(), value) {
+        (_, None) => true,
+        (Some(previous), Some(current)) => *previous == current,
+        (None, Some(current)) => {
+            *seen = Some(current);
+            true
+        }
+    }
+}
+
+#[derive(Default)]
+struct TreasuryAccount {
+    months: HashSet<u32>,
+    be: Option<f64>,
+    re: Option<f64>,
+    waiver: Option<bool>,
+    note: Option<bool>,
+}
+
+impl TreasuryAccount {
+    fn observe(&mut self, rec: &Record, month: u32) -> bool {
+        self.months.insert(month);
+        observe_consistent(
+            &mut self.be,
+            get_inr_opt(rec, "be_inr", "be_crore").filter(|v| *v >= 0.0),
+        ) && observe_consistent(
+            &mut self.re,
+            get_inr_opt(rec, "re_inr", "re_crore").filter(|v| *v >= 0.0),
+        ) && observe_consistent(
+            &mut self.waiver,
+            to_bool_opt(rec.get("mof_waiver_recorded")),
+        ) && observe_consistent(
+            &mut self.note,
+            to_bool_opt(rec.get("pac_explanatory_note_tabled")),
+        )
+    }
+}
+
+fn unanimous(mut values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let first = values.next()??;
+    values.all(|value| value == Some(first)).then_some(first)
+}
+
 fn rollup_monthly_treasury(
     records: &[Record],
     jurisdiction_hint: Option<&str>,
@@ -768,17 +814,14 @@ fn rollup_monthly_treasury(
         ministry_name: String,
         jurisdiction: String,
         fiscal_year: String,
-        be_by_subhead: BTreeMap<TreasurySubhead, f64>,
-        be_unkeyed_by_month: BTreeMap<u32, f64>,
-        re_by_subhead: BTreeMap<TreasurySubhead, f64>,
-        re_unkeyed_by_month: BTreeMap<u32, f64>,
+        accounts: BTreeMap<TreasurySubhead, TreasuryAccount>,
+        incomplete_months: HashSet<u32>,
         actual_inr: f64,
         q4_spend_inr: f64,
         march_spend_inr: f64,
-        months_seen: HashSet<u32>,
         row_indices: Vec<i64>,
         source_url: String,
-        overflowed: bool,
+        invalid: bool,
     }
 
     let mut groups: BTreeMap<(String, String, String, String, String), TreasuryEntry> =
@@ -797,10 +840,6 @@ fn rollup_monthly_treasury(
             continue;
         };
         let amt_opt = to_float_opt(first_non_blank_value(rec, &["Amount", "amount"]));
-        let Some(amt) = amt_opt else {
-            skipped_unevaluable += 1;
-            continue;
-        };
 
         let fy_start = if m_num >= 4 { year_val } else { year_val - 1 };
         let Some(fy_next) = fy_start.checked_add(1) else {
@@ -823,7 +862,6 @@ fn rollup_monthly_treasury(
         );
         let jurisdiction = treasury_jurisdiction(rec, jurisdiction_hint);
         let subhead_key = treasury_subhead(rec);
-        let keyed = subhead_key.iter().any(|s| !s.is_empty());
         let key = (
             jurisdiction.clone(),
             fy_label.clone(),
@@ -836,71 +874,42 @@ fn rollup_monthly_treasury(
             ministry_name: format!("{district} — {major_desc}"),
             jurisdiction,
             fiscal_year: fy_label,
-            be_by_subhead: BTreeMap::new(),
-            be_unkeyed_by_month: BTreeMap::new(),
-            re_by_subhead: BTreeMap::new(),
-            re_unkeyed_by_month: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+            incomplete_months: HashSet::new(),
             actual_inr: 0.0,
             q4_spend_inr: 0.0,
             march_spend_inr: 0.0,
-            months_seen: HashSet::new(),
             row_indices: Vec::new(),
             source_url: safe_citation_url(rec.get("source_url"), ""),
-            overflowed: false,
+            invalid: false,
         });
 
+        let account = entry.accounts.entry(subhead_key).or_default();
+        if !account.observe(rec, m_num) {
+            entry.invalid = true;
+        }
+        let Some(amt) = amt_opt else {
+            entry.incomplete_months.insert(m_num);
+            skipped_unevaluable += 1;
+            continue;
+        };
         let next_act = entry.actual_inr + amt;
         if !next_act.is_finite() {
-            entry.overflowed = true;
+            entry.invalid = true;
         } else {
             entry.actual_inr = next_act;
         }
-        entry.months_seen.insert(m_num);
         let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
         entry
             .row_indices
             .push(if row_i > 0 { row_i } else { (idx + 1) as i64 });
 
-        if let Some(be_opt) = get_inr_opt(rec, "be_inr", "be_crore").filter(|&v| v > 0.0) {
-            if keyed {
-                entry
-                    .be_by_subhead
-                    .entry(subhead_key.clone())
-                    .and_modify(|prev| *prev = prev.max(be_opt))
-                    .or_insert(be_opt);
-            } else {
-                let slot = entry.be_unkeyed_by_month.entry(m_num).or_insert(0.0);
-                let next = *slot + be_opt;
-                if next.is_finite() {
-                    *slot = next;
-                } else {
-                    entry.overflowed = true;
-                }
-            }
-        }
-        if let Some(re_opt) = get_inr_opt(rec, "re_inr", "re_crore").filter(|&v| v > 0.0) {
-            if keyed {
-                entry
-                    .re_by_subhead
-                    .entry(subhead_key)
-                    .and_modify(|prev| *prev = prev.max(re_opt))
-                    .or_insert(re_opt);
-            } else {
-                let slot = entry.re_unkeyed_by_month.entry(m_num).or_insert(0.0);
-                let next = *slot + re_opt;
-                if next.is_finite() {
-                    *slot = next;
-                } else {
-                    entry.overflowed = true;
-                }
-            }
-        }
         if matches!(m_num, 1..=3) {
             let next_q4 = entry.q4_spend_inr + amt;
             if next_q4.is_finite() {
                 entry.q4_spend_inr = next_q4;
             } else {
-                entry.overflowed = true;
+                entry.invalid = true;
             }
         }
         if m_num == 3 {
@@ -908,60 +917,44 @@ fn rollup_monthly_treasury(
             if next_mar.is_finite() {
                 entry.march_spend_inr = next_mar;
             } else {
-                entry.overflowed = true;
+                entry.invalid = true;
             }
         }
     }
 
-    let combine_budget = |by_subhead: &BTreeMap<TreasurySubhead, f64>,
-                          unkeyed: &BTreeMap<u32, f64>|
-     -> Option<f64> {
-        let mut sum = 0.0_f64;
-        let mut any = false;
-        for &v in by_subhead.values() {
-            if !v.is_finite() || !(sum + v).is_finite() {
-                return None;
-            }
-            sum += v;
-            any = true;
-        }
-        if let Some(unkeyed_max) = unkeyed.values().copied().reduce(f64::max) {
-            if !unkeyed_max.is_finite() || !(sum + unkeyed_max).is_finite() {
-                return None;
-            }
-            sum += unkeyed_max;
-            any = true;
-        }
-        any.then_some(sum)
-    };
-
     let mut rolled: Vec<Record> = Vec::new();
     for entry in groups.into_values() {
-        let be_total = combine_budget(&entry.be_by_subhead, &entry.be_unkeyed_by_month);
-        let re_total = combine_budget(&entry.re_by_subhead, &entry.re_unkeyed_by_month);
-        let budget_overflow = (!entry.be_by_subhead.is_empty()
-            || !entry.be_unkeyed_by_month.is_empty())
-            && be_total.is_none()
-            || (!entry.re_by_subhead.is_empty() || !entry.re_unkeyed_by_month.is_empty())
-                && re_total.is_none();
-        if entry.overflowed
-            || budget_overflow
-            || entry.months_seen.is_empty()
+        if entry.row_indices.is_empty() {
+            // Every row has already been counted as unevaluable.
+            continue;
+        }
+        // Only sum an estimate if every contributing account has it.
+        let accounts = &entry.accounts;
+        let be_total: Option<f64> = accounts.values().map(|a| a.be).sum();
+        let re_total: Option<f64> = accounts.values().map(|a| a.re).sum();
+        if entry.invalid
+            || be_total.is_some_and(|v| !v.is_finite())
+            || re_total.is_some_and(|v| !v.is_finite())
             || (entry.actual_inr <= 0.0 && be_total.is_none() && re_total.is_none())
         {
             skipped_unevaluable += 1;
             continue;
         }
-        let quarters_seen: HashSet<u8> = entry
-            .months_seen
-            .iter()
-            .map(|&m| match m {
-                4..=6 => 1,
-                7..=9 => 2,
-                10..=12 => 3,
-                _ => 4,
-            })
-            .collect();
+        // January on one account and February on a second are not
+        // evidence of two fully observed months for their combined head.
+        let covered = |m: &u32| {
+            !entry.incomplete_months.contains(m) && accounts.values().all(|a| a.months.contains(m))
+        };
+        let months_covered = (1..=12).filter(covered).count();
+        let quarters_covered = [1, 4, 7, 10]
+            .into_iter()
+            .filter(|&first| (first..first + 3).all(|m| covered(&m)))
+            .count();
+        let waiver = unanimous(accounts.values().map(|a| a.waiver));
+        let note = unanimous(accounts.values().map(|a| a.note));
+        let mixed_waivers = waiver.is_none() && accounts.values().any(|a| a.waiver == Some(true));
+        let q4 = (!mixed_waivers && (1..=3).all(|m| covered(&m))).then_some(entry.q4_spend_inr);
+        let march = (!mixed_waivers && covered(&3)).then_some(entry.march_spend_inr);
         let mut m = Record::new();
         m.insert("demand_no".into(), json!(entry.demand_no));
         m.insert("ministry_name".into(), json!(entry.ministry_name));
@@ -970,14 +963,13 @@ fn rollup_monthly_treasury(
         m.insert("be_inr".into(), json!(be_total));
         m.insert("re_inr".into(), json!(re_total));
         m.insert("actual_inr".into(), json!(entry.actual_inr));
-        m.insert("q4_spend_inr".into(), json!(entry.q4_spend_inr));
-        m.insert("march_spend_inr".into(), json!(entry.march_spend_inr));
-        m.insert("months_covered".into(), json!(entry.months_seen.len()));
-        m.insert("quarters_covered".into(), json!(quarters_seen.len()));
-        m.insert(
-            "full_year_coverage".into(),
-            json!(entry.months_seen.len() == 12),
-        );
+        m.insert("q4_spend_inr".into(), json!(q4));
+        m.insert("march_spend_inr".into(), json!(march));
+        m.insert("months_covered".into(), json!(months_covered));
+        m.insert("quarters_covered".into(), json!(quarters_covered));
+        m.insert("full_year_coverage".into(), json!(months_covered == 12));
+        m.insert("mof_waiver_recorded".into(), json!(waiver));
+        m.insert("pac_explanatory_note_tabled".into(), json!(note));
         m.insert("is_monthly_rollup".into(), json!(true));
         m.insert("row_indices".into(), json!(entry.row_indices));
         m.insert("source_url".into(), json!(entry.source_url));
@@ -1276,6 +1268,9 @@ fn normalize_policystack_schemes(records: &[Record]) -> Vec<Record> {
             m.insert("demand_no".into(), json!(demand_no));
             if let Some(complete) = full_year_coverage(rec) {
                 m.insert("full_year_coverage".into(), json!(complete));
+            }
+            for field in ["mof_waiver_recorded", "pac_explanatory_note_tabled"] {
+                m.insert(field.into(), json!(to_bool_opt(rec.get(field))));
             }
             m.insert("ministry_name".into(), json!(display));
             m.insert("jurisdiction".into(), json!("Union of India"));
@@ -3727,6 +3722,122 @@ mod tests {
             assert!(out.leads.is_empty(), "{year} {month}");
             assert_eq!(out.unevaluable_count, 1);
             assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+    }
+
+    fn treasury_row(month: &str, account: &str, amount: f64) -> Record {
+        let year = if matches!(month, "Jan" | "Feb" | "Mar") {
+            2025
+        } else {
+            2024
+        };
+        rec(
+            json!({"District":"Central","Major Head":"2210","Sub Head":account,
+            "Year":year,"Month":month,"Amount":amount,"be_inr":100}),
+        )
+    }
+
+    #[test]
+    fn treasury_never_fills_in_a_missing_quarter_or_march_with_zero() {
+        let jan = treasury_row("Jan", "A", 40.);
+        let out = run_m5(std::slice::from_ref(&jan), &Context::new()).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.unevaluable_count, 1);
+        let over = treasury_row("Apr", "A", 160.);
+        let out = run_m5(&[over], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        for key in [
+            "q4_spend_inr",
+            "march_spend_inr",
+            "q4_share_pct",
+            "march_share_pct",
+        ] {
+            assert!(out.leads[0].anomaly_metrics[key].is_null(), "{key}");
+        }
+        let out = run_m5(
+            &[
+                jan,
+                treasury_row("Feb", "A", 0.),
+                treasury_row("Mar", "A", 0.),
+            ],
+            &Context::new(),
+        )
+        .unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].anomaly_metrics["q4_spend_inr"], 40.);
+        assert_eq!(out.leads[0].anomaly_metrics["march_spend_inr"], 0.);
+    }
+
+    #[test]
+    fn treasury_coverage_is_complete_only_for_months_seen_for_each_subhead() {
+        let rows = [
+            "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb", "Mar",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, m)| treasury_row(m, if i < 6 { "A" } else { "B" }, 1.))
+        .collect::<Vec<_>>();
+        let out = run_m5(&rows, &Context::new()).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.unevaluable_count, 1);
+        let (rolled, _) = rollup_monthly_treasury(&rows, None);
+        assert_eq!(rolled[0]["full_year_coverage"], false);
+        assert!(rolled[0]["q4_spend_inr"].is_null());
+        assert!(rolled[0]["march_spend_inr"].is_null());
+    }
+
+    #[test]
+    fn treasury_does_not_compare_spending_to_partial_or_conflicting_budgets() {
+        let april = treasury_row("Apr", "A", 90.);
+        let mut may = treasury_row("May", "A", 90.);
+        may.insert("be_inr".into(), json!(120));
+        let mut other = treasury_row("Apr", "B", 90.);
+        other.remove("be_inr");
+        for rows in [[april.clone(), may], [april, other]] {
+            let out = run_m5(&rows, &Context::new()).unwrap();
+            assert!(out.leads.is_empty());
+            assert_eq!(out.unevaluable_count, 1);
+            assert_eq!(out.monetary_audited_inr, 0.);
+        }
+    }
+
+    #[test]
+    fn treasury_and_scheme_preserve_waivers_and_pac_evidence() {
+        let mut march = treasury_row("Mar", "A", 30.);
+        march.insert("mof_waiver_recorded".into(), json!(true));
+        let out = run_m5(&[march], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 0);
+        assert_eq!(out.unevaluable_count, 1);
+
+        let mut april = treasury_row("Apr", "A", 300. * INR_CRORE);
+        april.insert("be_inr".into(), json!(100. * INR_CRORE));
+        april.insert("pac_explanatory_note_tabled".into(), json!(false));
+        let scheme = rec(
+            json!({"scheme_id":"example","budget_allocated_cr":100,"budget_spent_cr":300,"pac_explanatory_note_tabled":false}),
+        );
+        for row in [april, scheme] {
+            let out = run_m5(&[row], &Context::new()).unwrap();
+            assert_eq!(out.leads.len(), 1);
+            assert_eq!(
+                out.leads[0].anomaly_metrics["pac_explanatory_note_missing"],
+                true
+            );
+        }
+    }
+
+    #[test]
+    fn treasury_one_missing_contribution_keeps_march_incomplete() {
+        let mut unknown = treasury_row("Mar", "A", 0.);
+        unknown.insert("Amount".into(), json!("NA"));
+        for rows in [
+            [treasury_row("Mar", "A", 20.), unknown.clone()],
+            [unknown.clone(), treasury_row("Mar", "A", 20.)],
+            [treasury_row("Mar", "B", 40.), unknown],
+        ] {
+            let out = run_m5(&rows, &Context::new()).unwrap();
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 0);
+            assert_eq!(out.unevaluable_count, 2);
         }
     }
 
