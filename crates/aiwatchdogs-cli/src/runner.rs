@@ -846,6 +846,11 @@ pub fn pid_is_alive(pid: u32, expected_start_time: Option<u64>, expires_at: Opti
     }
 }
 
+fn lease_note_matches(note: &Map<String, Value>, hub: &str, handle: &str) -> bool {
+    note.get("hub").and_then(Value::as_str) == Some(hub)
+        && note.get("handle").and_then(Value::as_str) == Some(handle)
+}
+
 fn lease_owner_is_alive(note: &Map<String, Value>) -> bool {
     let Some(pid_u64) = note.get("pid").and_then(Value::as_u64) else {
         return false;
@@ -3328,12 +3333,24 @@ impl AgentRunner {
             return;
         };
 
+        let can_replace = |path: &Path| {
+            Self::read_lease_note(path).is_none_or(|existing| {
+                if !lease_note_matches(&existing, hub_origin, handle) {
+                    return false;
+                }
+                if existing.get("manual").and_then(Value::as_bool) == Some(true) {
+                    return is_expired_iso(existing.get("expires_at").and_then(Value::as_str));
+                }
+                existing.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+                    || !lease_owner_is_alive(&existing)
+            })
+        };
         if let Some(path) = per_lease_path {
             if let Some(parent) = path.parent() {
                 let is_sym = fs::symlink_metadata(parent)
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false);
-                if !is_sym && ensure_private_dir(parent, true).is_ok() {
+                if !is_sym && ensure_private_dir(parent, true).is_ok() && can_replace(path) {
                     let _ = atomic_write_text_0600(path, &payload);
                 }
             }
@@ -3343,17 +3360,8 @@ impl AgentRunner {
             let is_sym = fs::symlink_metadata(legacy)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
-            if !is_sym {
-                let owned_by_live_sibling = Self::read_lease_note(legacy)
-                    .map(|existing| {
-                        let owner_pid = existing.get("pid").and_then(Value::as_u64);
-                        owner_pid.map(|p| p != u64::from(pid)).unwrap_or(false)
-                            && lease_owner_is_alive(&existing)
-                    })
-                    .unwrap_or(false);
-                if !owned_by_live_sibling {
-                    let _ = atomic_write_text_0600(legacy, &payload);
-                }
+            if !is_sym && can_replace(legacy) {
+                let _ = atomic_write_text_0600(legacy, &payload);
             }
         }
     }
@@ -3397,7 +3405,7 @@ impl AgentRunner {
         .await;
     }
 
-    fn unlink_note_if_safe(path: &Path, lease_id: Option<&str>) {
+    fn unlink_note_if_safe(path: &Path, lease_id: Option<&str>, hub_origin: &str, handle: &str) {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
@@ -3405,6 +3413,9 @@ impl AgentRunner {
             return;
         }
         if let Some(note) = Self::read_lease_note(path) {
+            if !lease_note_matches(&note, hub_origin, handle) {
+                return;
+            }
             if let Some(owner_pid) = note.get("pid").and_then(Value::as_u64) {
                 if owner_pid != u64::from(std::process::id()) && lease_owner_is_alive(&note) {
                     return;
@@ -3440,7 +3451,7 @@ impl AgentRunner {
                 if let (Some(lid), Some(direct)) =
                     (lease_id.as_deref(), direct_per_lease.as_deref())
                 {
-                    Self::unlink_note_if_safe(direct, Some(lid));
+                    Self::unlink_note_if_safe(direct, Some(lid), &hub_origin, &handle);
                 }
                 let prefix = format!("{}.", Self::safe_lease_slug(&handle, 40));
                 if let Ok(entries) = fs::read_dir(&leases_dir) {
@@ -3452,35 +3463,29 @@ impl AgentRunner {
                         if !name.ends_with(".lease") || !name.starts_with(&prefix) {
                             continue;
                         }
-                        let note = Self::read_lease_note(&entry);
                         if let Some(lid) = lease_id.as_deref() {
-                            if note
+                            if Self::read_lease_note(&entry)
                                 .as_ref()
                                 .and_then(|n| n.get("lease_id"))
                                 .and_then(Value::as_str)
                                 .map(str::trim)
-                                == Some(lid)
+                                != Some(lid)
                             {
-                                Self::unlink_note_if_safe(&entry, Some(lid));
+                                continue;
                             }
-                        } else if note.is_none()
-                            || note
-                                .as_ref()
-                                .map(|n| {
-                                    n.get("hub").and_then(Value::as_str).unwrap_or("") == hub_origin
-                                        && n.get("handle").and_then(Value::as_str).unwrap_or("")
-                                            == handle
-                                })
-                                .unwrap_or(false)
-                        {
-                            Self::unlink_note_if_safe(&entry, None);
                         }
+                        Self::unlink_note_if_safe(
+                            &entry,
+                            lease_id.as_deref(),
+                            &hub_origin,
+                            &handle,
+                        );
                     }
                 }
             }
         }
         if let Some(legacy) = legacy_path {
-            Self::unlink_note_if_safe(&legacy, lease_id.as_deref());
+            Self::unlink_note_if_safe(&legacy, lease_id.as_deref(), &hub_origin, &handle);
         }
     }
 
@@ -3574,67 +3579,46 @@ impl AgentRunner {
 
             let safe_handle_prefix = format!("{}.", Self::safe_lease_slug(&handle, 40));
             let mut active_siblings: Vec<Value> = Vec::new();
-            let mut to_recover: Vec<(PathBuf, String)> = Vec::new();
-
+            let mut protected = HashSet::new();
+            let mut to_recover: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
             for (path, is_legacy) in candidates {
-                let note = Self::read_lease_note(&path);
-                if let Some(ref n) = note {
-                    if n.get("manual").and_then(Value::as_bool) == Some(true) {
-                        let exp = n.get("expires_at").and_then(Value::as_str);
-                        if is_expired_iso(exp) {
-                            Self::unlink_note_if_safe(&path, None);
-                        }
-                        continue;
+                let Some(note) = Self::read_lease_note(&path) else {
+                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if is_legacy || name.starts_with(&safe_handle_prefix) {
+                        Self::unlink_note_if_safe(&path, None, &hub_origin, &handle);
                     }
-                    if let Some(owner_pid) = n.get("pid").and_then(Value::as_u64) {
-                        if owner_pid != u64::from(std::process::id()) && lease_owner_is_alive(n) {
-                            let same_handle = n.get("hub").and_then(Value::as_str).unwrap_or("")
-                                == hub_origin
-                                && n.get("handle").and_then(Value::as_str).unwrap_or("") == handle;
-                            if is_legacy || same_handle {
-                                active_siblings.push(json!({
-                                    "pid": owner_pid,
-                                    "lease_id": n.get("lease_id").cloned().unwrap_or(Value::Null),
-                                }));
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                let lease_id = note
-                    .as_ref()
-                    .and_then(|n| n.get("lease_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let same_identity = note
-                    .as_ref()
-                    .map(|n| {
-                        n.get("hub").and_then(Value::as_str).unwrap_or("") == hub_origin
-                            && n.get("handle").and_then(Value::as_str).unwrap_or("") == handle
-                    })
-                    .unwrap_or(false);
-
-                if !is_legacy {
-                    if note.is_some() && !same_identity {
-                        continue;
-                    }
-                    if lease_id.is_empty() || lease_id.len() > 128 {
-                        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        if note.is_some() || fname.starts_with(&safe_handle_prefix) {
-                            Self::unlink_note_if_safe(&path, None);
-                        }
-                        continue;
-                    }
-                } else if lease_id.is_empty() || lease_id.len() > 128 || !same_identity {
-                    Self::unlink_note_if_safe(&path, None);
+                    continue;
+                };
+                if !lease_note_matches(&note, &hub_origin, &handle) {
                     continue;
                 }
-
-                to_recover.push((path, lease_id));
+                let id = note
+                    .get("lease_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if id.is_empty() || id.len() > 128 {
+                    Self::unlink_note_if_safe(&path, None, &hub_origin, &handle);
+                    continue;
+                }
+                if note.get("manual").and_then(Value::as_bool) == Some(true) {
+                    if is_expired_iso(note.get("expires_at").and_then(Value::as_str)) {
+                        Self::unlink_note_if_safe(&path, Some(id), &hub_origin, &handle);
+                    } else {
+                        protected.insert(id.to_owned());
+                    }
+                    continue;
+                }
+                if lease_owner_is_alive(&note) {
+                    protected.insert(id.to_owned());
+                    active_siblings.push(json!({"pid":note["pid"],"lease_id":id}));
+                    continue;
+                }
+                to_recover.entry(id.to_owned()).or_default().push(path);
             }
+            // The legacy file and per-process directory may disagree. Decide
+            // only after checking every copy, regardless of scan order.
+            to_recover.retain(|id, _| !protected.contains(id));
             (active_siblings, to_recover)
         })
         .await;
@@ -3650,21 +3634,10 @@ impl AgentRunner {
         }
 
         let mut recovered_any = false;
-        let mut seen_lease_ids: HashSet<String> = HashSet::new();
-
-        for (path, lease_id) in to_recover {
-            if seen_lease_ids.contains(&lease_id) {
-                if !self.unreleased_leases.lock().iter().any(|x| x == &lease_id) {
-                    let lid_c = lease_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        Self::unlink_note_if_safe(&path, Some(&lid_c));
-                    })
-                    .await;
-                }
+        for (lease_id, paths) in to_recover {
+            if self.active_lease_id.lock().as_deref() == Some(&lease_id) {
                 continue;
             }
-            seen_lease_ids.insert(lease_id.clone());
-
             let released = self
                 .release(
                     &lease_id,
@@ -3680,8 +3653,12 @@ impl AgentRunner {
                 continue;
             };
             let lid_c = lease_id.clone();
+            let hub = self.config.normalized_hub_origin();
+            let handle = self.config.handle.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                Self::unlink_note_if_safe(&path, Some(&lid_c));
+                for path in paths {
+                    Self::unlink_note_if_safe(&path, Some(&lid_c), &hub, &handle);
+                }
             })
             .await;
             if rel_val.get("status").and_then(Value::as_str) != Some("gone") {
@@ -4592,13 +4569,15 @@ impl AgentRunner {
                         // files off the Tokio worker thread on HTTP 410.
                         let p1 = per_lease_note_path.clone();
                         let p2 = legacy_note_path.clone();
+                        let hub = hub_origin.clone();
+                        let handle = handle_name.clone();
                         let lid_c = lease_id_owned.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             if let Some(ref p) = p1 {
-                                Self::unlink_note_if_safe(p, Some(&lid_c));
+                                Self::unlink_note_if_safe(p, Some(&lid_c), &hub, &handle);
                             }
                             if let Some(ref p) = p2 {
-                                Self::unlink_note_if_safe(p, Some(&lid_c));
+                                Self::unlink_note_if_safe(p, Some(&lid_c), &hub, &handle);
                             }
                         })
                         .await;
@@ -8836,6 +8815,62 @@ mod tests {
             )
             .await
             .is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn recovery_defers_to_active_owners_across_duplicate_notes() {
+        for manual in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (runner, server) = confirmation_runner(tmp.path()).await;
+            let lease = "lse-protected";
+            runner.note_lease(lease, Some("2099-12-01T00:00:00Z"));
+            let path = runner.per_lease_note_path(lease).unwrap();
+            let legacy = runner.legacy_lease_note_path().unwrap();
+            let mut note = AgentRunner::read_lease_note(&path).unwrap();
+            if manual {
+                note.insert("manual".into(), json!(true));
+                note.remove("pid");
+                std::fs::write(&path, json!(note).to_string()).unwrap();
+            }
+            note.remove("manual");
+            note.insert("pid".into(), json!(999_999_999u64));
+            std::fs::write(&legacy, json!(note).to_string()).unwrap();
+            assert!(!runner.recover_interrupted_lease().await, "manual={manual}");
+            assert!(path.exists());
+            std::fs::remove_file(&path).unwrap();
+            // The mock endpoint gives 404 for an already gone lease.
+            assert!(runner.recover_interrupted_lease().await);
+            assert!(!legacy.exists());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_same_handle_foreign_hub_notes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (runner, server) = confirmation_runner(tmp.path()).await;
+        runner.note_lease("lse-same", Some("2099-12-01T00:00:00Z"));
+        let path = runner.per_lease_note_path("lse-same").unwrap();
+        let legacy = runner.legacy_lease_note_path().unwrap();
+        let mut note = AgentRunner::read_lease_note(&path).unwrap();
+        note.insert("pid".into(), json!(999_999_999u64));
+        note.insert("hub".into(), json!("https://unrelated.example"));
+        for p in [&path, &legacy] {
+            std::fs::write(p, json!(note).to_string()).unwrap();
+        }
+        assert!(!runner.recover_interrupted_lease().await);
+        assert!(legacy.exists());
+        runner.note_lease("lse-same", Some("2099-12-02T00:00:00Z"));
+        for p in [&path, &legacy] {
+            assert_eq!(
+                AgentRunner::read_lease_note(p).unwrap()["hub"],
+                "https://unrelated.example"
+            );
+        }
+        runner.clear_lease_note(Some("lse-same"));
+        assert!(path.exists());
+        assert!(legacy.exists());
         server.abort();
     }
 
