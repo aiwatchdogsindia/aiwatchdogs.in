@@ -1195,18 +1195,25 @@ fn normalize_policystack_schemes(records: &[Record]) -> Vec<Record> {
             let fallback_sid = format!("scheme_{}", idx + 1);
             let sid = norm_str(rec.get("scheme_id"), &fallback_sid);
             let display = scheme_display_name(&sid);
-            let fy = norm_str(rec.get("fiscal_year"), "2023-24");
-            let fy_label = if fy.to_uppercase().starts_with("FY") {
+            let fy = norm_str(rec.get("fiscal_year"), "");
+            let fy_label = if fy.is_empty() {
+                "Unspecified".to_string()
+            } else if fy.to_uppercase().starts_with("FY") {
                 fy.clone()
             } else {
                 format!("FY {fy}")
             };
             let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
             let mut m = Record::new();
-            m.insert(
-                "demand_no".into(),
-                json!(format!("SCHEME-{}-{fy}", sid.to_uppercase())),
-            );
+            let mut demand_no = format!("SCHEME-{}", sid.to_uppercase());
+            if !fy.is_empty() {
+                demand_no.push('-');
+                demand_no.push_str(&fy);
+            }
+            m.insert("demand_no".into(), json!(demand_no));
+            if let Some(complete) = full_year_coverage(rec) {
+                m.insert("full_year_coverage".into(), json!(complete));
+            }
             m.insert("ministry_name".into(), json!(display));
             m.insert("jurisdiction".into(), json!("Union of India"));
             m.insert("fiscal_year".into(), json!(fy_label));
@@ -1259,12 +1266,14 @@ fn eval_cga_monthly_accounts(
         ));
         let fallback_d = format!("CGA-{}", idx + 1);
         let demand_no = neutralize_text(&norm_str(rec.get("demand_no"), &fallback_d));
-        let fy = norm_str(rec.get("fiscal_year"), "FY 2024-25");
+        let fy = norm_str(rec.get("fiscal_year"), "Unspecified");
         let safe_fy = neutralize_text(&fy);
-        let period = neutralize_text(&norm_str(rec.get("report_period"), "Mid-Year"));
-        let months_elapsed_opt: Option<i64> = to_float_opt(rec.get("months_elapsed_fy"))
-            .map(|f| f.round() as i64)
-            .filter(|&m| (1..=12).contains(&m));
+        let months_elapsed_opt =
+            to_int_opt(rec.get("months_elapsed_fy")).filter(|m| (1..=12).contains(m));
+        let default_period = months_elapsed_opt
+            .map(|months| format!("month {months} of the fiscal year"))
+            .unwrap_or_else(|| "the reporting date".to_string());
+        let period = neutralize_text(&norm_str(rec.get("report_period"), &default_period));
         let be_inr = get_inr(rec, "be_inr", "be_crore");
         let actual_opt = get_inr_opt(rec, "actual_inr", "actual_crore");
 
@@ -1439,8 +1448,8 @@ fn eval_cga_monthly_accounts(
             entity_name: entity.clone(),
             jurisdiction: "Union of India".to_string(),
             fiscal_year: safe_fy.clone(),
-            fiscal_year_start: Some(safe_fy.clone()),
-            fiscal_year_end: Some(safe_fy),
+            fiscal_year_start: (fy != "Unspecified").then(|| safe_fy.clone()),
+            fiscal_year_end: (fy != "Unspecified").then_some(safe_fy),
             source_locator: Some(format!("row={row_id}")),
             amount_type: Some("budget_provisional_actuals_vs_be".to_string()),
             monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_inr, 2)),
@@ -1483,7 +1492,7 @@ fn eval_cga_monthly_accounts(
     };
     let audited_out = clamp_nonneg_finite(round_dp(total_audited, 2));
     let summary_text = format!(
-        "M5 scanned {} CGA monthly account rows (INR {} Cr audited): {lead_note}, {cleared_count} cleared row(s).",
+        "M5 scanned {} CGA monthly account rows (INR {} Cr audited): {lead_note}, {cleared_count} cleared row(s), {unevaluable_count} unevaluable row(s).",
         records.len(),
         format_commas_2(audited_out / INR_CRORE)
     );
@@ -1527,6 +1536,48 @@ fn is_policystack_schema_row(rec: &Record) -> bool {
 }
 
 /// M5: March Rush (Q4 > 33% or March > 15% per GFR Rule 62(3)) & >25% same-year BE/RE vs Actuals variance.
+// No coverage metadata is common for annual estimates. Using actuals
+// as the annual denominator requires positive evidence of coverage,
+// with every supplied period field in agreement.
+fn full_year_coverage(rec: &Record) -> Option<bool> {
+    let mut complete = false;
+    for (key, expected) in [
+        ("months_covered", 12),
+        ("quarters_covered", 4),
+        ("months_elapsed", 12),
+        ("months_elapsed_fy", 12),
+    ] {
+        if let Some(value) = first_non_blank_value(rec, &[key]) {
+            if to_int_opt(Some(value)) != Some(expected) {
+                return Some(false);
+            }
+            complete = true;
+        }
+    }
+    for key in ["full_year_coverage", "is_full_year"] {
+        if let Some(value) = first_non_blank_value(rec, &[key]) {
+            if to_bool_opt(Some(value)) != Some(true) {
+                return Some(false);
+            }
+            complete = true;
+        }
+    }
+    if complete
+        || (1..=4).all(|q| {
+            get_inr_opt(
+                rec,
+                &format!("q{q}_spend_inr"),
+                &format!("q{q}_spend_crore"),
+            )
+            .is_some()
+        })
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
     if let Some(fail) = digest_gate_failure_engine_output("M5", records, ctx, "budget_expenditure")
     {
@@ -1647,37 +1698,9 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             });
         let has_annual_denom = annual_denom_opt.is_some();
 
-        let months_covered_opt = to_float_opt(rec.get("months_covered"));
-        let quarters_covered_opt = to_float_opt(rec.get("quarters_covered"));
-        let months_elapsed_opt = to_float_opt(first_non_blank_value(
-            rec,
-            &["months_elapsed", "months_elapsed_fy"],
-        ));
-        let full_year_flag = to_bool_opt(first_non_blank_value(
-            rec,
-            &["full_year_coverage", "is_full_year"],
-        ));
-        let has_all_four_quarters_cols = (1..=4).all(|q| {
-            let k1 = format!("q{q}_spend_inr");
-            let k2 = format!("q{q}_spend_crore");
-            get_inr_opt(rec, &k1, &k2).is_some()
-        });
-
-        let actual_has_full_year = if full_year_flag == Some(false) {
-            false
-        } else if let Some(mc) = months_covered_opt {
-            mc >= 12.0
-        } else if let Some(qc) = quarters_covered_opt {
-            qc >= 4.0
-        } else if let Some(me) = months_elapsed_opt {
-            me >= 12.0
-        } else {
-            full_year_flag == Some(true) || has_all_four_quarters_cols
-        };
-        let actual_is_partial_year = full_year_flag == Some(false)
-            || months_covered_opt.is_some_and(|mc| mc < 12.0)
-            || quarters_covered_opt.is_some_and(|qc| qc < 4.0)
-            || months_elapsed_opt.is_some_and(|me| me < 12.0);
+        let coverage = full_year_coverage(rec);
+        let actual_has_full_year = coverage == Some(true);
+        let actual_is_partial_year = coverage == Some(false);
 
         let (alloc_inr, allocation_basis) = if let (true, Some(re)) = (has_re_pos, re_inr) {
             (re, "revised_estimate")
@@ -2171,7 +2194,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let audited_out = clamp_nonneg_finite(round_dp(total_audited, 2));
     let summary_text = format!(
         "M5 scanned {} evaluable budget/expenditure accounts (INR {:.2} Cr audited): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s).",
-        working_records.len(),
+        total_detected + cleared_count,
         audited_out / INR_CRORE
     );
 
@@ -3265,6 +3288,86 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn m5_scheme_input_preserves_period_evidence_and_missing_years() {
+        let out = run_m5(&[
+            rec(json!({"scheme_id":"midyear", "budget_allocated_cr":100, "budget_spent_cr":50, "months_covered":6})),
+            rec(json!({"scheme_id":"complete", "budget_allocated_cr":100, "budget_spent_cr":50})),
+        ], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.unevaluable_count, 1);
+        let lead = &out.leads[0];
+        assert_eq!(lead.fiscal_year, "Unspecified");
+        assert_eq!(lead.fiscal_year_start, None);
+        assert!(!lead.anomaly_metrics["demand_no"]
+            .as_str()
+            .unwrap()
+            .contains("2023-24"));
+    }
+
+    #[test]
+    fn m5_inconsistent_coverage_cannot_supply_the_annual_denominator() {
+        for mut record in [
+            json!({"months_covered":12,"quarters_covered":3}),
+            json!({"months_covered":12,"months_elapsed_fy":6}),
+            json!({"months_elapsed":12,"months_elapsed_fy":6}),
+            json!({"full_year_coverage":true,"is_full_year":false}),
+            json!({"full_year_coverage":true,"months_covered":"unknown"}),
+            json!({"quarters_covered":4.5}),
+            json!({"months_covered":12.1}),
+            json!({"months_elapsed_fy":13}),
+        ] {
+            record["actual_inr"] = json!(1000);
+            record["q4_spend_inr"] = json!(500);
+            let out = run_m5(&[rec(record.clone())], &Context::new()).unwrap();
+            assert_eq!(out.unevaluable_count, 1, "{record}");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+        let records = [
+            rec(
+                json!({"actual_inr":1000,"q4_spend_inr":500,"months_covered":"12","quarters_covered":4,"is_full_year":true}),
+            ),
+            rec(json!({"be_inr":1000,"actual_inr":1500,"months_covered":6})),
+            rec(json!({"actual_inr":1000,"q4_spend_inr":500,"months_covered":9})),
+        ];
+        let out = run_m5(&records, &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 2);
+        assert_eq!(out.unevaluable_count, 1);
+        assert!(out.engine_meta["summary"]
+            .as_str()
+            .unwrap()
+            .contains("2 evaluable"));
+    }
+
+    #[test]
+    fn m5_elapsed_months_are_discrete_and_unrecorded_dates_remain_unknown() {
+        for duration in [json!(8.8), json!(9.1), json!(12.4), json!("9.45")] {
+            let out = run_m5(
+                &[rec(json!({
+                    "record_type":"cga_monthly_account","entity_name":"Capital Expenditure",
+                    "be_crore":10000, "actual_crore":6000, "months_elapsed_fy":duration
+                }))],
+                &Context::new(),
+            )
+            .unwrap();
+            assert_eq!(out.unevaluable_count, 1, "{duration}");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 0);
+        }
+        let out = run_m5(
+            &[rec(json!({
+                "record_type":"cga_monthly_account","entity_name":"Capital Expenditure",
+                "be_crore":10000, "actual_crore":6000, "months_elapsed_fy":"9"
+            }))],
+            &Context::new(),
+        )
+        .unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].fiscal_year, "Unspecified");
+        assert!(!out.leads[0].summary.contains("Mid-Year"));
     }
 
     #[test]
