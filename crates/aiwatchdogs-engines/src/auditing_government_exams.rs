@@ -160,16 +160,37 @@ static QUOTE_DOUBLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\u{201c}\u{201d}\u{201e}\u{201f}]").expect("valid static regex")
 });
 
+// A calendar month or year has no fixed number of days. Only the
+// schedule-to-event dates can establish an exact day count for those spans.
 static DELAY_DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(\d{1,4})\s*[-]?\s*(days?|weeks?|months?|years?)\b")
-        .expect("valid static regex")
+    Regex::new(r"(?i)\b([0-9]+(?:,+[0-9]+)*)\s*-?\s*(days?|weeks?)\b").expect("valid duration")
 });
-
-static DELAY_CONTEXT_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+static DELAY_BEFORE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:postpon(?:ed|ement|ing)|defer(?:red|ment|ring)?|reschedul(?:ed|ing)|re-?schedul(?:ed|ing)|delay(?:ed|ing|s)?|extend(?:ed|ing|s)?|extension|re-?exam(?:ination)?|re-?test|held\s+after|conducted\s+after|shifted\s+by|pushed\s+back|later\s+than|overdue|pending\s+for|after\s+a\s+gap\s+of|gap\s+of|interval\s+of|late\s+by)\b",
+        r"(?ix)\b(?:
+        (?:postponed|deferred|re-?scheduled|delayed|shifted|pushed\s+back|overdue|late)
+            (?:\s+(?:by|for))? |
+        (?:postponement|deferment|delay|rescheduling)(?:\s+(?:of|was|is|by|for))? |
+        (?:held|conducted)\s+after
+    )\s*:?\s*(?:a\s+(?:period|gap)\s+of\s+)?$",
     )
-    .expect("valid static regex")
+    .expect("valid delay prefix")
+});
+static DELAY_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ix)^\s*(?:of\s+)?(?:delay|postponement|deferment|overdue|late|later\s+than\s+(?:scheduled|planned|announced))\b")
+        .expect("valid delay suffix")
+});
+static NON_DELAY_BEFORE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ix)(?:\b(?:no|not|never|neither|nor|without|may|might|could|would|should|if|proposed|
+        possible|requests?|requested|seeking|sought|denied|rejected|rumou?rs?|approximately|about|around|
+        up\s+to|less\s+than|more\s+than|at\s+most|between|registration|applications?|fees?|payment)\b[^,;.!?\n]{0,75}|
+        \d\s*(?:to|[-/,:+])\s*)$").expect("valid unsupported delay prefix")
+});
+static NON_DELAY_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ix)^\s*(?:
+        (?:to|and|or|[-/+])\s*\d |
+        [^,;.!?\n]{0,50}\b(?:denied|rejected|unfounded|incorrect|false|ruled\s+out|not\s+(?:approved|granted|accepted|confirmed))\b
+    )").expect("valid unsupported delay suffix")
 });
 
 static NON_DELAY_BOILERPLATE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1428,51 +1449,41 @@ fn printed_count(number: &str, unit: Option<&str>) -> Option<i64> {
     to_int_opt(Some(&Value::String(format!("{number}e{exponent}"))))
 }
 
+fn mask_dates_and_times(text: &str) -> String {
+    let folded = nfkc_compat_fold(text);
+    let normalized = DASH_VARIANTS_RE.replace_all(&folded, "-");
+    // Leave a separator when masking a date. Removing it completely could
+    // attach an adjacent number to a label on the other side of the date.
+    let s0 = P9_REF_ORDINAL_RE.replace_all(&normalized, " | ");
+    let s1 = P9_REF_ISO_RE.replace_all(&s0, " | ");
+    let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " | ");
+    let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " | ");
+    let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " | ");
+    TIME_SPAN_RE.replace_all(&s4, " | ").into_owned()
+}
+
 fn verify_delay_days(delay_days: i64, text: &str) -> bool {
     if delay_days <= 0 {
         return false;
     }
-    let folded = nfkc_compat_fold(text);
-    let s0 = P9_REF_ORDINAL_RE.replace_all(&folded, "$1");
-    let s1 = P9_REF_ISO_RE.replace_all(&s0, " ");
-    let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " ");
-    let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " ");
-    let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " ");
-    let masked = TIME_SPAN_RE.replace_all(&s4, " ");
-
+    let masked = mask_dates_and_times(text);
     for caps in DELAY_DURATION_RE.captures_iter(&masked) {
         let Some(num_m) = caps.get(1) else { continue };
         let Some(unit_m) = caps.get(2) else { continue };
         let start = num_m.start();
         let end = unit_m.end();
-        // Reject decimal fractions ("1.5 years"), slash/date fragments ("3/5 days"),
-        // hyphen-attached numbers ("ID-5 days" / "-5 days"), and ratio/clock fragments ("1:5 days").
-        let prev_char = masked[..start].chars().next_back();
-        let prev_prev_char = masked[..start].chars().rev().nth(1);
-        let bad_prefix = match prev_char {
-            Some('.' | '/' | '-') => true,
-            Some(':') => prev_prev_char.is_some_and(|c| c.is_ascii_digit()),
-            _ => false,
-        };
-        if bad_prefix {
+        if masked[..start].ends_with(['.', '/', '-', ',']) {
             continue;
         }
-        let Ok(n) = num_m.as_str().parse::<i64>() else {
+        let Some(n) = printed_count(num_m.as_str(), None) else {
             continue;
         };
-        let unit = unit_m.as_str().to_ascii_lowercase();
-        let matched = if unit.starts_with("day") {
-            (n - delay_days).abs() <= 1
-        } else if unit.starts_with("week") {
-            (n.saturating_mul(7) - delay_days).abs() <= 3
-        } else if unit.starts_with("month") {
-            (n.saturating_mul(30) - delay_days).abs() <= 15
-        } else if unit.starts_with("year") {
-            (n.saturating_mul(365) - delay_days).abs() <= 30
+        let factor = if unit_m.as_str().starts_with(['w', 'W']) {
+            7
         } else {
-            false
+            1
         };
-        if !matched {
+        if n.checked_mul(factor) != Some(delay_days) {
             continue;
         }
         // Enforce sentence-scoped delay context and reject boilerplate durations
@@ -1498,10 +1509,12 @@ fn verify_delay_days(delay_days: i64, text: &str) -> bool {
         {
             continue;
         }
-        if !DELAY_CONTEXT_CUE_RE.is_match(&masked[ctx_start..ctx_end]) {
-            continue;
+        if (DELAY_BEFORE_RE.is_match(local_before) || DELAY_AFTER_RE.is_match(local_after))
+            && !NON_DELAY_BEFORE_RE.is_match(local_before)
+            && !NON_DELAY_AFTER_RE.is_match(local_after)
+        {
+            return true;
         }
-        return true;
     }
     false
 }
@@ -1510,16 +1523,7 @@ fn verify_affected_candidates(count: i64, text: &str) -> bool {
     if count <= 0 {
         return false;
     }
-    let folded = nfkc_compat_fold(text);
-    let normalized = DASH_VARIANTS_RE.replace_all(&folded, "-");
-    // Leave a separator when masking a date. Removing it completely could
-    // attach an adjacent number to a label on the other side of the date.
-    let s0 = P9_REF_ORDINAL_RE.replace_all(&normalized, " | ");
-    let s1 = P9_REF_ISO_RE.replace_all(&s0, " | ");
-    let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " | ");
-    let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " | ");
-    let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " | ");
-    let masked = TIME_SPAN_RE.replace_all(&s4, " | ");
+    let masked = mask_dates_and_times(text);
     for caps in CANDIDATE_NUM_SCALE_RE.captures_iter(&masked) {
         if printed_count(&caps[1], caps.get(2).map(|u| u.as_str())) != Some(count) {
             continue;
@@ -3193,14 +3197,14 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let verified_outcome_text = scoped_text(outcome_segments, outcome_page_hint, &outcome_tokens);
 
     // Verify explicit positive delay_days across ALL non-flawless disruption types:
-    // - When event_dt >= sched_dt, require |delay_days - (event_dt - sched_dt)| <= 1 day, or
+    // - When event_dt >= sched_dt, require the exact calendar-day difference or
     //   an explicit context-verified delay duration in outcome_segments (never schedule boilerplate).
     // - When event_dt < sched_dt, delay_days cannot be derived from dates and must be verified
     //   in outcome_segments.
     if disruption_type != "flawless_conduct" {
         if let Some(d) = delay_days.filter(|&d| d > 0) {
             let derived_delay = (event_dt - sched_dt).num_days();
-            let date_verified = event_dt >= sched_dt && (d - derived_delay).abs() <= 1;
+            let date_verified = d == derived_delay;
             if !date_verified && !verify_delay_days(d, &verified_outcome_text) {
                 meta.insert("claimed_delay_days".into(), json!(d));
                 meta.insert("derived_delay_days".into(), json!(derived_delay));
@@ -4830,6 +4834,92 @@ mod tests {
             out_unloaded.engine_meta.get("reason"),
             Some(&json!("secondary_document_unloaded"))
         );
+    }
+
+    #[test]
+    fn only_an_affirmative_exact_delay_can_override_the_event_dates() {
+        for (days, source) in [
+            (90, "The exam was not delayed by 90 days."),
+            (90, "There was no delay of 90 days."),
+            (90, "A delay of 90 days was ruled out."),
+            (90, "The request for postponement by 90 days was denied."),
+            (90, "The test may be postponed by 90 days."),
+            (
+                90,
+                "The exam was postponed and applicants have 90 days to respond.",
+            ),
+            (
+                90,
+                "Because of the delay, candidates can submit forms for 90 days.",
+            ),
+            (90, "The test was delayed by 30-90 days."),
+            (90, "The delay was 90 to 120 days."),
+            (90, "The test was postponed by 89 days."),
+            (90, "The test was postponed by 3 months."),
+            (90, "The exam was delayed by 1,090 days."),
+            (90, "The application deadline was postponed by 90 days."),
+            (90, "The exam was postponed by 90 days or 100 days."),
+            (90, "The exam was delayed by 90 days and 2 weeks."),
+            (60, "A delay of 59 days was recorded."),
+            (60, "The exam was deferred by 2 months."),
+            (60, "The exam was delayed by up to 60 days."),
+            (15, "The exam was postponed by 2 weeks."),
+            (1, "The test was delayed by 0 days."),
+        ] {
+            assert!(!verify_delay_days(days, source), "{source}");
+        }
+        for (days, source) in [
+            (90, "The examination was postponed by 90 days."),
+            (
+                90,
+                "The examination was rescheduled after a delay of 90 days.",
+            ),
+            (
+                90,
+                "A 90-day delay in conducting the examination was reported.",
+            ),
+            (90, "The examination was held 90 days later than scheduled."),
+            (90, "Postponed for a period of 90 days."),
+            (
+                90,
+                "No further delay is expected. The exam was postponed by 90 days.",
+            ),
+            (90, "The exam was delayed by 90 days, not 60 days."),
+            (14, "The exam was deferred for 2 weeks."),
+            (1090, "The exam was delayed by 1,090 days."),
+        ] {
+            assert!(verify_delay_days(days, source), "{source}");
+        }
+    }
+
+    #[test]
+    fn one_day_mismatch_cannot_change_the_delay_severity() {
+        let mut spec = base_spec("delayed", "administrative_or_logistical", false);
+        spec.insert("is_anchor_case".into(), json!(false));
+        spec.insert("scheduled_date".into(), json!("2024-04-21"));
+        spec.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "21.04.2024"]),
+        );
+        let records = [page_rec("primary", "UGC-NET scheduled on 21.04.2024 was delayed to 19.06.2024 due to administrative reasons.", None)];
+        for days in [59, 60] {
+            spec.insert("delay_days".into(), json!(days));
+            let mut ctx = Map::new();
+            ctx.insert(
+                "auditing_government_exams".into(),
+                Value::Object(spec.clone()),
+            );
+            let out = run_p9(&records, &ctx).unwrap();
+            if days == 59 {
+                assert_eq!(out.leads[0].severity, Severity::Medium);
+            } else {
+                assert!(out.leads.is_empty());
+                assert_eq!(
+                    out.engine_meta.get("reason"),
+                    Some(&json!("delay_days_date_mismatch"))
+                );
+            }
+        }
     }
 
     #[test]
