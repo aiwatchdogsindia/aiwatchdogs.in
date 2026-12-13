@@ -2050,9 +2050,9 @@ impl DeskService {
             file_sig_async("host-scopes.json"),
         );
 
-        // Previously cached W1 summaries included unfiltered legacy keys.
+        // W1 summary fields evolve independently of other project types.
         let projection = if method.eq_ignore_ascii_case("W1") {
-            "w1-public-v2|"
+            "w1-public-v3|"
         } else {
             ""
         };
@@ -2872,7 +2872,13 @@ impl DeskService {
             .into_iter()
             .map(|k| {
                 let (o, no, u, na) = ck_stats.get(&k).copied().unwrap_or((0, 0, 0, 0));
-                let eval_total = o + no + u;
+                // Keep the legacy distribution over applicable hosts. The assessed
+                // rate excludes unknown results as well as exemptions.
+                let assessed = o + no;
+                let assessed_pct = |count: i64| {
+                    (assessed > 0).then(|| round2(count as f64 * 100.0 / assessed as f64))
+                };
+                let eval_total = assessed + u;
                 let all_total = eval_total + na;
                 let (obs_pct, not_obs_pct, unass_pct, na_pct) = if all_total == 0 {
                     // VF-H04: Never fabricate 0.0% compliance for unrun checks (`row_total == 0`).
@@ -2916,7 +2922,10 @@ impl DeskService {
                     "unassessable": u,
                     "not_applicable": na,
                     "applicable_count": eval_total,
-                    "measured": eval_total > 0,
+                    "assessed_count": assessed,
+                    "assessed_observed_pct": assessed_pct(o),
+                    "assessed_not_observed_pct": assessed_pct(no),
+                    "measured": assessed > 0,
                     "observed_pct": obs_pct,
                     "not_observed_pct": not_obs_pct,
                     "unassessable_pct": unass_pct,
@@ -7970,7 +7979,7 @@ mod tests {
             {"domain":"alpha.gov.in","outcome":"observed","checks":{"open_data_link":"observed","hindi_english_bilingual":"not_observed","bilingual_unicode":"observed","email":"observed"}},
             {"domain":"beta.gov.in","outcome":"observed","checks":{"open_data_link":"not_observed","hindi_english_bilingual":"observed","bilingual_unicode":"not_observed","telephone":"observed"}},
             {"domain":"bsf.gov.in","outcome":"observed","checks":{"open_data_link":"not_observed","bilingual_unicode":"not_observed","rti_link":"observed"}},
-            {"domain":"unavailable.gov.in","outcome":"unassessable","reason":"fetch_failed","checks":{"open_data_link":"unassessable","hindi_english_bilingual":"unassessable","bilingual_unicode":"unassessable","telephone":"unassessable","rti_link":"unassessable"}}
+            {"domain":"unavailable.gov.in","outcome":"unassessable","reason":"fetch_failed","checks":{"hsts_header":"unassessable","open_data_link":"unassessable","hindi_english_bilingual":"unassessable","bilingual_unicode":"unassessable","telephone":"unassessable","rti_link":"unassessable"}}
         ]});
         let previous = json!({"observations":[{"domain":"www.alpha.gov.in","outcome":"observed","checks":{"open_data_link":"not_observed","bilingual_unicode":"not_observed"}}]});
         for (id, at, report) in [
@@ -8068,6 +8077,24 @@ mod tests {
         assert_eq!(open["observed"], 1);
         assert_eq!(open["not_observed"], 2);
         assert_eq!(open["unassessable"], 1);
+        assert_eq!(open["applicable_count"], 4);
+        assert_eq!(open["observed_pct"], 25.0);
+        assert_eq!(open["assessed_count"], 3);
+        assert_eq!(open["assessed_observed_pct"], 33.33);
+        assert_eq!(open["assessed_not_observed_pct"], 66.67);
+        assert_eq!(open["measured"], true);
+
+        let unavailable = audit["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["key"] == "hsts_header")
+            .unwrap();
+        assert_eq!(unavailable["unassessable"], 1);
+        assert_eq!(unavailable["assessed_count"], 0);
+        assert!(unavailable["assessed_observed_pct"].is_null());
+        assert!(unavailable["assessed_not_observed_pct"].is_null());
+        assert_eq!(unavailable["measured"], false);
     }
 
     #[tokio::test]
