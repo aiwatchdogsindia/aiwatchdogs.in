@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use futures_util::{stream, StreamExt};
 use parking_lot::Mutex;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -32,7 +32,9 @@ use url::Url;
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::metrics::metric_leaves;
-use aiwatchdogs_core::models::{AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS};
+use aiwatchdogs_core::models::{
+    AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS, METHODOLOGY_CONTEXT_OWNERS,
+};
 use aiwatchdogs_core::numbers::within_tolerance;
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
@@ -237,23 +239,6 @@ pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "max_parse_rows",
     "max_pdf_pages",
     "max_pdf_chars",
-];
-
-/// Methodology-scoped context blocks (mirrors `aiwatchdogs-projects/src/schema.rs`, `CP-11`).
-/// Foreign blocks are stripped before passing context to `loader.rs` or deterministic engines.
-const METHODOLOGY_CONTEXT_OWNERS: &[(&str, &str)] = &[
-    ("budget_lines", "P1"),
-    ("union_budget", "UB1"),
-    ("reading", "R1"),
-    ("discovery", "S1"),
-    ("cross_check", "X1"),
-    ("one_road_two_bills", "OR1"),
-    ("one_teacher_five_grades", "P5"),
-    ("parliaments_to_do_list", "P6"),
-    ("only_one_bid", "P7"),
-    ("sovereign_lies", "P8"),
-    ("auditing_government_exams", "P9"),
-    ("innocent_but_locked_up", "P10"),
 ];
 
 pub const CRITICAL_SEMANTIC_METRIC_KEYS: &[&str] = &[
@@ -1226,22 +1211,10 @@ pub fn extract_observed_secondary_sha256(dataset: &LoadedDataset) -> String {
     String::new()
 }
 
-/// Validate an `YYYY-MM-DD` (or ISO-8601 date-prefixed) string as a real calendar date
-/// that is NOT in the future relative to UTC today (`VB-H45`).
+/// Keep the worker's UTC cutoff on the same reporting date used for replay.
 fn parse_valid_non_future_as_of_date(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() < 10 || !trimmed.is_char_boundary(10) {
-        return None;
-    }
-    if trimmed.len() > 10 && !matches!(trimmed.as_bytes()[10], b'T' | b't' | b' ' | b'Z' | b'z') {
-        return None;
-    }
-    let date_part = &trimmed[..10];
-    let parsed = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
-    if parsed > Utc::now().date_naive() {
-        return None;
-    }
-    Some(date_part.to_string())
+    let parsed = aiwatchdogs_engines::parse_reporting_date(raw)?;
+    (parsed <= Utc::now().date_naive()).then(|| parsed.to_string())
 }
 
 pub fn extract_as_of_date(
@@ -1249,7 +1222,6 @@ pub fn extract_as_of_date(
     finding: Option<&Map<String, Value>>,
     default_today_utc: bool,
 ) -> Option<String> {
-    let ctx = payload.get("context").and_then(Value::as_object);
     let f_obj = finding.or_else(|| payload.get("finding").and_then(Value::as_object));
     let f_trace = f_obj
         .and_then(|f| f.get("agent_trace"))
@@ -1260,24 +1232,16 @@ pub fn extract_as_of_date(
 
     // VB-H45: Server-pinned task payload dates strictly take precedence over untrusted finding fields,
     // and any invalid or future date beyond UTC today is rejected.
-    let candidates = [
-        payload.get("as_of_date").and_then(Value::as_str),
-        ctx.and_then(|c| c.get("as_of_date"))
-            .and_then(Value::as_str),
-        f_obj
-            .and_then(|f| f.get("as_of_date"))
-            .and_then(Value::as_str),
-        f_trace
-            .and_then(|t| t.get("as_of_date"))
-            .and_then(Value::as_str),
-        f_metrics
-            .and_then(|m| m.get("as_of_date"))
-            .and_then(Value::as_str),
-    ];
-    for cand in candidates.into_iter().flatten() {
-        if let Some(valid) = parse_valid_non_future_as_of_date(cand) {
-            return Some(valid);
-        }
+    let finding_dates = [f_obj, f_trace, f_metrics]
+        .into_iter()
+        .flatten()
+        .filter_map(|obj| obj.get("as_of_date"));
+    if let Some(valid) = aiwatchdogs_engines::task_reporting_dates(payload)
+        .chain(finding_dates)
+        .filter_map(Value::as_str)
+        .find_map(parse_valid_non_future_as_of_date)
+    {
+        return Some(valid);
     }
     if default_today_utc {
         return Some(Utc::now().format("%Y-%m-%d").to_string());
@@ -1442,22 +1406,21 @@ pub fn build_task_context_for_methodology(
             .or_insert_with(|| Value::String(expected_sec));
     }
 
-    if let Some(date) = as_of_date {
-        if let Some(valid) = parse_valid_non_future_as_of_date(date) {
-            ctx.insert("as_of_date".to_string(), Value::String(valid));
-        } else {
-            ctx.remove("as_of_date");
-        }
-    } else if let Some(existing_date) = ctx
-        .get("as_of_date")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    {
-        if let Some(valid) = parse_valid_non_future_as_of_date(&existing_date) {
-            ctx.insert("as_of_date".to_string(), Value::String(valid));
-        } else {
-            ctx.remove("as_of_date");
-        }
+    let date = match as_of_date {
+        Some(raw) => parse_valid_non_future_as_of_date(raw),
+        None => aiwatchdogs_engines::task_reporting_dates(payload)
+            .filter_map(Value::as_str)
+            .find_map(parse_valid_non_future_as_of_date)
+            .or_else(|| {
+                ctx.get("as_of_date")
+                    .and_then(Value::as_str)
+                    .and_then(parse_valid_non_future_as_of_date)
+            }),
+    };
+    if let Some(valid) = date {
+        ctx.insert("as_of_date".to_string(), Value::String(valid));
+    } else {
+        ctx.remove("as_of_date");
     }
 
     for forbidden in FORBIDDEN_CONTEXT_KEYS {
@@ -8901,6 +8864,52 @@ mod tests {
             }
         }
         server.abort();
+    }
+
+    #[test]
+    fn reporting_cutoff_matches_the_engine_and_honors_saved_task_dates() {
+        for bad in [
+            "2025-01-01Tbad",
+            "2025-01-01T34:65:00",
+            "2025-01-01 extra",
+            "2025-01-01Zjunk",
+        ] {
+            assert_eq!(parse_valid_non_future_as_of_date(bad), None, "{bad}");
+        }
+        for (stamp, expected) in [
+            ("2025-01-01T19:00:00Z", "2025-01-02"),
+            ("2025-01-01 23:45:00", "2025-01-01"),
+            ("2025-01-01", "2025-01-01"),
+        ] {
+            let payload = json!({"as_of_date":stamp});
+            let canonical = build_canonical_fingerprint_context(&payload);
+            let parsed = extract_as_of_date(payload.as_object().unwrap(), None, false);
+            assert_eq!(parsed.as_deref(), Some(expected));
+            assert_eq!(canonical["as_of_date"], expected);
+        }
+        let snapshot = json!({"audit_context_fields":{"as_of_date":"2025-01-03"},"finding":{"as_of_date":"2025-02-20"}});
+        assert_eq!(
+            extract_as_of_date(snapshot.as_object().unwrap(), None, false).as_deref(),
+            Some("2025-01-03")
+        );
+        let fallback = json!({"as_of_date":"2099-10-01","context":{"as_of_date":"2025-01-01"}});
+        let task = build_task_context_for_methodology(
+            fallback.as_object().unwrap(),
+            Some("M1"),
+            false,
+            None,
+            false,
+        );
+        assert_eq!(task["as_of_date"], "2025-01-01");
+        let malformed = json!({"context":{"as_of_date":{"extra":42}}});
+        let task = build_task_context_for_methodology(
+            malformed.as_object().unwrap(),
+            Some("M1"),
+            false,
+            None,
+            false,
+        );
+        assert!(!task.contains_key("as_of_date"));
     }
 
     #[test]

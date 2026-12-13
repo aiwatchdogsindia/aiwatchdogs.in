@@ -16,6 +16,23 @@ pub fn valid_p8_event_date(date: &chrono::NaiveDate) -> bool {
     ((1947, 8, 15)..=(2027, 12, 31)).contains(&(date.year(), date.month(), date.day()))
 }
 
+/// Context blocks reserved for one methodology, shared by catalog validation,
+/// the CLI and deterministic engines.
+pub const METHODOLOGY_CONTEXT_OWNERS: &[(&str, &str)] = &[
+    ("budget_lines", "P1"),
+    ("union_budget", "UB1"),
+    ("reading", "R1"),
+    ("discovery", "S1"),
+    ("cross_check", "X1"),
+    ("one_road_two_bills", "OR1"),
+    ("one_teacher_five_grades", "P5"),
+    ("parliaments_to_do_list", "P6"),
+    ("only_one_bid", "P7"),
+    ("sovereign_lies", "P8"),
+    ("auditing_government_exams", "P9"),
+    ("innocent_but_locked_up", "P10"),
+];
+
 /// Top-level audit task fields that supplement its nested engine/loader context.
 pub const AUDIT_CONTEXT_FIELDS: &[&str] = &[
     "retrieval_url",

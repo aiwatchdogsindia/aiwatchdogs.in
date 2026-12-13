@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
+use aiwatchdogs_core::models::METHODOLOGY_CONTEXT_OWNERS;
 use aiwatchdogs_core::safety::{
     is_classified_sensitive_key, normalize_sensitive_key, scan_forbidden_terms,
     scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
@@ -5228,26 +5229,6 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                             ));
                         }
                     }
-                    const METHODOLOGY_CONTEXT_OWNERS: &[(&str, &str)] = &[
-                        ("budget_lines", "P1"),
-                        ("union_budget", UNION_BUDGET_METHODOLOGY),
-                        ("reading", READING_EXTRACTION_METHODOLOGY),
-                        ("discovery", SWARM_DISCOVERY_METHODOLOGY),
-                        ("cross_check", SWARM_CROSS_CHECK_METHODOLOGY),
-                        ("one_road_two_bills", ONE_ROAD_TWO_BILLS_METHODOLOGY),
-                        (
-                            "one_teacher_five_grades",
-                            ONE_TEACHER_FIVE_GRADES_METHODOLOGY,
-                        ),
-                        ("parliaments_to_do_list", PARLIAMENTS_TO_DO_LIST_METHODOLOGY),
-                        ("only_one_bid", ONLY_ONE_BID_METHODOLOGY),
-                        ("sovereign_lies", SOVEREIGN_LIES_METHODOLOGY),
-                        (
-                            "auditing_government_exams",
-                            AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
-                        ),
-                        ("innocent_but_locked_up", INNOCENT_BUT_LOCKED_UP_METHODOLOGY),
-                    ];
                     for &(blk_key, owner_code) in METHODOLOGY_CONTEXT_OWNERS {
                         if ctx.get(blk_key).is_some_and(|v| !v.is_null())
                             && code != Some(owner_code)

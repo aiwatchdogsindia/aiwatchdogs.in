@@ -8,12 +8,14 @@
 
 use std::sync::OnceLock;
 
-use chrono::{DateTime, FixedOffset, NaiveDate};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use aiwatchdogs_core::models::{AuditLead, Citation, EngineRunResult, AUDIT_CONTEXT_FIELDS};
+use aiwatchdogs_core::models::{
+    AuditLead, Citation, EngineRunResult, AUDIT_CONTEXT_FIELDS, METHODOLOGY_CONTEXT_OWNERS,
+};
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
     compute_sha256, lint_lead_neutrality, sanitize_external_neutrality_text, scan_forbidden_terms,
@@ -225,20 +227,6 @@ fn lookup_dispatchable(code: &str) -> Option<&'static CatalogEntry> {
 
 fn lookup_catalog(code: &str) -> Option<&'static CatalogEntry> {
     CATALOG.iter().find(|e| e.code == code)
-}
-
-fn nested_spec_key(code: &str) -> Option<&'static str> {
-    match code {
-        "UB1" => Some("union_budget"),
-        "OR1" => Some("one_road_two_bills"),
-        "P5" => Some("one_teacher_five_grades"),
-        "P6" => Some("parliaments_to_do_list"),
-        "P7" => Some("only_one_bid"),
-        "P8" => Some("sovereign_lies"),
-        "P9" => Some("auditing_government_exams"),
-        "P10" => Some("innocent_but_locked_up"),
-        _ => None,
-    }
 }
 
 fn engine_module_sha256(code: &str) -> Option<&'static str> {
@@ -617,50 +605,89 @@ pub(crate) fn first_non_blank_value<'a>(
     None
 }
 
-pub(crate) fn normalize_as_of_date_val(val: Option<&Value>) -> Option<String> {
-    let text = match val {
-        None | Some(Value::Null) => return None,
-        Some(Value::String(s)) => s.trim().to_string(),
-        Some(other) => other.to_string().trim().to_string(),
-    };
-    if text.is_empty() {
-        return None;
-    }
-    if let Some(ist_date) = parse_rfc3339_date_ist(&text) {
-        return Some(ist_date.format("%Y-%m-%d").to_string());
-    }
-    let raw = text.split('T').next().unwrap_or(&text).trim();
-    for fmt in ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"] {
-        if let Ok(d) = NaiveDate::parse_from_str(raw, fmt) {
-            return Some(d.format("%Y-%m-%d").to_string());
-        }
-    }
-    None
+/// Convert offset timestamps to India time. Local dates and times already
+/// describe the reporting calendar. Never accept just a timestamp prefix.
+pub fn parse_reporting_date(raw: &str) -> Option<NaiveDate> {
+    let text = raw.trim();
+    parse_rfc3339_date_ist(text)
+        .or_else(|| {
+            ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
+                .iter()
+                .find_map(|fmt| NaiveDate::parse_from_str(text, fmt).ok())
+        })
+        .or_else(|| {
+            [
+                "%Y-%m-%dT%H:%M:%S%.f",
+                "%Y-%m-%d %H:%M:%S%.f",
+                "%Y-%m-%dT%H:%M",
+                "%Y-%m-%d %H:%M",
+            ]
+            .iter()
+            .find_map(|fmt| {
+                NaiveDateTime::parse_from_str(text, fmt)
+                    .ok()
+                    .map(|dt| dt.date())
+            })
+        })
 }
 
-fn resolve_as_of_date(code: &str, ctx: &Context) -> Option<String> {
-    if let Some(top) = normalize_as_of_date_val(ctx.get("as_of_date")) {
-        return Some(top);
+pub(crate) fn normalize_as_of_date_val(val: Option<&Value>) -> Option<String> {
+    parse_reporting_date(val?.as_str()?).map(|date| date.to_string())
+}
+
+/// Server-provided cutoffs in priority order, before any worker-supplied fields.
+pub fn task_reporting_dates(payload: &Map<String, Value>) -> impl Iterator<Item = &Value> {
+    [
+        Some(payload),
+        payload.get("context").and_then(Value::as_object),
+        payload
+            .get("audit_context_fields")
+            .and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|obj| first_non_blank_value(obj, &["as_of_date"]))
+}
+
+fn invalid_cutoff() -> EngineError {
+    EngineError::InvalidContext("as_of_date must be a complete calendar date or timestamp".into())
+}
+
+fn resolve_as_of_date(code: &str, ctx: &Context) -> Result<Option<String>, EngineError> {
+    let top = first_non_blank_value(ctx, &["as_of_date"]);
+    if let Some(date) = normalize_as_of_date_val(top) {
+        return Ok(Some(date));
     }
-    if let Some(spec_key) = nested_spec_key(code) {
-        if let Some(spec) = ctx.get(spec_key).and_then(Value::as_object) {
-            if let Some(nested) = normalize_as_of_date_val(spec.get("as_of_date")) {
-                return Some(nested);
-            }
-        }
+    let own = METHODOLOGY_CONTEXT_OWNERS
+        .iter()
+        .find_map(|&(key, owner)| (owner == code).then_some(key))
+        .and_then(|key| ctx.get(key))
+        .and_then(Value::as_object)
+        .and_then(|obj| first_non_blank_value(obj, &["as_of_date"]));
+    if let Some(date) = normalize_as_of_date_val(own) {
+        return Ok(Some(date));
     }
+    // Legacy snapshots also stored the cutoff under arbitrary metadata keys.
+    // Only consider generic rule context, in deterministic key order.
     let mut keys: Vec<&String> = ctx.keys().collect();
     keys.sort();
     for key in keys {
-        if let Some(obj) = ctx.get(key).and_then(Value::as_object) {
-            if obj.contains_key("as_of_date") {
-                if let Some(nested) = normalize_as_of_date_val(obj.get("as_of_date")) {
-                    return Some(nested);
-                }
-            }
+        if NON_RULE_CONTEXT_KEYS.contains(&key.as_str())
+            || STRIPPED_ENGINE_CTX_KEYS.contains(&key.as_str())
+            || METHODOLOGY_CONTEXT_OWNERS
+                .iter()
+                .any(|&(block, _)| block == key)
+        {
+            continue;
+        }
+        if let Some(date) = normalize_as_of_date_val(ctx[key].get("as_of_date")) {
+            return Ok(Some(date));
         }
     }
-    None
+    if top.is_some() || own.is_some() {
+        return Err(invalid_cutoff());
+    }
+    Ok(None)
 }
 
 fn canonicalize_value(val: &Value) -> Value {
@@ -743,9 +770,14 @@ pub fn get_engine_fingerprint(
         return Err(EngineError::UnknownMethodology(code.to_string()));
     };
 
-    let normalized_as_of = as_of_override
-        .map(|s| normalize_as_of_date_val(Some(&Value::String(s.to_string()))))
-        .unwrap_or_else(|| resolve_as_of_date(&norm_code, ctx));
+    let normalized_as_of = match as_of_override {
+        Some(raw) => Some(
+            parse_reporting_date(raw)
+                .ok_or_else(invalid_cutoff)?
+                .to_string(),
+        ),
+        None => resolve_as_of_date(&norm_code, ctx)?,
+    };
     let rule_cfg = canonical_rule_config(ctx);
     let cfg_json = canonical_json_string(&Value::Object(rule_cfg.clone()));
     let config_hash = compute_sha256(cfg_json.as_bytes());
@@ -801,12 +833,10 @@ pub fn get_engine_fingerprint(
 /// Mirrors `aiwatchdogs_cli::runner::build_task_context` for rule-affecting keys so
 /// `reproduce_suite`, `get_engine_script_hash`, and live CLI `run_engine` compute identical
 /// `script_hash` values across every manifest task:
-/// 1. Starts from `payload.context` (excluding runner-stripped non-rule transport/limit keys,
-///    while preserving normalized `as_of_date` so `resolve_as_of_date` hashes it into
-///    `combined_hash` while `canonical_rule_config` still excludes it from `config_hash`).
-/// 2. Promotes non-null top-level `AUDIT_CONTEXT_FIELDS` (and `as_of_date`) from
-///    `payload.audit_context_fields` (or `payload` directly) when absent from `payload.context`.
-/// 3. Clamps `max_rows` (`1..=50_000`) and `max_leads` (`1..=50`) identically to `runner`.
+/// 1. Starts from `payload.context` excluding non-rule transport and limit keys.
+/// 2. Uses the first valid task reporting date in the worker's priority order.
+///    Promotes other non-null audit fields from the snapshot or payload when absent.
+/// 3. Clamps `max_rows` and `max_leads` identically to the worker.
 pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value> {
     let mut ctx = Map::new();
     let Some(payload_obj) = payload.as_object() else {
@@ -815,12 +845,6 @@ pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value
 
     if let Some(nested) = payload_obj.get("context").and_then(Value::as_object) {
         for (k, v) in nested {
-            if k == "as_of_date" {
-                if let Some(norm) = normalize_as_of_date_val(Some(v)) {
-                    ctx.insert("as_of_date".to_string(), Value::String(norm));
-                }
-                continue;
-            }
             if !STRIPPED_ENGINE_CTX_KEYS.contains(&k.as_str())
                 && !NON_RULE_CONTEXT_KEYS.contains(&k.as_str())
             {
@@ -833,14 +857,13 @@ pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value
         .get("audit_context_fields")
         .and_then(Value::as_object)
         .unwrap_or(payload_obj);
-    if !ctx.contains_key("as_of_date") {
-        if let Some(norm) = normalize_as_of_date_val(
-            inputs
-                .get("as_of_date")
-                .or_else(|| payload_obj.get("as_of_date")),
-        ) {
-            ctx.insert("as_of_date".to_string(), Value::String(norm));
-        }
+    if let Some(date) =
+        task_reporting_dates(payload_obj).find_map(|v| normalize_as_of_date_val(Some(v)))
+    {
+        ctx.insert("as_of_date".into(), Value::String(date));
+    } else if let Some(raw) = task_reporting_dates(payload_obj).next() {
+        // Keep explicit invalid cutoffs visible to run_engine and hash validation.
+        ctx.insert("as_of_date".into(), raw.clone());
     }
     for &key in AUDIT_CONTEXT_FIELDS {
         if STRIPPED_ENGINE_CTX_KEYS.contains(&key) || NON_RULE_CONTEXT_KEYS.contains(&key) {
@@ -1376,7 +1399,7 @@ pub fn run_engine(
     }
     clamp_limit_keys(&mut effective_ctx);
 
-    let normalized_as_of = resolve_as_of_date(&norm_code, &effective_ctx);
+    let normalized_as_of = resolve_as_of_date(&norm_code, &effective_ctx)?;
     if let Some(aod) = &normalized_as_of {
         effective_ctx.insert("as_of_date".into(), Value::String(aod.clone()));
     } else {
@@ -1607,6 +1630,55 @@ mod tests {
         assert!(!is_supported_methodology("W1"));
         assert!(!is_supported_methodology("R1"));
         assert!(!is_supported_methodology("UNKNOWN"));
+    }
+
+    #[test]
+    fn reporting_cutoff_requires_complete_dates_but_keeps_valid_nested_fallbacks() {
+        for bad in [
+            "2025-01-01Tgarbage",
+            "2025-01-01T34:65:00",
+            "2025-01-01T",
+            "2025-01-01T12:45:00+99:00",
+        ] {
+            let mut ctx = Context::new();
+            ctx.insert("as_of_date".into(), json!(bad));
+            assert!(
+                normalize_as_of_date_val(ctx.get("as_of_date")).is_none(),
+                "{bad}"
+            );
+            assert!(matches!(
+                run_engine("M1", &[], &ctx),
+                Err(EngineError::InvalidContext(_))
+            ));
+            assert!(get_engine_script_hash("M1", &ctx).is_err());
+            let snapshot = build_canonical_fingerprint_context(&json!({"context":ctx}));
+            assert!(get_engine_script_hash("M1", &snapshot).is_err());
+            assert!(get_engine_fingerprint("M1", &Context::new(), Some(bad)).is_err());
+            ctx.insert("nested_meta".into(), json!({"as_of_date":"28-11-2025"}));
+            let res = run_engine("M1", &[], &ctx).unwrap();
+            assert_eq!(res.as_of_date.as_deref(), Some("2025-11-28"));
+            assert_eq!(res.script_hash, get_engine_script_hash("M1", &ctx).unwrap());
+        }
+    }
+
+    #[test]
+    fn reporting_cutoff_ignores_foreign_methodology_blocks() {
+        let ctx = Context::from_iter([(
+            "auditing_government_exams".to_owned(),
+            json!({"as_of_date":"2025-01-02"}),
+        )]);
+        assert_eq!(run_engine("M1", &[], &ctx).unwrap().as_of_date, None);
+        assert_eq!(
+            get_engine_fingerprint("P9", &ctx, None).unwrap()["as_of_date"],
+            "2025-01-02"
+        );
+    }
+
+    #[test]
+    fn reporting_cutoff_matches_the_server_pinned_date_used_by_workers() {
+        let payload = json!({"as_of_date":"2025-02-01","context":{"as_of_date":"2025-01-01"}});
+        let ctx = build_canonical_fingerprint_context(&payload);
+        assert_eq!(ctx["as_of_date"], "2025-02-01");
     }
 
     #[test]
