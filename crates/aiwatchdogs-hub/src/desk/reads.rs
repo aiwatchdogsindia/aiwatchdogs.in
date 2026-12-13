@@ -34,6 +34,51 @@ const FINDING_LIST_ENRICH_SQL: &str = "\
     EXISTS(SELECT 1 FROM rti_drafts rd WHERE rd.finding_id = f.id AND rd.status NOT IN ('quarantined', 'editorial_hold')) AS has_rti_draft, \
     (SELECT COUNT(*) FROM finding_corrections fc WHERE fc.finding_id = f.id) AS corr_count";
 
+// Older PostgreSQL servers cannot validate a TEXT column before casting it to
+// JSONB. Resolve disclosure in bounded batches there so a single bad legacy row
+// cannot break the whole page. Only IDs, never the JSON, return to the database.
+async fn legacy_withheld_ids(
+    read: &crate::db::DbRead<'_>,
+    where_sql: &str,
+    filters: &[DbValue],
+) -> Result<DbValue, HubError> {
+    const BATCH: usize = 256;
+    let mut ids = Vec::new();
+    let mut params = filters.to_vec();
+    loop {
+        let next = if params.len() == filters.len() {
+            ""
+        } else {
+            "AND f.id > ?"
+        };
+        let rows = read
+            .query_all(
+                &format!(
+                    "SELECT f.id, f.methodology_code, f.anomaly_metrics_json FROM findings f \
+                      WHERE {where_sql} AND f.methodology_code IN ('P8','OR1') \
+                      AND f.monetary_exposure_inr > 0 {next} ORDER BY f.id LIMIT {BATCH}"
+                ),
+                &params,
+            )
+            .await?;
+        for row in &rows {
+            let metrics = loads_json(
+                row.get_opt_str("anomaly_metrics_json").as_deref(),
+                json!({}),
+            );
+            if exposure_withheld(&row.get_str("methodology_code"), &metrics) {
+                ids.push(row.get_str("id"));
+            }
+        }
+        if rows.len() < BATCH {
+            break;
+        }
+        params.truncate(filters.len());
+        params.push(DbValue::from(rows[BATCH - 1].get_str("id")));
+    }
+    Ok(DbValue::from(dumps_json(&json!(ids))))
+}
+
 // Keep these predicates in sync with public_exposure_inr. Only this sort needs
 // metrics. Rank the narrow keys before applying the page boundary, then enrich
 // the selected IDs. In particular, keep large JSON values out of the window.
@@ -42,15 +87,17 @@ fn largest_findings_sql(
     mix_projects: bool,
     where_sql: &str,
 ) -> String {
-    let (metrics, road_ok, scheme_ok) = if let Some(can_validate) = pg_json_validation {
+    let (metrics, road_ok, scheme_ok) = if pg_json_validation == Some(false) {
+        // The legacy path binds the withheld IDs before the list filters.
         (
-            if can_validate {
-                "CASE WHEN pg_input_is_valid(f.anomaly_metrics_json, 'jsonb') \
-                 THEN f.anomaly_metrics_json::jsonb ELSE '{}'::jsonb END"
-            } else {
-                // Older PostgreSQL releases support jsonb but lack pg_input_is_valid.
-                "COALESCE(NULLIF(TRIM(f.anomaly_metrics_json), ''), '{}')::jsonb"
-            },
+            "f.id NOT IN (SELECT json_array_elements_text(CAST(CAST(? AS TEXT) AS JSON)))",
+            "m",
+            "m",
+        )
+    } else if pg_json_validation == Some(true) {
+        (
+            "CASE WHEN pg_input_is_valid(f.anomaly_metrics_json, 'jsonb') \
+             THEN f.anomaly_metrics_json::jsonb ELSE '{}'::jsonb END",
             "COALESCE(m->'amount_disclosed', 'true'::jsonb) = 'true'::jsonb",
             "COALESCE(m->'estimated_exposure_inr_verified', 'true'::jsonb) = 'true'::jsonb \
              AND COALESCE(m->'unverified_estimated_exposure_claimed', 'null'::jsonb) = 'null'::jsonb \
@@ -4597,6 +4644,10 @@ impl DeskService {
             .unwrap_or((0, None));
 
         let mut page_params = qparams;
+        if pg_json_validation == Some(false) {
+            let withheld = legacy_withheld_ids(&read, &where_sql, &page_params).await?;
+            page_params.insert(0, withheld);
+        }
         page_params.push(DbValue::Int(eff_limit));
         page_params.push(DbValue::Int(eff_offset));
         let mix_projects = params

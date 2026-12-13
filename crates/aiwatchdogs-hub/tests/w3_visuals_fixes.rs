@@ -2231,3 +2231,30 @@ async fn public_exposure_sort_preserves_json_types_and_legacy_amounts() {
         .collect();
     assert_eq!(amounts, [7.0, 5.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
 }
+
+#[tokio::test]
+async fn public_exposure_sort_covers_later_batches_without_losing_filters() {
+    let tmp = TempDir::new().unwrap();
+    let (app, state) = exposure_archive(&tmp).await;
+    let mut tx = state.db.tx().await.unwrap();
+    for i in 0..260 {
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+             SELECT ?, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at FROM findings WHERE id='b-rejected'",
+            &[DbValue::from(format!("z-{i:03}"))],
+        ).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (status, body) = get_json(
+        &app,
+        "/api/findings?sort=largest&methodology=p8&status=disputed&limit=3",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 265);
+    let rows = body["findings"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], "f-verified");
+    assert_eq!(rows[1]["id"], "e-legacy");
+    assert_eq!(rows[2]["id"], "z-259");
+    assert_eq!(rows[2]["monetary_exposure_inr_cr"], 0.0);
+}

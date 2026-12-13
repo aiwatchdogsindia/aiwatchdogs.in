@@ -6,12 +6,20 @@ use aiwatchdogs_core::numbers::{parse_decimal, within_tolerance, METRIC_TOLERANC
 /// verification fields. Explicit rejections or withdrawals take precedence
 /// over stale amounts on public finding cards and dashboards.
 pub(super) fn public_exposure_inr(method: &str, stored: f64, metrics: &Value) -> f64 {
+    if exposure_withheld(method, metrics) {
+        0.0
+    } else {
+        stored.max(0.0)
+    }
+}
+
+pub(super) fn exposure_withheld(method: &str, metrics: &Value) -> bool {
     if method == "OR1"
         && metrics
             .get("amount_disclosed")
             .is_some_and(|v| v.as_bool() != Some(true))
     {
-        return 0.0;
+        return true;
     }
     if method == "P8" {
         let failed = metrics
@@ -23,11 +31,9 @@ pub(super) fn public_exposure_inr(method: &str, stored: f64, metrics: &Value) ->
         let claim_only = metrics
             .get("unverified_estimated_exposure_claimed")
             .is_some_and(|v| !v.is_null());
-        if failed || withdrawn || claim_only {
-            return 0.0;
-        }
+        return failed || withdrawn || claim_only;
     }
-    stored.max(0.0)
+    false
 }
 
 /// Compare the original assignment with a deferred catalog revision. Engines,
