@@ -364,7 +364,9 @@ export interface VisualUnionBudgetLead {
   below_estimate_pct: number | null;
   revised_cut_pct?: number | null;
   /** 'actual_vs_budget_estimate' | 'revised_vs_budget_estimate'. */
-  compare: string;
+  compare: string | null;
+  actual_printed?: boolean | null;
+  revised_printed?: boolean | null;
   /** Why actuals were not compared ('not_published' | 'unmatched'), or null when actuals were compared. */
   actuals_reason?: 'not_published' | 'unmatched' | null;
 }
@@ -376,6 +378,12 @@ export interface VisualUnionBudget {
   alone_from_crore: number;
   set_size: number;
   statements: number;
+  reading_tasks?: number;
+  readings_done?: number;
+  readings_claimed?: number;
+  actual_shortfall_cr?: number;
+  revised_cut_cr?: number;
+  other_shortfall_cr?: number;
   financial_years: string[];
   generated_on: string;
   leads: number;

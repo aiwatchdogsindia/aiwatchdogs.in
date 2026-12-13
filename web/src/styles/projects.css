@@ -1858,6 +1858,10 @@
   font-variant-numeric: tabular-nums;
 }
 
+.pv-union-budget .pv-ub-sub {
+  white-space: normal;
+}
+
 .pv-ub-bar {
   display: flex;
   width: 100%;
@@ -4712,6 +4716,15 @@ span.pv-group-foot {
     line-height: 1.35;
   }
 
+  .pv-union-budget .pv-ub-lead-status {
+    grid-row: 2;
+  }
+
+  .pv-union-budget .ledger-table td.num {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   .pv-ub-leads .pv-ub-lead-year {
     grid-column: 1;
     text-align: left;
@@ -5118,6 +5131,15 @@ span.pv-group-foot {
 }
 
 @media (max-width: 380px) {
+  .pv-union-budget .pv-ub-leads-table td.num {
+    grid-column: 1 / -1;
+  }
+
+  .pv-union-budget .pv-ub-leads-table td.num::before {
+    float: left;
+    margin-right: 0.5em;
+  }
+
   .pv-overview-tile {
     padding: 10px 9px;
   }

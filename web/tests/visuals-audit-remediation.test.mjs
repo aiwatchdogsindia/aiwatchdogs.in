@@ -443,6 +443,40 @@ test('WV-04: UnionBudgetVisualizer handles both legacy compares="re_only" and co
   assert.match(html, /25\.0% \(RE vs BE\)/);
 });
 
+test('Union Budget separates statement readings, mixed year coverage and the different shortfalls', () => {
+  const html = renderHtml(React.createElement(UnionBudgetVisualizer, {
+    mission: { slug: 'union-budget-unspent-funds', methodology_code: 'UB1' },
+    visualSummary: { union_budget: {
+      statements: 1173, reading_tasks: 11, readings_done: 4, readings_claimed: 2,
+      leads: 3, below_estimate_cr: 1500.25,
+      actual_shortfall_cr: 1200.25, revised_cut_cr: 200, other_shortfall_cr: 100,
+      years: [{ year: '2024-25', tasks: 123, done: 80, claimed: 14, lines: 200,
+        with_actuals: 150, leads: 3, below_estimate_cr: 1500.25, compares: 'actual' }],
+      top_leads: [
+        { finding_id:'a', entity_name:'Actual', status:'verified', fiscal_year:'2024-25',
+          budget_estimate_cr:1200.25, revised_estimate_cr:100, actual_cr:0,
+          actual_printed:false, below_estimate_cr:1200.25, revised_cut_pct:6,
+          compare:'actual_vs_budget_estimate' },
+        { finding_id:'b', entity_name:'Revised', status:'peer_review', fiscal_year:'2024-25',
+          budget_estimate_cr:200, revised_estimate_cr:0, revised_printed:false,
+          actual_cr:501, below_estimate_cr:200, compare:'revised_vs_budget_estimate' },
+        { finding_id:'c', entity_name:'Legacy', status:'verified', fiscal_year:'2024-25',
+          below_estimate_cr:100, compare:null },
+      ],
+    } },
+  }));
+  assert.match(html, /4 of 11 statement readings complete/);
+  assert.match(html, /2 running/);
+  assert.match(html, /150 with actuals/);
+  assert.match(html, /50 revised only/);
+  assert.match(html, /₹1,200\.25 Cr below budget in actual spending/);
+  assert.match(html, /₹200 Cr cut in revised estimates/);
+  assert.match(html, /₹100 Cr without a recorded comparison/);
+  assert.equal((html.match(/No figure printed/g) || []).length, 2);
+  assert.match(html, /100\.0% \(RE vs BE\)/);
+  assert.doesNotMatch(html, /6\.0%|₹501 Cr|₹0 Cr|Each check reads one numbered line|was not spent/);
+});
+
 /* ============================================================================
    WV-05 & WV-24: formatSignedPct safety & OneTeacherFiveGradesVisualizer
    ============================================================================ */
