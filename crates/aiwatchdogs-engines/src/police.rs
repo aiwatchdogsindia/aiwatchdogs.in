@@ -66,8 +66,6 @@ fn resolve_max_leads(ctx: &Context, default_cap: usize) -> usize {
         .unwrap_or(default_clamped)
 }
 
-const MAX_WINDOW_LINES: usize = 12;
-
 static NUM_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[-\u{2212}]?\d[\d,]*(?:\.\d+)?$").expect("valid NUM_TOKEN_RE"));
 static ACB_RE: LazyLock<Regex> =
@@ -153,14 +151,10 @@ pub fn numbers_on_line(line: &str) -> Vec<f64> {
         .collect()
 }
 
-fn parse_window(raw: Option<&Value>) -> usize {
-    match raw {
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .map(|v| v.clamp(0, MAX_WINDOW_LINES as i64) as usize)
-            .unwrap_or(0),
-        _ => 0,
-    }
+struct PrintedRow {
+    text: String,
+    // (physical page line, position within the line, value)
+    figures: Vec<(usize, usize, f64)>,
 }
 
 fn find_line(
@@ -168,10 +162,10 @@ fn find_line(
     doc_role: &str,
     page: i64,
     pattern: &str,
-    year_header: Option<&Value>,
+    year_header: Option<&[&str]>,
     before: usize,
     after: usize,
-) -> Option<String> {
+) -> Option<PrintedRow> {
     let text = pages.get(&(doc_role.to_string(), page))?;
     if pattern.trim().is_empty() || is_unsafe_regex(pattern) {
         return None;
@@ -193,31 +187,29 @@ fn find_line(
     }
     // Some readers reverse the financial years. Only accept the printed
     // column mapping when its year sequence precedes the selected row.
-    if let Some(header) = year_header {
-        let mut expected = Vec::new();
-        for year in header.as_array()? {
-            expected.extend(year.as_str()?.split_whitespace());
-        }
-        if expected.is_empty()
-            || !lines[..i].iter().any(|l| {
-                l.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .ends_with(&expected)
-            })
+    if let Some(expected) = year_header {
+        if !lines[..i]
+            .iter()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>().ends_with(expected))
         {
             return None;
         }
     }
     let start = i.saturating_sub(before);
     let end = i.saturating_add(after).saturating_add(1).min(lines.len());
-    Some(
-        lines[start..end]
-            .iter()
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    let mut figures = Vec::new();
+    for (relative, line) in lines[start..end].iter().enumerate() {
+        for (index, value) in numbers_on_line(line).into_iter().enumerate() {
+            figures.push((start + relative, index, value));
+        }
+    }
+    let text = lines[start..end]
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(PrintedRow { text, figures })
 }
 
 fn figure_label(name: &str, years: &Map<String, Value>) -> String {
@@ -565,20 +557,22 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .get("years")
             .and_then(Value::as_object)
             .unwrap_or(&empty_years);
-        let parts: Vec<&Map<String, Value>> = match spec.get("parts").and_then(Value::as_array) {
-            Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
-            _ => vec![*spec],
+        let parts = match aiwatchdogs_projects::police::budget_parts(spec) {
+            Ok(parts) => parts,
+            Err(reason) => {
+                unevaluable += 1;
+                readings.push(
+                    json!({"key": neutralize_text(&key), "status":"unevaluable","reason":reason}),
+                );
+                continue;
+            }
         };
-
         let Some(mult_val) = mult else {
             unevaluable += 1;
+            readings.push(json!({"key":neutralize_text(&key), "status":"unevaluable","reason":"unknown budget unit"}));
             continue;
         };
-        if parts.is_empty() {
-            unevaluable += 1;
-            continue;
-        }
-
+        let mut used_cells = BTreeSet::new();
         let mut values: BTreeMap<String, f64> = BTreeMap::new();
         let mut cites: Vec<Citation> = Vec::new();
         let mut figure_sources = BTreeMap::new();
@@ -586,55 +580,38 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let mut ok = true;
 
         for part in parts {
-            let Some(page) = parse_page_val(part.get("page")) else {
-                ok = false;
-                break;
-            };
-            let part_doc_role = part
-                .get("document")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "primary".to_string());
-            let pattern = part.get("pattern").and_then(Value::as_str).unwrap_or("");
-            let line_opt = find_line(
+            let page = i64::from(part.page);
+            let part_doc_role = part.document;
+            let Some(row) = find_line(
                 &pages,
                 &part_doc_role,
                 page,
-                pattern,
-                part.get("year_header"),
-                parse_window(part.get("lines_before")),
-                parse_window(part.get("lines_after")),
-            );
-            let Some(line) = line_opt else {
+                part.pattern,
+                part.year_header.as_deref(),
+                part.before,
+                part.after,
+            ) else {
                 ok = false;
                 break;
             };
-            let nums = numbers_on_line(&line);
-            let Some(val_map) = part
-                .get("values")
-                .and_then(Value::as_object)
-                .filter(|m| !m.is_empty())
-            else {
-                ok = false;
-                break;
-            };
-            for (name, idx_val) in val_map {
-                let idx_opt = idx_val.as_i64().and_then(|v| usize::try_from(v).ok());
-                match idx_opt {
-                    Some(idx) if idx < nums.len() => {
-                        figure_sources.insert(name.clone(), cites.len());
-                        values.insert(name.clone(), nums[idx]);
-                    }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
+            for (name, idx) in part.positions {
+                let Some(&(line, column, value)) = row.figures.get(idx) else {
+                    ok = false;
+                    break;
+                };
+                // Overlapping windows can expose the same number at different
+                // offsets. It cannot establish equality between two estimates.
+                if !used_cells.insert((part_doc_role.clone(), page, line, column)) {
+                    ok = false;
+                    break;
                 }
+                figure_sources.insert(name.to_owned(), cites.len());
+                values.insert(name.to_owned(), value);
             }
             if !ok {
                 break;
             }
+            let line = row.text;
             let (rec_url, rec_sha) = role_page_meta
                 .get(&(part_doc_role.clone(), page))
                 .cloned()
@@ -684,7 +661,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             readings.push(json!({
                 "key": neutralize_text(&key),
                 "status": "unevaluable",
-                "reason": "printed line not found as specified"
+                "reason": "could not identify distinct figures on the specified printed lines"
             }));
             continue;
         }
@@ -1090,6 +1067,40 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_budget_figure_needs_a_distinct_printed_position() {
+        let records: Vec<Record> = serde_json::from_value(json!([
+            {"page":1,"raw_text":"Header 200\nPolice 100 130"},
+            {"page":2,"raw_text":"Other 90"},
+            {"page":0,"raw_text":"Police 110 110"},
+        ]))
+        .unwrap();
+        let valid = json!({"page":1,"pattern":"Police","values":{"be":0,"re":1}});
+        for parts in [
+            json!([{"page":1,"pattern":"Police","values":{"be":0,"re":0}}]),
+            json!([{"page":1,"pattern":"Police","values":{"be":0}},{"page":1,"pattern":"^Police","values":{"re":0}}]),
+            json!([valid,{"page":2,"pattern":"Other","values":{"re":0}}]),
+            json!([valid, false]),
+            json!([{"page":1,"pattern":"Header","lines_after":1,"values":{"be":1}},
+                    {"page":1,"pattern":"Police","values":{"re":0}}]),
+            json!([{"page":0,"pattern":"Police","values":{"be":0,"re":1}}]),
+            json!([{"page":1,"pattern":"Police","values":{"be":0,"re":1},"lines_after":99}]),
+        ] {
+            let ctx = serde_json::from_value(
+                json!({"flag_re_equals_be":true, "budget_lines":[{"parts":parts}]}),
+            )
+            .unwrap();
+            let out = run_p1(&records, &ctx).unwrap();
+            assert!(out.leads.is_empty(), "{parts}");
+            assert_eq!(
+                (out.cleared_count, out.unevaluable_count),
+                (0, 1),
+                "{parts}"
+            );
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+    }
+
+    #[test]
     fn comparisons_cite_only_used_editions_and_identify_the_reference_page() {
         let records = serde_json::from_value::<Vec<Record>>(json!([
             {"page":1,"raw_text":"Police 90 90 150 80"}
@@ -1190,15 +1201,15 @@ mod tests {
             "2055 Police 100 180\n 2055   Police    500  600".to_string(),
         );
         assert_eq!(
-            find_line(&pages, "primary", 1, r"^2055 Police ", None, 0, 0),
+            find_line(&pages, "primary", 1, r"^2055 Police ", None, 0, 0).map(|row| row.text),
             None
         );
         assert_eq!(
-            find_line(&pages, "primary", 1, r"^2055 Police 500", None, 0, 0),
+            find_line(&pages, "primary", 1, r"^2055 Police 500", None, 0, 0).map(|row| row.text),
             Some("2055   Police    500  600".to_string())
         );
         assert_eq!(
-            find_line(&pages, "primary", 1, r"180 2055", None, 0, 0),
+            find_line(&pages, "primary", 1, r"180 2055", None, 0, 0).map(|row| row.text),
             None
         );
     }

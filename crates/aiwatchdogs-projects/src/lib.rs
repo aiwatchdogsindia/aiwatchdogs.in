@@ -2,6 +2,7 @@
 //! catalog loading, and CrowdsourceCompute (`crowdsourcecompute/1.0`) export.
 
 pub mod catalog;
+pub mod police;
 pub mod reading;
 pub mod redos;
 pub mod schema;
@@ -691,6 +692,44 @@ mod tests {
         assert_eq!(exported.units.len(), 1);
         assert_eq!(exported.units[0].inputs.len(), 1);
         assert_eq!(exported.units[0].inputs[0].name, "primary-source");
+    }
+
+    #[test]
+    fn police_heads_require_distinct_printed_figures_and_valid_pages() {
+        let mut project = make_valid_project("police-layout", "P1", "active");
+        let row = json!({"page":1,"pattern":"Police","values":{"be":0,"re":1}});
+        for (parts, marker) in [
+            (
+                json!([{"page":1,"pattern":"Police","values":{"be":1,"re":1}}]),
+                "position",
+            ),
+            (
+                json!([row,{"page":2,"pattern":"Other","values":{"be":1}}]),
+                "defined twice",
+            ),
+            (
+                json!([{"page":0,"pattern":"Police","values":{"be":1}}]),
+                "page",
+            ),
+            (
+                json!([{"page":1,"pattern":"Police","values":{"be":-1}}]),
+                "position",
+            ),
+            (
+                json!([{"page":1,"pattern":"Police","values":{"be":1},"year_header":"2023-24"}]),
+                "year_header",
+            ),
+        ] {
+            project["tasks"][0]["payload"]["context"] =
+                json!({"budget_lines":[{"key":"head","parts":parts}]});
+            let errors = validate_project(&project, Some("police-layout"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("budget_lines") && e.contains(marker)),
+                "{parts} {errors:?}"
+            );
+        }
     }
 
     #[test]
