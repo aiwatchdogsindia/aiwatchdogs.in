@@ -1398,6 +1398,45 @@ fn pair_allocations<'a>(
         }
         missing.push(row.number.clone());
     }
+    // Later budgets can introduce a component with no spending in the comparison
+    // year. Check these only after matching every funded estimate. A new line
+    // already present in the common year must be corroborated by both budgets.
+    let mut future_estimates: Vec<_> = estimates
+        .iter()
+        .copied()
+        .filter(|est| {
+            est.values[COL_ACTUAL + 1..=COL_REVISED_PREV]
+                .iter()
+                .all(Option::is_none)
+                && est.values[COL_BUDGET].is_some_and(|v| v > 0.0)
+        })
+        .collect();
+    unmatched_actuals.retain(|act| {
+        if act.values[..=COL_ACTUAL].iter().any(Option::is_some) {
+            return true;
+        }
+        if act.values[COL_ACTUAL + 1..=COL_BUDGET_PREV]
+            .iter()
+            .all(Option::is_none)
+        {
+            return ![COL_REVISED_PREV, COL_BUDGET]
+                .iter()
+                .any(|&col| act.values[col].is_some_and(|v| v > 0.0));
+        }
+        let Some(common) = act.values[COL_BUDGET_PREV].filter(|&v| v > 0.0) else {
+            return true;
+        };
+        let name = normalise_name(&act.name);
+        if let Some(idx) = future_estimates.iter().position(|est| {
+            !name.is_empty()
+                && normalise_name(&est.name) == name
+                && est.values[COL_BUDGET].is_some_and(|v| (common - v).abs() <= FIGURE_TOLERANCE)
+        }) {
+            future_estimates.remove(idx);
+            return false;
+        }
+        true
+    });
     let extra_actuals: Vec<String> = unmatched_actuals
         .into_iter()
         .map(|a| a.number.clone())
@@ -2609,6 +2648,59 @@ mod tests {
             by_num["4"].name,
             "National Institute of Rural Development and Panchayati Raj, Hyderabad"
         );
+    }
+
+    #[test]
+    fn grouped_actuals_distinguish_later_budgets_from_unmatched_spending() {
+        // Condensed Demand 24 (FY 2020–21) plus 4.04, first printed two years later.
+        let rows =
+            |page: &str| numbered_lines(&parse_statement(&BTreeMap::from([(1, page.to_owned())])));
+        let est = rows(&[
+            "Notes on Demands for Grants, 2021-2022 1",
+            "DEMAND NO. 24",
+            "Actual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "4.01 Support for Scholarship ... ... ... ... ... ... ... ... ... 350.00 ... 350.00",
+            "4.02 Gross Budgetary Support 22.46 ... 22.46 173.00 ... 173.00 150.00 ... 150.00 ... ... ...",
+            "4.03 Support from Kosh 308.80 ... 308.80 200.00 ... 200.00 200.00 ... 200.00 ... ... ...",
+            "Grand Total 331.26 ... 331.26 373.00 ... 373.00 350.00 ... 350.00 350.00 ... 350.00",
+        ].join("\n"));
+        let act = rows(&[
+            "Notes on Demands for Grants, 2022-2023 1",
+            "DEMAND NO. 24",
+            "Actual 2020-2021 Budget 2021-2022 Revised 2021-2022 Budget 2022-2023",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "4.01 Support for Scholarship ... ... ... 350.00 ... 350.00 284.20 ... 284.20 350.00 ... 350.00",
+            "4.02 Gross Budgetary Support 146.00 ... 146.00 ... ... ... ... ... ... ... ... ...",
+            "4.03 Support from Kosh 175.11 ... 175.11 ... ... ... ... ... ... ... ... ...",
+            "4.04 New Fund ... ... ... ... ... ... ... ... ... 100.00 ... 100.00",
+            "Grand Total 321.11 ... 321.11 350.00 ... 350.00 284.20 ... 284.20 450.00 ... 450.00",
+        ].join("\n"));
+        let estimates = est.iter().collect::<Vec<_>>();
+        let actuals = act.iter().collect::<Vec<_>>();
+        let (pairs, missing, extra) = pair_allocations(&estimates, &actuals);
+        assert!(extra.is_empty(), "{extra:?}");
+        assert!(missing.is_empty());
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(column_sum(&actuals, COL_ACTUAL), Some(321.11));
+
+        // Never discard current spending or a one-sided common-year budget,
+        // even when another column prints a later allocation.
+        assert_eq!(pair_allocations(&estimates[1..], &actuals).2, ["4.01"]);
+        for value in [0.0, 1.0, -1.0] {
+            let mut changed = act.clone();
+            changed[0].values[COL_ACTUAL] = Some(value);
+            changed[3].values[COL_ACTUAL] = Some(value);
+            assert_eq!(
+                pair_allocations(&estimates, &changed.iter().collect::<Vec<_>>()).2,
+                ["4.01", "4.04"]
+            );
+        }
+        let mut duplicate = act[0].clone();
+        duplicate.number = "4.05".into();
+        let mut actuals = actuals;
+        actuals.push(&duplicate);
+        assert_eq!(pair_allocations(&estimates, &actuals).2, ["4.05"]);
     }
 
     #[test]

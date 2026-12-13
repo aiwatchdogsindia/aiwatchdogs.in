@@ -57,6 +57,10 @@ needed. Three other volunteers repeat every lead independently before it is show
   by an identical printed budget estimate for the common year in between. Row numbers may change.
   This includes components first funded at revision. A missing counterpart or a blank spending
   figure for a component first funded at revision makes the actuals comparison unevaluable.
+  A later statement can also introduce a component solely for a future year. After matching funded
+  components, UB1 disregards such an extra row only if its spending cells are blank and it has a
+  positive later allocation. If it appears in the common budget year, both statements must show
+  the same component and figure, with the earlier statement blank for the year under review.
   Only evaluated lines contribute to the audited amount.
 * **A printed nil is not read as "nothing spent"** unless the line continues into the next year in
   both budgets and its revised estimate had already been cut to a quarter or less.
