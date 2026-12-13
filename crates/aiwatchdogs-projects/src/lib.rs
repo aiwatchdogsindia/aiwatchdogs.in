@@ -2065,6 +2065,29 @@ mod tests {
         assert_eq!(idx_fp, direct_fp);
         assert_eq!(idx_headers, direct_headers);
 
+        // A parseable index can still drop, duplicate or substitute a header.
+        for variant in ["missing", "duplicate", "unrelated"] {
+            let mut damaged = written.clone();
+            match variant {
+                "missing" => {
+                    damaged.headers.pop();
+                }
+                "duplicate" => damaged.headers[0] = damaged.headers[1].clone(),
+                _ => damaged.headers[1].slug = "extra-project".to_owned(),
+            }
+            fs::write(
+                pdir.join(CATALOG_INDEX_FILENAME),
+                serde_json::to_vec(&damaged).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                try_fingerprint_and_headers(pdir).unwrap().1,
+                direct_headers,
+                "{variant}"
+            );
+        }
+        write_catalog_index(pdir).unwrap();
+
         // Mutating a manifest file size immediately invalidates the stale index and recomputes.
         let mut updated = make_valid_project("alpha-proj", "M5", "active");
         updated["title"] = json!("Updated Public Audit Check Title With Different Length");

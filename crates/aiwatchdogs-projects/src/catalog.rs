@@ -420,13 +420,22 @@ pub fn try_project_paths(projects_dir: &Path) -> Result<Vec<PathBuf>, String> {
             )
         })?;
         let p = entry.path();
-        if is_regular_non_symlink_file(&p)
-            && p.extension().is_some_and(|ext| ext == "json")
+        if p.extension().is_some_and(|ext| ext == "json")
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|name| !name.starts_with('_'))
         {
-            paths.push(p);
+            // A stat failure is not a deletion. Never silently archive a project
+            // because its directory entry could not be classified.
+            let kind = entry.file_type().map_err(|e| {
+                format!(
+                    "Failed reading file type for project '{}': {e}",
+                    p.display()
+                )
+            })?;
+            if kind.is_file() {
+                paths.push(p);
+            }
         }
     }
     paths.sort();
@@ -1233,7 +1242,18 @@ fn try_load_fresh_catalog_index(
             _ => return None,
         }
     }
-    if !idx.headers.iter().all(is_valid_project_header) {
+    // A valid header in isolation does not prove it belongs to this catalog.
+    // Fall back to a scan if the index is partial or repeats/substitutes a slug.
+    let mut expected: HashSet<_> = paths
+        .iter()
+        .filter_map(|p| p.file_stem()?.to_str())
+        .collect();
+    if expected.len() != paths.len()
+        || idx.headers.len() != expected.len()
+        || !idx.headers.iter().all(|h| {
+            is_valid_project_header(h) && h.status != "archived" && expected.remove(h.slug.as_str())
+        })
+    {
         return None;
     }
     Some((idx.fingerprint_hex, finalize_project_headers(idx.headers)))

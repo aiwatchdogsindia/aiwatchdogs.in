@@ -2,7 +2,7 @@ use super::*;
 
 impl DeskService {
     // -----------------------------------------------------------------------
-    // Project Catalog Sync (All 29 Active Manifests)
+    // Project Catalog Sync
     // -----------------------------------------------------------------------
 
     /// Load and sync project manifests from `projects_dir` transactionally, preserving completed
@@ -38,9 +38,44 @@ impl DeskService {
         headers.len()
     }
 
-    pub async fn sync_projects_from_dir(&self, projects_dir: &Path) -> Result<Value, HubError> {
-        const PROJECTS_SYNC_STATE_KEY: &str = "rust_project_files_v2";
+    /// Source slugs are `{project}-{source_id}`. Prefixes alone are ambiguous:
+    /// archiving "portal" must not remove the sources of "portal-src-district".
+    async fn prune_project_sources(
+        tx: &mut DbTx<'_>,
+        slug: &str,
+        keep: &[String],
+    ) -> Result<(), DbError> {
+        let keep: HashSet<_> = keep.iter().map(String::as_str).collect();
+        let stale: Vec<_> = tx
+            .query_all(
+                "SELECT id FROM public_sources WHERE slug = ? || '-' || id AND id LIKE 'src-%'",
+                &[DbValue::from(slug)],
+            )
+            .await?
+            .into_iter()
+            .map(|r| r.get_str("id"))
+            .filter(|id| !keep.contains(id.as_str()))
+            .map(DbValue::from)
+            .collect();
+        for chunk in stale.chunks(200) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            tx.execute(
+                &format!(
+                    "UPDATE evidence_artifacts SET source_id = NULL WHERE source_id IN ({ph})"
+                ),
+                chunk,
+            )
+            .await?;
+            tx.execute(
+                &format!("DELETE FROM public_sources WHERE id IN ({ph})"),
+                chunk,
+            )
+            .await?;
+        }
+        Ok(())
+    }
 
+    pub async fn sync_projects_from_dir(&self, projects_dir: &Path) -> Result<Value, HubError> {
         if !projects_dir.is_dir() {
             let msg = format!(
                 "Projects directory missing or not a directory: {}",
@@ -60,12 +95,9 @@ impl DeskService {
                 return Err(HubError::internal(err));
             }
         };
-        // VB-M59: Safe UTF-8 slice via `.get(..7)` so corrupted non-ASCII `_catalog_index.json` never panics.
-        let fp_prefix = fp_hex
-            .get(..7)
-            .or_else(|| fp_hex.is_ascii().then_some(fp_hex.as_str()))
-            .unwrap_or("");
-        let fp_int = i64::from_str_radix(fp_prefix, 16).unwrap_or(0);
+        // The version column is a 32-bit integer on PostgreSQL. Keep the
+        // complete digest in the text key instead of truncating it to 28 bits.
+        let sync_key = format!("rust-project-files-v3:{fp_hex}");
 
         // Fast-path: in read-only mode OR when Neon/SQLite already synced the exact same
         // on-disk manifest fingerprint, hydrate only lightweight headers (~18 MB RSS, ~50ms).
@@ -73,37 +105,34 @@ impl DeskService {
             true
         } else {
             let conn = self.db.read().await;
-            let state_row = conn
+            let state_matches = conn
                 .query_opt(
                     "SELECT version FROM seed_state WHERE key = ?",
-                    &[DbValue::from(PROJECTS_SYNC_STATE_KEY)],
+                    &[DbValue::from(sync_key.as_str())],
                 )
-                .await
-                .ok()
-                .flatten();
-            let state_matches = state_row.as_ref().map(|r| r.get_i64("version")) == Some(fp_int);
-            if state_matches {
-                let mission_cnt = conn
-                    .query_opt(
-                        "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
+                .await?
+                .is_some();
+            if !state_matches || headers.is_empty() {
+                false
+            } else {
+                let missions: HashMap<_, _> = conn
+                    .query_all(
+                        "SELECT slug, status FROM missions WHERE is_community_project = 1 \
+                     AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
                         &[],
                     )
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|r| r.get_i64("c"))
-                    .unwrap_or(0);
-                // Also ensure public_sources is populated (D-59) before skipping full sync!
-                let source_cnt = conn
-                    .query_opt("SELECT COUNT(*) AS c FROM public_sources", &[])
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|r| r.get_i64("c"))
-                    .unwrap_or(0);
-                mission_cnt > 0 && source_cnt > 0
-            } else {
-                false
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.get_str("slug"), row.get_str("status")))
+                    .collect();
+                missions.len() == headers.len()
+                    && headers
+                        .iter()
+                        .all(|h| missions.get(&h.slug) == Some(&h.status))
+                    && conn
+                        .query_opt("SELECT 1 AS present FROM public_sources LIMIT 1", &[])
+                        .await?
+                        .is_some()
             }
         };
 
@@ -1495,18 +1524,7 @@ impl DeskService {
                             &[DbValue::from(mu.slug.as_str()), DbValue::from(stale_slug)],
                         )
                         .await?;
-                        let old_src_prefix = format!("{}-src-%", escape_like(stale_slug));
-                        tx.execute(
-                            "UPDATE evidence_artifacts SET source_id = NULL \
-                             WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\')",
-                            &[DbValue::from(old_src_prefix.as_str())],
-                        )
-                        .await?;
-                        tx.execute(
-                            "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
-                            &[DbValue::from(old_src_prefix.as_str())],
-                        )
-                        .await?;
+                        Self::prune_project_sources(&mut tx, stale_slug, &[]).await?;
                     }
                 }
             }
@@ -1580,41 +1598,7 @@ impl DeskService {
                     .await?;
                 }
             }
-            let src_slug_prefix = format!("{}-src-%", escape_like(&mu.slug));
-            if kept_src_ids.is_empty() {
-                tx.execute(
-                    "UPDATE evidence_artifacts SET source_id = NULL \
-                     WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\')",
-                    &[DbValue::from(src_slug_prefix.as_str())],
-                )
-                .await?;
-                tx.execute(
-                    "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
-                    &[DbValue::from(src_slug_prefix.as_str())],
-                )
-                .await?;
-            } else {
-                let ph = vec!["?"; kept_src_ids.len()].join(", ");
-                let mut del_params = vec![DbValue::from(src_slug_prefix.as_str())];
-                for kid in &kept_src_ids {
-                    del_params.push(DbValue::from(kid.as_str()));
-                }
-                tx.execute(
-                    &format!(
-                        "UPDATE evidence_artifacts SET source_id = NULL \
-                         WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\' AND id NOT IN ({ph}))"
-                    ),
-                    &del_params,
-                )
-                .await?;
-                tx.execute(
-                    &format!(
-                        "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\' AND id NOT IN ({ph})"
-                    ),
-                    &del_params,
-                )
-                .await?;
-            }
+            Self::prune_project_sources(&mut tx, &mu.slug, &kept_src_ids).await?;
         }
 
         // VB-M30 + VB2-AWD-C02 + W3-AWD-H06: Refresh ALL mission counters (tasks, verified findings,
@@ -1648,29 +1632,22 @@ impl DeskService {
                 .await?;
                 // VB-I09 + VB-M28: Prune orphaned public_sources for archived missions FK-safely.
                 if !mslug.is_empty() {
-                    let arch_prefix = format!("{}-src-%", escape_like(&mslug));
-                    tx.execute(
-                        "UPDATE evidence_artifacts SET source_id = NULL \
-                         WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\')",
-                        &[DbValue::from(arch_prefix.as_str())],
-                    )
-                    .await?;
-                    tx.execute(
-                        "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
-                        &[DbValue::from(arch_prefix.as_str())],
-                    )
-                    .await?;
+                    Self::prune_project_sources(&mut tx, &mslug, &[]).await?;
                 }
             }
         }
 
+        // A partial sync can change some tasks, so the old catalog no longer
+        // describes the database even when the next deploy restores its files.
+        tx.execute(
+            "DELETE FROM seed_state WHERE key = 'rust_project_files_v2' OR key LIKE 'rust-project-files-v3:%'",
+            &[],
+        ).await?;
         if loaded.invalid.is_empty() && late_completed_retirements.is_empty() {
             tx.execute(
-                "INSERT INTO seed_state (key, version, updated_at) VALUES (?, ?, ?) \
-                 ON CONFLICT (key) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at",
+                "INSERT INTO seed_state (key, version, updated_at) VALUES (?, 3, ?)",
                 &[
-                    DbValue::from(PROJECTS_SYNC_STATE_KEY),
-                    DbValue::Int(fp_int),
+                    DbValue::from(sync_key.as_str()),
                     DbValue::from(now.as_str()),
                 ],
             )
@@ -1715,18 +1692,8 @@ impl DeskService {
             for mid in &late_mids {
                 Self::refresh_mission_counters_on_tx(&mut tx2, mid).await?;
             }
-            if loaded.invalid.is_empty() {
-                tx2.execute(
-                    "INSERT INTO seed_state (key, version, updated_at) VALUES (?, ?, ?) \
-                     ON CONFLICT (key) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at",
-                    &[
-                        DbValue::from(PROJECTS_SYNC_STATE_KEY),
-                        DbValue::Int(fp_int),
-                        DbValue::from(now.as_str()),
-                    ],
-                )
-                .await?;
-            }
+            // This follow-up no longer holds the catalog advisory lock. Leave
+            // the marker absent until the next complete, single-transaction sync.
             tx2.commit().await?;
         }
         // VB-M30: Swap in-memory slug aliases and project codes ONLY AFTER DB transaction commits!

@@ -13844,3 +13844,100 @@ async fn author_bonus_is_restored_when_a_retracted_finding_is_reverified() {
         .unwrap();
     assert_eq!(score(&mut tx).await, (base + 20, 1, 0));
 }
+
+#[tokio::test]
+async fn catalog_regression_reverting_a_partial_sync_restores_original_tasks() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, dir) = make_test_desk(&tmp).await;
+    let write = |title| {
+        write_manifest(
+            &dir,
+            "cache-alpha",
+            "M5",
+            vec![sample_task("task-alpha", title, 5000, json!({}))],
+        );
+    };
+    write("Original published title");
+    desk.sync_projects_from_dir(&dir).await.unwrap();
+    let hit = desk.sync_projects_from_dir(&dir).await.unwrap();
+    assert_eq!(hit["cached_fingerprint"], true);
+
+    write("Interim published title");
+    let broken = dir.join("broken.json");
+    std::fs::write(&broken, "{").unwrap();
+    let partial = desk.sync_projects_from_dir(&dir).await.unwrap();
+    assert_eq!(partial["invalid"], 1);
+
+    std::fs::remove_file(broken).unwrap();
+    write("Original published title");
+    let restored = desk.sync_projects_from_dir(&dir).await.unwrap();
+    assert_ne!(restored["cached_fingerprint"], true);
+    let task = desk
+        .db
+        .read()
+        .await
+        .query_opt("SELECT title FROM tasks WHERE id = 'prj-task-alpha'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.get_str("title"), "Original published title");
+}
+
+#[tokio::test]
+async fn catalog_regression_repair_archived_row_even_if_other_missions_and_sources_remain() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, dir) = make_test_desk(&tmp).await;
+    for name in ["catalog-alpha", "catalog-beta"] {
+        write_manifest(
+            &dir,
+            name,
+            "M5",
+            vec![sample_task(name, "Public record check", 5000, json!({}))],
+        );
+    }
+    desk.sync_projects_from_dir(&dir).await.unwrap();
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE missions SET status = 'archived' WHERE slug = 'catalog-alpha'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    desk.sync_projects_from_dir(&dir).await.unwrap();
+    let row = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT status FROM missions WHERE slug = 'catalog-alpha'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("status"), "active");
+}
+
+#[tokio::test]
+async fn catalog_regression_source_cleanup_respects_overlapping_project_slugs() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, dir) = make_test_desk(&tmp).await;
+    for name in ["portal", "portal-src-district"] {
+        write_manifest(
+            &dir,
+            name,
+            "M5",
+            vec![sample_task(name, "Public record check", 5000, json!({}))],
+        );
+    }
+    desk.sync_projects_from_dir(&dir).await.unwrap();
+    std::fs::remove_file(dir.join("portal.json")).unwrap();
+    desk.sync_projects_from_dir(&dir).await.unwrap();
+    let sources = desk.list_sources().await.unwrap();
+    assert_eq!(sources["total"], 1);
+    assert_eq!(
+        sources["sources"][0]["name"],
+        "portal-src-district Official Portal"
+    );
+}
