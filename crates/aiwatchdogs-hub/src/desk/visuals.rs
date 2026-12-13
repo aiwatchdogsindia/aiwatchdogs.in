@@ -1145,6 +1145,76 @@ fn build_or1_visual(c: &LoadedVisualCorpus) -> Value {
     })
 }
 
+fn school_count(row: &Value, key: &str) -> Option<i64> {
+    aiwatchdogs_core::numbers::to_int_opt(row.get(key))
+        .filter(|v| (0..=MAX_SCHOOLS_OR_ENROLMENT).contains(v))
+}
+
+fn single_teacher_counts(row: &Value) -> Option<(i64, i64)> {
+    let schools = school_count(row, "single_teacher_schools")?;
+    let pupils = school_count(row, "single_teacher_enrolments")?;
+    if (schools == 0 && pupils > 0)
+        || (row.get("total_schools").is_some() && schools > school_count(row, "total_schools")?)
+        || (row.get("total_enrolments").is_some()
+            && pupils > school_count(row, "total_enrolments")?)
+    {
+        return None;
+    }
+    Some((schools, pupils))
+}
+
+fn school_ratio(count: i64, schools: i64) -> Option<f64> {
+    (schools > 0).then(|| round2(count as f64 / schools as f64))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SchoolCounts {
+    total: i64,
+    single: i64,
+    pupils: i64,
+    gov_primary: Option<(i64, i64)>,
+}
+
+impl SchoolCounts {
+    fn reviewed(metrics: &Value, year: &str, state: &str) -> Option<Self> {
+        use aiwatchdogs_projects::udise::canonical_state_key;
+        if jopt_str(metrics, "academic_year").is_some_and(|v| v != year)
+            || ["state_key", "state_name"]
+                .iter()
+                .filter_map(|k| jopt_str(metrics, k))
+                .any(|v| canonical_state_key(&v) != state)
+        {
+            return None;
+        }
+        let (single, pupils) = single_teacher_counts(metrics)?;
+        let total = school_count(metrics, "total_schools").filter(|&n| n > 0)?;
+        let gov_primary = school_count(metrics, "gov_primary_1_5_schools")
+            .zip(school_count(metrics, "gov_primary_1_5_teachers"))
+            .filter(|&(s, t)| s <= total && (s > 0 || t == 0));
+        Some(Self {
+            total,
+            single,
+            pupils,
+            gov_primary,
+        })
+    }
+}
+
+fn school_baseline<'a>(coverage: Option<&'a Value>, year: &str) -> Option<(&'a Value, i64, i64)> {
+    let coverage = coverage?;
+    let row = coverage
+        .get("by_year")
+        .and_then(|v| v.get(year))
+        .and_then(|v| v.get("all_india"))
+        .or_else(|| {
+            (year == "2025-26")
+                .then(|| coverage.get("national_baseline_2025_26"))
+                .flatten()
+        })?;
+    let (schools, pupils) = single_teacher_counts(row)?;
+    Some((row, schools, pupils))
+}
+
 fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
     #[derive(Default)]
     struct YearAgg {
@@ -1153,11 +1223,13 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
         claimed: i64,
         open: i64,
         leads: i64,
+        reviewed: i64,
+        incomplete_primary: bool,
         single_schools: i64,
         single_enrolments: i64,
         total_schools: i64,
         gov_primary_schools: i64,
-        gov_primary_teachers: f64,
+        gov_primary_teachers: i64,
     }
 
     let mut states_set = HashSet::new();
@@ -1168,7 +1240,7 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
         let yr = jopt_str(spec, "academic_year").unwrap_or_else(|| t.fiscal_year.clone());
         let sk = jopt_str(spec, "state_key").unwrap_or_else(|| jstr(spec, "state_name"));
         if !sk.is_empty() {
-            states_set.insert(sk);
+            states_set.insert(aiwatchdogs_projects::udise::canonical_state_key(&sk));
         }
         let y = by_year.entry(yr).or_default();
         y.tasks += 1;
@@ -1181,63 +1253,78 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
 
     let mut flagged_students_total = 0i64;
     let mut top_states: Vec<(f64, i64, i64, Value)> = Vec::new();
+    // Report counts include pending reviews. Ranks and pupil totals use at
+    // most one comparable, reviewed observation for each state and year.
+    let mut observations = BTreeMap::new();
     for f in &c.active_findings {
-        let t_spec = task_for_finding(c, f)
-            .map(|t| extract_task_ctx(&t.payload, "one_teacher_five_grades"))
-            .unwrap_or(&Value::Null);
-        let yr = jopt_str(&f.metrics, "academic_year")
-            .or_else(|| jopt_str(t_spec, "academic_year"))
-            .unwrap_or_else(|| f.fiscal_year.clone());
-        let st_schools = jopt_i64(&f.metrics, "single_teacher_schools")
-            .unwrap_or(0)
-            .clamp(0, MAX_SCHOOLS_OR_ENROLMENT);
-        let st_enr = jopt_i64(&f.metrics, "single_teacher_enrolments")
-            .unwrap_or(0)
-            .clamp(0, MAX_SCHOOLS_OR_ENROLMENT);
-        let tot_sch = jopt_i64(&f.metrics, "total_schools")
-            .unwrap_or(0)
-            .clamp(0, MAX_SCHOOLS_OR_ENROLMENT);
-        let gp_sch = jopt_i64(&f.metrics, "gov_primary_1_5_schools")
-            .unwrap_or(0)
-            .clamp(0, MAX_SCHOOLS_OR_ENROLMENT);
-        let gp_tch = clamp_f64_nonneg(
-            jopt_f64(&f.metrics, "gov_primary_1_5_teachers").unwrap_or(0.0),
-            MAX_SCHOOLS_OR_ENROLMENT as f64,
-        );
-        let share_pct = jopt_f64(&f.metrics, "single_teacher_share_pct")
-            .map(|v| clamp_f64_nonneg(v, 100.0))
-            .unwrap_or_else(|| pct_of(st_schools, tot_sch));
-        flagged_students_total = flagged_students_total.saturating_add(st_enr);
-        let y = by_year.entry(yr.clone()).or_default();
+        let Some(task) = task_for_finding(c, f) else {
+            continue;
+        };
+        let spec = extract_task_ctx(&task.payload, "one_teacher_five_grades");
+        let yr = jopt_str(spec, "academic_year").unwrap_or_else(|| task.fiscal_year.clone());
+        let Some(y) = by_year.get_mut(&yr) else {
+            continue;
+        };
         y.leads += 1;
-        y.single_schools = y.single_schools.saturating_add(st_schools);
-        y.single_enrolments = y.single_enrolments.saturating_add(st_enr);
-        y.total_schools = y.total_schools.saturating_add(tot_sch);
-        y.gov_primary_schools = y.gov_primary_schools.saturating_add(gp_sch);
-        y.gov_primary_teachers += gp_tch;
-
-        let sname = jopt_str(&f.metrics, "state_name")
-            .or_else(|| jopt_str(t_spec, "state_name"))
-            .unwrap_or_else(|| f.entity_name.clone());
-        top_states.push((
-            share_pct,
-            st_schools,
-            st_enr,
-            json!({
-                "finding_id": f.id,
-                "state_name": sname,
-                "academic_year": yr,
-                "status": f.status,
-                "signal_category": jstr(&f.metrics, "signal_category"),
-                "single_teacher_schools": st_schools,
-                "total_schools": tot_sch,
-                "single_teacher_share_pct": share_pct,
-                "single_teacher_enrolments": st_enr,
-                "students_per_single_teacher": jopt_f64(&f.metrics, "students_per_single_teacher").unwrap_or(0.0),
-                "gov_primary_schools": gp_sch,
-                "gov_primary_teachers_per_school": f.metrics.get("gov_primary_teachers_per_school").cloned().unwrap_or(Value::Null),
-            }),
-        ));
+        if yr.is_empty() || !is_verified_finding_status(&f.status) {
+            continue;
+        }
+        let Some(state) = jopt_str(spec, "state_key").or_else(|| jopt_str(spec, "state_name"))
+        else {
+            continue;
+        };
+        let key = aiwatchdogs_projects::udise::canonical_state_key(&state);
+        let counts = SchoolCounts::reviewed(&f.metrics, &yr, &key);
+        let (prior, selected) = observations.entry((yr, key)).or_insert((f, counts));
+        if prior.status == "corrected" && f.status != "corrected" {
+            continue;
+        }
+        if prior.status != "corrected" && f.status == "corrected" {
+            *prior = f;
+            *selected = counts;
+        } else if *selected != counts {
+            // Withhold conflicting readings until they are reconciled.
+            *selected = None;
+        } else if f.id < prior.id {
+            *prior = f;
+        }
+    }
+    for ((yr, _), (f, counts)) in observations {
+        let Some(counts) = counts else { continue };
+        let Some(task) = task_for_finding(c, f) else {
+            continue;
+        };
+        let spec = extract_task_ctx(&task.payload, "one_teacher_five_grades");
+        let name = jopt_str(spec, "state_name").unwrap_or_else(|| jstr(spec, "state_key"));
+        let share = pct_of(counts.single, counts.total);
+        flagged_students_total = flagged_students_total.saturating_add(counts.pupils);
+        let y = by_year.entry(yr.clone()).or_default();
+        y.reviewed += 1;
+        y.single_schools += counts.single;
+        y.single_enrolments += counts.pupils;
+        y.total_schools += counts.total;
+        if let Some((schools, teachers)) = counts.gov_primary {
+            y.gov_primary_schools += schools;
+            y.gov_primary_teachers += teachers;
+        } else {
+            y.incomplete_primary = true;
+        }
+        let primary_avg = counts.gov_primary.and_then(|(s, t)| school_ratio(t, s));
+        let row = json!({
+            "finding_id": f.id,
+            "state_name": name,
+            "academic_year": yr,
+            "status": f.status,
+            "signal_category": jstr(&f.metrics, "signal_category"),
+            "single_teacher_schools": counts.single,
+            "total_schools": counts.total,
+            "single_teacher_share_pct": share,
+            "single_teacher_enrolments": counts.pupils,
+            "students_per_single_teacher": school_ratio(counts.pupils, counts.single),
+            "gov_primary_schools": counts.gov_primary.map(|(s, _)| s),
+            "gov_primary_teachers_per_school": primary_avg,
+        });
+        top_states.push((share, counts.single, counts.pupils, row));
     }
     // WV-05: Rank by single-teacher share (%) DESC, tie-breaking by school count & enrolments.
     top_states.sort_by(|a, b| {
@@ -1252,85 +1339,40 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
         .collect();
 
     let academic_years: Vec<String> = by_year.keys().filter(|k| !k.is_empty()).cloned().collect();
-    let cov_by_year = c
-        .coverage
-        .as_ref()
-        .and_then(|v| v.get("by_year"))
-        .and_then(Value::as_object);
-
-    // WV-05: Prefer official All-India UDISE+ baseline from coverage.json; when unavailable
-    // (e.g. synthetic corpus without coverage.json), mark explicitly as flagged-state subset.
-    let national_baseline = if let Some(cov) = c.coverage.as_ref() {
-        let mut chosen: Option<(String, Value)> = None;
-        if let Some(by_yr) = cov_by_year {
-            for yr in academic_years.iter().rev() {
-                if let Some(ai) = by_yr.get(yr).and_then(|v| v.get("all_india")) {
-                    chosen = Some((yr.clone(), ai.clone()));
-                    break;
-                }
-            }
-            if chosen.is_none() {
-                if let Some((yr, entry)) = by_yr.iter().max_by(|(a, _), (b, _)| a.cmp(b)) {
-                    if let Some(ai) = entry.get("all_india") {
-                        chosen = Some((yr.clone(), ai.clone()));
-                    }
-                }
-            }
-        }
-        if chosen.is_none() {
-            if let Some(nb) = cov.get("national_baseline_2025_26") {
-                let yr = academic_years
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| "2025-26".to_string());
-                chosen = Some((yr, nb.clone()));
-            }
-        }
-        chosen
-            .map(|(yr, mut base_val)| {
-                if let Some(obj) = base_val.as_object_mut() {
-                    obj.insert("academic_year".into(), json!(yr));
-                    obj.insert("is_flagged_subset".into(), json!(false));
-                    obj.insert("scope".into(), json!("all_india"));
-                }
-                base_val
-            })
-            .unwrap_or_else(|| json!({}))
-    } else {
-        by_year
-            .iter()
-            .rev()
-            .find(|(k, y)| !k.is_empty() && y.single_schools > 0)
-            .map(|(yr, y)| {
-                json!({
-                    "academic_year": yr,
-                    "is_flagged_subset": true,
-                    "scope": "flagged_states",
-                    "total_schools": y.total_schools,
-                    "single_teacher_schools": y.single_schools,
-                    "single_teacher_enrolments": y.single_enrolments,
-                    "single_teacher_share_pct": pct_of(y.single_schools, y.total_schools),
-                    "students_per_single_teacher": if y.single_schools > 0 { round2(y.single_enrolments as f64 / y.single_schools as f64) } else { 0.0 },
-                    "gov_primary_1_5_schools": y.gov_primary_schools,
-                    "gov_primary_teachers_per_school": if y.gov_primary_schools > 0 { round2(y.gov_primary_teachers / y.gov_primary_schools as f64) } else { 0.0 },
-                })
-            })
-            .unwrap_or_else(|| json!({}))
-    };
+    // Never fill a missing national field with the flagged subset, or
+    // carry the 2025–26 baseline forward under a different year.
+    let official = academic_years.iter().rev().find_map(|yr| {
+        let (row, _, _) = school_baseline(c.coverage.as_ref(), yr)?;
+        let mut obj = row.as_object()?.clone();
+        obj.insert("academic_year".into(), json!(yr));
+        obj.insert("is_flagged_subset".into(), json!(false));
+        obj.insert("scope".into(), json!("all_india"));
+        Some(Value::Object(obj))
+    });
+    let national_baseline = official.unwrap_or_else(|| {
+        let Some((yr, y)) = by_year.iter().rev().find(|(_, y)| y.reviewed > 0) else {
+            return json!({});
+        };
+        let primary = (!y.incomplete_primary).then_some(y.gov_primary_schools);
+        json!({
+            "academic_year": yr,
+            "is_flagged_subset": true,
+            "scope": "flagged_states",
+            "total_schools": y.total_schools,
+            "single_teacher_schools": y.single_schools,
+            "single_teacher_enrolments": y.single_enrolments,
+            "single_teacher_share_pct": pct_of(y.single_schools, y.total_schools),
+            "students_per_single_teacher": school_ratio(y.single_enrolments, y.single_schools),
+            "gov_primary_1_5_schools": primary,
+            "gov_primary_teachers_per_school": primary.and_then(|s| school_ratio(y.gov_primary_teachers, s)),
+        })
+    });
 
     let years: Vec<Value> = by_year
         .into_iter()
         .filter(|(k, _)| !k.is_empty())
         .map(|(year, y)| {
-            let cov_ai = cov_by_year
-                .and_then(|m| m.get(&year))
-                .and_then(|v| v.get("all_india"));
-            let all_india_schools = cov_ai
-                .and_then(|ai| jopt_i64(ai, "single_teacher_schools"))
-                .unwrap_or(y.single_schools);
-            let all_india_enrolments = cov_ai
-                .and_then(|ai| jopt_i64(ai, "single_teacher_enrolments"))
-                .unwrap_or(y.single_enrolments);
+            let official = school_baseline(c.coverage.as_ref(), &year);
             json!({
                 "year": year,
                 "tasks": y.tasks,
@@ -1339,11 +1381,12 @@ fn build_p5_visual(c: &LoadedVisualCorpus) -> Value {
                 "open": y.open,
                 "pct": pct_of(y.done, y.tasks),
                 "leads": y.leads,
-                "all_india_single_teacher_schools": all_india_schools,
-                "all_india_single_teacher_enrolments": all_india_enrolments,
+                "reviewed_state_years": y.reviewed,
+                "all_india_single_teacher_schools": official.map(|(_, n, _)| n),
+                "all_india_single_teacher_enrolments": official.map(|(_, _, n)| n),
                 "flagged_single_teacher_schools": y.single_schools,
                 "flagged_single_teacher_enrolments": y.single_enrolments,
-                "has_official_all_india_baseline": cov_ai.is_some(),
+                "has_official_all_india_baseline": official.is_some(),
             })
         })
         .collect();

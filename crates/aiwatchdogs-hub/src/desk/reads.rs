@@ -2055,6 +2055,8 @@ impl DeskService {
             "w1-public-v3|"
         } else if method.eq_ignore_ascii_case("OR1") {
             "or1-exposure-v2|"
+        } else if method.eq_ignore_ascii_case("P5") {
+            "p5-reviewed-v1|"
         } else {
             ""
         };

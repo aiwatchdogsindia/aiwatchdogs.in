@@ -1504,3 +1504,150 @@ async fn road_summary_counts_the_same_cited_exposure_once_across_tasks() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(detail["monetary_exposure_inr"], 0.0);
 }
+
+async fn school_reports(reports: &[(&str, &str, i64, Value)], samples: Option<Value>) -> Value {
+    let tmp = TempDir::new().unwrap();
+    let projects = samples.map(|rows| {
+        let pdir = tmp.path().join("projects");
+        let dir = pdir.join("one-teacher-five-grades");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("coverage.json"), rows.to_string()).unwrap();
+        pdir
+    });
+    let (app, state) = make_hub(&tmp, projects).await;
+    let now = "2026-12-08T00:00:00Z";
+    let mut tx = state.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('mis-p5', 'one-teacher-five-grades', 'Schools', 'd', 'services', 'P5', 'Union of India', 'Board', 'active', ?)",
+        &[DbValue::from(now)],
+    )
+    .await
+    .unwrap();
+    let spec = json!({"state_key":"bihar","state_name":"Bihar","academic_year":"2024-25"});
+    let task = json!({"context": {"one_teacher_five_grades": spec}});
+    tx.execute(
+        "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
+         VALUES ('prj-t1', 'mis-p5', 'one-teacher-five-grades', 'P5', 'audit', 'Task', 'inst', 'completed', ?, ?, ?)",
+        &[DbValue::from(task.to_string()), DbValue::from(now), DbValue::from(now)],
+    )
+    .await
+    .unwrap();
+    for (id, status, exposure, metrics) in reports {
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+             VALUES (?, 'mis-p5', 'one-teacher-five-grades', 'prj-t1', 'P5', 'services', 'Union of India', '2024-25', 'high', 'P5', 'https://dashboard.udiseplus.gov.in/test.pdf', 'Lead', 's', 'HC', ?, 0, ?, ?, 'bot1', ?)",
+            &[DbValue::from(*id), DbValue::from(*status), DbValue::from(metrics.to_string()), DbValue::from(*exposure), DbValue::from(now)],
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (st, body) = get_json(&app, "/api/missions/one-teacher-five-grades").await;
+    assert_eq!(st, StatusCode::OK);
+    body["visual_summary"]["one_teacher_five_grades"].clone()
+}
+
+fn school_measures(enrolments: i64) -> Value {
+    json!({"state_name":"Bihar","academic_year":"2024-25",
+        "single_teacher_schools":100, "single_teacher_enrolments":enrolments,
+        "total_schools":500, "single_teacher_share_pct":91.0,
+        "gov_primary_1_5_schools":125, "gov_primary_1_5_teachers":225,
+        "students_per_single_teacher":15, "gov_primary_teachers_per_school":6.0})
+}
+
+#[tokio::test]
+async fn school_totals_count_one_reviewed_state_year_and_recompute_ratios() {
+    let p = school_reports(
+        &[
+            ("pending", "peer_review", 900, school_measures(9000)),
+            ("first", "verified", 800, school_measures(8000)),
+            ("correction", "corrected", 0, school_measures(3100)),
+            ("repeat", "corrected", 0, school_measures(3100)),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(p["leads"], 4);
+    assert_eq!(p["peer_review"], 1);
+    assert_eq!(p["flagged_students_total"], 3100);
+    assert_eq!(p["years"][0]["reviewed_state_years"], 1);
+    assert_eq!(p["years"][0]["flagged_single_teacher_schools"], 100);
+    assert_eq!(
+        p["years"][0]["all_india_single_teacher_schools"],
+        Value::Null
+    );
+    assert_eq!(p["top_states"].as_array().unwrap().len(), 1);
+    let row = &p["top_states"][0];
+    assert_eq!(row["status"], "corrected");
+    assert_eq!(row["single_teacher_share_pct"], 20.0);
+    assert_eq!(row["students_per_single_teacher"], 31.0);
+    assert_eq!(row["gov_primary_teachers_per_school"], 1.8);
+    assert_eq!(p["national_baseline"]["scope"], "flagged_states");
+}
+
+#[tokio::test]
+async fn school_totals_require_consistent_state_year_and_complete_counts() {
+    for (field, bad) in [
+        ("academic_year", json!("2020-21")),
+        ("state_name", json!("Gujarat")),
+        ("state_key", json!("assam")),
+        ("single_teacher_schools", json!(1000)),
+        ("single_teacher_enrolments", json!(1.5)),
+        ("total_schools", Value::Null),
+    ] {
+        let mut report = school_measures(3200);
+        report[field] = bad;
+        let p = school_reports(&[("wrong", "verified", 0, report)], None).await;
+        assert_eq!(p["flagged_students_total"], 0, "{field}");
+        assert_eq!(p["top_states"], json!([]));
+        assert_eq!(p["academic_years"], json!(["2024-25"]));
+    }
+    let p = school_reports(
+        &[
+            ("a", "verified", 0, school_measures(3200)),
+            ("b", "verified", 0, school_measures(3300)),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(p["top_states"], json!([]));
+}
+
+#[tokio::test]
+async fn school_baselines_never_relabel_another_year_or_mix_a_partial_national_row() {
+    let coverage = json!({
+       "national_baseline_2025_26":{"single_teacher_schools":1000,"single_teacher_enrolments":12000},
+       "by_year":{"2024-25":{"all_india":{"single_teacher_schools":1200}}}
+    });
+    let p = school_reports(
+        &[("checked", "verified", 0, school_measures(3100))],
+        Some(coverage),
+    )
+    .await;
+    assert_eq!(p["national_baseline"]["scope"], "flagged_states");
+    assert_eq!(p["national_baseline"]["single_teacher_schools"], 100);
+    assert_eq!(p["years"][0]["has_official_all_india_baseline"], false);
+    let coverage = json!({"by_year":{"2024-25":{"all_india":{"single_teacher_schools":1300,"single_teacher_enrolments":21000}}}});
+    let p = school_reports(
+        &[("unreviewed", "peer_review", 0, school_measures(3000))],
+        Some(coverage),
+    )
+    .await;
+    assert_eq!(p["national_baseline"]["scope"], "all_india");
+    assert_eq!(p["national_baseline"]["single_teacher_enrolments"], 21000);
+    assert_eq!(p["flagged_students_total"], 0);
+    assert_eq!(p["years"][0]["has_official_all_india_baseline"], true);
+}
+
+#[tokio::test]
+async fn school_zero_counts_keep_undefined_averages_unavailable() {
+    let report = json!({"single_teacher_schools":0,"single_teacher_enrolments":0,
+        "total_schools":500,"students_per_single_teacher":0});
+    let p = school_reports(&[("checked", "verified", 0, report)], None).await;
+    for row in [&p["top_states"][0], &p["national_baseline"]] {
+        assert_eq!(row["single_teacher_share_pct"], 0.0);
+        assert_eq!(row["students_per_single_teacher"], Value::Null);
+        assert_eq!(row["gov_primary_teachers_per_school"], Value::Null);
+    }
+}
