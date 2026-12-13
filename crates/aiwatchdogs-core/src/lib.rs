@@ -65,8 +65,8 @@ pub use usage::{
     MAX_TOOL_CALLS, PEER_ESTIMATE_BASIS, WORK_TYPES,
 };
 
-/// Deterministic SHA-256 fingerprint covering shared core domain models, legal/PII safety
-/// guardrails, and plain-language renderers (`models.rs`, `safety.rs`, `plain/*.rs`).
+/// Deterministic SHA-256 fingerprint of the shared domain models, numeric and
+/// reporting rules, safety checks and plain-language renderers used by engines.
 pub fn source_fingerprint() -> &'static str {
     static FP: OnceLock<String> = OnceLock::new();
     FP.get_or_init(|| {
@@ -80,6 +80,9 @@ pub fn source_fingerprint() -> &'static str {
             ("metrics.rs", include_str!("metrics.rs")),
             ("models.rs", include_str!("models.rs")),
             ("numbers.rs", include_str!("numbers.rs")),
+            ("parliament.rs", include_str!("parliament.rs")),
+            ("reporting.rs", include_str!("reporting.rs")),
+            ("road_exposure.rs", include_str!("road_exposure.rs")),
             ("safety.rs", include_str!("safety.rs")),
             ("plain/mod.rs", include_str!("plain/mod.rs")),
             ("plain/common.rs", include_str!("plain/common.rs")),

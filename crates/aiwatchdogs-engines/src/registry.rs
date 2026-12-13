@@ -282,11 +282,52 @@ fn engine_module_sha256(code: &str) -> Option<&'static str> {
     }
 }
 
+fn source_digest(sources: &[(&str, &str)]) -> String {
+    let mut hasher = Sha256::new();
+    for (path, src) in sources {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(src.as_bytes());
+        hasher.update(b"\0");
+    }
+    hex::encode(hasher.finalize())
+}
+
+// These rules are compiled into the engines and verifiers, independently of
+// the data in each project manifest. Keep the two inputs distinguishable.
+fn projects_source_sha256() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        source_digest(&[
+            (
+                "police.rs",
+                include_str!("../../aiwatchdogs-projects/src/police.rs"),
+            ),
+            (
+                "reading.rs",
+                include_str!("../../aiwatchdogs-projects/src/reading.rs"),
+            ),
+            (
+                "redos.rs",
+                include_str!("../../aiwatchdogs-projects/src/redos.rs"),
+            ),
+            (
+                "schema.rs",
+                include_str!("../../aiwatchdogs-projects/src/schema.rs"),
+            ),
+            (
+                "udise.rs",
+                include_str!("../../aiwatchdogs-projects/src/udise.rs"),
+            ),
+        ])
+    })
+    .as_str()
+}
+
 fn verifiers_source_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
-        let mut hasher = Sha256::new();
-        for (path, src) in [
+        source_digest(&[
             (
                 "lib.rs",
                 include_str!("../../aiwatchdogs-verifiers/src/lib.rs"),
@@ -303,13 +344,7 @@ fn verifiers_source_sha256() -> &'static str {
                 "swarm_verifier.rs",
                 include_str!("../../aiwatchdogs-verifiers/src/swarm_verifier.rs"),
             ),
-        ] {
-            hasher.update(path.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(src.as_bytes());
-            hasher.update(b"\0");
-        }
-        hex::encode(hasher.finalize())
+        ])
     })
     .as_str()
 }
@@ -317,17 +352,10 @@ fn verifiers_source_sha256() -> &'static str {
 fn registry_source_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
-        let mut hasher = Sha256::new();
-        for (path, src) in [
+        source_digest(&[
             ("registry.rs", include_str!("registry.rs")),
             ("lib.rs", include_str!("lib.rs")),
-        ] {
-            hasher.update(path.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(src.as_bytes());
-            hasher.update(b"\0");
-        }
-        hex::encode(hasher.finalize())
+        ])
     })
     .as_str()
 }
@@ -748,6 +776,10 @@ pub fn get_engine_fingerprint(
         Value::String(registry_sha256.to_string()),
     );
     core_map.insert("core_sha256".into(), Value::String(core_sha256.to_string()));
+    core_map.insert(
+        "projects_sha256".into(),
+        Value::String(projects_source_sha256().to_string()),
+    );
     core_map.insert(
         "connectors_sha256".into(),
         Value::String(connectors_sha256.to_string()),
