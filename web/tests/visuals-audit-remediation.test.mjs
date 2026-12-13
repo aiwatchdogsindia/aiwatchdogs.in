@@ -1376,3 +1376,40 @@ test('Road dashboard uses reported years and keeps cited amounts below 0.005 cro
   assert.doesNotMatch(withdrawn, /₹3 Cr/);
   assert.match(withdrawn, /Not quantified/);
 });
+
+test('school dashboard separates reviewed states from report volumes and shows the scope for each year', () => {
+  const renderSchool = (values) => renderHtml(wrapProviders(
+    React.createElement(OneTeacherFiveGradesVisualizer, {
+      mission: { slug: 'one-teacher-five-grades', methodology_code: 'P5' },
+      visualSummary: { one_teacher_five_grades: values },
+    }),
+  ));
+  const year = { tasks: 2, done: 2, claimed: 0, open: 0, leads: 4, reviewed_state_years: 1 };
+  const html = renderSchool({
+    academic_years: ['2024-25', '2025-26'],
+    leads: 4,
+    national_baseline: {
+      scope: 'all_india', academic_year: '2025-26',
+      single_teacher_schools: 1200, single_teacher_enrolments: 31000,
+    },
+    years: [
+      { ...year, year: '2024-25', has_official_all_india_baseline: false,
+        all_india_single_teacher_schools: null, all_india_single_teacher_enrolments: null,
+        flagged_single_teacher_schools: 100, flagged_single_teacher_enrolments: 3100 },
+      { ...year, year: '2025-26', has_official_all_india_baseline: true,
+        all_india_single_teacher_schools: 1200, all_india_single_teacher_enrolments: 31000 },
+    ],
+    top_states: [{ finding_id: 'f', state_name: 'Bihar', status: 'corrected', academic_year: '2024-25',
+      signal_category: 'high_concentration_and_understaffing',
+      single_teacher_schools: 100, single_teacher_enrolments: 3100, single_teacher_share_pct: 20 }],
+  });
+  assert.match(html, /1,200 single-teacher schools \(2025-26 All-India\)/);
+  assert.match(html, /3,100 students \(flagged states only\)/);
+  assert.match(html, /1 flagged/);
+  assert.doesNotMatch(html, /4 flagged|high_concentration_and_understaffing|Three independent agents/);
+  assert.match(html, /High share and low primary staffing/);
+  assert.match(html, /at least 500 single-teacher schools/);
+  const pending = renderSchool({years:[{...year,year:'2028-29',has_official_all_india_baseline:false,
+      reviewed_state_years:0,flagged_single_teacher_schools:0,flagged_single_teacher_enrolments:0}]});
+  assert.doesNotMatch(pending, /2023-24 to 2025-26|0 schools/);
+});

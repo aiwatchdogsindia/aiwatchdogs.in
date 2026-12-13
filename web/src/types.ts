@@ -442,8 +442,11 @@ export interface VisualOneTeacherFiveGradesYear {
   open: number;
   pct: number;
   leads: number;
-  all_india_single_teacher_schools: number;
-  all_india_single_teacher_enrolments: number;
+  reviewed_state_years?: number;
+  flagged_single_teacher_schools?: number;
+  flagged_single_teacher_enrolments?: number;
+  all_india_single_teacher_schools: number | null;
+  all_india_single_teacher_enrolments: number | null;
   has_official_all_india_baseline?: boolean;
 }
 
@@ -458,7 +461,7 @@ export interface VisualOneTeacherFiveGradesState {
   single_teacher_share_pct: number | null;
   single_teacher_enrolments: number;
   students_per_single_teacher: number | null;
-  gov_primary_schools: number;
+  gov_primary_schools: number | null;
   gov_primary_teachers_per_school: number | null;
 }
 
@@ -475,9 +478,9 @@ export interface VisualOneTeacherFiveGrades {
     single_teacher_schools?: number;
     single_teacher_enrolments?: number;
     single_teacher_share_pct?: number;
-    students_per_single_teacher?: number;
-    gov_primary_1_5_schools?: number;
-    gov_primary_teachers_per_school?: number;
+    students_per_single_teacher?: number | null;
+    gov_primary_1_5_schools?: number | null;
+    gov_primary_teachers_per_school?: number | null;
   };
   leads: number;
   verified: number;
