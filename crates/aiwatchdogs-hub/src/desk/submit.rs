@@ -28,6 +28,62 @@ struct X1SpawnSpec<'a> {
 /// post-correction + replacements) to prevent task flooding loops (VB-H15).
 const MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING: i64 = 15;
 
+/// Scan workload is a task metric. A task can emit many leads with overlapping
+/// exposures, or carry no financial information at all.
+fn reported_audited_inr(metrics: &Value, payload: &Value) -> Result<Option<f64>, HubError> {
+    const MAX_AUDITED_INR: f64 = 1e14;
+    let mut canonical = None;
+    for raw in [metrics, payload]
+        .into_iter()
+        .filter_map(|src| src.get("monetary_audited_inr"))
+        .filter(|v| !v.is_null())
+    {
+        let amount = raw.as_f64()
+            .filter(|n| (0.0..=MAX_AUDITED_INR).contains(n))
+            .ok_or_else(|| HubError::unprocessable(format!(
+                "metrics.monetary_audited_inr must be a finite number within [0, {MAX_AUDITED_INR:.0}]."
+            )))?;
+        if canonical.is_some_and(|prior| prior != amount) {
+            return Err(HubError::unprocessable(
+                "Conflicting values for monetary_audited_inr and metrics.monetary_audited_inr.",
+            ));
+        }
+        canonical = Some(amount);
+    }
+    Ok(canonical)
+}
+
+fn is_sample(src: &Value) -> bool {
+    src.get("is_demo_sample") == Some(&Value::Bool(true))
+}
+
+async fn record_audit_totals(
+    tx: &mut DbTx<'_>,
+    mid: &str,
+    tid: &str,
+    audited_inr: f64,
+    cleared: Option<i64>,
+) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE missions SET completed_tasks = completed_tasks + 1, \
+         cleared_count = cleared_count + ?, cleared_findings_count = cleared_findings_count + ?, \
+         monetary_audited_inr = monetary_audited_inr + ? WHERE id = ?",
+        &[
+            DbValue::Int(cleared.unwrap_or(0)),
+            DbValue::Int(i64::from(cleared.is_some())),
+            DbValue::Float(audited_inr),
+            DbValue::from(mid),
+        ],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE tasks SET monetary_audited_inr = ? WHERE id = ?",
+        &[DbValue::Float(audited_inr), DbValue::from(tid)],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Legacy clients send totals at the top level, newer clients in metrics.
 /// Validate both representations and persist the same values used to
 /// increment counters. Catalog refreshes rebuild counts from these metrics.
@@ -37,16 +93,18 @@ fn normalize_clearance_metrics(
 ) -> Result<(i64, f64), HubError> {
     // VB-M24: Bound unverified clearance totals per task.
     const MAX_CLEARED_COUNT: i64 = 100_000;
-    const MAX_AUDITED_INR: f64 = 1e14;
+    let audited = reported_audited_inr(metrics, payload)?;
     let fields = metrics
         .as_object_mut()
         .ok_or_else(|| HubError::unprocessable("A clearance requires an object for metrics."))?;
+    if let Some(amount) = audited {
+        fields.insert("monetary_audited_inr".into(), json!(amount));
+    }
     for key in [
         "records_scanned",
         "records_checked",
         "unevaluable_count",
         "cleared_count",
-        "monetary_audited_inr",
     ] {
         let mut canonical = None;
         for raw in [fields.get(key), payload.get(key)]
@@ -55,14 +113,6 @@ fn normalize_clearance_metrics(
             .filter(|v| !v.is_null())
         {
             let normalized = match key {
-                "monetary_audited_inr" => {
-                    let amount = raw.as_f64()
-                        .filter(|n| (0.0..=MAX_AUDITED_INR).contains(n))
-                        .ok_or_else(|| HubError::unprocessable(format!(
-                            "metrics.monetary_audited_inr must be a finite number within [0, {MAX_AUDITED_INR:.0}]."
-                        )))?;
-                    json!(amount)
-                }
                 "cleared_count" => {
                     let count = raw.as_i64()
                         .filter(|v| (1..=MAX_CLEARED_COUNT).contains(v))
@@ -104,10 +154,7 @@ fn normalize_clearance_metrics(
             .get("cleared_count")
             .and_then(Value::as_i64)
             .unwrap_or(1),
-        fields
-            .get("monetary_audited_inr")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
+        audited.unwrap_or(0.0),
     ))
 }
 
@@ -1662,6 +1709,16 @@ impl DeskService {
                     raw_findings = sanitized_arr;
                 }
 
+                // X1 only persists the verified cross-check, never extra task metrics.
+                let audited = if method_up == "X1" {
+                    None
+                } else {
+                    reported_audited_inr(&payload["metrics"], payload)?
+                };
+                let demo_scan = is_sample(&parent_task_payload)
+                    || is_sample(payload)
+                    || is_sample(&payload["metrics"]);
+                let demo_coverage = demo_scan || raw_findings.iter().any(is_sample);
                 let task_pins = Digests::task(&parent_task_payload)?;
                 let mut created_ids = Vec::new();
                 let mut created_objs = Vec::new();
@@ -1799,15 +1856,7 @@ impl DeskService {
                         primary: artifact_sha,
                         secondary: secondary_sha,
                     } = task_pins.bind_result(&[rf, &rf["provenance"]])?;
-                    let is_demo = rf
-                        .get("is_demo_sample")
-                        .and_then(Value::as_bool)
-                        .or_else(|| {
-                            payload
-                                .pointer("/metrics/is_demo_sample")
-                                .and_then(Value::as_bool)
-                        })
-                        .unwrap_or(false);
+                    let is_demo = demo_scan || is_sample(rf);
                     let plain_brief_str = rf
                         .get("plain_brief")
                         .or_else(|| rf.get("headline"))
@@ -1969,9 +2018,12 @@ impl DeskService {
                     ],
                 )
                 .await?;
-                tx.execute(
-                    "UPDATE missions SET completed_tasks = completed_tasks + 1 WHERE id = ?",
-                    &[DbValue::from(mid.as_str())],
+                record_audit_totals(
+                    &mut tx,
+                    &mid,
+                    &tid,
+                    audited.filter(|_| !demo_coverage).unwrap_or(0.0),
+                    None,
                 )
                 .await?;
 
@@ -1980,6 +2032,9 @@ impl DeskService {
                     "finding_ids": created_ids,
                     "findings": raw_findings,
                 });
+                if let Some(amount) = audited {
+                    stored_output["metrics"] = json!({"monetary_audited_inr":amount});
+                }
                 whisper_finding_id = created_ids.first().cloned();
                 json!({
                     "status": "completed",
@@ -2174,11 +2229,8 @@ impl DeskService {
                     &metrics,
                     &cleared_prov_val,
                 ])?;
-                let cleared_is_demo = payload
-                    .get("is_demo_sample")
-                    .or_else(|| metrics.get("is_demo_sample"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let cleared_is_demo =
+                    is_sample(&parent_task_payload) || is_sample(payload) || is_sample(&metrics);
 
                 tx.execute(
                     "INSERT INTO findings (\
@@ -2236,20 +2288,12 @@ impl DeskService {
                     &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
                 )
                 .await?;
-                tx.execute(
-                    "UPDATE missions SET completed_tasks = completed_tasks + 1, \
-                     cleared_count = cleared_count + ?, cleared_findings_count = cleared_findings_count + 1, \
-                     monetary_audited_inr = monetary_audited_inr + ? WHERE id = ?",
-                    &[
-                        DbValue::Int(cleared_cnt),
-                        DbValue::Float(audited_inr),
-                        DbValue::from(mid.as_str()),
-                    ],
-                )
-                .await?;
-                tx.execute(
-                    "UPDATE tasks SET monetary_audited_inr = ? WHERE id = ?",
-                    &[DbValue::Float(audited_inr), DbValue::from(tid.as_str())],
+                record_audit_totals(
+                    &mut tx,
+                    &mid,
+                    &tid,
+                    if cleared_is_demo { 0.0 } else { audited_inr },
+                    (!cleared_is_demo).then_some(cleared_cnt),
                 )
                 .await?;
 

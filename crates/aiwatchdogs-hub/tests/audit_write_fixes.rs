@@ -6439,3 +6439,119 @@ async fn mission_totals_recount_visible_records_on_partial_editorial_hold() {
         );
     }
 }
+
+#[tokio::test]
+async fn audited_amount_counts_a_scan_once_across_multiple_leads() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let mut second = valid_finding_obj();
+    second["title"] = json!("Second budget variance");
+    let submit = json!({"lease_id":lease,"outcome":"finding",
+        "findings":[valid_finding_obj(),second],"idempotency_key":"audit-retry",
+        "metrics":{"monetary_audited_inr":125_000_000, "irrelevant":"extra"}});
+    let result = desk
+        .submit_task(&submit, Some(&author), None)
+        .await
+        .unwrap();
+    assert_eq!(result["finding_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        desk.submit_task(&submit, Some(&author), None)
+            .await
+            .unwrap(),
+        result
+    );
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(detail["monetary_audited_inr_cr"], 12.5);
+    assert_eq!(
+        desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+        12.5
+    );
+    let db = desk.db.read().await;
+    let row=db.query_opt("SELECT t.output_json, t.monetary_audited_inr, m.monetary_audited_inr AS total FROM tasks t JOIN missions m ON m.id = t.mission_id WHERE t.id = 'prj-dual'",&[]).await.unwrap().unwrap();
+    assert_eq!(row.get_f64("monetary_audited_inr"), 125_000_000.0);
+    assert_eq!(row.get_f64("total"), 125_000_000.0);
+    let output: Value = serde_json::from_str(&row.get_str("output_json")).unwrap();
+    assert_eq!(
+        output["metrics"],
+        json!({"monetary_audited_inr":125_000_000.0})
+    );
+}
+
+#[tokio::test]
+async fn audited_amount_rejects_invalid_or_conflicting_finding_coverage() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    for value in [
+        json!(-0.1),
+        json!(2e14),
+        json!("200"),
+        json!(true),
+        json!(101),
+    ] {
+        let mut report = json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj(),
+            "metrics":{"monetary_audited_inr":value}});
+        if value == json!(101) {
+            report["monetary_audited_inr"] = json!(102);
+        }
+        let err = desk
+            .submit_task(&report, Some(&author), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.message.contains("monetary_audited_inr"));
+    }
+    desk.submit_task(
+        &json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj(),
+            "metrics":{"monetary_audited_inr":null},"monetary_audited_inr":30_000_000}),
+        Some(&author),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+        3.0
+    );
+}
+
+#[tokio::test]
+async fn audited_amount_does_not_turn_exposure_or_samples_into_coverage() {
+    for demo in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+        let mut report =
+            json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj()});
+        if demo {
+            report["metrics"] = json!({"monetary_audited_inr":125_000_000,"is_demo_sample":true});
+        }
+        desk.submit_task(&report, Some(&author), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+            0.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn audited_amount_excludes_demo_clearances_with_conflicting_flags() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    let result=desk.submit_task(&json!({"lease_id":lease,"outcome":"cleared","is_demo_sample":false,
+        "metrics":{"is_demo_sample":true,"records_scanned":7,"cleared_count":7,"monetary_audited_inr":50_000_000}}),Some(&author),None).await.unwrap();
+    assert_eq!(result["status"], "cleared");
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(detail["monetary_audited_inr"], 0.0);
+    assert_eq!(detail["cleared_count"], 0);
+    assert_eq!(
+        desk.get_head().await.unwrap()["stats"]["scan_workload_inr_cr"],
+        0.0
+    );
+}
