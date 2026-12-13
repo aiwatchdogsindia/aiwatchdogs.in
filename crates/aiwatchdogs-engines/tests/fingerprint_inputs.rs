@@ -107,3 +107,22 @@ fn verifier_digest_includes_the_directory_loader_and_build_snapshot_rules() {
     let manifest = get_engine_fingerprint("W1", &Context::new(), None).unwrap();
     assert_eq!(manifest["verifiers_sha256"], sources);
 }
+
+#[test]
+fn method_fingerprints_record_the_locked_protocol_dependency() {
+    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    let text = std::fs::read_to_string(lock).unwrap().replace("\r\n", "\n");
+    let package = text
+        .split("\n\n")
+        .find_map(|block| {
+            block
+                .strip_prefix("[[package]]\n")
+                .filter(|pkg| pkg.starts_with("name = \"crowdsourcecompute\"\n"))
+        })
+        .unwrap();
+    let expected = hex::encode(Sha256::digest(package.trim().as_bytes()));
+    for code in ["M8", "P1", "UB1", "R1", "W1"] {
+        let fp = get_engine_fingerprint(code, &Context::new(), None).unwrap();
+        assert_eq!(fp["crowdsourcecompute_sha256"], expected, "{code}");
+    }
+}
