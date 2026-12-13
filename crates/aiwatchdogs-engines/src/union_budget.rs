@@ -20,18 +20,11 @@ use crate::registry::{
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
-fn format_threshold_pct(threshold: f64) -> String {
-    let clean = if !threshold.is_finite() || threshold.abs() < 1e-12 {
-        0.0
-    } else {
-        threshold
-    };
-    if (clean - clean.round()).abs() < 1e-9 {
-        format!("{:.0}", clean.round())
-    } else {
-        let s = format!("{clean:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    }
+// Leave room for floating point roundoff in the inclusive comparison.
+// A fixed absolute allowance can turn zero into a qualifying shortfall
+// for small but valid thresholds.
+fn below_threshold(value: f64, minimum: f64) -> bool {
+    minimum - value > 4.0 * f64::EPSILON * minimum
 }
 
 fn resolve_max_leads(ctx: &Context, default_cap: usize) -> usize {
@@ -1580,7 +1573,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Union of India"),
     );
-    let threshold_pct_str = format_threshold_pct(threshold_pct);
+    let threshold_pct_str = threshold_pct.to_string();
     let lead_source_url = (!estimates_url.is_empty()).then(|| estimates_url.clone());
     let lead_artifact_sha = lead_source_url
         .as_ref()
@@ -1989,7 +1982,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             }
 
             // Inclusive thresholds per METHODOLOGY.md: at least threshold_pct (10%) and at least threshold_crore (1 Cr).
-            if unspent + 1e-9 < threshold_crore || pct + 1e-9 < threshold_pct {
+            if below_threshold(unspent, threshold_crore) || below_threshold(pct, threshold_pct) {
                 cleared += 1;
                 continue;
             }
@@ -2141,7 +2134,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
 
         // Inclusive thresholds per METHODOLOGY.md: at least threshold_pct (10%) and at least threshold_crore (1 Cr).
-        if cut + 1e-9 < threshold_crore || pct + 1e-9 < threshold_pct {
+        if below_threshold(cut, threshold_crore) || below_threshold(pct, threshold_pct) {
             cleared += 1;
             continue;
         }
@@ -2433,6 +2426,26 @@ mod tests {
         assert_eq!(out.leads.len(), 1);
         assert_eq!(out.leads[0].rule_triggered, "UB1-RE-BELOW-BE>=10%");
         assert_eq!(out.leads[0].anomaly_metrics["line_key"], json!("1"));
+    }
+
+    #[test]
+    fn ub1_rule_preserves_the_threshold_that_the_engine_applied() {
+        let rec: Record =
+            serde_json::from_value(json!({"page":1,"raw_text":sample_est_page()})).unwrap();
+        let mut ctx:Context=serde_json::from_value(json!({"union_budget":{
+            "financial_year":"2019-20",
+            "estimates_document":{"budget":"2020-21","demand_no":42},
+            "thresholds":{"unspent_pct":39.995,"unspent_crore":0.5},
+            "lines":[{"key":"2","estimates":[{"number":"2","name":"National AIDS Control Programme"}]}]
+        }})).unwrap();
+        let out = run_ub1(std::slice::from_ref(&rec), &ctx).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].rule_triggered, "UB1-RE-BELOW-BE>=39.995%");
+        assert_eq!(out.leads[0].anomaly_metrics["threshold_pct"], 39.995);
+        ctx["union_budget"]["thresholds"]["unspent_pct"] = json!(40.0000000005);
+        let out = run_ub1(&[rec], &ctx).unwrap();
+        assert_eq!(out.cleared_count, 1);
+        assert!(out.leads.is_empty());
     }
 
     #[test]
@@ -3129,7 +3142,8 @@ mod tests {
             parse_threshold(Some(&json!(12.5)), DEFAULT_UNSPENT_PCT),
             12.5
         );
-        assert_eq!(format_threshold_pct(12.5), "12.5");
+        assert!(below_threshold(0.0, 1e-12));
+        assert!(!below_threshold(12.5 - 2.0 * f64::EPSILON * 12.5, 12.5));
 
         // VB-M101, VB-M111, VB-H62, VB-H63, VB-I19:
         // Case-insensitive/trimmed " Secondary ", negative RE rejected in Actuals stage,

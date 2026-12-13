@@ -755,6 +755,29 @@ mod tests {
     }
 
     #[test]
+    fn ub1_thresholds_must_be_positive_like_the_engine() {
+        let mut project = make_valid_project("budget-thresholds", "UB1", "active");
+        project["tasks"][0]["payload"]["context"] = json!({"union_budget":{
+            "financial_year":"2024-25",
+            "estimates_document":{"budget":"2025-26","demand_no":42},
+            "lines":[{"key":"1","estimates":[{"number":"1","name":"Secretariat"}]}],
+            "thresholds":{"unspent_pct":10.125,"unspent_crore":0.5}
+        }});
+        assert_eq!(validate_project(&project, None), Vec::<String>::new());
+        for key in ["unspent_pct", "unspent_crore"] {
+            for invalid in [json!(0), json!(-1), json!("10"), json!(false)] {
+                let mut bad = project.clone();
+                bad["tasks"][0]["payload"]["context"]["union_budget"]["thresholds"][key] =
+                    invalid.clone();
+                assert!(
+                    validate_project(&bad, None).iter().any(|e| e.contains(key)),
+                    "{key}={invalid}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn validates_engine_specific_rules_p1_redos_ub1_or1_and_invalid_preservation() {
         // P1 task with nested {m,n} ReDoS regex rejected by validate_project
         let mut p1 = make_valid_project("redos-p1-proj", "P1", "active");

@@ -2274,11 +2274,10 @@ fn validate_ub1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: 
                 Some(th) => {
                     for tkey in ["unspent_pct", "unspent_crore"] {
                         if let Some(v) = th.get(tkey) {
-                            if !v.is_null()
-                                && !v.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0)
+                            if !v.is_null() && !v.as_f64().is_some_and(|f| f.is_finite() && f > 0.0)
                             {
                                 errors.push(format!(
-                                    "{base}.thresholds.{tkey} must be a number, zero or more."
+                                    "{base}.thresholds.{tkey} must be a positive number."
                                 ));
                             }
                         }
