@@ -354,6 +354,34 @@ fn verifiers_source_sha256() -> &'static str {
     .as_str()
 }
 
+// Cargo can resolve a new shared protocol revision without changing its
+// version. Restrict this input to the resolved package so an unrelated hub
+// dependency cannot invalidate peer checks. If Cargo changes the lockfile
+// format, retain provenance by falling back to the complete lock.
+fn protocol_dependency_digest(lock: &str) -> String {
+    let lock = lock.replace("\r\n", "\n");
+    let packages: Vec<_> = lock
+        .split("[[package]]")
+        .map(str::trim)
+        .filter(|section| {
+            section
+                .lines()
+                .any(|line| line.trim() == r#"name = "crowdsourcecompute""#)
+        })
+        .collect();
+    if packages.is_empty() {
+        compute_sha256(lock.as_bytes())
+    } else {
+        compute_sha256(packages.join("\n").as_bytes())
+    }
+}
+
+fn protocol_dependency_sha256() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| protocol_dependency_digest(include_str!("../../../Cargo.lock")))
+        .as_str()
+}
+
 fn registry_source_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
@@ -837,6 +865,10 @@ pub fn get_engine_fingerprint(
     core_map.insert(
         "verifiers_sha256".into(),
         Value::String(verifiers_sha256.to_string()),
+    );
+    core_map.insert(
+        "crowdsourcecompute_sha256".into(),
+        Value::String(protocol_dependency_sha256().to_string()),
     );
     core_map.insert("config_hash".into(), Value::String(config_hash));
     core_map.insert(
@@ -1637,6 +1669,30 @@ pub fn run_engine(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_the_protocol_dependency_pin_affects_its_digest() {
+        let pinned = include_str!("../../../Cargo.lock");
+        let hash = protocol_dependency_digest(pinned);
+        assert_ne!(hash, compute_sha256(pinned.as_bytes()));
+        assert_eq!(
+            hash,
+            protocol_dependency_digest(&pinned.replace('\n', "\r\n"))
+        );
+        let edited = pinned.replace(
+            "crowdsourcecompute.git?rev=",
+            "crowdsourcecompute.git?rev=other",
+        );
+        assert_ne!(hash, protocol_dependency_digest(&edited));
+        let unrelated =
+            format!("{pinned}\n[[package]]\nname = \"unrelated\"\nversion = \"0.1.0\"\n");
+        assert_eq!(hash, protocol_dependency_digest(&unrelated));
+        let unknown = "unrecognized lock format";
+        assert_eq!(
+            protocol_dependency_digest(unknown),
+            compute_sha256(unknown.as_bytes())
+        );
+    }
 
     #[test]
     fn list_engines_returns_all_19_and_supported_matches_17() {
