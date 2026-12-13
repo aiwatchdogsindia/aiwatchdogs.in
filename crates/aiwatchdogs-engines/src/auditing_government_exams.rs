@@ -4367,6 +4367,52 @@ mod tests {
     }
 
     #[test]
+    fn queued_exam_examples_use_current_rules_and_their_own_notice_dates() {
+        let projects = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects");
+        let read = |file: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(projects.join(file)).unwrap()).unwrap()
+        };
+        let manifest = read("auditing-government-exams.json");
+        let coverage = read("auditing-government-exams/coverage.json");
+        let tasks = manifest["tasks"].as_array().unwrap();
+        let mut mismatches = Vec::new();
+        for group in ["anchor_cases", "sample_leads"] {
+            for row in coverage[group].as_array().unwrap() {
+                // These fixtures describe the catalog, before documentary checks.
+                if !row["finding_id"].is_null() {
+                    continue;
+                }
+                let task_id = &row["task_id"];
+                let task = tasks.iter().find(|t| &t["id"] == task_id).unwrap();
+                let spec = &task["payload"]["context"]["auditing_government_exams"];
+                let (flagged, rule, signal, _, severity) = evaluate_exam_disruption_rule(
+                    spec["disruption_type"].as_str().unwrap(),
+                    spec["disruption_reason_category"].as_str().unwrap(),
+                    spec["students_took_exam_before_cancellation"]
+                        .as_bool()
+                        .unwrap(),
+                    spec["delay_days"].as_i64(),
+                    spec["affected_candidates_count"].as_i64(),
+                    spec["is_anchor_case"].as_bool().unwrap(),
+                    None,
+                );
+                if !flagged
+                    || row["severity"] != severity.as_str()
+                    || row["notice_date"] != spec["notice_date"]
+                    || (group == "sample_leads"
+                        && (row["rule_triggered"] != rule || row["signal_category"] != signal))
+                {
+                    mismatches.push(format!(
+                        "{group} {task_id} expected {rule} {severity} and notice {}",
+                        spec["notice_date"]
+                    ));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
     fn checked_in_p9_manifest_and_csv_satisfy_d10_and_d80_invariants() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest_path = root.join("projects/auditing-government-exams.json");
