@@ -159,7 +159,9 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     // Write a 2-domain W1 batch CSV and project to verify C2 partial-batch rejection
     let w1_dir = pdir.join("gov-in-public-information");
     std::fs::create_dir_all(&w1_dir).expect("mkdir w1");
-    let w1_csv = "domain,state\nalpha.gov.in,Union\nbeta.gov.in,Union\n";
+    // A leading BOM, a quoted newline and a trailing FQDN dot must agree
+    // with local verification of the same pinned batch.
+    let w1_csv = "\u{feff}\n  \nstate,domain\n\"Union,\nIndia\",alpha.gov.in.\nUnion,beta.gov.in\n";
     std::fs::write(w1_dir.join("batch-0001.csv"), w1_csv).expect("write w1 csv");
     let w1_sha = aiwatchdogs_core::safety::compute_sha256(w1_csv.as_bytes());
     let w1_manifest = json!({

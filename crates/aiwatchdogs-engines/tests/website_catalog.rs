@@ -5,7 +5,9 @@ use std::path::Path;
 
 use aiwatchdogs_connectors::{parse_csv_bytes, DEFAULT_MAX_PARSE_ROWS};
 use aiwatchdogs_core::safety::compute_sha256;
-use aiwatchdogs_engines::gigw_matrix::{validate_website_report, TOTAL_DIRECTORY_HOSTS};
+use aiwatchdogs_engines::gigw_matrix::{
+    validate_website_report, website_batch_domains, TOTAL_DIRECTORY_HOSTS,
+};
 use aiwatchdogs_engines::gov_pages::observe_html_pages;
 use serde_json::Value;
 
@@ -26,6 +28,7 @@ fn every_pinned_website_batch_round_trips_through_the_observer_and_validator() {
         let bytes = std::fs::read(root.join(name)).unwrap();
         assert_eq!(payload["expected_sha256"], compute_sha256(&bytes), "{name}");
         let (rows, _) = parse_csv_bytes(&bytes, source, DEFAULT_MAX_PARSE_ROWS).unwrap();
+        let mut expected = website_batch_domains(&bytes).unwrap();
         let mut batch = Vec::new();
         for row in rows {
             let domain = row["domain"].as_str().unwrap();
@@ -36,8 +39,13 @@ fn every_pinned_website_batch_round_trips_through_the_observer_and_validator() {
             );
             let report = observe_html_pages(domain, &[(url.into(), html.into(), vec![])]);
             assert_eq!(report["outcome"], "observed", "{name} {domain}");
+            assert!(
+                expected.remove(report["domain"].as_str().unwrap()),
+                "{name} {domain}"
+            );
             batch.push(report);
         }
+        assert!(expected.is_empty(), "{name}");
         validate_website_report(&Value::Array(batch)).unwrap_or_else(|err| panic!("{name} {err}"));
     }
     assert_eq!(hosts.len(), TOTAL_DIRECTORY_HOSTS);

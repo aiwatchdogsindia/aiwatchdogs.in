@@ -70,7 +70,9 @@ use aiwatchdogs_core::rti::{format_inr, generate_rti_draft};
 use aiwatchdogs_core::safety::{
     compute_sha256, contains_pii_in_value, scan_forbidden_terms, scrub_pii,
 };
-use aiwatchdogs_engines::gigw_matrix::validate_website_report;
+use aiwatchdogs_engines::gigw_matrix::{
+    normalize_website_domain, validate_website_report, website_batch_domains,
+};
 use aiwatchdogs_engines::reading_verifier::verify_document_extraction;
 use aiwatchdogs_engines::registry::{is_supported_methodology, list_engines, run_engine};
 use aiwatchdogs_engines::reproduce_suite::run_reproduce_suite;
@@ -2920,32 +2922,6 @@ fn collect_forbidden_term_hits(val: &Value, hits: &mut Vec<String>) {
     }
 }
 
-fn parse_domains_from_csv_text(text: &str, out: &mut HashSet<String>) {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut saw_first_non_empty = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let is_first_non_empty = !saw_first_non_empty;
-        saw_first_non_empty = true;
-        let first_col = trimmed
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"')
-            .to_ascii_lowercase();
-        if is_first_non_empty && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
-            continue;
-        }
-        if !first_col.is_empty() {
-            out.insert(first_col);
-        }
-    }
-}
-
 fn resolve_w1_expected_domains(
     unit: &Value,
     unit_path: Option<&Path>,
@@ -2963,7 +2939,7 @@ fn resolve_w1_expected_domains(
         if let Some(arr) = payload.get(key).and_then(Value::as_array) {
             for item in arr {
                 if let Some(dom) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    expected.insert(dom.to_ascii_lowercase());
+                    expected.insert(normalize_website_domain(dom));
                 }
             }
         }
@@ -2972,37 +2948,69 @@ fn resolve_w1_expected_domains(
         return Ok(expected);
     }
 
-    if let Some(inputs) = unit.get("inputs").and_then(Value::as_array) {
-        for inp in inputs {
-            if let Some(inline) = inp.get("inline_text").and_then(Value::as_str) {
-                parse_domains_from_csv_text(inline, &mut expected);
+    let inputs = unit
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let primary = inputs
+        .iter()
+        .find(|input| input["name"] == "primary-source");
+    let payload_pin = payload
+        .get("expected_sha256")
+        .or_else(|| payload.get("artifact_sha256"));
+    let check_batch = |bytes: &[u8], input: Option<&Value>| -> Result<HashSet<String>, String> {
+        let got = compute_sha256(bytes);
+        for pin in [payload_pin, input.and_then(|v| v.get("sha256"))]
+            .into_iter()
+            .flatten()
+            .filter(|v| !v.is_null())
+        {
+            if !pin
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(&got))
+            {
+                return Err("Assigned W1 batch CSV checksum mismatch".to_owned());
             }
+        }
+        website_batch_domains(bytes)
+    };
+
+    // A named primary source can coexist with non-CSV supporting material.
+    for input in primary.map(std::slice::from_ref).unwrap_or(inputs) {
+        if let Some(inline) = input
+            .get("inline_text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            expected.extend(check_batch(inline.as_bytes(), Some(input))?);
         }
     }
     if !expected.is_empty() {
         return Ok(expected);
     }
 
-    let retrieval_ref = payload
-        .get("retrieval_url")
-        .or_else(|| payload.get("dataset_url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            unit.get("inputs")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter()
-                        .find_map(|i| i.get("uri").and_then(Value::as_str))
-                })
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .ok_or_else(|| {
-            "W1 unit has neither explicit expected_domains nor a pinned batch CSV retrieval_url"
-                .to_string()
-        })?;
+    // UnitInput serializes url. Keep uri for older protocol files.
+    let csv_input = primary.or_else(|| {
+        inputs
+            .iter()
+            .find(|v| v["url"].is_string() || v["uri"].is_string())
+    });
+    let retrieval_ref = [
+        payload.get("retrieval_url"),
+        payload.get("dataset_url"),
+        csv_input.and_then(|v| v.get("url")),
+        csv_input.and_then(|v| v.get("uri")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .ok_or_else(|| {
+        "W1 unit has neither explicit expected_domains nor a pinned batch CSV retrieval_url"
+            .to_string()
+    })?;
 
     let file_name = retrieval_ref
         .split('?')
@@ -3103,26 +3111,7 @@ fn resolve_w1_expected_domains(
     let bytes = raw_bytes.ok_or_else(|| {
         format!("Assigned W1 batch CSV '{slug}/{file_name}' could not be located cleanly")
     })?;
-    if let Some(exp_sha) = payload
-        .get("expected_sha256")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        let got_sha = compute_sha256(&bytes);
-        if got_sha != exp_sha {
-            return Err(format!(
-                "Assigned batch CSV '{file_name}' checksum mismatch (expected {exp_sha}, got {got_sha})"
-            ));
-        }
-    }
-    parse_domains_from_csv_text(&String::from_utf8_lossy(&bytes), &mut expected);
-    if expected.is_empty() {
-        return Err(format!(
-            "Assigned W1 batch CSV '{slug}/{file_name}' contained zero domains"
-        ));
-    }
-    Ok(expected)
+    check_batch(&bytes, csv_input)
 }
 
 fn emit_verifier_verdict(verdict: &str, notes: &str, code: u8) -> ExitCode {
@@ -3284,7 +3273,7 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
             let submitted_domains: HashSet<String> = rows
                 .iter()
                 .filter_map(|r| r.get("domain").and_then(Value::as_str))
-                .map(|d| d.trim().to_ascii_lowercase())
+                .map(normalize_website_domain)
                 .filter(|d| !d.is_empty())
                 .collect();
             let mut missing: Vec<&str> = expected_domains
@@ -7819,21 +7808,78 @@ mod tests {
     }
 
     #[test]
+    fn w1_coverage_reads_protocol_url_and_honors_its_pin() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let csv = b"domain\nalpha.gov.in\n";
+        std::fs::write(dir.path().join("batch.csv"), csv).unwrap();
+        let unit = json!({"inputs":[{"name":"primary-source","url":"https://example.org/batch.csv","sha256":compute_sha256(csv)}]});
+        let expected = resolve_w1_expected_domains(&unit, None, None, Some(dir.path())).unwrap();
+        assert!(expected.contains("alpha.gov.in"));
+        std::fs::write(dir.path().join("batch.csv"), "domain\nbeta.gov.in\n").unwrap();
+        assert!(
+            resolve_w1_expected_domains(&unit, None, None, Some(dir.path()))
+                .unwrap_err()
+                .contains("checksum")
+        );
+    }
+
+    #[test]
+    fn w1_coverage_checks_inline_bytes_before_the_host_list() {
+        let csv = "domain\nalpha.gov.in\n";
+        let mut unit = json!({"inputs":[{"name":"primary-source","inline_text":csv,"sha256":compute_sha256(csv.as_bytes())}]});
+        assert!(resolve_w1_expected_domains(&unit, None, None, None).is_ok());
+        unit["inputs"][0]["inline_text"] = json!("domain\nbeta.gov.in\n");
+        assert!(resolve_w1_expected_domains(&unit, None, None, None)
+            .unwrap_err()
+            .contains("checksum"));
+    }
+
+    #[test]
+    fn w1_coverage_uses_the_host_column_instead_of_physical_lines() {
+        let unit = json!({"payload":{"methodology_code":"W1"},"inputs":[{"inline_text":
+            "\u{feff}\n  \nstate,\"Domain\",url\n\"Union,\nIndia\",ALPHA.GOV.IN.,https://alpha.gov.in/\nState,beta.gov.in,https://beta.gov.in/\n"
+        }]});
+        let domains = resolve_w1_expected_domains(&unit, None, None, None).unwrap();
+        assert_eq!(
+            domains,
+            HashSet::from(["alpha.gov.in".to_string(), "beta.gov.in".to_string()])
+        );
+    }
+
+    #[test]
+    fn w1_coverage_rejects_missing_and_repeated_assignments() {
+        for input in [
+            "domain,url\nalpha.gov.in,https://alpha.gov.in/\n,https://beta.gov.in/",
+            "domain\nalpha.gov.in\nALPHA.GOV.IN.",
+            "domain\nalpha.gov.in\nwww.alpha.gov.in",
+            "domain,host\nalpha.gov.in,beta.gov.in",
+        ] {
+            let unit =
+                json!({"payload":{"methodology_code":"W1"},"inputs":[{"inline_text":input}]});
+            assert!(
+                resolve_w1_expected_domains(&unit, None, None, None).is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
     fn aw006_parse_domains_csv_strips_bom_and_leading_blank_lines() {
         let csv = "\u{feff}\n   \n\"Domain\",status\nExample.GOV.IN,ok\nportal.nic.in,ok\n";
-        let mut out = HashSet::new();
-        parse_domains_from_csv_text(csv, &mut out);
+        let out = website_batch_domains(csv.as_bytes()).unwrap();
         assert!(!out.contains("domain"));
         assert!(!out.contains("\u{feff}domain"));
         assert!(out.contains("example.gov.in"));
         assert!(out.contains("portal.nic.in"));
         assert_eq!(out.len(), 2);
 
-        // Header keyword on a subsequent line after a real domain must not be dropped.
-        let mut out2 = HashSet::new();
-        parse_domains_from_csv_text("\nfirst.gov.in\ndomain\n", &mut out2);
-        assert!(out2.contains("first.gov.in"));
-        assert!(out2.contains("domain"));
+        // A second header is a bad data row. Never skip it as another header.
+        assert!(website_batch_domains(b"\nfirst.gov.in\ndomain\n")
+            .unwrap_err()
+            .contains("record 2"));
+        assert!(website_batch_domains(b"first.gov.in\n")
+            .unwrap()
+            .contains("first.gov.in"));
     }
 
     #[cfg(unix)]

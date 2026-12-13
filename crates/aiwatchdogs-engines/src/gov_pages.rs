@@ -33,8 +33,9 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::gigw_matrix::{
-    evidence_path_key, is_non_union_domain, is_rti_sec24_exempt, is_valid_gov_domain, page_url,
-    public_evidence_url, CONTACT_FIELDS, W1_CHECKS,
+    evidence_path_key, is_non_union_domain, is_rti_sec24_exempt, is_valid_gov_domain,
+    normalize_website_domain, page_url, public_evidence_url, website_domain_header, CONTACT_FIELDS,
+    W1_CHECKS,
 };
 
 pub const SITE_TIMEOUT_SECONDS: f64 = 15.0;
@@ -2801,23 +2802,30 @@ async fn observe_live(
     }))
 }
 
+// Match the verifier's named CSV columns, including case variants.
+fn website_assignment(spec: &Value) -> Option<(String, Option<&Value>)> {
+    let fields = spec.as_object()?;
+    let mut domains = fields.iter().filter(|(key, _)| website_domain_header(key));
+    let domain = normalize_website_domain(domains.next()?.1.as_str()?);
+    if domains.next().is_some() || !is_valid_gov_domain(&domain) {
+        return None;
+    }
+    let mut urls = fields
+        .iter()
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case("url"));
+    let url = urls.next().map(|(_, v)| v);
+    urls.next().is_none().then_some((domain, url))
+}
+
 /// Observe one inventory `.gov.in` / `.nic.in` domain over SSRF-safe pinned HTTPS with
 /// strict robots.txt, content-encoding, timeout, and zero-PII enforcement.
 pub async fn observe_site(spec: &Value) -> Value {
-    let domain = spec
-        .get("domain")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-
-    if !is_valid_gov_domain(&domain) {
+    let Some((domain, url)) = website_assignment(spec) else {
         return unassessable_result("", "invalid_domain");
-    }
+    };
 
     let base = format!("https://{domain}/");
-    let assigned_url = match spec.get("url") {
+    let assigned_url = match url {
         None | Some(Value::Null) => base.clone(),
         Some(Value::String(s))
             if s.trim()
@@ -2880,6 +2888,15 @@ mod tests {
         assert_eq!(report["outcome"], "observed");
         validate_website_report(&report).unwrap();
         report
+    }
+
+    #[test]
+    fn website_assignment_resolves_host_and_url_headers_without_network_access() {
+        let spec = json!({"Hostname":"ALPHA.GOV.IN.", "URL":"https://alpha.gov.in/en"});
+        let (domain, url) = website_assignment(&spec).unwrap();
+        assert_eq!(domain, "alpha.gov.in");
+        assert_eq!(url, Some(&spec["URL"]));
+        assert!(website_assignment(&json!({"domain":"a.gov.in","host":"b.gov.in"})).is_none());
     }
 
     #[test]

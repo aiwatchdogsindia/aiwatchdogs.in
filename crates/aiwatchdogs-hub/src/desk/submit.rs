@@ -374,33 +374,11 @@ fn load_w1_expected_domains_from_disk(
             )));
         }
     }
-    let mut expected_domains = HashSet::new();
-    let text = String::from_utf8_lossy(&raw_bytes);
-    for (line_idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let first_col = trimmed
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"')
-            .to_ascii_lowercase();
-        if line_idx == 0 && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
-            continue;
-        }
-        if !first_col.is_empty() {
-            expected_domains.insert(first_col);
-        }
-    }
-    if expected_domains.is_empty() {
-        return Err(HubError::internal(format!(
-            "Assigned W1 batch CSV '{mission_slug}/{file_name}' contained zero domains; refusing fail-open approval."
-        )));
-    }
-    Ok(expected_domains)
+    gigw_matrix::website_batch_domains(&raw_bytes).map_err(|err| {
+        HubError::internal(format!(
+            "Invalid W1 batch CSV '{mission_slug}/{file_name}': {err}"
+        ))
+    })
 }
 
 /// Load & verify a pinned R1 `page_texts_path` JSON from `projects_dir` on a blocking thread
@@ -3710,7 +3688,7 @@ impl DeskService {
         let submitted_domains: HashSet<String> = rows
             .iter()
             .filter_map(|r| r.get("domain").and_then(Value::as_str))
-            .map(|d| d.trim().to_ascii_lowercase())
+            .map(gigw_matrix::normalize_website_domain)
             .filter(|d| !d.is_empty())
             .collect();
 
@@ -3720,7 +3698,7 @@ impl DeskService {
             if let Some(arr) = task_payload.get(key).and_then(Value::as_array) {
                 for item in arr {
                     if let Some(d) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        expected_domains.insert(d.to_ascii_lowercase());
+                        expected_domains.insert(gigw_matrix::normalize_website_domain(d));
                     }
                 }
             }

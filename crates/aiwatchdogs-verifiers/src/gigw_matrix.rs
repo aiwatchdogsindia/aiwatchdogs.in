@@ -478,9 +478,77 @@ fn is_valid_utc_timestamp(stamp: &str) -> bool {
     (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
 }
 
+/// Preserve the assigned hostname, including an explicit www label. An FQDN
+/// dot and ASCII case do not distinguish two assignments.
+pub fn normalize_website_domain(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub fn website_domain_header(name: &str) -> bool {
+    ["domain", "host", "hostname"]
+        .iter()
+        .any(|key| name.trim().eq_ignore_ascii_case(key))
+}
+
+/// Read the same assigned hosts in the CLI and the hub. Accept the historical
+/// headerless first column as well as a named column in any position.
+pub fn website_batch_domains(bytes: &[u8]) -> Result<HashSet<String>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Website batch must be UTF-8")?;
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .trim(csv::Trim::All)
+        .from_reader(text.trim_start_matches('\u{feff}').trim_start().as_bytes());
+    let mut domains = HashSet::new();
+    let mut distinct = HashSet::new();
+    let mut column = None;
+    for (index, record) in reader.records().enumerate() {
+        let row = record.map_err(|e| format!("Invalid website batch CSV: {e}"))?;
+        if row.iter().all(str::is_empty) {
+            continue;
+        }
+        if column.is_none() {
+            let mut headers = row
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| website_domain_header(name));
+            if let Some((i, _)) = headers.next() {
+                if headers.next().is_some()
+                    || row
+                        .iter()
+                        .filter(|key| key.eq_ignore_ascii_case("url"))
+                        .count()
+                        > 1
+                {
+                    return Err("Website batch has multiple domain or URL columns".into());
+                }
+                column = Some(i);
+                continue;
+            }
+            column = Some(0);
+        }
+        let domain = normalize_website_domain(row.get(column.unwrap_or_default()).unwrap_or(""));
+        if !is_valid_gov_domain(&domain) {
+            return Err(format!(
+                "Invalid or missing website host at record {}",
+                index + 1
+            ));
+        }
+        // Report validation treats www and bare variants as a single observation.
+        if !distinct.insert(domain.strip_prefix("www.").unwrap_or(&domain).to_owned()) {
+            return Err(format!("Repeated website host at record {}", index + 1));
+        }
+        domains.insert(domain);
+    }
+    if domains.is_empty() {
+        return Err("Website batch contained zero domains".into());
+    }
+    Ok(domains)
+}
+
 /// Return true if `domain` is a valid lowercase `.gov.in` or `.nic.in` hostname (<= 253 chars).
 pub fn is_valid_gov_domain(domain: &str) -> bool {
-    let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = normalize_website_domain(domain);
     host.len() <= 253 && GOV_OR_NIC_DOMAIN_RE.is_match(&host)
 }
 
@@ -690,7 +758,7 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     let domain = row
         .get("domain")
         .and_then(Value::as_str)
-        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .map(normalize_website_domain)
         .filter(|s| is_valid_gov_domain(s))
         .ok_or_else(|| "Observation row requires a valid .gov.in or .nic.in domain".to_string())?;
 
@@ -900,7 +968,7 @@ pub fn validate_website_report(report: &Value) -> Result<(), String> {
                     .ok_or_else(|| "Each website observation must be a JSON object".to_string())?;
                 validate_observation_row(obj)?;
                 if let Some(dom) = obj.get("domain").and_then(Value::as_str) {
-                    let norm = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+                    let norm = normalize_website_domain(dom);
                     let bare = norm.strip_prefix("www.").unwrap_or(&norm).to_string();
                     if !seen_domains.insert(bare) {
                         return Err("Unexpected or repeated host".to_string());
