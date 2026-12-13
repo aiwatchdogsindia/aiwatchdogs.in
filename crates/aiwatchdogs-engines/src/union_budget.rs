@@ -923,6 +923,13 @@ pub struct LineReading {
 }
 
 impl LineReading {
+    fn funded_in_comparison_year(&self) -> bool {
+        // A scheme can move spending between its components at revision.
+        [COL_BUDGET_PREV, COL_REVISED_PREV]
+            .iter()
+            .any(|&column| self.values[column].is_some_and(|v| v > 0.0))
+    }
+
     pub fn full_name(&self) -> String {
         if self.parents.is_empty() {
             self.name.clone()
@@ -1320,7 +1327,7 @@ fn pair_allocations<'a>(
     Vec<String>,
 ) {
     if estimates.len() == 1 && actuals.len() == 1 {
-        let pairs = if estimates[0].values[COL_BUDGET_PREV].unwrap_or(0.0) > 0.0 {
+        let pairs = if estimates[0].funded_in_comparison_year() {
             vec![(estimates[0], actuals[0])]
         } else {
             Vec::new()
@@ -1331,7 +1338,7 @@ fn pair_allocations<'a>(
     let funded_estimates: Vec<&'a LineReading> = estimates
         .iter()
         .copied()
-        .filter(|row| row.values[COL_BUDGET_PREV].unwrap_or(0.0) > 0.0)
+        .filter(|row| row.funded_in_comparison_year())
         .collect();
     let mut unmatched_actuals: Vec<&'a LineReading> = actuals.to_vec();
     let mut pairs: Vec<(&'a LineReading, &'a LineReading)> = Vec::new();
@@ -1408,9 +1415,6 @@ fn unevaluable_nil_actual_components(pairs: &[(&LineReading, &LineReading)]) -> 
             continue;
         }
         let comp_be = est_row.values[COL_BUDGET_PREV].unwrap_or(0.0);
-        if comp_be <= 0.0 {
-            continue;
-        }
         let comp_re = est_row.values[COL_REVISED_PREV].unwrap_or(0.0);
         let comp_carried = match (est_row.values[COL_BUDGET], act_row.values[COL_BUDGET_PREV]) {
             (Some(ce), Some(ca)) => {
@@ -1419,6 +1423,7 @@ fn unevaluable_nil_actual_components(pairs: &[(&LineReading, &LineReading)]) -> 
             _ => false,
         };
         if !comp_be.is_finite()
+            || comp_be <= 0.0
             || !comp_re.is_finite()
             || comp_re < 0.0
             || !comp_carried
@@ -2604,6 +2609,73 @@ mod tests {
             by_num["4"].name,
             "National Institute of Rural Development and Panchayati Raj, Hyderabad"
         );
+    }
+
+    #[test]
+    fn grouped_actuals_include_components_first_funded_at_revision() {
+        // Condensed National Ganga Plan example for FY 2022-23, Demand 62.
+        // The second component appears in RE and continues into the next BE.
+        let est = [
+            "Notes on Demands for Grants, 2023-2024 1",
+            "DEMAND NO. 62",
+            "Actual 2021-2022 Budget 2022-2023 Revised 2022-2023 Budget 2023-2024",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "20. National Ganga Plan",
+            "20.01 EAP Component ... ... ... 2800.00 ... 2800.00 1100.00 ... 1100.00 1000.00 ... 1000.00",
+            "20.02 Non EAP Component ... ... ... ... ... ... 1400.00 ... 1400.00 3000.00 ... 3000.00",
+            "Grand Total ... ... ... 2800.00 ... 2800.00 2500.00 ... 2500.00 4000.00 ... 4000.00",
+        ].join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2024-2025 1",
+            "DEMAND NO. 62",
+            "Actual 2022-2023 Budget 2023-2024 Revised 2023-2024 Budget 2024-2025",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "19. National Ganga Plan",
+            "19.01 EAP Component 869.37 ... 869.37 1000.00 ... 1000.00 900.00 ... 900.00 1000.00 ... 1000.00",
+            "19.03 Non EAP Component 1314.31 ... 1314.31 3000.00 ... 3000.00 1500.00 ... 1500.00 2345.70 ... 2345.70",
+            "19.05 Recoveries -135.70 ... -135.70 ... ... ... ... ... ... ... ... ...",
+            "Grand Total 2047.98 ... 2047.98 4000.00 ... 4000.00 2400.00 ... 2400.00 3345.70 ... 3345.70",
+        ].join("\n");
+        let mut ctx: Context = serde_json::from_value(json!({"union_budget": {
+            "financial_year":"2022-23",
+            "estimates_document":{"budget":"2023-24","demand_no":62},
+            "actuals_document":{"budget":"2024-25","demand_no":62},
+            "lines":[{
+                "key":"20.01", "name":"National Ganga Plan",
+                "estimates":[{"number":"20.01"},{"number":"20.02"}],
+                "actuals":[{"number":"19.01"},{"number":"19.03"},{"number":"19.05"}]
+            }]
+        }}))
+        .unwrap();
+        let run = |actuals: &str, ctx: &Context| {
+            let pages: Vec<Record> = serde_json::from_value(json!([
+                {"page":1,"raw_text":est,"document":"primary"},
+                {"page":1,"raw_text":actuals,"document":"secondary"}
+            ]))
+            .unwrap();
+            run_ub1(&pages, ctx).unwrap()
+        };
+        let out = run(&act, &ctx);
+        assert_eq!(
+            out.unevaluable_count, 0,
+            "{:?}",
+            out.engine_meta["readings"]
+        );
+        assert_eq!(out.leads.len(), 1);
+        let m = &out.leads[0].anomaly_metrics;
+        assert_eq!(m["actual"], 2183.68);
+        assert_eq!(m["unspent"], 616.32);
+        assert_eq!(m["unspent_pct"], 22.01);
+        assert_eq!(out.monetary_audited_inr, 2800.0 * CRORE);
+        let nil = act.replace("1314.31 ... 1314.31", "... ... ...");
+        assert_eq!(run(&nil, &ctx).unevaluable_count, 1);
+        ctx["union_budget"]["lines"][0]["actuals"] = json!([{"number":"19.01"}]);
+        let missing = run(&act, &ctx);
+        assert_eq!(missing.monetary_audited_inr, 0.0);
+        assert!(missing.engine_meta["readings"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("20.02"));
     }
 
     #[test]

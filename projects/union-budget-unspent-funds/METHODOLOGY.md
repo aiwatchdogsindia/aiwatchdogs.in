@@ -55,8 +55,9 @@ needed. Three other volunteers repeat every lead independently before it is show
 * **Component coverage.** Each funded component in a grouped actuals comparison must have a
   counterpart in the later statement, matched by printed name or (when renamed between budgets)
   by an identical printed budget estimate for the common year in between. Row numbers may change.
-  Missing components make the actuals comparison unevaluable. Only evaluated lines contribute to
-  the audited amount.
+  This includes components first funded at revision. A missing counterpart or a blank spending
+  figure for a component first funded at revision makes the actuals comparison unevaluable.
+  Only evaluated lines contribute to the audited amount.
 * **A printed nil is not read as "nothing spent"** unless the line continues into the next year in
   both budgets and its revised estimate had already been cut to a quarter or less.
 * **Left out by design:** repayment of debt and interest payments; the Railways statement, whose
