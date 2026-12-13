@@ -6212,3 +6212,82 @@ async fn evidence_digest_changed_document_can_be_disputed() {
     assert_eq!(res["source_changed"], true);
     assert_eq!(res["confirm_count"], 0);
 }
+
+async fn expect_invalid_clearance(mut body: Value) {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    body["lease_id"] = lease;
+    body["outcome"] = json!("cleared");
+    let err = desk
+        .submit_task(&body, Some(&author), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let db = desk.db.read().await;
+    let row = db
+        .query_opt("SELECT status FROM tasks WHERE id = 'prj-dual'", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("status"), "claimed");
+}
+
+#[tokio::test]
+async fn clearance_stats_reject_fractional_or_out_of_range_record_counts() {
+    for metrics in [
+        json!({"records_scanned":0.25}),
+        json!({"records_checked":"1.0000000000000001"}),
+        json!({"records_scanned":"9223372036854775808"}),
+        json!(["5"]),
+    ] {
+        expect_invalid_clearance(json!({"metrics":metrics})).await;
+    }
+}
+
+#[tokio::test]
+async fn clearance_stats_reject_conflicting_top_level_duplicates() {
+    for data in [
+        json!({"metrics":{"unevaluable_count":0},"unevaluable_count":1}),
+        json!({"metrics":{"records_scanned":"5"},"records_scanned":0}),
+        json!({"metrics":{"cleared_count":5},"cleared_count":8}),
+        json!({"metrics":{"monetary_audited_inr":500},"monetary_audited_inr":5000}),
+    ] {
+        expect_invalid_clearance(data).await;
+    }
+}
+
+#[tokio::test]
+async fn clearance_stats_survive_catalog_refresh_after_null_metrics() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, author, lease) = claim_dual_document_task(&tmp).await;
+    desk.submit_task(
+        &json!({
+            "lease_id":lease,"outcome":"cleared","summary":"All seven records matched.",
+            "metrics":{"cleared_count":null,"records_scanned":"7","unevaluable_count":"0"},
+            "records_scanned":7,"cleared_count":7,"unevaluable_count":0,"monetary_audited_inr":125.5
+        }),
+        Some(&author),
+        None,
+    )
+    .await
+    .unwrap();
+    let pdir = tmp.path().join("projects");
+    let path = pdir.join("dual-doc.json");
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    data["title"] = json!("Revised title");
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let db = desk.db.read().await;
+    let row=db.query_opt("SELECT cleared_count, cleared_findings_count, monetary_audited_inr FROM missions WHERE slug = 'dual-doc'",&[]).await.unwrap().unwrap();
+    assert_eq!(row.get_i64("cleared_count"), 7);
+    assert_eq!(row.get_i64("cleared_findings_count"), 1);
+    assert_eq!(row.get_f64("monetary_audited_inr"), 125.5);
+    let record=db.query_opt("SELECT f.anomaly_metrics_json,t.output_json FROM findings f JOIN tasks t ON t.id = f.task_id WHERE t.id = 'prj-dual'",&[]).await.unwrap().unwrap();
+    let metrics: Value = serde_json::from_str(&record.get_str("anomaly_metrics_json")).unwrap();
+    let output: Value = serde_json::from_str(&record.get_str("output_json")).unwrap();
+    assert_eq!(metrics, output["metrics"]);
+    assert_eq!(metrics["cleared_count"], 7);
+    assert_eq!(metrics["records_scanned"], 7);
+    assert_eq!(metrics["unevaluable_count"], 0);
+    assert_eq!(metrics["monetary_audited_inr"], 125.5);
+}

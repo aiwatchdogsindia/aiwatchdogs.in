@@ -28,11 +28,87 @@ struct X1SpawnSpec<'a> {
 /// post-correction + replacements) to prevent task flooding loops (VB-H15).
 const MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING: i64 = 15;
 
-fn non_null_field<'a>(primary: &'a Value, fallback: &'a Value, key: &str) -> Option<&'a Value> {
-    primary
-        .get(key)
-        .filter(|v| !v.is_null())
-        .or_else(|| fallback.get(key).filter(|v| !v.is_null()))
+/// Legacy clients send totals at the top level, newer clients in metrics.
+/// Validate both representations and persist the same values used to
+/// increment counters. Catalog refreshes rebuild counts from these metrics.
+fn normalize_clearance_metrics(
+    metrics: &mut Value,
+    payload: &Value,
+) -> Result<(i64, f64), HubError> {
+    // VB-M24: Bound unverified clearance totals per task.
+    const MAX_CLEARED_COUNT: i64 = 100_000;
+    const MAX_AUDITED_INR: f64 = 1e14;
+    let fields = metrics
+        .as_object_mut()
+        .ok_or_else(|| HubError::unprocessable("A clearance requires an object for metrics."))?;
+    for key in [
+        "records_scanned",
+        "records_checked",
+        "unevaluable_count",
+        "cleared_count",
+        "monetary_audited_inr",
+    ] {
+        let mut canonical = None;
+        for raw in [fields.get(key), payload.get(key)]
+            .into_iter()
+            .flatten()
+            .filter(|v| !v.is_null())
+        {
+            let normalized = match key {
+                "monetary_audited_inr" => {
+                    let amount = raw.as_f64()
+                        .filter(|n| (0.0..=MAX_AUDITED_INR).contains(n))
+                        .ok_or_else(|| HubError::unprocessable(format!(
+                            "metrics.monetary_audited_inr must be a finite number within [0, {MAX_AUDITED_INR:.0}]."
+                        )))?;
+                    json!(amount)
+                }
+                "cleared_count" => {
+                    let count = raw.as_i64()
+                        .filter(|v| (1..=MAX_CLEARED_COUNT).contains(v))
+                        .ok_or_else(|| HubError::unprocessable(format!(
+                            "metrics.cleared_count must be a positive integer within [1, {MAX_CLEARED_COUNT}]."
+                        )))?;
+                    json!(count)
+                }
+                "unevaluable_count" => {
+                    if aiwatchdogs_core::numbers::to_int_opt(Some(raw)) != Some(0) {
+                        return Err(HubError::unprocessable(
+                            "metrics.unevaluable_count must be 0 for a clearance. Release unevaluable records as unevaluable_source.",
+                        ));
+                    }
+                    json!(0)
+                }
+                _ => {
+                    let count = aiwatchdogs_core::numbers::to_int_opt(Some(raw))
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| HubError::unprocessable(format!(
+                            "metrics.{key} must be a positive integer. Release empty records as content_not_found or unevaluable_source."
+                        )))?;
+                    json!(count)
+                }
+            };
+            if canonical.as_ref().is_some_and(|prior| prior != &normalized) {
+                return Err(HubError::unprocessable(format!(
+                    "Conflicting values for {key} and metrics.{key}."
+                )));
+            }
+            canonical = Some(normalized);
+        }
+        if let Some(value) = canonical {
+            fields.insert(key.to_owned(), value);
+        }
+    }
+    Ok((
+        fields
+            .get("cleared_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(1),
+        fields
+            .get("monetary_audited_inr")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+    ))
 }
 
 /// Preserve validated `/v1/desk/leases/{id}/submit` idempotency metadata (`submission_sha256` and
@@ -1932,30 +2008,11 @@ impl DeskService {
                         "Cannot submit outcome='cleared' on a {method_up} task; submit outcome='{expected_outcome}' with required evidence."
                     )));
                 }
-                // VB-M24: Bound per-task unverified cleared totals to prevent public dashboard inflation.
-                const MAX_CLEARED_COUNT: i64 = 100_000;
-                const MAX_AUDITED_INR: f64 = 1e14;
-                let mut metrics = payload.get("metrics").cloned().unwrap_or_else(|| json!({}));
-                // F026 + HD-02 + VB-M24: Reject outcome='cleared' when records_scanned (or records_checked)
-                // is non-positive without Null short-circuiting.
-                if !matches!(method_up.as_str(), "W1" | "S1" | "R1") {
-                    for rec_key in ["records_scanned", "records_checked"] {
-                        if let Some(raw_rec) = non_null_field(&metrics, payload, rec_key) {
-                            let num_opt = raw_rec.as_f64().or_else(|| {
-                                raw_rec.as_str().and_then(|s| s.trim().parse::<f64>().ok())
-                            });
-                            let invalid = match num_opt {
-                                Some(n) => !n.is_finite() || n <= 0.0,
-                                None => true,
-                            };
-                            if invalid {
-                                return Err(HubError::unprocessable(format!(
-                                    "Cannot mark audit cleared when metrics.{rec_key} <= 0 or non-numeric; release as content_not_found or unevaluable_source instead."
-                                )));
-                            }
-                        }
-                    }
-                }
+                let mut metrics = payload
+                    .get("metrics")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 // F011 + F058 + VB-C01: Re-check swarm independence & enforce Stage 3 X1 cleared verification,
                 // persisting `x1_outcome.sanitized` whenever the verifier returns a sanitized metrics object.
                 if method_up == "X1" {
@@ -2012,64 +2069,8 @@ impl DeskService {
                         metrics = x1_outcome.sanitized.clone();
                     }
                 }
-                // Reject cleared submissions when unevaluable records remain or field is invalid (D-15, VB-M24).
-                if let Some(raw_uneval) = non_null_field(&metrics, payload, "unevaluable_count") {
-                    let num_opt = raw_uneval.as_f64().or_else(|| {
-                        raw_uneval
-                            .as_str()
-                            .and_then(|s| s.trim().parse::<f64>().ok())
-                    });
-                    match num_opt {
-                        Some(n) if n.is_finite() && n == 0.0 => {}
-                        Some(n) if n.is_finite() && n > 0.0 => {
-                            return Err(HubError::unprocessable(format!(
-                                "Cannot mark audit cleared when unevaluable_count ({n}) > 0; release as unevaluable_source instead."
-                            )));
-                        }
-                        _ => {
-                            return Err(HubError::unprocessable(
-                                "metrics.unevaluable_count must be 0 when submitting outcome='cleared'.",
-                            ));
-                        }
-                    }
-                }
-                let audited_inr = match non_null_field(&metrics, payload, "monetary_audited_inr") {
-                    None => 0.0,
-                    Some(v) => {
-                        let val = v.as_f64().ok_or_else(|| {
-                            HubError::unprocessable(
-                                "metrics.monetary_audited_inr must be a finite non-negative number.",
-                            )
-                        })?;
-                        if !val.is_finite() || val < 0.0 || val > MAX_AUDITED_INR {
-                            return Err(HubError::unprocessable(format!(
-                                "metrics.monetary_audited_inr ({val}) must be finite and within [0, {MAX_AUDITED_INR:.0}]."
-                            )));
-                        }
-                        val
-                    }
-                };
-                let cleared_cnt = match non_null_field(&metrics, payload, "cleared_count") {
-                    None => 1i64,
-                    Some(v) => {
-                        let Some(c) = v.as_i64() else {
-                            return Err(HubError::unprocessable(format!(
-                                "metrics.cleared_count must be a positive integer within [1, {MAX_CLEARED_COUNT}]."
-                            )));
-                        };
-                        if !(1..=MAX_CLEARED_COUNT).contains(&c) {
-                            return Err(HubError::unprocessable(format!(
-                                "metrics.cleared_count ({c}) must be within [1, {MAX_CLEARED_COUNT}]."
-                            )));
-                        }
-                        c
-                    }
-                };
-                if let Some(m_obj) = metrics.as_object_mut() {
-                    if !m_obj.contains_key("cleared_count") && cleared_cnt != 1 {
-                        m_obj.insert("cleared_count".into(), json!(cleared_cnt));
-                    }
-                }
+                let (cleared_cnt, audited_inr) =
+                    normalize_clearance_metrics(&mut metrics, payload)?;
 
                 // Persist a public cleared finding record so readers can inspect clearance evidence (D-23).
                 let cleared_fid = format!("fnd-clr-{}", rand_hex(6));
