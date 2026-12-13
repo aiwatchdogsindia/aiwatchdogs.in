@@ -673,36 +673,46 @@ fn elapsed_calendar_months(start: NaiveDate, end: NaiveDate) -> Option<f64> {
     Some(f64::from(whole) + (end - anchor).num_days() as f64 / (next - anchor).num_days() as f64)
 }
 
+// Absent fields can use the documented fallback. Invalid fields cannot.
+fn nonnegative_input(rec: &Record, keys: &[&str]) -> Result<Option<f64>, ()> {
+    first_non_blank_value(rec, keys)
+        .map(|value| to_float_opt(Some(value)).filter(|v| *v >= 0.0).ok_or(()))
+        .transpose()
+}
+
+// Keep a published share when it is the only evidence. With both amounts,
+// use their ratio, allowing display rounding only on the same side of the rule.
+fn progress_share(
+    reported: Option<f64>,
+    part: Option<f64>,
+    total: Option<f64>,
+    threshold: f64,
+) -> Option<f64> {
+    if total == Some(0.0) {
+        return None;
+    }
+    let Some((part, total)) = part.zip(total) else {
+        return reported;
+    };
+    let pct = (part / total) * 100.0;
+    if !pct.is_finite() {
+        return None;
+    }
+    if let Some(value) = reported {
+        let agrees = (0..=8).any(|dp| (round_dp(pct, dp) - value).abs() < 1e-9)
+            || (value - pct).abs() < 1e-9;
+        if !agrees || (value + 1e-9 >= threshold) != (pct + 1e-9 >= threshold) {
+            return None;
+        }
+    }
+    Some(pct)
+}
+
 fn eval_mplads(
     idx: usize,
     rec: &Record,
     as_of_override: Option<NaiveDate>,
 ) -> (Option<AuditLead>, f64, bool) {
-    let sanctioned_opt = first_num_opt(
-        rec,
-        &["sanctioned_inr", "sanctioned_cost_inr", "ALLOCATION AMOUNT"],
-    );
-    let released_opt = first_num_opt(rec, &["released_inr", "expenditure_inr"]);
-    let explicit_rel_pct = to_float_opt(rec.get("funds_released_pct"));
-
-    let sanctioned = sanctioned_opt.unwrap_or(0.0);
-    let released = released_opt.unwrap_or(0.0);
-    let has_release_col = released_opt.is_some() || explicit_rel_pct.is_some();
-    let audited = clamp_nonneg_finite(sanctioned.max(released).max(0.0));
-
-    let released_pct: Option<f64> = if let Some(ep) = explicit_rel_pct {
-        (ep >= 0.0).then_some(ep)
-    } else if let (Some(rel), Some(sanc)) = (released_opt, sanctioned_opt) {
-        if sanc > 0.0 && rel >= 0.0 {
-            let pct = (rel / sanc) * 100.0;
-            pct.is_finite().then_some(pct)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     let status_raw =
         first_nonempty_str(rec, &["work_status", "status", "STATUS"], "").to_lowercase();
     let safe_status = neutralize_text(&status_raw);
@@ -713,15 +723,6 @@ fn eval_mplads(
     let geotag_opt = to_bool_opt(rec.get("has_geotag_photo"));
     let has_geotag_col = geotag_opt.is_some();
 
-    if status_norm.is_empty()
-        || matches!(
-            status_norm.as_str(),
-            "na" | "n_a" | "unknown" | "none" | "null"
-        )
-    {
-        return (None, audited, true);
-    }
-
     if matches!(
         status_norm.as_str(),
         "unsanctioned" | "rejected" | "cancelled" | "canceled"
@@ -730,11 +731,50 @@ fn eval_mplads(
         return (None, 0.0, false);
     }
 
-    let is_completed_status = matches!(status_norm.as_str(), "completed" | "complete" | "finished");
+    let is_completed_status = matches!(
+        status_norm.as_str(),
+        "completed"
+            | "complete"
+            | "finished"
+            | "work_completed"
+            | "work_complete"
+            | "work_finished"
+    );
     let is_ongoing_status = matches!(
         status_norm.as_str(),
-        "ongoing" | "sanctioned" | "in_progress" | "under_execution" | "work_in_progress"
-    );
+        "ongoing"
+            | "sanctioned"
+            | "in_progress"
+            | "under_execution"
+            | "work_in_progress"
+            | "not_started"
+            | "work_not_started"
+            | "incomplete"
+            | "not_completed"
+            | "under_construction"
+            | "stalled"
+    ) || status_norm.starts_with("stalled_");
+    if !is_completed_status && !is_ongoing_status {
+        return (None, 0.0, true);
+    }
+
+    let (Ok(sanctioned_opt), Ok(released_opt), Ok(explicit_rel_pct)) = (
+        nonnegative_input(
+            rec,
+            &["sanctioned_inr", "sanctioned_cost_inr", "ALLOCATION AMOUNT"],
+        ),
+        nonnegative_input(rec, &["released_inr", "expenditure_inr"]),
+        nonnegative_input(rec, &["funds_released_pct"]),
+    ) else {
+        return (None, 0.0, true);
+    };
+    let sanctioned = sanctioned_opt.unwrap_or(0.0);
+    let audited = sanctioned.max(released_opt.unwrap_or(0.0));
+    let has_release_col = released_opt.is_some() || explicit_rel_pct.is_some();
+    let released_pct = progress_share(explicit_rel_pct, released_opt, sanctioned_opt, 80.0);
+    if has_release_col && released_pct.is_none() {
+        return (None, 0.0, true);
+    }
 
     let explicit_elapsed = to_float_opt(rec.get("months_elapsed"));
     let (start, date_basis) = if let Some(value) = first_non_blank_value(rec, &["sanction_date"]) {
@@ -768,7 +808,7 @@ fn eval_mplads(
     let mut delay_fired = false;
     let mut missing_geotag_fired = false;
     if has_release_col {
-        if let (false, Some(me), Some(rp)) = (is_completed_status, months_elapsed, released_pct) {
+        if let (true, Some(me), Some(rp)) = (is_ongoing_status, months_elapsed, released_pct) {
             if me > 12.0 && rp + 1e-9 >= 80.0 {
                 delay_fired = true;
                 triggers.push(format!(
@@ -799,16 +839,8 @@ fn eval_mplads(
     }
 
     if triggers.is_empty() {
-        let unevaluable = explicit_rel_pct.is_some_and(|v| v < 0.0)
-            || released_opt.is_some_and(|v| v < 0.0)
-            || sanctioned_opt.is_some_and(|v| v < 0.0)
-            || (has_release_col && released_pct.is_none())
-            || (!is_completed_status
-                && ((!is_ongoing_status && !has_release_col)
-                    || (has_release_col && months_elapsed.is_none())
-                    || (!has_release_col
-                        && is_ongoing_status
-                        && (months_elapsed.is_none() || sanctioned <= 0.0))));
+        let unevaluable = is_ongoing_status
+            && (months_elapsed.is_none() || (!has_release_col && sanctioned <= 0.0));
         return (None, audited, unevaluable);
     }
 
@@ -1546,6 +1578,78 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn mplads_checks_release_evidence_before_either_indicator() {
+        let run = |extra: Value| {
+            let mut row = rec(
+                json!({"scheme":"MPLADS","work_status":"ongoing","sanctioned_inr":1_000_000,
+                "months_elapsed":18,"has_geotag_photo":false,"funds_released_pct":90}),
+            );
+            row.extend(rec(extra));
+            run_m7(&[row], &Context::new()).unwrap()
+        };
+        for fields in [
+            json!({"released_inr":-10}),
+            json!({"sanctioned_inr":0}),
+            json!({"released_inr":100_000}),
+            json!({"funds_released_pct":80,"released_inr":799_999}),
+            json!({"released_inr":"pending"}),
+            json!({"funds_released_pct":"invalid"}),
+            json!({"funds_released_pct":null,"released_inr":"unavailable"}),
+        ] {
+            let out = run(fields.clone());
+            assert_eq!(
+                (out.leads.len(), out.cleared_count, out.unevaluable_count),
+                (0, 0, 1),
+                "{fields}"
+            );
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+        for extra in [
+            json!({"released_inr":900_000}),
+            json!({"released_inr":null}),
+            json!({"released_inr":899_995}),
+        ] {
+            let out = run(extra);
+            assert_eq!(out.leads.len(), 1);
+            assert!(out.leads[0].rule_triggered.contains("missing_geotag"));
+        }
+    }
+
+    #[test]
+    fn mplads_delays_need_an_identifiable_unfinished_status() {
+        let run = |status: &str| {
+            run_m7(
+                &[rec(json!({"scheme":"MPLADS","work_status":status,
+            "funds_released_pct":95, "months_elapsed":18}))],
+                &Context::new(),
+            )
+            .unwrap()
+        };
+        for status in [
+            "recommended",
+            "status unavailable",
+            "in review",
+            "n/a",
+            "data pending",
+        ] {
+            let out = run(status);
+            assert_eq!((out.leads.len(), out.unevaluable_count), (0, 1), "{status}");
+        }
+        for status in ["work completed", "Completed", "finished"] {
+            assert_eq!(run(status).cleared_count, 1, "{status}");
+        }
+        for status in [
+            "Not Started",
+            "In-Progress",
+            "work in progress",
+            "stalled pending inspection",
+            "incomplete",
+        ] {
+            assert_eq!(run(status).leads.len(), 1, "{status}");
+        }
     }
 
     #[test]
