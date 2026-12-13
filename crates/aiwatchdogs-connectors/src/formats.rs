@@ -148,11 +148,11 @@ static ACCESS_DENIED_TITLE_H1_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 static CGA_FY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)Budget\s+Estimates\s+(20\d{2})\s*[-–]\s*(20\d{2}|\d{2})")
+    Regex::new(r"(?i)Budget\s+Estimates\s+(20[0-9]{2})\s*[-–]\s*([0-9]{4}|[0-9]{2})\b")
         .expect("valid static regex")
 });
 static CGA_UPTO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)Actuals[@\s]*up\s*to\s+([A-Za-z]+)[,\s]+(20\d{2})")
+    Regex::new(r"(?i)Actuals[@\s]*up\s*to\s+([A-Za-z]+)\.?[,\s]+(20[0-9]{2})\b")
         .expect("valid static regex")
 });
 static WB_AWARDED_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -4355,22 +4355,64 @@ pub fn is_access_denied_block_page(raw_bytes: &[u8], snippet_lower: &str) -> boo
     false
 }
 
-fn month_num(m3: &str) -> Option<i32> {
-    match m3 {
-        "JAN" => Some(1),
-        "FEB" => Some(2),
-        "MAR" => Some(3),
-        "APR" => Some(4),
-        "MAY" => Some(5),
-        "JUN" => Some(6),
-        "JUL" => Some(7),
-        "AUG" => Some(8),
-        "SEP" => Some(9),
-        "OCT" => Some(10),
-        "NOV" => Some(11),
-        "DEC" => Some(12),
-        _ => None,
+// A missing date can still support an observed overrun. Contradictory
+// dates cannot support comparing the amounts in the first place.
+struct CgaPeriod {
+    fiscal_year: String,
+    months_elapsed: Option<u32>,
+    report_label: Option<String>,
+}
+
+fn cga_period(header: &str) -> Result<CgaPeriod, ConnectorError> {
+    let mut fy_start = None;
+    for c in CGA_FY_RE.captures_iter(header) {
+        let start = c[1].parse::<u32>().expect("four ASCII digits");
+        let end = c[2].parse::<u32>().expect("two or four ASCII digits");
+        let expected = if c[2].len() == 2 {
+            (start + 1) % 100
+        } else {
+            start + 1
+        };
+        if end != expected || fy_start.is_some_and(|prev| prev != start) {
+            return Err(ConnectorError::Parse(
+                "Inconsistent CGA budget years in one table".into(),
+            ));
+        }
+        fy_start = Some(start);
     }
+    let mut months_elapsed = None;
+    let mut report_label = None;
+    for c in CGA_UPTO_RE.captures_iter(header) {
+        let name = if c[1].eq_ignore_ascii_case("Sept") {
+            "Sep"
+        } else {
+            &c[1]
+        };
+        let Ok(month) = name.parse::<chrono::Month>() else {
+            continue;
+        };
+        let year = c[2].parse::<u32>().expect("four ASCII digits");
+        let calendar_month = month.number_from_month();
+        let start = if calendar_month >= 4 { year } else { year - 1 };
+        let elapsed = (calendar_month + 8) % 12 + 1;
+        if fy_start.is_some_and(|prev| prev != start)
+            || months_elapsed.is_some_and(|prev| prev != elapsed)
+        {
+            return Err(ConnectorError::Parse(
+                "Inconsistent CGA reporting periods in one table".into(),
+            ));
+        }
+        fy_start = Some(start);
+        months_elapsed = Some(elapsed);
+        report_label = Some(format!("{} {year}", month.name()));
+    }
+    Ok(CgaPeriod {
+        fiscal_year: fy_start
+            .map(|start| format!("FY {start}-{:02}", (start + 1) % 100))
+            .unwrap_or_else(|| "Unspecified".to_string()),
+        months_elapsed,
+        report_label,
+    })
 }
 
 struct HtmlTableRow {
@@ -4695,72 +4737,41 @@ pub fn parse_html_bytes(
     let text = decode_text_bytes(raw_bytes);
     let preview = truncate_chars(&text, 8192);
     let tables = extract_tables_scraper(&text, max_parse_rows, source_ref)?;
-    let rows_cells: Vec<&Vec<String>> = tables
-        .iter()
-        .flat_map(|t| t.iter().map(|r| &r.cells))
-        .collect();
-
-    let header_probe: String = rows_cells
-        .iter()
-        .take(25)
-        .map(|r| r.join(" "))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let fy_caps = CGA_FY_RE.captures(&header_probe);
-
-    let mut months_elapsed_fy: Option<i32> = None;
-    let mut report_month_label: Option<String> = None;
-    let mut parsed_upto_ym: Option<(i32, i32)> = None;
-    if let Some(c) = CGA_UPTO_RE.captures(&header_probe) {
-        let m_word = c[1].trim();
-        let m_key: String = m_word
-            .chars()
-            .take(3)
-            .collect::<String>()
-            .to_ascii_uppercase();
-        if let Some(cal_month) = month_num(&m_key) {
-            let mut titled = m_word.to_ascii_lowercase();
-            if let Some(first) = titled.get_mut(0..1) {
-                first.make_ascii_uppercase();
-            }
-            report_month_label = Some(format!("{titled} {}", &c[2]));
-            months_elapsed_fy = Some(if cal_month >= 4 {
-                cal_month - 3
-            } else {
-                cal_month + 9
-            });
-            if let Ok(yr) = c[2].parse::<i32>() {
-                parsed_upto_ym = Some((yr, cal_month));
-            }
-        }
-    }
-
-    let fy_label = if let Some(ref c) = fy_caps {
-        let end = &c[2];
-        let suffix = &end[end.len().saturating_sub(2)..];
-        format!("FY {}-{suffix}", &c[1])
-    } else if let Some((yr, cal_month)) = parsed_upto_ym {
-        let fy_start = if cal_month >= 4 { yr } else { yr - 1 };
-        format!("FY {fy_start}-{:02}", (fy_start + 1).rem_euclid(100))
-    } else {
-        "Unspecified".to_string()
-    };
-
-    let is_cga = source_ref.to_ascii_lowercase().contains("cga")
-        || (fy_caps.is_some()
-            && rows_cells
-                .iter()
-                .any(|r| r.join(" ").contains("Revenue Expenditure")));
+    let cga_host = Url::parse(source_ref.trim()).ok().is_some_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host == "cga.nic.in" || host.ends_with(".cga.nic.in"))
+    });
     let source_url = if is_http_url(source_ref) {
-        source_ref.to_string()
+        source_ref
     } else {
-        String::new()
+        ""
     };
-
-    if is_cga {
-        let mut cga_records = Vec::new();
-        for (idx, cells) in rows_cells.iter().enumerate() {
+    let mut cga_records = Vec::new();
+    let mut row_offset = 0;
+    let mut has_cga_table = false;
+    for table in &tables {
+        let first_row = row_offset;
+        row_offset += table.len();
+        let header = table
+            .iter()
+            .take(25)
+            .map(|row| row.cells.join(" "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lower = header.to_ascii_lowercase();
+        let has_budget =
+            lower.contains("budget estimates") || lower.split_whitespace().any(|word| word == "be");
+        let accounts_table = cga_host
+            || lower.contains("coppy")
+            || (CGA_FY_RE.is_match(&header) && lower.contains("revenue expenditure"));
+        if !accounts_table || !has_budget || !lower.contains("actuals") {
+            continue;
+        }
+        has_cga_table = true;
+        let period = cga_period(&header)?;
+        for (local_idx, row) in table.iter().enumerate() {
+            let idx = first_row + local_idx;
+            let cells = &row.cells;
             if cells.len() < 4 {
                 continue;
             }
@@ -4854,24 +4865,29 @@ pub fn parse_html_bytes(
             );
             rec.insert(
                 "months_elapsed_fy".into(),
-                months_elapsed_fy
+                period
+                    .months_elapsed
                     .map(|m| Value::Number(m.into()))
                     .unwrap_or(Value::Null),
             );
             rec.insert(
                 "report_period".into(),
-                report_month_label
+                period
+                    .report_label
                     .clone()
                     .map(Value::String)
                     .unwrap_or(Value::Null),
             );
-            rec.insert("fiscal_year".into(), Value::String(fy_label.clone()));
+            rec.insert(
+                "fiscal_year".into(),
+                Value::String(period.fiscal_year.clone()),
+            );
             rec.insert(
                 "jurisdiction".into(),
                 Value::String("Union of India".into()),
             );
             if !source_url.is_empty() {
-                rec.insert("source_url".into(), Value::String(source_url.clone()));
+                rec.insert("source_url".into(), Value::String(source_url.to_string()));
             }
             rec.insert(
                 "source_row_index".into(),
@@ -4879,9 +4895,14 @@ pub fn parse_html_bytes(
             );
             cga_records.push(rec);
         }
-        if !cga_records.is_empty() {
-            return Ok((cga_records, preview, "html_table".to_string()));
+    }
+    if has_cga_table {
+        if cga_records.is_empty() {
+            return Err(ConnectorError::Parse(
+                "CGA tables contain no complete budget and spending pairs".into(),
+            ));
         }
+        return Ok((cga_records, preview, "html_table".to_string()));
     }
 
     let mut generic_records = Vec::new();
@@ -4931,7 +4952,7 @@ pub fn parse_html_bytes(
                 if !source_url.is_empty() {
                     row_map
                         .entry("source_url".to_string())
-                        .or_insert_with(|| Value::String(source_url.clone()));
+                        .or_insert_with(|| Value::String(source_url.to_string()));
                 }
                 row_map
                     .entry("source_row_index".to_string())
@@ -10201,6 +10222,75 @@ mod tests {
         assert!(rows[1]["actual_to_be_pct"].is_null());
         assert_eq!(rows[2]["coppy_pct"], json!(45.0));
         assert_eq!(rows[2]["source_row_index"], 6);
+    }
+
+    #[test]
+    fn cga_periods_are_local_to_each_accounts_table() {
+        let page = br#"
+          <table><tr><th>City</th><th>Blocks</th><th>Districts</th><th>Codes</th></tr>
+              <tr><td>1</td><td>Other details</td><td>150</td><td>70</td></tr></table>
+          <table><tr><th>Budget Estimates 2023-24</th><th>Actuals up to March, 2024</th><th>%</th><th>COPPY**</th></tr>
+              <tr><td>1</td><td>Revenue Expenditure</td><td>5000</td><td>3500</td></tr></table>
+          <table><tr><th>Budget Estimates 2024-25</th><th>Actuals up to December, 2024</th><th>%</th><th>COPPY**</th></tr>
+              <tr><td>2</td><td>Capital Expenditure</td><td>5500</td><td>3900</td></tr></table>"#;
+        let (rows, _, _) = parse_html_bytes(page, "https://cga.nic.in/monthly.html", 100).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["fiscal_year"], "FY 2023-24");
+        assert_eq!(rows[0]["months_elapsed_fy"], 12);
+        assert_eq!(rows[1]["fiscal_year"], "FY 2024-25");
+        assert_eq!(rows[1]["months_elapsed_fy"], 9);
+        assert_eq!(rows[1]["report_period"], "December 2024");
+        assert_eq!(rows[1]["source_row_index"], 6);
+    }
+
+    #[test]
+    fn cga_inconsistent_dates_cannot_create_a_pacing_period() {
+        for (year, label) in [
+            ("2024-25", "December, 2023"),
+            ("2024-25", "January, 2024"),
+            ("2024-26", "March, 2025"),
+            ("2024-25", "Decemberish, 2024"),
+        ] {
+            let html = format!("<table><tr><td>Budget Estimates {year}</td><td>Actuals up to {label}</td><td>%</td><td>COPPY**</td></tr>
+                <tr><td>1</td><td>Revenue Expenditure</td><td>5000</td><td>3500</td></tr></table>");
+            let result = parse_html_bytes(html.as_bytes(), "https://cga.nic.in/monthly.html", 10);
+            if label.starts_with("Decemberish") {
+                let (rows, _, _) = result.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0]["months_elapsed_fy"].is_null());
+                assert!(rows[0]["report_period"].is_null());
+            } else {
+                assert!(
+                    matches!(result, Err(ConnectorError::Parse(_))),
+                    "{year} {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cga_substring_in_unrelated_url_keeps_the_generic_table() {
+        let html = b"<table><tr><th>ID</th><th>Location</th><th>Blocks</th><th>Codes</th></tr>
+            <tr><td>1</td><td>Delhi</td><td>50</td><td>20</td></tr></table>";
+        let (rows, _, _) =
+            parse_html_bytes(html, "https://example.gov.in/documents/cga/list", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].get("record_type").is_none());
+        assert!(rows[0].values().any(|v| v == "Delhi"));
+    }
+
+    #[test]
+    fn cga_full_fy_and_month_stay_together_and_incomplete_amounts_do_not_fall_through() {
+        let html = b"<table><tr><td>Budget Estimates 2023-2024</td><td>Actuals up to Sept., 2023</td><td>%</td><td>COPPY**</td></tr>
+            <tr><td>1</td><td>Revenue Expenditure</td><td>5000</td><td>3500</td></tr></table>";
+        let (rows, _, _) = parse_html_bytes(html, "accounts.html", 10).unwrap();
+        assert_eq!(rows[0]["report_period"], "September 2023");
+        assert_eq!(rows[0]["months_elapsed_fy"], 6);
+        let missing = String::from_utf8_lossy(html).replace("5000", "");
+        assert!(matches!(
+            parse_html_bytes(missing.as_bytes(), "accounts.html", 10),
+            Err(ConnectorError::Parse(_))
+        ));
     }
 
     #[test]
