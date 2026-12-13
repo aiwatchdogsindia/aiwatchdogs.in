@@ -122,6 +122,7 @@ struct LoadedVisualCorpus {
     unevaluable_tasks: i64,
     by_signal: BTreeMap<String, i64>,
     generated_on: String,
+    as_of_date: String,
     documents_url: String,
     coverage_url: String,
     coverage: Option<Value>,
@@ -830,6 +831,37 @@ fn clean_p10_prison_name(raw: &str) -> Option<String> {
     Some(clean)
 }
 
+fn reporting_date(value: &Value) -> Option<chrono::NaiveDate> {
+    aiwatchdogs_core::reporting::parse_reporting_date(value.as_str()?)
+}
+
+/// A single project cutoff is meaningful only when it agrees with the
+/// dates used by the workers. A coverage file can supply a project-wide
+/// cutoff for tasks without an explicit date.
+fn common_reporting_date(
+    tasks: &[TaskRecord],
+    coverage: Option<&Value>,
+) -> Option<chrono::NaiveDate> {
+    let index_date = coverage
+        .and_then(|cov| cov.get("as_of_date"))
+        .and_then(reporting_date);
+    let mut cutoff = index_date;
+    for task in tasks {
+        let mut dates =
+            aiwatchdogs_core::reporting::task_reporting_dates(task.payload.as_object()?);
+        let Some(first) = dates.next() else {
+            index_date?;
+            continue;
+        };
+        let date = reporting_date(first).or_else(|| dates.find_map(reporting_date))?;
+        if cutoff.is_some_and(|prev| prev != date) {
+            return None;
+        }
+        cutoff = Some(date);
+    }
+    cutoff
+}
+
 async fn load_visual_corpus(
     read: &crate::db::DbRead<'_>,
     method: &str,
@@ -957,7 +989,18 @@ async fn load_visual_corpus(
     let unevaluable_tasks = mission_unevaluable.max(unevaluable_from_tasks);
     let coverage = load_project_coverage(projects_dir, canon_slug).await;
 
+    let generated_on = coverage
+        .as_ref()
+        .and_then(|cov| cov.get("generated_on"))
+        .and_then(reporting_date)
+        .map(|date| date.to_string())
+        .unwrap_or_default();
+    let as_of_date = common_reporting_date(&tasks, coverage.as_ref())
+        .map(|date| date.to_string())
+        .unwrap_or_default();
+
     Ok(LoadedVisualCorpus {
+        as_of_date,
         tasks,
         task_by_id,
         active_findings,
@@ -969,7 +1012,7 @@ async fn load_visual_corpus(
         cleared_tasks,
         unevaluable_tasks,
         by_signal,
-        generated_on: chrono::Utc::now().format("%Y-%m-%d").to_string(),
+        generated_on,
         documents_url: format!("/api/missions/{canon_slug}/documents.csv"),
         coverage_url: format!("/api/missions/{canon_slug}/coverage.json"),
         coverage,
@@ -1696,7 +1739,7 @@ fn build_p6_visual(c: &LoadedVisualCorpus) -> Value {
         "houses": houses_set.into_iter().collect::<Vec<_>>(),
         "by_house": by_house_out,
         "generated_on": c.generated_on,
-        "as_of_date": c.generated_on,
+        "as_of_date": c.as_of_date,
         "by_recorded_status": by_recorded_status,
         "leads": c.active_findings.len(),
         "verified": c.verified,
@@ -2276,7 +2319,7 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
 
     json!({
         "generated_on": c.generated_on,
-        "as_of_date": c.generated_on,
+        "as_of_date": c.as_of_date,
         "total_tasks": c.tasks.len(),
         "year_range": year_range,
         "portals_covered": portals.len(),
@@ -2835,7 +2878,7 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
 
     json!({
         "generated_on": c.generated_on,
-        "as_of_date": c.generated_on,
+        "as_of_date": c.as_of_date,
         "total_tasks": c.tasks.len(),
         "unique_schemes_covered": scheme_set.len(),
         "states_and_uts_covered": state_ut_set.len(),
@@ -4042,7 +4085,7 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
 
     json!({
         "generated_on": c.generated_on,
-        "as_of_date": c.generated_on,
+        "as_of_date": c.as_of_date,
         "hook": hook,
         "audit_window": audit_window,
         "total_tasks": c.tasks.len(),
@@ -4685,7 +4728,7 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
 
     json!({
         "generated_on": c.generated_on,
-        "as_of_date": c.generated_on,
+        "as_of_date": c.as_of_date,
         "year_range": year_range,
         "total_tasks": c.tasks.len(),
         "unique_documents_covered": docs_set.len(),
@@ -4719,4 +4762,38 @@ fn build_p10_visual(c: &LoadedVisualCorpus) -> Value {
         "documents_url": c.documents_url,
         "coverage_url": c.coverage_url,
     })
+}
+
+#[cfg(test)]
+mod reporting_date_tests {
+    use super::*;
+
+    #[test]
+    fn visual_cutoff_requires_one_reporting_date() {
+        let task = |payload| TaskRecord {
+            payload,
+            id: "task".into(),
+            status: "open".into(),
+            fiscal_year: String::new(),
+        };
+        let first = task(json!({"context":{"as_of_date":"2024-04-01"}}));
+        let second = task(json!({"as_of_date":"2024-03-31T19:01:00Z"}));
+        let coverage = json!({"generated_on":"2024-05-30","as_of_date":"2024-04-01"});
+        assert_eq!(
+            common_reporting_date(&[first, second], None),
+            reporting_date(&coverage["as_of_date"])
+        );
+        assert_eq!(
+            common_reporting_date(&[task(json!({}))], Some(&coverage)),
+            reporting_date(&coverage["as_of_date"])
+        );
+        let conflict = task(json!({"as_of_date":"2024-05-30"}));
+        assert_eq!(common_reporting_date(&[conflict], Some(&coverage)), None);
+        let mixed = [
+            task(json!({"as_of_date":"2024-04-01"})),
+            task(json!({"as_of_date":"2024-04-02"})),
+        ];
+        assert_eq!(common_reporting_date(&mixed, None), None);
+        assert_eq!(common_reporting_date(&[task(json!({}))], None), None);
+    }
 }

@@ -2004,8 +2004,6 @@ impl DeskService {
             .map(|r| r.get_i64("catalog_revision"))
             .unwrap_or(0);
         let progress = compute_sha256(dumps_json(&Self::visual_status_counts(mission)).as_bytes());
-        // The rendered URLs depend on the slug and generated_on uses the UTC date.
-        let day = Utc::now().date_naive();
         let method = mission
             .get("methodology_code")
             .and_then(Value::as_str)
@@ -2061,7 +2059,7 @@ impl DeskService {
             ""
         };
         Ok(format!(
-            "v5:{method}:{projection}slug={canon_slug}|day={day}|catalog={revision}|m={progress}/{m_clr}/{m_unev}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
+            "v5:{method}:{projection}slug={canon_slug}|index-dates=v1|catalog={revision}|m={progress}/{m_clr}/{m_unev}|t={t_cnt}/{t_hidden}/{t_upd}/{t_comp}|f={f_cnt}/{f_pub}/{f_ver}/{f_rti}/{f_cor}/{f_resp}/{f_pr}/{f_raw}/{f_adj}/{f_clr}/{f_disp}/{f_ur_st}/{f_ret_st}/{f_quar}/{f_ed_ret}/{f_ed_ur}/{f_ed_cor}/{f_demo}/{f_cr}|pv={pv_cnt}/{pv_stale}/{pv_cr}|c={corr_cnt}|fs={cov_sig}/{scope_sig}"
         ))
     }
 

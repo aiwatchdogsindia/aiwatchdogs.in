@@ -1286,6 +1286,8 @@ async fn w3_visuals_real_p8_p9_p10_manifests_match_expected_invariants() {
     let (st8, b8) = get_json(&app, "/api/projects/sovereign-lies/summary").await;
     assert_eq!(st8, StatusCode::OK);
     let p8 = &b8["sovereign_lies"];
+    assert_eq!(p8["as_of_date"], "2026-11-27");
+    assert_eq!(p8["generated_on"], "");
     assert_eq!(p8["sgb_tasks_count"], json!(73));
     let p8_multi: Vec<&Value> = p8["top_schemes"]
         .as_array()
@@ -1306,6 +1308,8 @@ async fn w3_visuals_real_p8_p9_p10_manifests_match_expected_invariants() {
     let (st9, b9) = get_json(&app, "/api/projects/auditing-government-exams/summary").await;
     assert_eq!(st9, StatusCode::OK);
     let p9 = &b9["auditing_government_exams"];
+    assert_eq!(p9["as_of_date"], "2026-11-28");
+    assert_eq!(p9["generated_on"], "2026-11-28");
     assert_eq!(p9["unique_documents_count"], json!(852));
     assert_eq!(p9["sample_leads_total"], 120);
     assert_eq!(p9["leads"].as_array().unwrap().len(), 50);
@@ -1345,6 +1349,8 @@ async fn w3_visuals_real_p8_p9_p10_manifests_match_expected_invariants() {
     let (st10, b10) = get_json(&app, "/api/projects/innocent-but-locked-up/summary").await;
     assert_eq!(st10, StatusCode::OK);
     let p10 = &b10["innocent_but_locked_up"];
+    assert_eq!(p10["as_of_date"], "2026-11-28");
+    assert_eq!(p10["generated_on"], "");
     assert_eq!(p10["unique_documents_covered"], json!(1002));
     assert_eq!(p10["full_4_stage_tasks"], json!(13));
     assert_eq!(p10["by_chain_status"]["full_4_stage_chain"], json!(13));
@@ -1650,4 +1656,16 @@ async fn school_zero_counts_keep_undefined_averages_unavailable() {
         assert_eq!(row["students_per_single_teacher"], Value::Null);
         assert_eq!(row["gov_primary_teachers_per_school"], Value::Null);
     }
+}
+
+#[tokio::test]
+async fn school_index_date_comes_from_coverage_and_never_from_the_request_clock() {
+    for (raw, expected) in [
+        ("2024-03-31T19:40:00Z", "2024-04-01"),
+        ("2024-03-31T43:00:01Z", ""),
+    ] {
+        let p = school_reports(&[], Some(json!({"generated_on":raw}))).await;
+        assert_eq!(p["generated_on"], expected);
+    }
+    assert_eq!(school_reports(&[], None).await["generated_on"], "");
 }
