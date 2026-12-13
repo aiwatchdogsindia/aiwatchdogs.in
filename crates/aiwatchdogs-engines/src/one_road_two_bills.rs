@@ -94,7 +94,7 @@ static STRONG_DUPLICATE_BILLING_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static TWICE_FREQ_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:\s+(?:a|per)\s+(?:year|month|week|day)\b|-)").expect("valid")
+    Regex::new(r"(?i)^(?:\s+(?:(?:a|per|every|each)\s+(?:year|month|week|day|quarter)|annually|monthly|weekly|daily|quarterly)\b|-)").expect("valid")
 });
 
 static NEGATED_SIGNAL_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -102,6 +102,13 @@ static NEGATED_SIGNAL_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)\b(?:(?:did|does|do|could|would|should)\s+not\s+(?:find|notice|observe|detect|reveal|indicate|report|show|come\s+across|make|pay|bill|reimburse|claim|draw|book)\b(?:\s+(?:any|such|cases?\s+of|instances?\s+of|evidence\s+of|a|an|the|further|apparent|alleged|duplicate|double|billing|payment|payments|or|nor)){0,6}|(?:was|were|is|are|had\s+been|has\s+been|have\s+been|had|has|have)\s+not\b(?:\s+(?:been|any|such|made|found|noticed|observed|detected|reported|the|a|an)){0,4}|(?:no|neither|never|without)\b(?:\s+(?:any|such|further|apparent|alleged|cases?\s+of|instances?\s+of|evidence\s+of|duplicate|double|billing|payment|payments|or|nor)){0,6}|not\b(?:\s+(?:been|any|such|the|a|an|made|found|noticed|observed|detected|reported)){0,4})\s*$",
     )
     .expect("valid")
+});
+
+static PREVENTIVE_OR_CONDITIONAL_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:preventing|prevention\s+of|avoidance\s+of|avoiding|to\s+(?:detect|identify|rule\s+out)|(?:may|might|could|would|should|must)\s+(?:be|have\s+been))\s+(?:(?:a|any|further|possible)\s+)*$").expect("valid")
+});
+static REJECTED_PAYMENT_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?i)^(?:\s+of\s+{RUPEE_AMOUNT})?\s+(?:(?:(?:was|were|is|are|did|does|do|could|has|have|had)\s+not|never)\s+(?:(?:be|been)\s+)?(?:found|observed|noticed|identified|detected|established|confirmed|substantiated|made|reported|proved|occur|take\s+place|arise)|(?:was|were|is|are)\s+ruled\s+out)\b")).expect("valid")
 });
 
 static NEGATED_PAYMENT_VERB_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -120,7 +127,7 @@ static EXPLICIT_DOUBLE_FUNDING_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static DUAL_AGENCY_OVERLAP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:two\s+agencies|two\s+departments|two\s+ministries|both\s+agencies|both\s+departments|both\s+ministries|both\s+schemes|(?:claimed|billed|paid|funded|sanctioned|disbursed|drawn|reimbursed)\s+(?:from|under|by|to)\s+another\s+(?:agency|department|ministry|scheme)|overlapping\s+works?|duplicate\s+works?|already\s+(?:executed|constructed|completed)\b[^\n.]{0,60}\b(?:again|another|same)|double\s+funding|duplicate\s+funding|(?:claimed|billed|paid|drawn|reimbursed|funded|sanctioned)\s+(?:from|under|by)\s+both|funded\s+twice|sanctioned\s+twice)\b",
+        r"(?i)\b(?:two\s+agencies|two\s+departments|two\s+ministries|two\s+schemes|both\s+agencies|both\s+departments|both\s+ministries|both\s+schemes|(?:claimed|billed|paid|funded|sanctioned|disbursed|drawn|reimbursed)\s+(?:from|under|by|to)\s+another\s+(?:agency|department|ministry|scheme)|overlapping\s+works?|duplicate\s+works?|already\s+(?:executed|constructed|completed)\b[^\n.]{0,60}\b(?:again|another|same)|double\s+funding|duplicate\s+funding|(?:claimed|billed|paid|drawn|reimbursed|funded|sanctioned)\s+(?:from|under|by)\s+both|funded\s+twice|sanctioned\s+twice)\b",
     )
     .expect("valid")
 });
@@ -132,8 +139,12 @@ static GOV_DISBURSEMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid")
 });
 static IRREGULARITY_INDICATOR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:irregular(?:ly|ity|ities)?|excess\s+payment|overpayment|avoidable|infructuous|unfruitful|wasteful|undue\s+benefit|loss\s+to|recoverable|audit\s+observed|audit\s+noticed|audit\s+scrutiny|scrutiny\s+revealed|test\s+check\s+revealed|lack\s+of\s+reconciliation|without\s+verifying|inadmissible|duplicate|double|twice)\b")
+    Regex::new(r"(?i)\b(?:irregular(?:ly|ity|ities)?|excess\s+payment|overpayment|avoidable|infructuous|unfruitful|wasteful|undue\s+benefit|loss\s+to|recoverable|overlapping\s+works?|lack\s+of\s+reconciliation|without\s+verifying|inadmissible|duplicate\s+works?)\b")
         .expect("valid")
+});
+// Distinguish a project or payment from a reference to the participants alone.
+static SPENDING_SUBJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:works?|projects?|roads?|bridges?|highways?|buildings?|railway|construction|contracts?|vouchers?|bills?|invoices?|receipts?|claims?|grants?|reimbursements?|disbursements?|payments?|overpayments?|expenditure|paid|funded|sanctioned|claimed|billed)\b").expect("valid")
 });
 static PROJECT_SPENDING_CONTEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:work|works|project|projects|road|roads|bridge|highway|building|railway|construction|contract|contractor|voucher|vouchers|bill|bills|invoice|invoices|receipt|receipts|claim|claims|grant|grants|scheme|schemes|reimbursement|disbursement|payment|payments|expenditure|agency|agencies|division|ministry|department|cpse|psu)\b")
@@ -612,13 +623,29 @@ fn payment_clauses(sentence: &str) -> Vec<(usize, &str)> {
     out
 }
 
+fn asserted_in_clause(clause: &str, start: usize, end: usize) -> bool {
+    !NEGATED_SIGNAL_PREFIX_RE.is_match(&clause[..start])
+        && !PREVENTIVE_OR_CONDITIONAL_PREFIX_RE.is_match(&clause[..start])
+        && !REJECTED_PAYMENT_SUFFIX_RE.is_match(&clause[end..])
+}
+
 fn affirmative_signal_matches_in_clause(clause: &str, kind: SignalKind) -> Vec<(usize, usize)> {
     if NEGATED_PAYMENT_VERB_RE.is_match(clause) {
         return Vec::new();
     }
+    // Two departments can legitimately coordinate. The irregularity must be
+    // asserted about this claim, not borrowed from another finding on the page.
+    if matches!(kind, SignalKind::DualAgencyOverlap)
+        && (!SPENDING_SUBJECT_RE.is_match(clause)
+            || !IRREGULARITY_INDICATOR_RE
+                .find_iter(clause)
+                .any(|m| asserted_in_clause(clause, m.start(), m.end())))
+    {
+        return Vec::new();
+    }
     find_signal_matches(clause, kind)
         .into_iter()
-        .filter(|&(m_start, _)| !NEGATED_SIGNAL_PREFIX_RE.is_match(&clause[..m_start]))
+        .filter(|&(start, end)| asserted_in_clause(clause, start, end))
         .collect()
 }
 
@@ -1659,7 +1686,7 @@ fn evaluate_window(
                 SignalKind::ExplicitDoubleFunding,
                 chosen,
             )
-        } else if IRREGULARITY_INDICATOR_RE.is_match(&substantive_text) {
+        } else {
             let m = substantive_sentences
                 .iter()
                 .enumerate()
@@ -1673,12 +1700,6 @@ fn evaluate_window(
                 "dual_agency_or_scheme_overlap",
                 SignalKind::DualAgencyOverlap,
                 m,
-            )
-        } else {
-            (
-                "dual_agency_or_scheme_overlap",
-                SignalKind::DualAgencyOverlap,
-                Vec::new(),
             )
         };
 
@@ -2293,6 +2314,56 @@ mod tests {
             }
         }))
         .expect("ctx")
+    }
+
+    fn road_leads(sentence: &str) -> Vec<AuditLead> {
+        let rec = serde_json::from_value(json!({
+            "page": 42, "text": format!("6.3 Rural road works\n{sentence}")
+        }))
+        .unwrap();
+        run_or1(&[rec], &base_ctx(42, 2)).unwrap().leads
+    }
+
+    #[test]
+    fn duplicate_checks_ignore_rejected_preventive_and_recurring_payments() {
+        for sentence in [
+            "Duplicate payment was not found on the road project.",
+            "Double billing of Rs. 8 lakh could not be established.",
+            "Duplicate payments did not occur during the works.",
+            "The contractor was paid twice every month under the agreed schedule.",
+            "The department installed checks for preventing duplicate payments on works.",
+            "The same contractor could be paid twice if the control failed.",
+        ] {
+            assert!(road_leads(sentence).is_empty(), "{sentence}");
+        }
+        for sentence in [
+            "The duplicate payment of Rs. 5 lakh was not recovered.",
+            "Audit found that the contractor was paid twice for the same bill.",
+            "Duplicate payment was not found on Phase I. The contractor was billed twice for Phase II.",
+        ] {
+            assert_eq!(road_leads(sentence).len(), 1, "{sentence}");
+        }
+    }
+
+    #[test]
+    fn coordinating_agencies_require_an_affirmative_irregularity_in_the_same_claim() {
+        for sentence in [
+            "Audit observed that two agencies jointly inspected the road project.",
+            "Two agencies inspected the road twice.",
+            "Audit noted irregular attendance by two agencies at the meeting.",
+            "Both departments reviewed the contract. Audit noticed excess payment in a different district.",
+            "Audit observed no excess payment by the two agencies for the road works.",
+            "Both departments supervised the double lane road works.",
+        ] {
+            assert!(road_leads(sentence).is_empty(), "{sentence}");
+        }
+        for sentence in [
+            "Audit observed irregular expenditure by two agencies on the same road works.",
+            "Audit observed excess payment under two schemes for the same road works.",
+            "Audit observed overlapping works on the same road under both schemes.",
+        ] {
+            assert_eq!(road_leads(sentence).len(), 1, "{sentence}");
+        }
     }
 
     #[test]
