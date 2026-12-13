@@ -6850,3 +6850,88 @@ async fn review_limit_quorum_audit_does_not_reopen_into_an_empty_queue() {
         );
     }
 }
+
+#[tokio::test]
+async fn budget_editorial_updates_refresh_exposure_and_keep_canonical_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let desk = cleared_project(&tmp).await;
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE missions SET methodology_code='UB1' WHERE slug='dual-doc'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "UPDATE tasks SET methodology_code='UB1' WHERE id='prj-dual'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let metrics = json!({"budget_estimate_crore":100,"actual_crore":40,"revised_estimate":90,
+        "unspent":60,"unspent_pct":60,"compare":"actual_vs_budget_estimate"});
+    tx.execute("UPDATE findings SET methodology_code='UB1', status='verified', monetary_exposure_inr=600000000, anomaly_metrics_json=? WHERE task_id='prj-dual'",
+        &[DbValue::from(metrics.to_string())]).await.unwrap();
+    let id = tx
+        .query_opt("SELECT id FROM findings WHERE task_id='prj-dual'", &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("id");
+    tx.commit().await.unwrap();
+    let update = |metrics, exposure| EditorialCorrectionParams {
+        correction_type: "correction".into(),
+        new_status: "corrected".into(),
+        editorial_status: "corrected".into(),
+        summary: "Edited the figure for the budget line.".into(),
+        details: "Use the updated statement.".into(),
+        reviewed_by: "editor".into(),
+        updated_anomaly_metrics: Some(metrics),
+        updated_monetary_exposure_inr: exposure,
+        ..Default::default()
+    };
+    let change = json!({"actual_crore":75});
+    desk.record_editorial_correction(&id, update(change.clone(), None))
+        .await
+        .unwrap();
+    let det = desk.get_finding_detail(&id).await.unwrap();
+    assert_eq!(det["monetary_exposure_inr"], 250_000_000.0);
+    assert_eq!(det["anomaly_metrics"]["unspent"], 25.0);
+    assert_eq!(det["anomaly_metrics"]["unspent_pct"], 25.0);
+    let repeat = desk
+        .record_editorial_correction(&id, update(change, None))
+        .await
+        .unwrap();
+    assert_eq!(repeat["already_applied"], true);
+
+    desk.record_editorial_correction(&id, update(json!({"actual":null,"actual_crore":40}), None))
+        .await
+        .unwrap();
+    let det = desk.get_finding_detail(&id).await.unwrap();
+    assert_eq!(det["monetary_exposure_inr"], 0.0);
+    assert!(det["anomaly_metrics"]["actual"].is_null());
+    assert!(det["anomaly_metrics"].get("actual_crore").is_none());
+
+    desk.record_editorial_correction(&id, update(json!({"actual":60}), Some(0.0)))
+        .await
+        .unwrap();
+    let det = desk.get_finding_detail(&id).await.unwrap();
+    assert_eq!(det["monetary_exposure_inr"], 0.0);
+
+    desk.record_editorial_correction(&id, update(json!({"revised_estimate":75}), None))
+        .await
+        .unwrap();
+    let det = desk.get_finding_detail(&id).await.unwrap();
+    assert_eq!(
+        det["monetary_exposure_inr"], 0.0,
+        "revised estimate is context for an actuals comparison"
+    );
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    let summary = &detail["visual_summary"]["union_budget"];
+    assert_eq!(summary["leads"], 1);
+    assert_eq!(summary["below_estimate_cr"], 0.0);
+    assert_eq!(summary["top_leads"], json!([]));
+}

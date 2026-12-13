@@ -96,3 +96,86 @@ impl Shortfall {
         }
     }
 }
+
+fn normalize_amounts(metrics: &mut serde_json::Map<String, Value>) {
+    for key in [
+        "budget_estimate",
+        "actual",
+        "revised_estimate",
+        "unspent",
+        "revised_cut",
+    ] {
+        if let Some(value) = metrics.remove(&format!("{key}_crore")) {
+            metrics.entry(key).or_insert(value);
+        }
+    }
+}
+
+/// Merge corrected figures before recalculating their dependent amounts. An
+/// explicit null removes evidence and must win over an older alias or result.
+pub(super) fn merge_correction(
+    current: &Value,
+    update: &Value,
+    rule: &str,
+) -> (Value, Option<f64>) {
+    let mut merged = current.as_object().cloned().unwrap_or_default();
+    let mut patch = update.as_object().cloned().unwrap_or_default();
+    normalize_amounts(&mut patch);
+    let changed = |key: &str| patch.contains_key(key);
+    let figures = [
+        "budget_estimate",
+        "revised_estimate",
+        "actual",
+        "unspent",
+        "revised_cut",
+    ];
+    let changed_amount = figures.iter().any(|key| changed(key));
+    if changed_amount {
+        normalize_amounts(&mut merged);
+        if !changed("rows_added") {
+            merged.remove("rows_added");
+        }
+    }
+    merged.extend(patch.clone());
+    let budget = merged.get("budget_estimate").and_then(Value::as_f64);
+    for (measure, gap, ratio) in [
+        ("actual", "unspent", "unspent_pct"),
+        ("revised_estimate", "revised_cut", "revised_cut_pct"),
+    ] {
+        let inputs = changed("budget_estimate") || changed(measure);
+        if inputs && !changed(gap) {
+            let amount = budget
+                .zip(merged.get(measure).and_then(Value::as_f64))
+                .map(|(be, observed)| be - observed)
+                .filter(|diff| (diff * 1e7).is_finite());
+            if let Some(amount) = amount {
+                merged.insert(gap.to_string(), Value::from(round2(amount)));
+            } else {
+                merged.remove(gap);
+            }
+        }
+        if (inputs || changed(gap)) && !changed(ratio) {
+            let pct = budget
+                .filter(|be| *be > 0.0)
+                .zip(merged.get(gap).and_then(Value::as_f64))
+                .map(|(be, diff)| 100.0 * (diff / be))
+                .filter(|pct| (pct * 100.0).is_finite());
+            if let Some(pct) = pct {
+                merged.insert(ratio.to_string(), Value::from(round2(pct)));
+            } else {
+                merged.remove(ratio);
+            }
+        }
+    }
+    let result = Value::Object(merged);
+    let gap = Shortfall::from_metrics(&result, rule, 0.0);
+    let affected = changed("budget_estimate")
+        || changed("compare")
+        || match gap.basis {
+            Comparison::Actual => changed("actual") || changed("unspent"),
+            Comparison::Revised => changed("revised_estimate") || changed("revised_cut"),
+            Comparison::Unknown => false,
+        };
+    let exposure = affected.then(|| round2(gap.amount.unwrap_or_default() * 1e7));
+    (result, exposure)
+}

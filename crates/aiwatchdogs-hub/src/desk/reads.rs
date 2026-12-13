@@ -2140,7 +2140,7 @@ impl DeskService {
         } else if method.eq_ignore_ascii_case("P1") || method.eq_ignore_ascii_case("M5") {
             "budget-chart-v2|"
         } else if method.eq_ignore_ascii_case("UB1") {
-            "ub-shortfall-v2|"
+            "ub-shortfall-v3|"
         } else {
             ""
         };
@@ -2551,6 +2551,12 @@ impl DeskService {
                         if gap.actual.is_some() {
                             y_entry.finding_actuals += 1;
                             active_findings_with_actuals += 1;
+                        }
+                        // Editors can explicitly zero an amount while leaving the
+                        // underlying figures available in the corrected finding.
+                        if st == "corrected" && r.get_opt_f64("monetary_exposure_inr") == Some(0.0)
+                        {
+                            continue;
                         }
                         let Some(short_cr) = gap.amount else { continue };
                         y_entry.below_estimate_cr += short_cr;

@@ -5667,6 +5667,12 @@ async fn wave3_hd08_hd09_hd10_hd13_io06_vw05_vw06_vw07_editorial_counters_and_re
         "IO-06: revised_cut_pct must recompute even when revised_cut is supplied"
     );
 
+    assert_eq!(
+        f_det["monetary_exposure_inr"],
+        json!(2_500_000_000.0),
+        "the corrected 250 crore cut must replace the original 400 crore"
+    );
+
     // HD-08 + HD-13: Quarantine -> Restore -> Re-Quarantine with the SAME reason MUST NOT be dropped
     // by idempotency, AND quarantining a verified finding MUST decrement `agents.findings_verified`
     // and `missions.verified_findings_count`!
