@@ -492,44 +492,75 @@ pub fn finding_version_mismatch(
     finding_version_mismatch_with_context(finding, methodology_code, None)
 }
 
-/// Check only explicit `ruleset_version` / `engine_version` mismatch before dataset/context loading.
+// The API can repeat these bindings in the finding, provenance and agent
+// trace. All nonblank values must agree before a worker can vote.
+struct FindingVersions<'a> {
+    engine: &'a str,
+    ruleset: &'a str,
+    script_hash: &'a str,
+}
+
+impl<'a> FindingVersions<'a> {
+    fn read(finding: &'a Map<String, Value>) -> Result<Self, String> {
+        let sources = [
+            Some(finding),
+            finding.get("provenance").and_then(Value::as_object),
+            finding.get("agent_trace").and_then(Value::as_object),
+        ];
+        let read = |keys: &[&str]| -> Result<&'a str, String> {
+            let mut result = "";
+            for source in sources.iter().flatten() {
+                for &key in keys {
+                    let Some(value) = source.get(key).filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    let Some(text) = value.as_str().map(str::trim) else {
+                        return Err(format!("invalid {key} binding"));
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if !result.is_empty() && !text.eq_ignore_ascii_case(result) {
+                        return Err(format!("conflicting {} bindings", keys[0]));
+                    }
+                    result = text;
+                }
+            }
+            Ok(result)
+        };
+        Ok(Self {
+            engine: read(&["engine_version"])?,
+            ruleset: read(&["ruleset_version"])?,
+            script_hash: read(&["script_hash", "verifier_script_hash"])?,
+        })
+    }
+
+    fn mismatch(&self, local_ruleset: &str) -> Option<String> {
+        if !self.ruleset.is_empty() && !self.ruleset.eq_ignore_ascii_case(local_ruleset) {
+            return Some(format!(
+                "a different ruleset (this CLI runs '{local_ruleset}')"
+            ));
+        }
+        if !self.engine.is_empty() && !self.engine.eq_ignore_ascii_case(ENGINE_VERSION) {
+            return Some(format!(
+                "a different engine (this CLI runs '{ENGINE_VERSION}')"
+            ));
+        }
+        None
+    }
+}
+
+/// Compare supplied versions before dataset loading. The local hash also
+/// needs the reconstructed task context, so compare that later.
 fn finding_engine_or_ruleset_mismatch(
     finding: &Map<String, Value>,
     methodology_code: &str,
 ) -> Option<String> {
     let local_ruleset = local_ruleset_version(methodology_code)?;
-    let trace = finding.get("agent_trace").and_then(Value::as_object);
-    let found_ruleset = finding
-        .get("ruleset_version")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            trace
-                .and_then(|t| t.get("ruleset_version"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("")
-        .trim();
-    if !found_ruleset.is_empty() && !found_ruleset.eq_ignore_ascii_case(&local_ruleset) {
-        return Some(format!(
-            "ruleset '{found_ruleset}' (this CLI runs '{local_ruleset}')"
-        ));
+    match FindingVersions::read(finding) {
+        Ok(bindings) => bindings.mismatch(&local_ruleset),
+        Err(reason) => Some(reason),
     }
-    let found_engine = finding
-        .get("engine_version")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            trace
-                .and_then(|t| t.get("engine_version"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("")
-        .trim();
-    if !found_engine.is_empty() && !found_engine.eq_ignore_ascii_case(ENGINE_VERSION) {
-        return Some(format!(
-            "engine '{found_engine}' (this CLI runs '{ENGINE_VERSION}')"
-        ));
-    }
-    None
 }
 
 /// Describe an explicit engine/ruleset/script_hash conflict between a finding and this CLI build
@@ -539,52 +570,26 @@ pub fn finding_version_mismatch_with_context(
     methodology_code: &str,
     task_context: Option<&Map<String, Value>>,
 ) -> Option<String> {
-    local_ruleset_version(methodology_code)?;
-    if let Some(conflict) = finding_engine_or_ruleset_mismatch(finding, methodology_code) {
+    let local_ruleset = local_ruleset_version(methodology_code)?;
+    let bindings = match FindingVersions::read(finding) {
+        Ok(bindings) => bindings,
+        Err(reason) => return Some(reason),
+    };
+    if let Some(conflict) = bindings.mismatch(&local_ruleset) {
         return Some(conflict);
     }
-    let trace = finding.get("agent_trace").and_then(Value::as_object);
-    let found_script_hash = finding
-        .get("script_hash")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            finding
-                .get("verifier_script_hash")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            trace
-                .and_then(|t| t.get("script_hash"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            trace
-                .and_then(|t| t.get("verifier_script_hash"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("");
-    if !found_script_hash.is_empty() {
+    if !bindings.script_hash.is_empty() {
         let empty_ctx = Map::new();
         let ctx_ref = task_context.unwrap_or(&empty_ctx);
         let norm_code = methodology_code.trim().to_ascii_uppercase();
-        if let Ok(local_script_hash) = get_engine_script_hash(&norm_code, ctx_ref) {
-            if !local_script_hash.is_empty()
-                && !found_script_hash.eq_ignore_ascii_case(&local_script_hash)
-            {
-                let found_short: String = found_script_hash.chars().take(12).collect();
-                let local_short: String = local_script_hash.chars().take(12).collect();
-                return Some(format!(
-                    "script_hash '{found_short}' (this CLI runs '{local_short}')"
-                ));
-            }
+        let Ok(local_hash) = get_engine_script_hash(&norm_code, ctx_ref) else {
+            return Some("an unverifiable script_hash for the supplied task context".into());
+        };
+        if !bindings.script_hash.eq_ignore_ascii_case(&local_hash) {
+            let local_short: String = local_hash.chars().take(12).collect();
+            return Some(format!(
+                "a different script_hash (this CLI runs '{local_short}')"
+            ));
         }
     }
     None
@@ -2004,27 +2009,21 @@ fn match_reproduced_lead_strict<'a>(
     let (sub_fy, sub_fy_start, sub_fy_end) = extract_fiscal_window_from_map(submitted);
     let sub_ids = extract_record_ids_from_map(submitted);
 
-    let trace = submitted.get("agent_trace").and_then(Value::as_object);
-    let sub_engine_ver = norm_exact(
-        submitted
-            .get("engine_version")
-            .filter(|v| !v.is_null())
-            .or_else(|| trace.and_then(|t| t.get("engine_version"))),
-    );
-    let sub_ruleset_ver = norm_exact(
-        submitted
-            .get("ruleset_version")
-            .filter(|v| !v.is_null())
-            .or_else(|| trace.and_then(|t| t.get("ruleset_version"))),
-    );
-    let sub_script_hash = norm_exact(
-        submitted
-            .get("verifier_script_hash")
-            .filter(|v| !v.is_null())
-            .or_else(|| submitted.get("script_hash").filter(|v| !v.is_null()))
-            .or_else(|| trace.and_then(|t| t.get("verifier_script_hash")))
-            .or_else(|| trace.and_then(|t| t.get("script_hash"))),
-    );
+    let bindings = match FindingVersions::read(submitted) {
+        Ok(versions) => versions,
+        Err(conflict) => {
+            return MatchResult {
+                matched_lead: None,
+                deterministic_reproduction: CHECK_UNRECORDED,
+                metric_tolerance: CHECK_UNRECORDED,
+                reasons: vec![format!("Finding has {conflict}.")],
+                reproduced_summary: Map::new(),
+            }
+        }
+    };
+    let sub_engine_ver = norm_str_exact(bindings.engine);
+    let sub_ruleset_ver = norm_str_exact(bindings.ruleset);
+    let sub_script_hash = norm_str_exact(bindings.script_hash);
 
     if reproduced_leads.is_empty() {
         return MatchResult {
@@ -2205,13 +2204,17 @@ fn match_reproduced_lead_strict<'a>(
     }
 
     if version_state == CHECK_PASS {
+        let missing_counterpart = (!sub_engine_ver.is_empty() && actual_engine_ver.is_empty())
+            || (!sub_ruleset_ver.is_empty() && cand_ruleset.is_empty())
+            || (!sub_script_hash.is_empty() && actual_script_hash.is_empty());
         let has_version_binding = (!sub_engine_ver.is_empty()
             && (!sub_ruleset_ver.is_empty() || cand_ruleset.is_empty()))
             || !sub_script_hash.is_empty();
-        if !has_version_binding {
+        if missing_counterpart || !has_version_binding {
             version_state = CHECK_UNRECORDED;
             reasons.push(
-                "Submitted finding omits engine_version/ruleset_version binding.".to_string(),
+                "The finding and reproduction lack a comparable version or script binding."
+                    .to_string(),
             );
         }
     }
@@ -9361,6 +9364,66 @@ mod tests {
                 .is_some_and(|s| !s.trim().is_empty()),
             "submitted finding must preserve plain_detail: {first}"
         );
+    }
+
+    #[test]
+    fn peer_versions_consider_all_provenance_and_ignore_empty_placeholders() {
+        let current = get_engine_script_hash("M1", &Map::new()).unwrap();
+        let stale = "a".repeat(64);
+        let ruleset = local_ruleset_version("M1").unwrap();
+        let finding = |v: Value| v.as_object().unwrap().clone();
+        for fields in [
+            json!({"engine_version":"","agent_trace":{"engine_version":"old"}}),
+            json!({"engine_version":ENGINE_VERSION,"agent_trace":{"engine_version":"old"}}),
+            json!({"ruleset_version":ruleset,"provenance":{"ruleset_version":"old"}}),
+            json!({"script_hash":current,"verifier_script_hash":stale}),
+            json!({"script_hash":current,"agent_trace":{"verifier_script_hash":stale}}),
+            json!({"provenance":{"verifier_script_hash":stale}}),
+            json!({"script_hash":true}),
+        ] {
+            assert!(
+                finding_version_mismatch(&finding(fields.clone()), "M1").is_some(),
+                "{fields}"
+            );
+        }
+        let valid = finding(
+            json!({"script_hash":current,"verifier_script_hash":"  ","engine_version":"",
+            "agent_trace":{"engine_version":ENGINE_VERSION,"script_hash":current.to_uppercase()},
+            "provenance":{"ruleset_version":ruleset}}),
+        );
+        assert_eq!(finding_version_mismatch(&valid, "M1"), None);
+    }
+
+    #[test]
+    fn peer_versions_strict_match_does_not_hide_conflicting_hash_aliases() {
+        let lead = AuditLead {
+            methodology_code: "M1".to_string(),
+            entity_name: "Works".into(),
+            rule_triggered: "bid".into(),
+            fiscal_year: "2024-25".into(),
+            monetary_exposure_inr: 10.0,
+            ..AuditLead::default()
+        };
+        let hash = "b".repeat(64);
+        let mut row=json!({"entity_name":"Works","rule_triggered":"bid","fiscal_year":"2024-25",
+            "monetary_exposure_inr":10.0,"script_hash":hash,"verifier_script_hash":" ","anomaly_metrics":{}})
+            .as_object().unwrap().clone();
+        let check = |row: &Map<String, Value>, digest: Option<&str>| {
+            match_reproduced_lead_strict(
+                row,
+                std::slice::from_ref(&lead),
+                "M1",
+                Some(ENGINE_VERSION),
+                None,
+                digest,
+            )
+            .deterministic_reproduction
+        };
+        assert_eq!(check(&row, Some(&hash)), CHECK_PASS);
+        assert_eq!(check(&row, None), CHECK_UNRECORDED);
+        row.insert("verifier_script_hash".into(), json!(hash));
+        row.insert("agent_trace".into(), json!({"script_hash":"a".repeat(64)}));
+        assert_ne!(check(&row, Some(&hash)), CHECK_PASS);
     }
 
     #[test]
