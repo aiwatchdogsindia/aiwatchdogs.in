@@ -329,25 +329,9 @@ static THREE_YEARS_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static regex")
 });
 
-static PROSE_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:nil|zero|0\.00|0\.0|no\s+(?:fund|funds|release|releases|grant|disbursement|allocation)|did\s+not\s+(?:release|recommend|sanction|disburse)|not\s+released|unfunded)\b",
-    )
-    .expect("valid static regex")
-});
-
-static PROSE_ZERO_STRONG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:did\s+not\s+(?:release|recommend|sanction|disburse)|no\s+(?:fund|funds|release|releases|grant|disbursement|allocation)|not\s+released|(?:zero|nil)\s+(?:fund|funds|funding|release|releases|grant|grants|disbursement|disbursements|allocation|allocations|outlay|expenditure)|(?:fund|funds|funding|release|releases|grant|grants|disbursement|allocation|outlay|expenditure)\s*(?:was|were|is|remained|stood\s+at|:|=)?\s*(?:zero|nil|rs\.?\s*0(?:\.0+)?|inr\s*0(?:\.0+)?|₹\s*0(?:\.0+)?))\b",
-    )
-    .expect("valid static regex")
-});
-
-static UNION_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:no\s+(?:fund|funds|release|releases|grant|disbursement|allocation)|did\s+not\s+(?:release|recommend|sanction|disburse)|not\s+released|unfunded|(?:zero|nil)\s+(?:fund|funds|funding|release|releases|grant|grants|disbursement|disbursements|allocation|allocations|outlay|expenditure)|(?:fund|funds|funding|release|releases|grant|grants|disbursement|allocation|outlay|expenditure)\s*(?:was|were|is|remained|stood\s+at|:|=)?\s*(?:zero|nil|0\.00|rs\.?\s*0(?:\.0+)?|inr\s*0(?:\.0+)?|₹\s*0(?:\.0+)?)|(?:rs\.?|inr|₹)\s*0(?:\.0+)?\s*(?:cr|crore|lakh|lakhs)?\s*(?:released|disbursed|allocated|sanctioned))\b",
-    )
-    .expect("valid static regex")
+static COUNT_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:beneficiar\w*|applicants?|enrol\w*|persons?|families|households?|students?|farmers?|villages?|schools?|centres?|centers?|patients?|physical|number\s+of|units?|coverage|count)\b|\bno\.\s*of\b")
+        .expect("valid count heading")
 });
 
 fn walkback_rule_for(mech: &str) -> &'static str {
@@ -841,6 +825,7 @@ fn date_corroborated_in_text(dt: NaiveDate, text: &str) -> bool {
 
 #[derive(Clone)]
 struct TextSegment {
+    archive_member: Option<String>,
     doc_role: String,
     locator: String,
     page: Option<u32>,
@@ -1827,6 +1812,52 @@ fn covers_zero_years(
     })
 }
 
+/// A new table supersedes a previous one even when its columns are counts.
+/// Keep repeated FY labels so a second value in the same year cannot be
+/// mistaken for a second year. A range in a prose caption is not a header.
+fn funding_columns(
+    lines: &[&str],
+    idx: usize,
+    checks_release: bool,
+) -> Option<(Vec<String>, bool)> {
+    let line = lines[idx];
+    if PROSE_FY_RANGE_RE.is_match(line) {
+        return None;
+    }
+    let years = FY_TOKEN_RE
+        .captures_iter(line)
+        .filter_map(|c| normalize_fy_label(&c[1], &c[2]))
+        .collect::<Vec<_>>();
+    let funding = |s: &str| {
+        FUNDING_DOMAIN_RE.is_match(s)
+            || MONETARY_COL_KEY_RE.is_match(s)
+            || RELEASE_COL_PRIORITY_RE.is_match(s)
+            || PDF_HEADER_CURRENCY_SCALE_RE.is_match(s)
+    };
+    if years.is_empty()
+        || (years.len() == 1
+            && !STATE_HEADER_RE.is_match(line)
+            && !funding(line)
+            && !COUNT_HEADING_RE.is_match(line))
+    {
+        return None;
+    }
+    // Only inherit a nearby caption when the column heading has no topic.
+    for &label in lines[idx.saturating_sub(2)..=idx].iter().rev() {
+        if COUNT_HEADING_RE.is_match(label)
+            || (checks_release
+                && APPROVAL_COL_RE.is_match(label)
+                && !RELEASE_COL_PRIORITY_RE.is_match(label))
+        {
+            return Some((Vec::new(), false));
+        }
+        if funding(label) || (FY_TOKEN_RE.is_match(label) && label != line) {
+            break;
+        }
+    }
+    Some((years, line.to_ascii_lowercase().contains("total")))
+}
+
 fn verify_numeric_funding_binding_with_state(
     spec: &Map<String, Value>,
     walkback_records: &[Record],
@@ -2093,385 +2124,120 @@ fn verify_numeric_funding_binding_with_state(
         return (false, "numeric_funding_fy_header_missing", d);
     }
 
-    let mut last_header_fys: Vec<String> = Vec::new();
-    let mut last_header_has_total = false;
-    let mut last_header_non_funding = false;
-    let mut first_pdf_failure: Option<(&'static str, Map<String, Value>)> = None;
-    let mut pdf_zero_fys: HashSet<String> = HashSet::new();
-    let mut pdf_nonzero_fys: HashSet<String> = HashSet::new();
-    let mut pdf_bound_vals: Map<String, Value> = Map::new();
-    let mut pdf_nonzero_entity_row = false;
-    let mut pdf_success_candidate: Option<(&'static str, Map<String, Value>)> = None;
-
-    let is_non_funding_table_header = |lines: &[&str], header_idx: usize| -> bool {
-        let start = header_idx.saturating_sub(2);
-        let ctx_low = lines[start..=header_idx].join(" ").to_ascii_lowercase();
-        let has_funding_cue = [
-            "fund",
-            "release",
-            "grant",
-            "expenditure",
-            "budget",
-            "allocat",
-            "disburs",
-            "crore",
-            "lakh",
-            "rupee",
-            "rs.",
-            "rs ",
-            "inr",
-            "financial",
-            "sanction",
-            "assistance",
-            "amount",
-            "central share",
-        ]
-        .iter()
-        .any(|kw| ctx_low.contains(kw));
-        if has_funding_cue {
-            return false;
-        }
-        [
-            "beneficiar",
-            "applicants",
-            "enrol",
-            "persons",
-            "families",
-            "households",
-            "students",
-            "farmers",
-            "villages",
-            "schools",
-            "centres",
-            "centers",
-            "patients",
-            "physical",
-            "no. of",
-            "number of",
-            "units",
-            "coverage",
-        ]
-        .iter()
-        .any(|kw| ctx_low.contains(kw))
-    };
+    let mut header = Vec::<String>::new();
+    let mut has_total = false;
+    let mut expected_page = None;
+    let mut pdf_zero_fys = HashSet::<String>::new();
+    let mut pdf_nonzero_fys = HashSet::<String>::new();
+    let mut pdf_bound_vals = Map::new();
+    let mut has_undated_statement = false;
+    let mut ambiguous = false;
 
     for seg in walkback_segments {
-        let seg_fys = extract_fy_labels(&seg.raw_text);
-        let lines: Vec<&str> = seg
+        // Carry columns onto the next page only, never to page one of a
+        // different record or across a gap in the selected page range.
+        let page = seg.page.map(|n| (&seg.doc_role, &seg.archive_member, n));
+        if page.is_none() || page != expected_page || seg.page == Some(1) {
+            header.clear();
+        }
+        expected_page = page.and_then(|(role, member, n)| Some((role, member, n.checked_add(1)?)));
+        let lines = seg
             .raw_text
             .lines()
             .map(str::trim)
             .filter(|ln| !ln.is_empty())
-            .collect();
-        let page_headers: Vec<(usize, Vec<String>, bool, bool)> = lines
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &ln)| {
-                if PROSE_FY_RANGE_RE.is_match(ln) {
-                    return None;
-                }
-                let ln_fys = extract_fy_labels(ln);
-                if ln_fys.len() >= 2 {
-                    let has_total = ln.to_ascii_lowercase().contains("total");
-                    let non_funding = is_non_funding_table_header(&lines, i);
-                    Some((i, ln_fys, has_total, non_funding))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if !norm_state.is_empty() {
-            let entity_line_indices: Vec<usize> = lines
-                .iter()
-                .enumerate()
-                .filter(|(_, ln)| find_token_in_norm(&norm_state, &norm_search(ln)).is_some())
-                .map(|(i, _)| i)
-                .collect();
-            if entity_line_indices.is_empty() {
-                if let Some((_, fys, ht, nf)) = page_headers.last() {
-                    last_header_fys = fys.clone();
-                    last_header_has_total = *ht;
-                    last_header_non_funding = *nf;
-                }
-                continue;
+            .collect::<Vec<_>>();
+        for (idx, &line) in lines.iter().enumerate() {
+            if TABLE_BREAK_RE.is_match(line) {
+                header.clear();
             }
-
-            for idx in entity_line_indices {
-                let (header_fys, header_has_total, header_non_funding): (&[String], bool, bool) =
-                    match page_headers.iter().rev().find(|(hi, _, _, _)| *hi < idx) {
-                        Some((_, fys, ht, nf)) => (fys.as_slice(), *ht, *nf),
-                        None => (
-                            last_header_fys.as_slice(),
-                            last_header_has_total,
-                            last_header_non_funding,
-                        ),
-                    };
-                if header_non_funding {
-                    continue;
-                }
-                let eline = lines[idx];
-                let norm_eline = norm_search(eline);
-                let after_state = match find_token_in_norm(&norm_state, &norm_eline) {
-                    Some((_, end)) => &norm_eline[end..],
-                    None => &norm_eline,
-                };
-                let mut cells = extract_num_or_nil_cells(after_state);
-                // Vertical pypdf cell extraction (e.g. "Sikkim\n7.9254\n0\n0")
-                if cells.is_empty() && !header_fys.is_empty() {
-                    let mut follow_cells: Vec<String> = Vec::new();
-                    let limit = (idx + 1 + header_fys.len() + 2).min(lines.len());
-                    for &next_ln in &lines[(idx + 1)..limit] {
-                        if is_numeric_cell_token(next_ln) {
-                            follow_cells.push(next_ln.to_string());
-                        } else {
-                            break;
-                        }
-                    }
-                    if !follow_cells.is_empty() {
-                        cells = follow_cells;
-                    }
-                }
-
-                let columns_align = !header_fys.is_empty()
-                    && (cells.len() == header_fys.len()
-                        || (header_has_total && cells.len() == header_fys.len() + 1));
-
-                if columns_align {
-                    let aligned_cells = &cells[..header_fys.len()];
-                    let mut col_map: HashMap<&str, Vec<&str>> = HashMap::new();
-                    for (fy, cell) in header_fys.iter().zip(aligned_cells.iter()) {
-                        col_map.entry(fy.as_str()).or_default().push(cell.as_str());
-                    }
-                    for (&fy, vals) in &col_map {
-                        if vals.iter().all(|v| is_zero_or_nil_token(v)) {
-                            pdf_zero_fys.insert(fy.to_string());
-                            let v_json = if vals.len() == 1 {
-                                json!(vals[0])
-                            } else {
-                                json!(vals)
-                            };
-                            pdf_bound_vals.entry(fy.to_string()).or_insert(v_json);
-                        } else {
-                            pdf_nonzero_fys.insert(fy.to_string());
-                        }
-                    }
-                    if !claimed_fys.is_empty() {
-                        if claimed_fys
-                            .iter()
-                            .all(|fy| col_map.contains_key(fy.as_str()))
-                        {
-                            let all_zero = claimed_fys.iter().all(|fy| {
-                                col_map.get(fy.as_str()).is_some_and(|vals| {
-                                    !vals.is_empty() && vals.iter().all(|v| is_zero_or_nil_token(v))
-                                })
-                            });
-                            if !all_zero && first_pdf_failure.is_none() {
-                                let mut bmap = Map::new();
-                                for fy in &claimed_fys {
-                                    let v_json = match col_map.get(fy.as_str()) {
-                                        Some(vals) if vals.len() == 1 => json!(vals[0]),
-                                        Some(vals) => json!(vals),
-                                        None => Value::Null,
-                                    };
-                                    bmap.insert(fy.clone(), v_json);
-                                }
-                                let mut d = Map::new();
-                                d.insert("entity".into(), json!(state_or_ut));
-                                d.insert("observed_values".into(), Value::Object(bmap));
-                                first_pdf_failure =
-                                    Some(("numeric_funding_nonzero_in_claimed_fy", d));
-                            }
-                        } else if first_pdf_failure.is_none() {
-                            let mut d = Map::new();
-                            d.insert("entity".into(), json!(state_or_ut));
-                            d.insert("claimed_fys".into(), json!(claimed_fys));
-                            d.insert("header_fys".into(), json!(header_fys));
-                            first_pdf_failure = Some(("numeric_funding_fy_header_missing", d));
-                        }
+            let normalized = norm_search(line);
+            let entity = find_token_in_norm(&norm_state, &normalized);
+            // A narrative statement must supply its own year and payment
+            // language. A nearby year or a count of complaints is insufficient.
+            if norm_state.is_empty() || entity.is_some() {
+                let mut statement = false;
+                for sentence in line
+                    .replace("Rs. ", "Rs ")
+                    .replace("rs. ", "rs ")
+                    .split(". ")
+                {
+                    if !norm_state.is_empty()
+                        && find_token_in_norm(&norm_state, &norm_search(sentence)).is_none()
+                    {
                         continue;
                     }
-                    let zero_cells = aligned_cells
-                        .iter()
-                        .filter(|c| is_zero_or_nil_token(c))
-                        .count();
-                    if zero_cells < aligned_cells.len() {
-                        pdf_nonzero_entity_row = true;
+                    if let Some(years) = zero_funding_years(sentence) {
+                        statement = true;
+                        has_undated_statement |= years.is_empty();
+                        for year in years {
+                            pdf_bound_vals
+                                .entry(year.clone())
+                                .or_insert(json!("zero funding statement"));
+                            pdf_zero_fys.insert(year);
+                        }
                     }
-                    if zero_cells >= min_zero_years && pdf_success_candidate.is_none() {
-                        let mut d = Map::new();
-                        d.insert("entity".into(), json!(state_or_ut));
-                        d.insert("zero_cells".into(), json!(zero_cells));
-                        pdf_success_candidate = Some(("table_row_zero_bound", d));
-                    } else if zero_cells < min_zero_years && first_pdf_failure.is_none() {
-                        let mut d = Map::new();
-                        d.insert("entity".into(), json!(state_or_ut));
-                        d.insert("row_values".into(), json!(aligned_cells));
-                        first_pdf_failure = Some(("numeric_funding_nonzero_in_entity_row", d));
-                    }
-                    continue;
                 }
-
-                // Multi-column per-FY table (e.g. Allocated + Released per FY) where cells.len() > header_fys.len():
-                if !header_fys.is_empty() && cells.len() > header_fys.len() {
-                    let header_covers_claimed = claimed_fys.is_empty()
-                        || claimed_fys.iter().all(|fy| header_fys.contains(fy));
-                    let all_cells_zero = header_covers_claimed
-                        && !cells.is_empty()
-                        && cells.iter().all(|c| is_zero_or_nil_token(c))
-                        && cells.len() >= min_zero_years;
-                    if all_cells_zero {
-                        for fy in header_fys {
-                            pdf_zero_fys.insert(fy.clone());
-                        }
-                        if pdf_success_candidate.is_none() {
-                            let mut d = Map::new();
-                            d.insert("entity".into(), json!(state_or_ut));
-                            d.insert("zero_cells".into(), json!(cells.len()));
-                            pdf_success_candidate = Some(("table_multi_col_all_zero_bound", d));
-                        }
-                    } else {
-                        if cells.iter().any(|c| !is_zero_or_nil_token(c)) {
-                            pdf_nonzero_entity_row = true;
-                        }
-                        if first_pdf_failure.is_none() {
-                            let mut d = Map::new();
-                            d.insert("entity".into(), json!(state_or_ut));
-                            d.insert("row_values".into(), json!(cells));
-                            first_pdf_failure = Some(("numeric_funding_ambiguous_columns", d));
-                        }
-                    }
+                if statement {
                     continue;
-                }
-
-                // Truncated PDF row (fewer numeric cells than FY headers)
-                if !header_fys.is_empty() && !cells.is_empty() && cells.len() < header_fys.len() {
-                    let all_cells_zero = claimed_fys.is_empty()
-                        && cells.iter().all(|c| is_zero_or_nil_token(c))
-                        && cells.len() >= min_zero_years;
-                    if all_cells_zero {
-                        if pdf_success_candidate.is_none() {
-                            let mut d = Map::new();
-                            d.insert("entity".into(), json!(state_or_ut));
-                            d.insert("zero_cells".into(), json!(cells.len()));
-                            pdf_success_candidate = Some(("entity_line_zero_bound", d));
-                        }
-                    } else {
-                        if cells.iter().any(|c| !is_zero_or_nil_token(c)) {
-                            pdf_nonzero_entity_row = true;
-                        }
-                        if first_pdf_failure.is_none() {
-                            let mut d = Map::new();
-                            d.insert("entity".into(), json!(state_or_ut));
-                            d.insert("row_values".into(), json!(cells));
-                            d.insert("header_fys".into(), json!(header_fys));
-                            first_pdf_failure = Some(("numeric_funding_ambiguous_columns", d));
-                        }
-                    }
-                    continue;
-                }
-
-                let zero_cells_line = cells.iter().filter(|c| is_zero_or_nil_token(c)).count();
-                if claimed_fys.is_empty() && zero_cells_line >= min_zero_years {
-                    if pdf_success_candidate.is_none() {
-                        let mut d = Map::new();
-                        d.insert("entity".into(), json!(state_or_ut));
-                        d.insert("zero_cells".into(), json!(zero_cells_line));
-                        pdf_success_candidate = Some(("entity_line_zero_bound", d));
-                    }
-                    continue;
-                }
-                let eline_fys = extract_fy_labels(eline);
-                if PROSE_ZERO_RE.is_match(&norm_eline)
-                    && (claimed_fys.is_empty()
-                        || claimed_fys
-                            .iter()
-                            .all(|fy| eline_fys.contains(fy) || seg_fys.contains(fy)))
-                    && (cells.is_empty()
-                        || cells.iter().any(|c| is_zero_or_nil_token(c))
-                        || PROSE_ZERO_STRONG_RE.is_match(&norm_eline))
-                    && pdf_success_candidate.is_none()
-                {
-                    let mut d = Map::new();
-                    d.insert("entity".into(), json!(state_or_ut));
-                    pdf_success_candidate = Some(("entity_prose_zero_bound", d));
                 }
             }
-        } else {
-            if !claimed_fys.is_empty() && !claimed_fys.iter().all(|fy| seg_fys.contains(fy)) {
+            if let Some(columns) = funding_columns(&lines, idx, checks_release) {
+                (header, has_total) = columns;
                 continue;
             }
-            if UNION_ZERO_RE.is_match(&seg.norm_text) && pdf_success_candidate.is_none() {
-                let mut d = Map::new();
-                d.insert("claimed_fys".into(), json!(claimed_fys));
-                pdf_success_candidate = Some(("union_segment_zero_bound", d));
+            if header.is_empty() || norm_state.is_empty() {
+                continue;
             }
-        }
-        if let Some((_, fys, ht, nf)) = page_headers.last() {
-            last_header_fys = fys.clone();
-            last_header_has_total = *ht;
-            last_header_non_funding = *nf;
-        }
-    }
-
-    let clean_pdf_zero_fys: HashSet<&String> = pdf_zero_fys
-        .iter()
-        .filter(|fy| !pdf_nonzero_fys.contains(*fy))
-        .collect();
-    if !claimed_fys.is_empty() {
-        let any_claimed_nonzero = claimed_fys.iter().any(|fy| pdf_nonzero_fys.contains(fy));
-        if any_claimed_nonzero {
-            if let Some((reason, detail)) = first_pdf_failure {
-                return (false, reason, detail);
-            }
-            let mut d = Map::new();
-            d.insert("entity".into(), json!(state_or_ut));
-            d.insert("claimed_fys".into(), json!(claimed_fys));
-            return (false, "numeric_funding_nonzero_in_claimed_fy", d);
-        }
-        if covers_zero_years(
-            &clean_pdf_zero_fys,
-            &claimed_fys,
-            min_zero_years,
-            consecutive,
-        ) {
-            let mut bmap = Map::new();
-            for fy in &claimed_fys {
-                if let Some(v) = pdf_bound_vals.get(fy) {
-                    bmap.insert(fy.clone(), v.clone());
+            let Some((_, end)) = entity else { continue };
+            let mut cells = extract_num_or_nil_cells(&normalized[end..]);
+            if cells.is_empty() {
+                // Some PDF extractors produce one line per value.
+                for &next in lines.iter().skip(idx + 1).take(header.len() + 2) {
+                    if !is_numeric_cell_token(next) {
+                        break;
+                    }
+                    cells.push(next.to_string());
                 }
             }
-            let mut d = Map::new();
-            d.insert("entity".into(), json!(state_or_ut));
-            d.insert("bound_values".into(), Value::Object(bmap));
-            return (true, "table_fy_row_bound", d);
-        }
-        if let Some((tag, detail)) = pdf_success_candidate {
-            return (true, tag, detail);
-        }
-    } else if covers_zero_years(
-        &clean_pdf_zero_fys,
-        &claimed_fys,
-        min_zero_years,
-        consecutive,
-    ) {
-        let mut d = Map::new();
-        d.insert("entity".into(), json!(state_or_ut));
-        d.insert("zero_cells".into(), json!(clean_pdf_zero_fys.len()));
-        return (true, "table_row_zero_bound", d);
-    } else if !pdf_nonzero_entity_row {
-        if let Some((tag, detail)) = pdf_success_candidate {
-            return (true, tag, detail);
+            if cells.is_empty() {
+                continue;
+            }
+            if has_total && cells.len() == header.len() + 1 {
+                cells.pop();
+            }
+            if cells.len() != header.len() {
+                // Without explicit subcolumn labels, a row may establish
+                // all-zero years only when it has a full group for every year.
+                if cells.len().is_multiple_of(header.len())
+                    && cells.iter().all(|cell| is_zero_or_nil_token(cell))
+                {
+                    pdf_zero_fys.extend(header.iter().cloned());
+                    for year in &header {
+                        pdf_bound_vals
+                            .entry(year.clone())
+                            .or_insert(json!("all columns zero"));
+                    }
+                } else if claimed_fys.is_empty() || header.iter().any(|fy| claimed_fys.contains(fy))
+                {
+                    ambiguous = true;
+                }
+                continue;
+            }
+            for (year, cell) in header.iter().zip(cells) {
+                if is_zero_or_nil_token(&cell) {
+                    pdf_zero_fys.insert(year.clone());
+                    pdf_bound_vals.entry(year.clone()).or_insert(json!(cell));
+                } else {
+                    pdf_nonzero_fys.insert(year.clone());
+                }
+            }
         }
     }
 
-    if let Some((reason, detail)) = first_pdf_failure {
-        return (false, reason, detail);
-    }
-
-    let mut d = Map::new();
-    d.insert("claimed_fys".into(), json!(claimed_fys));
-    d.insert(
+    let clean_pdf_zero_fys = pdf_zero_fys.difference(&pdf_nonzero_fys).collect();
+    let mut detail = Map::new();
+    detail.insert(
         "entity".into(),
         json!(if state_or_ut.is_empty() {
             "Union of India"
@@ -2479,7 +2245,30 @@ fn verify_numeric_funding_binding_with_state(
             state_or_ut.as_str()
         }),
     );
-    (false, "numeric_funding_claim_unverified", d)
+    detail.insert("claimed_fys".into(), json!(claimed_fys));
+    if claimed_fys.iter().any(|fy| pdf_nonzero_fys.contains(fy)) {
+        return (false, "numeric_funding_nonzero_in_claimed_fy", detail);
+    }
+    if ambiguous {
+        return (false, "numeric_funding_ambiguous_columns", detail);
+    }
+    if covers_zero_years(
+        &clean_pdf_zero_fys,
+        &claimed_fys,
+        min_zero_years,
+        consecutive,
+    ) {
+        detail.insert("bound_values".into(), Value::Object(pdf_bound_vals));
+        return (true, "table_fy_row_bound", detail);
+    }
+    if claimed_fys.is_empty()
+        && min_zero_years == 1
+        && has_undated_statement
+        && pdf_nonzero_fys.is_empty()
+    {
+        return (true, "entity_prose_zero_bound", detail);
+    }
+    (false, "numeric_funding_claim_unverified", detail)
 }
 
 fn split_primary_and_secondary(records: &[Record]) -> (Vec<Record>, Vec<Record>, Option<String>) {
@@ -2568,6 +2357,10 @@ fn build_segments(pool: &[Record], doc_role: &str) -> Vec<TextSegment> {
             format!("row={row_num}")
         };
         segments.push(TextSegment {
+            archive_member: rec
+                .get("archive_member")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             doc_role: doc_role.to_string(),
             locator,
             page: page_num,
@@ -4120,6 +3913,120 @@ mod tests {
         assert_eq!(run_p8(&early_records, &ctx_early).unwrap().leads.len(), 1);
     }
 
+    fn verify_pdf_funding(state: &str, claim: &str, text: &str) -> bool {
+        let spec = rec(json!({"state_or_ut":state,"walkback_summary":claim}));
+        let records = [rec(json!({"page":1,"raw_text":text}))];
+        verify_numeric_funding_binding(&spec, &records, &build_segments(&records, "secondary")).0
+    }
+
+    #[test]
+    fn pdf_zero_years_cannot_be_inferred_from_cell_counts() {
+        let claim = "Zero funds released for two consecutive financial years.";
+        for text in [
+            "State 2022-23 2024-25\nGoa 0 0",
+            "Funds released 2023-24 2023-24\nGoa 0 0",
+            "State 2022-23 2023-24 2024-25\nGoa 0 0",
+            "Beneficiaries covered\nGoa 0 0",
+            "Goa listed 0 hospitals and 0 dispensaries.",
+        ] {
+            assert!(!verify_pdf_funding("Goa", claim, text), "{text}");
+        }
+        assert!(verify_pdf_funding(
+            "Goa",
+            claim,
+            "State/UT 2023-24 2024-25\nGoa 0 0"
+        ));
+        assert!(verify_pdf_funding(
+            "Goa",
+            claim,
+            "State/UT 2023-24 2024-25\nGoa\n0.0\nNil"
+        ));
+    }
+
+    #[test]
+    fn pdf_funding_carries_columns_only_to_adjacent_pages_of_one_document() {
+        let spec =
+            rec(json!({"state_or_ut":"Goa","walkback_summary":"Zero funding in FY 2024-25."}));
+        for (member, page, expected) in [
+            ("grants.pdf", 2, true),
+            ("grants.pdf", 1, false),
+            ("grants.pdf", 3, false),
+            ("counts.pdf", 2, false),
+        ] {
+            let rows = [
+                rec(
+                    json!({"archive_member":"grants.pdf","page":1,"raw_text":"State/UT 2023-24 2024-25\nBihar 43 23"}),
+                ),
+                rec(json!({"archive_member":member,"page":page,"raw_text":"Goa 30 0"})),
+            ];
+            let bound =
+                verify_numeric_funding_binding(&spec, &rows, &build_segments(&rows, "secondary"));
+            assert_eq!(bound.0, expected, "{member} p{page}");
+        }
+    }
+
+    #[test]
+    fn pdf_funding_obeys_local_headers_and_column_positions() {
+        let claim = "Zero funding in FY 2024-25.";
+        for text in [
+            "Funds released 2023-24 2024-25\nBihar 40 56\nBeneficiaries 2023-24 2024-25\nGoa 0 0",
+            "Number of farmers 2023-24 2024-25\nGoa 0 0",
+            "Funds released 2023-24 2024-25\nGoa 0 0\nGoa 0 50",
+            "Funds released 2023-24 2024-25\nGoa 0 0\nGoa 0 50 0",
+            "State/UT 2023-24 2024-25\nGoa 0 -",
+            "State/UT 2023-24 2024-25\nGoa 0 0,0",
+        ] {
+            assert!(!verify_pdf_funding("Goa", claim, text), "{text}");
+        }
+        assert!(verify_pdf_funding(
+            "Goa",
+            claim,
+            "Funds released 2024-25\nGoa 0.00"
+        ));
+        assert!(verify_pdf_funding(
+            "Goa",
+            claim,
+            "State 2023-24 2024-25 Total\nGoa 10.50 0.00 10.50"
+        ));
+    }
+
+    #[test]
+    fn pdf_zero_prose_needs_a_payment_and_its_own_period() {
+        let claim = "Zero funding in FY 2024-25.";
+        for (state, text) in [
+            ("Goa", "Goa in FY 2024-25 had nil complaints."),
+            ("Goa", "Goa had zero grants in FY 2022-23.\nSee FY 2024-25."),
+            (
+                "Goa",
+                "Goa: FY 2024-25 funds were ₹0.50 crore. There were nil complaints.",
+            ),
+            ("", "FY 2024-25 release was ₹0.50 crore."),
+            (
+                "",
+                "Zero grants in FY 2022-23.\nConsider the plan for FY 2024-25.",
+            ),
+        ] {
+            assert!(!verify_pdf_funding(state, claim, text), "{text}");
+        }
+        assert!(verify_pdf_funding(
+            "Goa",
+            claim,
+            "Goa saw zero central NSAP pension releases in FY 2024-25."
+        ));
+        for state in ["Goa", ""] {
+            assert!(verify_pdf_funding(
+                state,
+                claim,
+                "No funds were released to Goa in FY 2024-25."
+            ));
+            assert!(verify_pdf_funding(
+                state,
+                claim,
+                "Goa received INR 0.00 crore in grants in FY 2024-25."
+            ));
+        }
+    }
+
     #[test]
     fn funding_rows_bind_the_state_and_year_columns_before_notes() {
         let spec = rec(
@@ -4715,6 +4622,7 @@ mod tests {
 
         // 3. Inline "25 lakh permanent houses" must not verify 2.5e6 INR exposure
         let segs_houses = vec![TextSegment {
+            archive_member: None,
             doc_role: "secondary".into(),
             locator: "p.1".into(),
             page: Some(1),
@@ -4829,6 +4737,7 @@ mod tests {
         // 3. Multi-table PDF: first Sikkim row has non-zero beneficiaries, second table has zero release -> must continue and bind second table!
         let segs_multi = vec![
             TextSegment {
+                archive_member: None,
                 doc_role: "secondary".into(),
                 locator: "p.1".into(),
                 page: Some(1),
@@ -4837,6 +4746,7 @@ mod tests {
                 norm_text: norm_search("Beneficiaries Covered 2022-23 2023-24\nSikkim 100 120"),
             },
             TextSegment {
+                archive_member: None,
                 doc_role: "secondary".into(),
                 locator: "p.2".into(),
                 page: Some(2),
@@ -4921,6 +4831,7 @@ mod tests {
         );
 
         let negated_seg = vec![TextSegment {
+            archive_member: None,
             doc_role: "secondary".into(),
             locator: "p.1".into(),
             page: Some(1),
@@ -5031,6 +4942,7 @@ mod tests {
     fn audit41_word_bounded_rs_rejects_years_farmers_workers_and_structured_header_scale() {
         // 1. "In 5 years 25 lakh permanent houses" must NOT match "rs" in "years"!
         let segs_years = vec![TextSegment {
+            archive_member: None,
             doc_role: "secondary".into(),
             locator: "p.1".into(),
             page: Some(1),
@@ -5071,6 +4983,7 @@ mod tests {
         }))
         .unwrap();
         let segs = vec![TextSegment {
+            archive_member:None,
             doc_role: "secondary".into(),
             locator: "page=1".into(),
             page: Some(1),
@@ -5305,6 +5218,7 @@ mod tests {
         }))
         .unwrap();
         let segs_wrong_fy = vec![TextSegment {
+            archive_member: None,
             doc_role: "secondary".into(),
             locator: "p.1".into(),
             page: Some(1),
@@ -5322,6 +5236,7 @@ mod tests {
 
         // 4b. VB-H64(b): truncated PDF row (2 cells under 3 FY headers, with non-zero cell) is ambiguous.
         let segs_trunc = vec![TextSegment {
+            archive_member: None,
             doc_role: "secondary".into(),
             locator: "p.1".into(),
             page: Some(1),
@@ -5457,6 +5372,7 @@ mod tests {
         );
         let pdf_segs = vec![
             TextSegment {
+                archive_member: None,
                 doc_role: "primary".into(),
                 page: Some(1),
                 locator: "p.1".into(),
@@ -5465,6 +5381,7 @@ mod tests {
                 norm_text: norm_search("State 2022-23 2023-24\nKerala 250.00 500.00"),
             },
             TextSegment {
+                archive_member: None,
                 doc_role: "primary".into(),
                 page: Some(2),
                 locator: "p.2".into(),
@@ -5525,6 +5442,7 @@ mod tests {
 
         // VB2-AWD-M36: prose with non-zero Rs. 450 crore grant and "nil pending utilization certificates" must NOT pass zero funding
         let prose_nonzero_seg = vec![TextSegment {
+            archive_member:None,
             doc_role: "primary".into(),
             page: Some(1),
             locator: "p.1".into(),
@@ -5541,6 +5459,7 @@ mod tests {
         }))
         .unwrap();
         let discont_seg = vec![TextSegment {
+            archive_member: None,
             doc_role: "primary".into(),
             page: Some(1),
             locator: "p.1".into(),
