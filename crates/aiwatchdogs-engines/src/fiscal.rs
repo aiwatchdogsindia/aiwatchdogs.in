@@ -681,15 +681,96 @@ fn domain_tokens(text: &str) -> HashSet<String> {
         .collect()
 }
 
-fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
+fn state_or_ut_label(raw: &str) -> String {
+    for &(canonical, aliases) in UNION_TERRITORIES {
+        if aliases.iter().any(|alias| raw.eq_ignore_ascii_case(alias)) {
+            return format!("UT:{canonical}");
+        }
+    }
+    if let Some(state) = STATES.iter().find(|state| state.eq_ignore_ascii_case(raw)) {
+        return format!("State:{state}");
+    }
+    raw.to_string()
+}
+
+fn treasury_jurisdiction(rec: &Record, hint: Option<&str>) -> String {
+    let explicit = norm_str(rec.get("jurisdiction"), "");
+    if !explicit.is_empty() {
+        return state_or_ut_label(&explicit);
+    }
+    let state = first_nonempty_str(rec, &["State", "state", "state_ut_name_eng"], "");
+    if !state.is_empty() {
+        return state_or_ut_label(&state);
+    }
+    if let Some(j) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return state_or_ut_label(j);
+    }
+    if let Some(url) = rec
+        .get("source_url")
+        .and_then(Value::as_str)
+        .and_then(|s| url::Url::parse(s).ok())
+    {
+        match url.host_str() {
+            Some("treasury.ap.gov.in" | "apfinance.gov.in") => {
+                return "State:Andhra Pradesh".to_string()
+            }
+            Some("raw.githubusercontent.com" | "github.com" | "www.github.com")
+                if url
+                    .path()
+                    .to_ascii_lowercase()
+                    .starts_with("/civicdatalab/child-budget-tracker/") =>
+            {
+                return "State:Andhra Pradesh".to_string()
+            }
+            _ => {}
+        }
+    }
+    "Unspecified".to_string()
+}
+
+fn treasury_month(month: &str) -> Option<u32> {
+    let name = month.strip_suffix('.').unwrap_or(month);
+    let name = if name.eq_ignore_ascii_case("Sept") {
+        "Sep"
+    } else {
+        name
+    };
+    name.parse::<chrono::Month>()
+        .ok()
+        .map(|m| m.number_from_month())
+}
+
+// Codes are local to their parents. Retain each level to distinguish
+// like-numbered subheads while counting each repeated annual budget once.
+type TreasurySubhead = [String; 6];
+
+fn treasury_subhead(row: &Record) -> TreasurySubhead {
+    [
+        first_nonempty_str(row, &["Sub Major Head", "sub_major_head"], ""),
+        first_nonempty_str(row, &["Minor Head", "minor_head"], ""),
+        first_nonempty_str(
+            row,
+            &["Sub Head Code", "sub_head_code", "Sub Head", "sub_head"],
+            "",
+        ),
+        first_nonempty_str(row, &["Detailed Head", "detailed_head"], ""),
+        first_nonempty_str(row, &["DDO Code", "ddo_code", "DDO", "ddo"], ""),
+        first_nonempty_str(row, &["Scheme", "scheme"], ""),
+    ]
+}
+
+fn rollup_monthly_treasury(
+    records: &[Record],
+    jurisdiction_hint: Option<&str>,
+) -> (Vec<Record>, usize) {
     struct TreasuryEntry {
         demand_no: String,
         ministry_name: String,
         jurisdiction: String,
         fiscal_year: String,
-        be_by_subhead: BTreeMap<String, f64>,
+        be_by_subhead: BTreeMap<TreasurySubhead, f64>,
         be_unkeyed_by_month: BTreeMap<u32, f64>,
-        re_by_subhead: BTreeMap<String, f64>,
+        re_by_subhead: BTreeMap<TreasurySubhead, f64>,
         re_unkeyed_by_month: BTreeMap<u32, f64>,
         actual_inr: f64,
         q4_spend_inr: f64,
@@ -700,22 +781,22 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
         overflowed: bool,
     }
 
-    let mut groups: BTreeMap<(String, String, String, String), TreasuryEntry> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String, String, String, String), TreasuryEntry> =
+        BTreeMap::new();
     let mut skipped_unevaluable: usize = 0;
     for (idx, rec) in records.iter().enumerate() {
         let month_raw = first_nonempty_str(rec, &["Month", "month"], "");
-        let prefix: String = month_raw.chars().take(3).collect::<String>().to_uppercase();
-        let m_num = month_prefix_to_num(&prefix);
-        let year_val = to_float_opt(rec.get("Year"))
-            .or_else(|| to_float_opt(rec.get("year")))
-            .filter(|f| f.is_finite() && (1901.0..=2100.0).contains(&f.round()))
-            .map(|f| f.round() as i64)
-            .unwrap_or(0);
-        let amt_opt = to_float_opt(rec.get("Amount")).or_else(|| to_float_opt(rec.get("amount")));
-        if m_num == 0 || !(1901..=2100).contains(&year_val) {
+        let Some(m_num) = treasury_month(&month_raw) else {
             skipped_unevaluable += 1;
             continue;
-        }
+        };
+        let Some(year_val) = to_int_opt(first_non_blank_value(rec, &["Year", "year"]))
+            .filter(|y| (1901..=2100).contains(y))
+        else {
+            skipped_unevaluable += 1;
+            continue;
+        };
+        let amt_opt = to_float_opt(first_non_blank_value(rec, &["Amount", "amount"]));
         let Some(amt) = amt_opt else {
             skipped_unevaluable += 1;
             continue;
@@ -740,30 +821,11 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
             &["Major Head Description", "major_head_description"],
             &default_desc,
         );
-        let subhead_key = first_nonempty_str(
-            rec,
-            &[
-                "Sub Head",
-                "sub_head",
-                "Sub Head Code",
-                "sub_head_code",
-                "Minor Head",
-                "minor_head",
-                "Detailed Head",
-                "detailed_head",
-                "DDO",
-                "ddo",
-                "ddo_code",
-                "DDO Code",
-                "Scheme",
-                "scheme",
-                "Sub Major Head",
-                "sub_major_head",
-            ],
-            "",
-        );
-
+        let jurisdiction = treasury_jurisdiction(rec, jurisdiction_hint);
+        let subhead_key = treasury_subhead(rec);
+        let keyed = subhead_key.iter().any(|s| !s.is_empty());
         let key = (
+            jurisdiction.clone(),
             fy_label.clone(),
             district.clone(),
             major_code.clone(),
@@ -772,7 +834,7 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
         let entry = groups.entry(key).or_insert_with(|| TreasuryEntry {
             demand_no: format!("MH-{major_code}"),
             ministry_name: format!("{district} — {major_desc}"),
-            jurisdiction: norm_str(rec.get("jurisdiction"), "State:Andhra Pradesh"),
+            jurisdiction,
             fiscal_year: fy_label,
             be_by_subhead: BTreeMap::new(),
             be_unkeyed_by_month: BTreeMap::new(),
@@ -783,7 +845,7 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
             march_spend_inr: 0.0,
             months_seen: HashSet::new(),
             row_indices: Vec::new(),
-            source_url: safe_citation_url(rec.get("source_url"), "https://treasury.ap.gov.in"),
+            source_url: safe_citation_url(rec.get("source_url"), ""),
             overflowed: false,
         });
 
@@ -800,7 +862,7 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
             .push(if row_i > 0 { row_i } else { (idx + 1) as i64 });
 
         if let Some(be_opt) = get_inr_opt(rec, "be_inr", "be_crore").filter(|&v| v > 0.0) {
-            if !subhead_key.is_empty() {
+            if keyed {
                 entry
                     .be_by_subhead
                     .entry(subhead_key.clone())
@@ -817,7 +879,7 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
             }
         }
         if let Some(re_opt) = get_inr_opt(rec, "re_inr", "re_crore").filter(|&v| v > 0.0) {
-            if !subhead_key.is_empty() {
+            if keyed {
                 entry
                     .re_by_subhead
                     .entry(subhead_key)
@@ -851,26 +913,27 @@ fn rollup_monthly_treasury(records: &[Record]) -> (Vec<Record>, usize) {
         }
     }
 
-    let combine_budget =
-        |by_subhead: &BTreeMap<String, f64>, unkeyed: &BTreeMap<u32, f64>| -> Option<f64> {
-            let mut sum = 0.0_f64;
-            let mut any = false;
-            for &v in by_subhead.values() {
-                if !v.is_finite() || !(sum + v).is_finite() {
-                    return None;
-                }
-                sum += v;
-                any = true;
+    let combine_budget = |by_subhead: &BTreeMap<TreasurySubhead, f64>,
+                          unkeyed: &BTreeMap<u32, f64>|
+     -> Option<f64> {
+        let mut sum = 0.0_f64;
+        let mut any = false;
+        for &v in by_subhead.values() {
+            if !v.is_finite() || !(sum + v).is_finite() {
+                return None;
             }
-            if let Some(unkeyed_max) = unkeyed.values().copied().reduce(f64::max) {
-                if !unkeyed_max.is_finite() || !(sum + unkeyed_max).is_finite() {
-                    return None;
-                }
-                sum += unkeyed_max;
-                any = true;
+            sum += v;
+            any = true;
+        }
+        if let Some(unkeyed_max) = unkeyed.values().copied().reduce(f64::max) {
+            if !unkeyed_max.is_finite() || !(sum + unkeyed_max).is_finite() {
+                return None;
             }
-            any.then_some(sum)
-        };
+            sum += unkeyed_max;
+            any = true;
+        }
+        any.then_some(sum)
+    };
 
     let mut rolled: Vec<Record> = Vec::new();
     for entry in groups.into_values() {
@@ -1687,7 +1750,8 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let (rolled_owned, mut unevaluable_count) = match budget_schema(records)? {
         BudgetSchema::Cga => return eval_cga_monthly_accounts(records, ctx),
         BudgetSchema::Treasury => {
-            let (rows, skipped) = rollup_monthly_treasury(records);
+            let (rows, skipped) =
+                rollup_monthly_treasury(records, ctx.get("jurisdiction").and_then(Value::as_str));
             (Some(rows), skipped)
         }
         BudgetSchema::Obds => {
@@ -2198,7 +2262,11 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 rules_hit.join("; ")
             ),
             citations: vec![Citation {
-                source_url: Some(safe_citation_url(rec.get("source_url"), "https://cga.nic.in")),
+                source_url: if rec.get("is_monthly_rollup") == Some(&Value::Bool(true)) {
+                    rec.get("source_url").and_then(Value::as_str).and_then(validate_safe_citation_url)
+                } else {
+                    Some(safe_citation_url(rec.get("source_url"), "https://cga.nic.in"))
+                },
                 excerpt: Some(format!(
                     "{entity} ({demand_no}, {safe_fiscal_year}): BE={be_str}, RE={re_str}, Actual={act_str}, Q4={q4_cite}, March={mar_cite}"
                 )),
@@ -3574,6 +3642,95 @@ mod tests {
     }
 
     #[test]
+    fn treasury_respects_jurisdiction_and_source_in_each_rollup() {
+        let rows = [
+            rec(
+                json!({"jurisdiction":"State:Odisha","District":"Central","Major Head":"2210","Year":2025,"Month":"March","Amount":20,"be_inr":100,"source_row_index":10}),
+            ),
+            rec(
+                json!({"State":"Punjab","District":"Central","Major Head":"2210","Year":2025,"Month":"March","Amount":10,"be_inr":100,"source_row_index":19}),
+            ),
+        ];
+        let out = run_m5(&rows, &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(out.leads[0].jurisdiction, "State:Odisha");
+        assert_eq!(out.leads[0].source_locator.as_deref(), Some("rows=10"));
+        assert_eq!(out.leads[0].citations[0].source_url, None);
+        let (rolled, _) = rollup_monthly_treasury(&rows, None);
+        assert_eq!(rolled[1]["jurisdiction"], "State:Punjab");
+    }
+
+    #[test]
+    fn treasury_unknown_state_does_not_claim_a_specific_government() {
+        let rows = [rec(
+            json!({"District":"Central","Major Head":"2210","Year":2025,"Month":"March","Amount":20,"be_inr":100}),
+        )];
+        let out = run_m5(&rows, &Context::new()).unwrap();
+        assert_eq!(out.leads[0].jurisdiction, "Unspecified");
+        let mut ctx = Context::new();
+        ctx.insert("jurisdiction".into(), json!("UT:Delhi"));
+        let out = run_m5(&rows, &ctx).unwrap();
+        assert_eq!(out.leads[0].jurisdiction, "UT:Delhi");
+    }
+
+    #[test]
+    fn treasury_attribution_requires_specific_source_or_state_evidence() {
+        let mut row = rec(json!({"source_url":"https://treasury.ap.gov.in/report"}));
+        assert_eq!(treasury_jurisdiction(&row, None), "State:Andhra Pradesh");
+        row.insert(
+            "source_url".into(),
+            json!("https://raw.githubusercontent.com/CivicDataLab/child-budget-tracker/main/a.csv"),
+        );
+        assert_eq!(treasury_jurisdiction(&row, None), "State:Andhra Pradesh");
+        row.insert(
+            "source_url".into(),
+            json!("https://example.org/child-budget-tracker/a.csv"),
+        );
+        assert_eq!(treasury_jurisdiction(&row, None), "Unspecified");
+        row.insert("state_ut_name_eng".into(), json!("nct of delhi"));
+        assert_eq!(treasury_jurisdiction(&row, Some("State:Assam")), "UT:Delhi");
+    }
+
+    #[test]
+    fn treasury_uses_distinct_account_codes_and_repeated_monthly_budgets_once() {
+        let mut rows = Vec::new();
+        for (minor, ddo, be, re) in [
+            ("01", "X", 100, 120),
+            ("02", "X", 150, 180),
+            ("02", "Y", 50, 60),
+        ] {
+            for month in ["Apr", "Sept."] {
+                rows.push(rec(json!({"District":"Central","Major Head":"2210","Sub Head":"04","Minor Head":minor,"DDO Code":ddo,
+                    "Year":2024,"Month":month,"Amount":10,"be_inr":be,"re_inr":re})));
+            }
+        }
+        let (rolled, skipped) = rollup_monthly_treasury(&rows, None);
+        assert_eq!(skipped, 0);
+        assert_eq!(rolled.len(), 1);
+        assert_eq!(rolled[0]["be_inr"], 300.0);
+        assert_eq!(rolled[0]["re_inr"], 360.0);
+        assert_eq!(rolled[0]["actual_inr"], 60.0);
+    }
+
+    #[test]
+    fn treasury_invalid_periods_never_create_march_spending() {
+        for (year, month) in [
+            (2024.6, "March"),
+            (2025.0, "Markets"),
+            (2025.0, "March 2023"),
+        ] {
+            let rows = [rec(
+                json!({"District":"Central","Major Head":"2210","Year":year,"Month":month,"Amount":20,"be_inr":100}),
+            )];
+            let out = run_m5(&rows, &Context::new()).unwrap();
+            assert!(out.leads.is_empty(), "{year} {month}");
+            assert_eq!(out.unevaluable_count, 1);
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+    }
+
+    #[test]
     fn m5_obds_scales_millions_and_billions_accurately() {
         assert_eq!(
             obds_unit_scale("Rs. in Millions"),
@@ -4285,7 +4442,7 @@ mod tests {
                 "be_inr": 40.0 * INR_CRORE
             })),
         ];
-        let (rolled, skipped) = rollup_monthly_treasury(&multi_subhead_treasury);
+        let (rolled, skipped) = rollup_monthly_treasury(&multi_subhead_treasury, None);
         assert_eq!(skipped, 1, "stray header row skipped");
         assert_eq!(rolled.len(), 1);
         assert_eq!(
