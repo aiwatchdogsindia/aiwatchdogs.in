@@ -18,6 +18,10 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use url::Url;
 
+pub use crate::website_directory::{
+    is_valid_gov_domain, normalize_website_domain, website_batch_domains, website_domain_header,
+};
+
 pub const MATRIX_VERSION: &str = "gigw-3.0-rti-2005-v1";
 pub const TOTAL_DIRECTORY_HOSTS: usize = 12_537;
 
@@ -328,11 +332,6 @@ pub const NON_UNION_SUFFIXES: &[&str] = &[
     "hc.nic.in",
 ];
 
-static GOV_OR_NIC_DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:gov|nic)\.in\z")
-        .expect("valid static regex")
-});
-
 static PATH_FORBIDDEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\s\x00-\x1f\x7f]|[0-9]{7,}").expect("valid static regex"));
 
@@ -349,7 +348,8 @@ static STAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static MATRIX_CACHE: RwLock<Option<Arc<Value>>> = RwLock::new(None);
-static DIRECTORY_NON_UNION_HOSTS_CACHE: RwLock<Option<Arc<HashSet<String>>>> = RwLock::new(None);
+static NON_UNION_HOSTS: LazyLock<HashSet<String>> =
+    LazyLock::new(|| directory_for_candidates(&candidate_gov_info_dirs()));
 
 fn candidate_gov_info_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -367,79 +367,19 @@ fn candidate_gov_info_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn load_directory_non_union_hosts() -> Option<Arc<HashSet<String>>> {
-    if let Ok(guard) = DIRECTORY_NON_UNION_HOSTS_CACHE.read() {
-        if let Some(ref cached) = *guard {
-            return Some(Arc::clone(cached));
+fn directory_for_candidates(dirs: &[PathBuf]) -> HashSet<String> {
+    for dir in dirs {
+        if let Ok(hosts) = crate::website_directory::non_union_hosts(dir) {
+            return hosts;
         }
     }
-    for dir in candidate_gov_info_dirs() {
-        let scopes_path = dir.join("host-scopes.json");
-        if !scopes_path.is_file() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&scopes_path) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let Some(union_arr) = parsed.get("union_hosts").and_then(Value::as_array) else {
-            continue;
-        };
-        let union_set: HashSet<String> = union_arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|h| {
-                let low = h.trim().trim_end_matches('.').to_ascii_lowercase();
-                low.strip_prefix("www.").unwrap_or(&low).to_string()
-            })
-            .filter(|h| !h.is_empty())
-            .collect();
-        let mut non_union: HashSet<String> = HashSet::new();
-        if let Some(md_arr) = parsed.get("ministry_dept_hosts").and_then(Value::as_array) {
-            for item in md_arr {
-                if let Some(h) = item.as_str() {
-                    let low = h.trim().trim_end_matches('.').to_ascii_lowercase();
-                    let bare = low.strip_prefix("www.").unwrap_or(&low);
-                    if !bare.is_empty() && !union_set.contains(bare) {
-                        non_union.insert(bare.to_string());
-                    }
-                }
-            }
-        }
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let is_batch = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("batch-") && n.ends_with(".csv"));
-                if !is_batch || !p.is_file() {
-                    continue;
-                }
-                if let Ok(csv_raw) = std::fs::read_to_string(&p) {
-                    for line in csv_raw.lines().skip(1) {
-                        let dom = line.split(',').next().unwrap_or("").trim();
-                        if dom.is_empty() {
-                            continue;
-                        }
-                        let low = dom.trim_end_matches('.').to_ascii_lowercase();
-                        let bare = low.strip_prefix("www.").unwrap_or(&low);
-                        if !bare.is_empty() && !union_set.contains(bare) {
-                            non_union.insert(bare.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        let arc = Arc::new(non_union);
-        if let Ok(mut guard) = DIRECTORY_NON_UNION_HOSTS_CACHE.write() {
-            *guard = Some(Arc::clone(&arc));
-        }
-        return Some(arc);
-    }
-    None
+
+    // Standalone workers can outlive their source checkout. Embed only the
+    // exact published exclusions so unrelated domains keep the usual rules.
+    include_str!(concat!(env!("OUT_DIR"), "/w1-non-union.txt"))
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn is_valid_utc_timestamp(stamp: &str) -> bool {
@@ -478,12 +418,6 @@ fn is_valid_utc_timestamp(stamp: &str) -> bool {
     (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
 }
 
-/// Return true if `domain` is a valid lowercase `.gov.in` or `.nic.in` hostname (<= 253 chars).
-pub fn is_valid_gov_domain(domain: &str) -> bool {
-    let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    host.len() <= 253 && GOV_OR_NIC_DOMAIN_RE.is_match(&host)
-}
-
 /// Return true if `domain` matches a verified RTI Act Section 24 / Second Schedule host.
 /// Strips leading/trailing whitespace, trailing `.` (FQDN dot), and leading `www.`.
 pub fn is_rti_sec24_exempt(domain: &str) -> bool {
@@ -511,7 +445,7 @@ pub fn is_non_union_domain(domain: &str) -> bool {
     {
         return true;
     }
-    load_directory_non_union_hosts().is_some_and(|hosts| hosts.contains(host))
+    NON_UNION_HOSTS.contains(host)
 }
 
 /// Validate and normalize a candidate page URL belonging to `domain` (or `www.<domain>`).
@@ -535,7 +469,7 @@ pub fn page_url(base: &str, target: &str, domain: &str) -> Result<String, &'stat
         return Err("unsupported_page");
     };
     let netloc = host_raw.to_ascii_lowercase();
-    if (netloc != bare && netloc != www_bare) || !GOV_OR_NIC_DOMAIN_RE.is_match(&netloc) {
+    if (netloc != bare && netloc != www_bare) || !is_valid_gov_domain(&netloc) {
         return Err("unsupported_page");
     }
     if resolved.query().is_some_and(|q| !q.is_empty()) {
@@ -590,6 +524,33 @@ pub fn public_evidence_url(url: &str, domain: &str) -> Result<String, &'static s
         parsed.set_path("/");
         Ok(parsed.to_string())
     }
+}
+
+/// Compare public pages already checked against one assigned host. Keep the
+/// original URL for publication. Language and index routes in the directory
+/// are landing pages, never additional contact or disclosure evidence.
+pub fn evidence_path_key(page: &str) -> Option<String> {
+    static LANDING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:",
+            r"(?:/(?:en(?:-in|-us|-gb)?|eng|english|hi(?:-in)?|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur))?",
+            r"(?:/(?:home(?:page)?|index|default|welcome|main|portal)(?:\.(?:html?|aspx?|php|jsp))?)?",
+            r"|(?:/(?:en(?:-in|-us|-gb)?|eng|english|hi(?:-in)?|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur))?",
+            r"/(?:web|site|content|pages?|portal|home(?:page)?|welcome|main)",
+            r"(?:/(?:en(?:-in|-us|-gb)?|eng|english|hi(?:-in)?|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur))?",
+            r"(?:/(?:home(?:page)?|welcome|main|portal))?",
+            r"/(?:home(?:page)?|index|default|welcome|main|portal)(?:\.(?:html?|aspx?|php|jsp))?",
+            r")\z",
+        ))
+        .expect("valid landing paths")
+    });
+    let parsed = Url::parse(page).ok()?;
+    let path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+    Some(if LANDING.is_match(&path) {
+        "/".to_string()
+    } else {
+        path
+    })
 }
 
 fn candidate_matrix_paths() -> Vec<PathBuf> {
@@ -670,7 +631,7 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     let domain = row
         .get("domain")
         .and_then(Value::as_str)
-        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .map(normalize_website_domain)
         .filter(|s| is_valid_gov_domain(s))
         .ok_or_else(|| "Observation row requires a valid .gov.in or .nic.in domain".to_string())?;
 
@@ -763,27 +724,14 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
         if !validate_evidence_url(page, &domain) {
             return Err("Invalid evidence URL".to_string());
         }
-        let canon_key = Url::parse(page)
-            .ok()
-            .and_then(|u| {
-                let host = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-                let bare_host = host.strip_prefix("www.").unwrap_or(&host);
-                let low_path = u.path().to_ascii_lowercase();
-                let canon_path = if low_path == "/" {
-                    has_homepage = true;
-                    "/"
-                } else {
-                    low_path.trim_end_matches('/')
-                };
-                Some(format!("{}://{}{}", u.scheme(), bare_host, canon_path))
-            })
-            .unwrap_or_else(|| page.to_string());
+        let canon_key = evidence_path_key(page).ok_or("Invalid evidence URL")?;
+        has_homepage |= canon_key == "/";
         if !distinct_pages.insert(canon_key) {
             return Err("Sampled evidence pages must be distinct".to_string());
         }
     }
     if !has_homepage {
-        return Err("Observed sites must include the homepage '/' in pages".to_string());
+        return Err("Observed sites must include a homepage in pages".to_string());
     }
 
     let get_state = |k: &str| checks.get(k).and_then(Value::as_str).unwrap_or("");
@@ -876,6 +824,152 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
+/// A read view for validated reports and older stored observations. Keep the
+/// original row private so a new field cannot become public by default.
+pub struct WebsiteObservation<'a> {
+    pub domain: String,
+    pub outcome: &'static str,
+    pub reason: Option<&'a str>,
+    checks: Option<&'a Map<String, Value>>,
+    row: &'a Value,
+}
+
+impl<'a> WebsiteObservation<'a> {
+    fn read(row: &'a Value, fallback: Option<&str>) -> Option<Self> {
+        let raw = row
+            .get("domain")
+            .or_else(|| row.get("host"))
+            .and_then(Value::as_str)
+            .or(fallback)?;
+        let domain = normalize_website_domain(raw);
+        if !is_valid_gov_domain(&domain) {
+            return None;
+        }
+        let outcome = match row
+            .get("outcome")
+            .or_else(|| row.get("status"))?
+            .as_str()?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "observed" => "observed",
+            "unassessable" | "unreachable" => "unassessable",
+            _ => return None,
+        };
+        let checks = match row.get("checks") {
+            Some(Value::Object(map)) => Some(map),
+            None | Some(Value::Null) if outcome == "unassessable" => None,
+            _ => return None,
+        };
+        let reason = row
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| W1_REASON_KEYS.contains(r) || matches!(*r, "timeout" | "unreachable"));
+        Some(Self {
+            domain,
+            outcome,
+            reason,
+            checks,
+            row,
+        })
+    }
+
+    pub fn indicators(&self) -> impl Iterator<Item = (&str, &'static str)> + '_ {
+        self.checks
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| {
+                // Two pre-matrix names are still in historical reports.
+                if !W1_CHECKS.contains(&key.as_str())
+                    && !matches!(key.as_str(), "hindi_version" | "https_enabled")
+                {
+                    return None;
+                }
+                let state = match value {
+                    Value::Bool(true) => "observed",
+                    Value::Bool(false) => "not_observed",
+                    Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                        "observed" | "present" | "pass" | "true" => "observed",
+                        "not_observed" | "missing" | "absent" | "fail" | "false" => "not_observed",
+                        "not_applicable" | "na" | "n/a" => "not_applicable",
+                        _ => "unassessable",
+                    },
+                    _ => "unassessable",
+                };
+                Some((key.as_str(), state))
+            })
+    }
+
+    fn public_value(&self) -> Value {
+        let checks = self
+            .indicators()
+            .map(|(key, state)| (key.to_owned(), json!(state)))
+            .collect::<Map<_, _>>();
+        let pages: Vec<_> = self
+            .row
+            .get("pages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|page| validate_evidence_url(page, &self.domain))
+            .take(3)
+            .collect();
+        let mut public = json!({
+            "domain":self.domain,
+            "outcome":self.outcome,
+            "reason":self.reason,
+            "pages":pages,
+            "checks":checks,
+        });
+        if let Some(stamp) = self
+            .row
+            .get("observed_at")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_utc_timestamp(s))
+        {
+            public["observed_at"] = json!(stamp);
+        }
+        public
+    }
+}
+
+/// Legacy outputs use arrays, single objects, wrappers or maps keyed by host.
+/// New submissions still have to pass strict report validation before use.
+pub fn website_rows(input: &Value) -> Vec<WebsiteObservation<'_>> {
+    let rows = input
+        .get("observations")
+        .filter(|v| v.is_array())
+        .unwrap_or(input);
+    match rows {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|row| WebsiteObservation::read(row, None))
+            .collect(),
+        Value::Object(map)
+            if map.contains_key("domain")
+                || map.contains_key("host")
+                || map.contains_key("checks") =>
+        {
+            WebsiteObservation::read(rows, None).into_iter().collect()
+        }
+        Value::Object(map) => map
+            .iter()
+            .filter_map(|(host, row)| WebsiteObservation::read(row, Some(host)))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+pub fn public_website_observations(input: &Value) -> Vec<Value> {
+    website_rows(input)
+        .iter()
+        .map(WebsiteObservation::public_value)
+        .collect()
+}
+
 /// Validate a W1 website observation report (either a single observation object, a JSON array of
 /// observation objects, or an object wrapping `{"observations": [...]}`).
 pub fn validate_website_report(report: &Value) -> Result<(), String> {
@@ -893,7 +987,7 @@ pub fn validate_website_report(report: &Value) -> Result<(), String> {
                     .ok_or_else(|| "Each website observation must be a JSON object".to_string())?;
                 validate_observation_row(obj)?;
                 if let Some(dom) = obj.get("domain").and_then(Value::as_str) {
-                    let norm = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+                    let norm = normalize_website_domain(dom);
                     let bare = norm.strip_prefix("www.").unwrap_or(&norm).to_string();
                     if !seen_domains.insert(bare) {
                         return Err("Unexpected or repeated host".to_string());
@@ -936,6 +1030,75 @@ mod tests {
         row.insert("pages".into(), json!([format!("https://{domain}/")]));
         row.insert("checks".into(), Value::Object(checks));
         row
+    }
+
+    #[test]
+    fn website_public_fields_match_across_arrays_wrappers_and_legacy_maps() {
+        let expected = Value::Object(valid_observed_row("dept.gov.in"));
+        let mut raw = expected.clone();
+        raw["private_notes"] = json!(["unpublished"]);
+        for input in [
+            raw.clone(),
+            json!([raw]),
+            json!({"observations":[raw],"run_notes":"extra"}),
+        ] {
+            let output = public_website_observations(&input);
+            assert_eq!(output, vec![expected.clone()]);
+            validate_website_report(&Value::Array(output)).unwrap();
+        }
+        let mut old = raw;
+        old.as_object_mut().unwrap().remove("domain");
+        old["observed_at"] = json!("unpublished");
+        old["reason"] = json!("unpublished");
+        old["checks"]["email"] = json!({"text":"unpublished"});
+        let output = public_website_observations(&json!({"dept.gov.in":old}));
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["domain"], "dept.gov.in");
+        assert_eq!(output[0]["checks"]["email"], "unassessable");
+        assert!(!json!(output).to_string().contains("unpublished"));
+    }
+
+    #[test]
+    fn landing_aliases_neither_replace_other_pages_nor_inflate_the_evidence() {
+        let mut row = valid_observed_row("dept.gov.in");
+        for landing in [
+            "/home/",
+            "/eng",
+            "/en-us",
+            "/Welcome.aspx",
+            "/index.htm",
+            "/English/index.html",
+        ] {
+            let url = format!("https://www.dept.gov.in{landing}");
+            row.insert("pages".into(), json!([url, "https://dept.gov.in/contact"]));
+            assert_eq!(
+                validate_website_report(&Value::Object(row.clone())),
+                Ok(()),
+                "{landing}"
+            );
+            row.insert("pages".into(), json!(["https://dept.gov.in/", url]));
+            assert!(
+                validate_website_report(&Value::Object(row.clone())).is_err(),
+                "{landing}"
+            );
+        }
+        for path in [
+            "/contact",
+            "/en/rti",
+            "/index/contact",
+            "/home/about",
+            "/help",
+            "/pages",
+        ] {
+            row.insert(
+                "pages".into(),
+                json!([format!("https://dept.gov.in{path}")]),
+            );
+            assert!(
+                validate_website_report(&Value::Object(row.clone())).is_err(),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -1038,6 +1201,68 @@ mod tests {
             "checks": unass_checks,
         });
         assert!(validate_website_report(&unass).is_ok());
+    }
+
+    #[test]
+    fn runtime_scope_reads_csv_columns_and_rejects_partial_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::write(
+            dir.join("host-scopes.json"),
+            r#"{"total_web_hosts":2,"union_hosts":["WWW.CENTRAL.GOV.IN."]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("batch-0001.csv"),
+            "\u{feff}name,host\n\"Office, Local\",\"www.local.gov.in\"\nOther,central.gov.in.\n",
+        )
+        .unwrap();
+        let candidates = std::slice::from_ref(&dir);
+        assert_eq!(
+            directory_for_candidates(candidates),
+            HashSet::from(["local.gov.in".to_owned()])
+        );
+        std::fs::write(dir.join("batch-0001.csv"), "host\nlocal.gov.in\n").unwrap();
+        assert_eq!(
+            directory_for_candidates(candidates),
+            directory_for_candidates(&[])
+        );
+    }
+
+    #[test]
+    fn standalone_scope_matches_every_host_in_the_pinned_directory() {
+        // A distributed binary may no longer have its build tree or any project files.
+        let standalone = directory_for_candidates(&[]);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/gov-in-public-information");
+        let scopes: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("host-scopes.json")).unwrap()).unwrap();
+        let union: HashSet<_> = scopes["union_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                normalize_website_domain(h.as_str().unwrap())
+                    .trim_start_matches("www.")
+                    .to_owned()
+            })
+            .collect();
+        let mut total = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            if !entry.file_name().to_string_lossy().starts_with("batch-") {
+                continue;
+            }
+            for host in website_batch_domains(&std::fs::read(entry.path()).unwrap()).unwrap() {
+                let bare = host.strip_prefix("www.").unwrap_or(&host);
+                assert_eq!(standalone.contains(bare), !union.contains(bare), "{host}");
+                total += 1;
+            }
+        }
+        assert_eq!(total, TOTAL_DIRECTORY_HOSTS);
+        assert_eq!(standalone.len() + union.len(), total);
+        assert_eq!(standalone, directory_for_candidates(&[dir]));
+        assert!(!standalone.contains("unknown.gov.in"));
     }
 
     #[test]
@@ -1234,5 +1459,80 @@ mod tests {
         let arc1 = load_conformity_matrix_arc();
         let arc2 = load_conformity_matrix_arc();
         assert!(Arc::ptr_eq(&arc1, &arc2));
+    }
+
+    #[test]
+    fn evidence_path_key_normalizes_gov_landing_redirects_and_preserves_subpages_pr345_c1() {
+        for landing_url in [
+            "https://dept.gov.in/",
+            "https://dept.gov.in/web/home",
+            "https://dept.gov.in/site/index.aspx",
+            "https://dept.gov.in/content/home",
+            "https://dept.gov.in/portal/index.php",
+            "https://dept.gov.in/pages/home",
+            "https://dept.gov.in/en/portal",
+            "https://dept.gov.in/home/index.php",
+            "https://dept.gov.in/en-gb/",
+            "https://dept.gov.in/hi-in/",
+            "https://dept.gov.in/en-in/web/home",
+            "https://dept.gov.in/en-us/portal/default.aspx",
+        ] {
+            assert_eq!(
+                evidence_path_key(landing_url).as_deref(),
+                Some("/"),
+                "landing redirect must normalize to '/': {landing_url}"
+            );
+        }
+
+        for (subpage_url, expected) in [
+            ("https://dept.gov.in/contact", "/contact"),
+            ("https://dept.gov.in/rti", "/rti"),
+            ("https://dept.gov.in/about", "/about"),
+            ("https://dept.gov.in/tenders", "/tenders"),
+            ("https://dept.gov.in/pages", "/pages"),
+            ("https://dept.gov.in/web/contact", "/web/contact"),
+            ("https://dept.gov.in/pages/rti/", "/pages/rti"),
+            ("https://dept.gov.in/en-gb/contact", "/en-gb/contact"),
+        ] {
+            assert_eq!(
+                evidence_path_key(subpage_url).as_deref(),
+                Some(expected),
+                "non-landing subpage must preserve path: {subpage_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn website_observation_read_preserves_legacy_unassessable_without_checks_pr345_l2() {
+        let missing_checks = json!({
+            "domain": "legacy.gov.in",
+            "outcome": "unassessable",
+            "reason": "fetch_failed"
+        });
+        let rows_missing = website_rows(&missing_checks);
+        assert_eq!(rows_missing.len(), 1);
+        assert_eq!(rows_missing[0].domain, "legacy.gov.in");
+        assert_eq!(rows_missing[0].outcome, "unassessable");
+        assert_eq!(rows_missing[0].reason, Some("fetch_failed"));
+        assert_eq!(rows_missing[0].indicators().count(), 0);
+
+        let null_checks = json!([{
+            "host": "old.nic.in",
+            "status": "unreachable",
+            "reason": "timeout",
+            "checks": null
+        }]);
+        let rows_null = website_rows(&null_checks);
+        assert_eq!(rows_null.len(), 1);
+        assert_eq!(rows_null[0].domain, "old.nic.in");
+        assert_eq!(rows_null[0].outcome, "unassessable");
+        assert_eq!(rows_null[0].reason, Some("timeout"));
+
+        // Observed rows without `checks` are still dropped.
+        let observed_missing_checks = json!({
+            "domain": "observed-bad.gov.in",
+            "outcome": "observed"
+        });
+        assert!(website_rows(&observed_missing_checks).is_empty());
     }
 }

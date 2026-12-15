@@ -153,7 +153,15 @@ test('FP-3: FindingCard and FindingDrawer do not claim verified/quorum when corr
 
   const origGetFindingDetail = api.getFindingDetail;
   const origRecordView = api.recordFindingView;
-  api.getFindingDetail = async () => correctedFinding;
+  // A stale list count must not override the latest detail summary.
+  api.getFindingDetail = async () => ({
+    ...correctedFinding,
+    confirm_count: 3,
+    reproduction_summary: {
+      computational_confirm_count: 1, required_quorum: 3, editorial_review_count: 1,
+      quorum_stale: true,
+    },
+  });
   api.recordFindingView = async () => {};
 
   const mounted = await mountDom(() =>
@@ -867,5 +875,57 @@ test('F140: loadVisitorCount coordinates across concurrent calls/tabs with pre-c
       delete globalThis.navigator;
     }
     globalThis.fetch = origFetch;
+  }
+});
+
+test('RTI drawer withholds filing actions on a draft or finding hold and keeps an active draft usable', async () => {
+  const originalDetail = api.getFindingDetail;
+  const originalView = api.recordFindingView;
+  const { normalizeFinding } = mods['src/api/client.ts'];
+  api.recordFindingView = async () => {};
+  try {
+    for (const [status, editorial, draftStatus, holdKind] of [
+      ['verified', 'none', 'quarantined', 'editorial'],
+      ['verified', 'none', 'editorial_hold', 'editorial'],
+      ['verified', 'under_review', 'draft', 'editorial'],
+      ['disputed', 'none', 'draft', 'disputed'],
+      ['verified', 'restored', 'draft', null],
+    ]) {
+      const finding = normalizeFinding({
+        id: 'f-rti', status, editorial_status: editorial, title: 'Public record',
+        rti_draft: {
+          status: draftStatus, subject: 'Request', body_text: 'Records request fixture',
+          rti_portal_url: 'https://rtionline.gov.in/', jurisdiction_level: 'central',
+        },
+      });
+      api.getFindingDetail = async () => finding;
+      const mounted = await mountDom(() => wrapProviders(React.createElement(FindingDrawer, {
+        findingId: 'f-rti', onClose: () => {},
+      })));
+      try {
+        await mounted.act(async () => { await flushMicrotasks(6); });
+        const text = mounted.container.textContent || '';
+        if (holdKind) {
+          if (holdKind === 'editorial') {
+            assert.match(text, /Editorial Hold:/);
+          } else {
+            assert.match(text, /Peer Dispute Hold:/);
+            assert.doesNotMatch(text, /Editorial Hold:/);
+          }
+          assert.doesNotMatch(text, /Filing Guide|rtionline\.gov\.in|Refresh Draft|Copy Text|Download \.txt/);
+          if (draftStatus === 'quarantined') assert.doesNotMatch(text, /Records request fixture/);
+        } else {
+          assert.match(text, /Refresh Draft/);
+          assert.match(text, /Filing Guide/);
+          assert.match(text, /Copy Text/);
+          assert.match(text, /Download \.txt/);
+        }
+      } finally {
+        await mounted.cleanup();
+      }
+    }
+  } finally {
+    api.getFindingDetail = originalDetail;
+    api.recordFindingView = originalView;
   }
 });

@@ -1214,3 +1214,221 @@ test('WV-22: SourceDiscoveryVisualizer excludes quarantined, retracted, retracte
     /Retracted Item|False Positive Item|Under Editorial Review|Editorial Hold Item|Quarantined Item/,
   );
 });
+
+async function mountWebsiteEvidence({ applicability, assessed, found = 3, missing = 1 }) {
+  const coverage = assessed == null ? {} : { applicable_hosts_assessed: assessed };
+  const w1_check_keys = ['hsts_header'];
+  return mountDom(() =>
+    wrapProviders(React.createElement(WebsiteAuditVisualizer, {
+      mission: { slug: 'gov-in-public-information', title: 'Gov.in', methodology_code: 'W1' },
+      visualSummary: {
+        website_audit: {
+          batches_done: 1, batches_total: 1, hosts_observed: 8, hosts_total: 10,
+          matrix_summary: {
+            total_checkpoints: 1, gigw_checkpoints: 1, rti_checkpoints: 0, statutory_other_checkpoints: 0,
+            automated_http_html: 1, agent_inspection: 0, internal_governance: 0, w1_automated_checks_count: 1,
+          },
+          sections: [{
+            id: 'quality', name: 'Quality', short_name: 'Quality', framework: 'GIGW',
+            total_checkpoints: 1, automated_count: 1, agent_count: 0, internal_count: 0,
+            w1_check_keys, avg_observed_pct: null, ...coverage,
+          }],
+          matrix: [{
+            id: 'GIGW-Q-01', section_id: 'quality', section_name: 'Quality', framework: 'GIGW',
+            title: 'HSTS', requirement_text: 'Serve HSTS.', verification_mode: 'automated_http_html',
+            automation_coverage: 'full', w1_check_keys, observed_pct: null, applicability, ...coverage,
+          }],
+          checkpoints: [{
+            key: 'hsts_header', label: 'HSTS', observed: found, not_observed: missing,
+            unassessable: 8 - found - missing, not_applicable: 2,
+          }],
+        },
+      },
+    })),
+  );
+}
+
+for (const [name, options] of [
+  ['explicitly empty coverage', { assessed: 0 }],
+  ['legacy restricted coverage', { applicability: 'ministries_and_departments' }],
+]) {
+  test('W1 keeps ' + name + ' separate from overall coverage', async () => {
+    const mounted = await mountWebsiteEvidence(options);
+    try {
+      assert.equal(mounted.container.querySelector('.pv-matrix-obs')?.textContent, 'Pending');
+      assert.ok(mounted.container.querySelector('.pv-section-pending'));
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+}
+
+test('W1 rates use assessable results while bar widths cover all outcomes', async () => {
+  const mounted = await mountWebsiteEvidence({});
+  try {
+    const root = mounted.container;
+    assert.equal(root.querySelector('.pv-gigw-val strong').textContent, '75.0%');
+    assert.equal(root.querySelector('.pv-section-obs').textContent, '75.0% obs');
+    assert.equal(root.querySelector('.pv-matrix-obs').textContent, '75.0%');
+    assert.equal(root.querySelector('.pv-gigw-seg--obs').style.width, '30%');
+    const unavailable = root.querySelector('.pv-gigw-seg--unass');
+    assert.equal(unavailable.style.width, '40%');
+    assert.match(unavailable.getAttribute('aria-label'), /40\.0% of all/);
+    assert.match(root.querySelector('.pv-gigw-val').title, /4 assessed/);
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('W1 distinguishes unavailable evidence from exemptions and negative results', async () => {
+  const mounted = await mountWebsiteEvidence({ found: 0, missing: 0 });
+  try {
+    assert.match(mounted.container.querySelector('.pv-gigw-val').textContent, /Unavailable/);
+    assert.equal(mounted.container.querySelector('.pv-matrix-obs').textContent, 'Pending');
+    assert.ok(mounted.container.querySelector('.pv-section-pending'));
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('W1 refreshes the matrix when batch results change and retires stale scores', async () => {
+  const original = globalThis.fetch;
+  let score = 10;
+  let attempts = 0;
+  globalThis.fetch = async () => {
+    attempts++;
+    if (score == null) throw new Error('Unavailable');
+    const payload = {
+      summary: { total_checkpoints: 1, automated_http_html: 1 },
+      checkpoints: [{
+        id: 'HSTS', section_id: 'quality', section_name: 'Quality', framework: 'GIGW',
+        title: 'HSTS', requirement_text: 'Serve HSTS.', verification_mode: 'automated_http_html',
+        automation_coverage: 'full', observed_pct: score, applicable_hosts_assessed: 10,
+      }],
+    };
+    return new Response(JSON.stringify(payload), { headers: { 'content-type': 'application/json' } });
+  };
+  let batches = 1;
+  let found = 1;
+  const render = () => wrapProviders(React.createElement(WebsiteAuditVisualizer, {
+    mission: { slug: 'gov-in-public-information', title: 'Gov.in', methodology_code: 'W1' },
+    visualSummary: {
+      website_audit: {
+        batches_done: batches, batches_total: 3, hosts_observed: 10, hosts_total: 10,
+        checkpoints: [{ key: 'hsts_header', label: 'HSTS', observed: found, not_observed: 10 - found }],
+      },
+    },
+  }));
+  const mounted = await mountDom(render);
+  const current = () => mounted.container.querySelector('.pv-matrix-obs')?.textContent;
+  try {
+    await mounted.act(async () => flushMicrotasks(10));
+    assert.equal(current(), '10.0%');
+    const initial = attempts;
+    await mounted.rerender(render);
+    assert.equal(attempts, initial, 'unchanged progress must reuse the current matrix');
+    score = 40;
+    batches = 2;
+    found = 4;
+    await mounted.rerender(render);
+    assert.equal(current(), '40.0%');
+    score = 70;
+    found = 7;
+    await mounted.rerender(render);
+    assert.equal(current(), '70.0%', 'corrected counts can change at the same batch count');
+    score = null;
+    batches = 3;
+    await mounted.rerender(render);
+    assert.equal(current(), undefined);
+    assert.match(mounted.container.textContent, /Could not load conformity matrix/);
+  } finally {
+    await mounted.cleanup();
+    globalThis.fetch = original;
+  }
+});
+
+test('Road dashboard uses reported years and keeps cited amounts below 0.005 crore', () => {
+  const render = (amounts) => renderHtml(wrapProviders(
+    React.createElement(OneRoadTwoBillsVisualizer, {
+      mission: { slug: 'one-road-two-bills', title: 'Roads', methodology_code: 'OR1' },
+      visualSummary: {
+        one_road_two_bills: {
+          reports: 3, pages: 10, blocks: 18, report_years: ['2024', '2025', '2026'],
+          leads: 1, ...amounts,
+          years: [{ year: '2024', tasks: 1, done: 1, claimed: 0, open: 0, reports: 1, pages: 1, ...amounts }],
+          top_leads: [{
+            finding_id: 'bill', title: 'Payment', report_no: 'Report 1', page: 2, status: 'verified',
+            signal_category: 'duplicate_payment_or_billing', ...amounts,
+          }],
+        },
+      },
+    }),
+  ));
+  const small = render({ flagged_inr_cr: 0, flagged_inr: 25_000.25 });
+  assert.doesNotMatch(small, /past two years/);
+  assert.match(small, /2024, 2025 and 2026/);
+  assert.equal((small.match(/₹25,000\.25/g) || []).length, 3);
+  assert.doesNotMatch(small, /Not quantified|₹0 Cr/);
+  assert.match(small, /width:100%/);
+  const legacy = render({ flagged_inr_cr: 3 });
+  assert.equal((legacy.match(/₹3 Cr/g) || []).length, 3);
+  const withdrawn = render({ flagged_inr_cr: 3, flagged_inr: 0 });
+  assert.doesNotMatch(withdrawn, /₹3 Cr/);
+  assert.match(withdrawn, /Not quantified/);
+});
+
+test('school dashboard separates reviewed states from report volumes and shows the scope for each year', () => {
+  const renderSchool = (values) => renderHtml(wrapProviders(
+    React.createElement(OneTeacherFiveGradesVisualizer, {
+      mission: { slug: 'one-teacher-five-grades', methodology_code: 'P5' },
+      visualSummary: { one_teacher_five_grades: values },
+    }),
+  ));
+  const year = { tasks: 2, done: 2, claimed: 0, open: 0, leads: 4, reviewed_state_years: 1 };
+  const html = renderSchool({
+    academic_years: ['2024-25', '2025-26'],
+    leads: 4,
+    national_baseline: {
+      scope: 'all_india', academic_year: '2025-26',
+      single_teacher_schools: 1200, single_teacher_enrolments: 31000,
+    },
+    years: [
+      { ...year, year: '2024-25', has_official_all_india_baseline: false,
+        all_india_single_teacher_schools: null, all_india_single_teacher_enrolments: null,
+        flagged_single_teacher_schools: 100, flagged_single_teacher_enrolments: 3100 },
+      { ...year, year: '2025-26', has_official_all_india_baseline: true,
+        all_india_single_teacher_schools: 1200, all_india_single_teacher_enrolments: 31000 },
+    ],
+    top_states: [{ finding_id: 'f', state_name: 'Bihar', status: 'corrected', academic_year: '2024-25',
+      signal_category: 'high_concentration_and_understaffing',
+      single_teacher_schools: 100, single_teacher_enrolments: 3100, single_teacher_share_pct: 20 }],
+  });
+  assert.match(html, /1,200 single-teacher schools \(2025-26 All-India\)/);
+  assert.match(html, /3,100 students \(flagged states only\)/);
+  assert.match(html, /1 flagged/);
+  assert.doesNotMatch(html, /4 flagged|high_concentration_and_understaffing|Three independent agents/);
+  assert.match(html, /High share and low primary staffing/);
+  assert.match(html, /at least 500 single-teacher schools/);
+  const pending = renderSchool({years:[{...year,year:'2028-29',has_official_all_india_baseline:false,
+      reviewed_state_years:0,flagged_single_teacher_schools:0,flagged_single_teacher_enrolments:0}]});
+  assert.doesNotMatch(pending, /2023-24 to 2025-26|0 schools/);
+});
+
+test('Parliament labels the follow-up interval separately from the reporting cutoff', () => {
+  const record = { house: 'Lok Sabha', assurance_ref: 'SQ-18/07/544', ministry: 'Road Transport',
+    recorded_status: 'dropped', days_elapsed: 997, fulfillment_days: 14, followup_date: '2024-01-15',
+    original_promise: 'A statement will be made.', followup_answer: 'Closed by committee.' };
+  const html = renderHtml(wrapProviders(React.createElement(ParliamentsToDoListVisualizer, {
+    mission: { slug: 'parliaments-to-do-list', title: 'P6', methodology_code: 'P6' },
+    visualSummary: {
+      parliaments_to_do_list: {
+        total_tasks: 1, anchor_case: record, as_of_date: '2026-09-24',
+        top_leads: [{ ...record, finding_id: 'one', status: 'verified' }],
+      },
+    },
+  })));
+  assert.match(html, /Dropped after 14 days/);
+  assert.match(html, /2024-01-15/);
+  assert.match(html, /2026-09-24/);
+  assert.doesNotMatch(html, /997d|997 days|Fulfilled in|Three independent agents/);
+});

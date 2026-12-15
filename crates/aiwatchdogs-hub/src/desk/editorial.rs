@@ -112,7 +112,12 @@ impl DeskService {
             let jurisdiction = row.get_str("jurisdiction");
             let fiscal_year = row.get_str("fiscal_year");
             let method = row.get_str("methodology_code");
-            let exposure = row.get_f64("monetary_exposure_inr");
+            let metrics = loads_json(
+                row.get_opt_str("anomaly_metrics_json").as_deref(),
+                json!({}),
+            );
+            let exposure =
+                public_exposure_inr(&method, row.get_f64("monetary_exposure_inr"), &metrics);
             let default_auth = row.get_str("suggested_authority");
             let eff_auth = clean_override.as_deref().or(if default_auth.is_empty() {
                 None
@@ -120,10 +125,6 @@ impl DeskService {
                 Some(default_auth.as_str())
             });
             let source_url = row.get_str("source_url");
-            let metrics = loads_json(
-                row.get_opt_str("anomaly_metrics_json").as_deref(),
-                json!({}),
-            );
             let citations = loads_json(row.get_opt_str("citations_json").as_deref(), json!([]));
             let finding_val = json!({
                 "id": finding_id,
@@ -216,6 +217,16 @@ impl DeskService {
         } else {
             Some(default_auth.as_str())
         };
+        let fresh_method = fresh_row.get_str("methodology_code");
+        let fresh_metrics = loads_json(
+            fresh_row.get_opt_str("anomaly_metrics_json").as_deref(),
+            json!({}),
+        );
+        let fresh_exposure = public_exposure_inr(
+            &fresh_method,
+            fresh_row.get_f64("monetary_exposure_inr"),
+            &fresh_metrics,
+        );
         let finding_val = json!({
             "id": finding_id,
             "title": fresh_row.get_str("title"),
@@ -223,12 +234,12 @@ impl DeskService {
             "entity_name": fresh_row.get_str("entity_name"),
             "jurisdiction": fresh_row.get_str("jurisdiction"),
             "fiscal_year": fresh_row.get_str("fiscal_year"),
-            "methodology_code": fresh_row.get_str("methodology_code"),
-            "monetary_exposure_inr": fresh_row.get_f64("monetary_exposure_inr"),
+            "methodology_code": fresh_method,
+            "monetary_exposure_inr": fresh_exposure,
             "suggested_authority": default_auth,
             "source_url": fresh_row.get_str("source_url"),
             "rule_triggered": fresh_row.get_str("rule_triggered"),
-            "anomaly_metrics": loads_json(fresh_row.get_opt_str("anomaly_metrics_json").as_deref(), json!({})),
+            "anomaly_metrics": fresh_metrics,
             "citations": loads_json(fresh_row.get_opt_str("citations_json").as_deref(), json!([])),
         });
         let draft = generate_rti_draft(&finding_val, eff_auth).map_err(HubError::unprocessable)?;
@@ -807,6 +818,39 @@ impl DeskService {
             }
         }
 
+        // Guard against stranding findings when the lifetime peer-review task limit has already
+        // been exhausted: reopening to `peer_review` or invalidating quorum without editorial
+        // resolution would spawn 0 slots and leave the finding stuck with 0 open tasks.
+        let blocks_peer_verify_pre =
+            is_quar || !finding_accepts_peer_verification(eff_status, eff_ed, is_quar);
+        let will_spawn_pv = !blocks_peer_verify_pre
+            && (eff_status == "peer_review"
+                || (has_revised_content
+                    && (is_verified_finding_status(eff_status)
+                        || matches!(eff_status, "raw_lead" | "needs_adjudication"))));
+        if will_spawn_pv {
+            let capacity = PeerReviewCapacity::load(&mut tx, finding_id, "").await?;
+            let open_after_cancel = if has_revised_content || is_verified_finding_status(eff_status)
+            {
+                0
+            } else {
+                capacity.open
+            };
+            let (done_confirms, dispute_cnt) = if has_revised_content {
+                (0usize, 0usize)
+            } else {
+                let eval = Self::evaluate_finding_quorum_on_tx(&mut tx, &row).await?;
+                (eval.qualified_confirms, eval.dispute_count)
+            };
+            let target = req_q.max(dispute_cnt.saturating_mul(3));
+            let needed = target.saturating_sub(done_confirms);
+            if needed > 0 && open_after_cancel.saturating_add(capacity.remaining) == 0 {
+                return Err(HubError::conflict(format!(
+                    "Finding '{finding_id}' has reached the lifetime peer-review task limit ({MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING}); cannot reopen for peer verification or invalidate quorum without editorial resolution. Use editorial_status='editorially_verified', 'retracted', or 'quarantined'."
+                )));
+            }
+        }
+
         tx.execute(
             "INSERT INTO finding_corrections (\
                 id, finding_id, correction_type, previous_status, new_status, \
@@ -953,6 +997,10 @@ impl DeskService {
 
         let notice = clean_rti_notice.as_deref().unwrap_or(&clean_summary);
 
+        let updated_method = row.get_str("methodology_code");
+        let updated_metrics = loads_json(Some(&new_metrics_str), json!({}));
+        let updated_public_exposure =
+            public_exposure_inr(&updated_method, new_exposure_val, &updated_metrics);
         let updated_finding_val = json!({
             "id": finding_id,
             "title": new_title_val,
@@ -960,12 +1008,12 @@ impl DeskService {
             "entity_name": row.get_str("entity_name"),
             "jurisdiction": row.get_str("jurisdiction"),
             "fiscal_year": row.get_str("fiscal_year"),
-            "methodology_code": row.get_str("methodology_code"),
-            "monetary_exposure_inr": new_exposure_val,
+            "methodology_code": updated_method,
+            "monetary_exposure_inr": updated_public_exposure,
             "suggested_authority": row.get_str("suggested_authority"),
             "source_url": row.get_str("source_url"),
             "rule_triggered": row.get_str("rule_triggered"),
-            "anomaly_metrics": loads_json(Some(&new_metrics_str), json!({})),
+            "anomaly_metrics": updated_metrics,
             "citations": loads_json(row.get_opt_str("citations_json").as_deref(), json!([])),
         });
         let default_auth = row.get_str("suggested_authority");
@@ -1324,7 +1372,7 @@ impl DeskService {
                 let parent_srel = parent_row
                     .as_ref()
                     .and_then(|r| r.get_opt_str("source_release_task_id"));
-                Self::spawn_peer_verify_tasks(
+                let _spawned = Self::spawn_peer_verify_tasks(
                     &mut tx,
                     finding_id,
                     &row.get_str("mission_id"),
@@ -1588,15 +1636,8 @@ impl DeskService {
             if eval.qualifies_for_auto_verification(req_q) {
                 continue;
             }
-            let open_pv_now = tx
-                .query_opt(
-                    "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? \
-                     AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
-                    &[DbValue::from(fid.as_str())],
-                )
-                .await?
-                .map(|r| r.get_i64("c").max(0) as usize)
-                .unwrap_or(0);
+            let capacity = PeerReviewCapacity::load(&mut tx, &fid, "").await?;
+            let open_pv_now = capacity.open;
             let is_corrected = ed_status.eq_ignore_ascii_case("corrected");
             if is_corrected {
                 if open_pv_now > 0 {
@@ -1609,6 +1650,8 @@ impl DeskService {
             let substantive_dispute_held = eval.has_substantive_dispute
                 && eval.qualified_confirms >= req_q
                 && eval.meets_consensus;
+            let review_limit_reached = !substantive_dispute_held && capacity.exhausted();
+            let requires_editorial_resolution = substantive_dispute_held || review_limit_reached;
             noncompliant.push(json!({
                 "finding_id": fid,
                 "mission_slug": row.get_str("mission_slug"),
@@ -1618,7 +1661,8 @@ impl DeskService {
                 "qualified_confirms": eval.qualified_confirms,
                 "dispute_count": eval.dispute_count,
                 "substantive_dispute_count": eval.substantive_dispute_count,
-                "requires_editorial_resolution": substantive_dispute_held,
+                "requires_editorial_resolution": requires_editorial_resolution,
+                "review_limit_reached": review_limit_reached,
                 "effective_votes": eval.effective_votes,
                 "raw_vote_count": eval.raw_vote_count,
                 "excluded_votes": eval.raw_vote_count.saturating_sub(eval.effective_votes),
@@ -1628,12 +1672,14 @@ impl DeskService {
 
             if reopen_noncompliant {
                 tx.mark_mutated();
-                let next_status = if substantive_dispute_held {
+                let next_status = if requires_editorial_resolution {
                     "needs_adjudication"
                 } else {
                     "peer_review"
                 };
-                let hold_notice = if substantive_dispute_held {
+                let hold_notice = if review_limit_reached {
+                    REVIEW_LIMIT_NOTICE
+                } else if substantive_dispute_held {
                     "Placed on hold: substantive peer dispute requires explicit editorial adjudication before verification or RTI drafting."
                 } else {
                     "Reopened for independent peer review after retroactive quorum independence audit."
@@ -1680,7 +1726,7 @@ impl DeskService {
                     ],
                 )
                 .await?;
-                let deficit = if substantive_dispute_held {
+                let deficit = if requires_editorial_resolution {
                     0
                 } else {
                     let target = req_q.max(eval.dispute_count.saturating_mul(3));
@@ -1720,7 +1766,7 @@ impl DeskService {
                     let parent_srel = parent_row
                         .as_ref()
                         .and_then(|r| r.get_opt_str("source_release_task_id"));
-                    Self::spawn_peer_verify_tasks(
+                    let _spawned = Self::spawn_peer_verify_tasks(
                         &mut tx,
                         &fid,
                         &row.get_str("mission_id"),

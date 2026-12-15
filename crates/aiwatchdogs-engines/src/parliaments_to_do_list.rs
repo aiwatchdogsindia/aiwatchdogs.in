@@ -10,15 +10,16 @@
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
+use aiwatchdogs_core::parliament::normalize_recorded_status;
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, scan_forbidden_terms, scrub_pii,
 };
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
-    digest_gate_failure_reason_for_code, parse_rfc3339_date_ist, slice_scrubbed_char_window,
+    digest_gate_failure_reason_for_code, parse_reporting_date, slice_scrubbed_char_window,
     truncate_scrubbed_then_neutralize, validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
@@ -41,26 +42,52 @@ static NON_ALNUM_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9\s]+").expect("valid static regex"));
 static MINISTRY_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:ministry|department)\s+of\s+").expect("valid static regex"));
-static LS_IMP_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\s*$").expect("valid static regex")
+// Keep the entire date token. A suffix of an invalid day must never match.
+const FOLLOWUP_DATE: &str =
+    r"([0-9]{1,2}[./-][0-9]{1,2}[./-]20[0-9]{2}|20[0-9]{2}-[0-9]{2}-[0-9]{2})\b";
+static LS_IMP_DATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?:^|[^0-9]){FOLLOWUP_DATE}$")).unwrap());
+static FULFILMENT_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let event = r"(?ix)\b(?:
+        laid (?: \s+ (?: before | on\s+the\s+table\s+of ) \s+ (?:the\s+)? (?:house|lok\s+sabha|rajya\s+sabha) )?
+        | fulfilled | implemented | complied | action\s+taken
+        | date\s+of\s+(?:fulfill?ment|implementation)
+        | (?:implementation\s+(?:report|statement)|fulfill?ment\s+report|reply)\s+(?:dated|on)
+    )\b (?:\s+(?:on|dated|was|is))? [\s:–-]*";
+    Regex::new(&format!("{event}{FOLLOWUP_DATE}")).unwrap()
 });
-static ANY_ISO_DATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(20\d{2})-(\d{2})-(\d{2})\b").expect("valid static regex"));
-static REMARKS_FULFILMENT_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:laid(?:\s+on|\s+before\s+(?:the\s+)?(?:house|lok\s+sabha|rajya\s+sabha))?|fulfil(?:led|ment)(?:\s+(?:on|report|date))?|implement(?:ed|ation)(?:\s+(?:on|report|statement|dated))?|complied(?:\s+on)?|action\s+taken(?:\s+on)?|reply\s+(?:dated|on)|dropped(?:\s+on)?|closed(?:\s+on)?|disposed(?:\s+on)?)\b[^\n.;]{0,40}?(?:(\d{1,2})[./-](\d{1,2})[./-](20\d{2})|(20\d{2})-(\d{2})-(\d{2}))",
-    )
-    .expect("valid static regex")
+static IR_EXPLICIT_FULFILMENT_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let event = r"(?ix)\b(?:
+        laid (?: \s+ (?: before | on\s+the\s+table\s+of ) \s+ (?:the\s+)? (?:house|lok\s+sabha|rajya\s+sabha) )?
+        | fulfilled | implemented | complied | action\s+taken
+        | date\s+of\s+(?:fulfill?ment|implementation)
+        | (?:implementation\s+(?:report|statement)|fulfill?ment\s+report)\s+(?:dated|on)
+    )\b (?:\s+(?:on|dated|was|is))? [\s:–-]*";
+    Regex::new(&format!("{event}{FOLLOWUP_DATE}")).unwrap()
 });
+static IR_REPLY_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)\breply\s+(?:dated|on)\b[\s:–-]*{FOLLOWUP_DATE}"
+    ))
+    .unwrap()
+});
+static CLOSURE_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)\b(?:dropped|closed|disposed(?:\s+of)?)\b(?:\s+on)?[\s:–-]*{FOLLOWUP_DATE}"
+    ))
+    .unwrap()
+});
+static INCOMPLETE_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:not|never|cannot|without|to\s+be|will|shall|would|might|may|should|expected|proposed|target|deadline|due|scheduled|planned|tentative(?:ly)?|requested|pending)\b(?:\s+\S+){0,5}\s*$").unwrap()
+});
+static MONTH_MAY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:[0-3]?\d(?:st|nd|rd|th)?\s+may(?:\s*,?\s*(?:19|20)\d{2})?|may\s*,?\s*(?:19|20)\d{2}|may\s+[0-3]?\d(?:st|nd|rd|th)?|(?:in|of|during|for|since|from|month\s+of)\s+may)\b").unwrap()
+});
+static PENDING_ASSURANCE_LABEL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bpending\s+assurances?(?:\s*[:\-–—])?").unwrap());
 static MINISTER_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)ANSWER[\s\S]{0,260}?\(\s*((?:SHRI|SMT\.?|SHRIMATI|DR\.?|PROF\.?|MS\.?|MR\.?|KM\.?|KUMARI|SUSHRI)\s+[A-Za-z][A-Za-z.\s'\-]{2,80}?)\s*\)",
-    )
-    .expect("valid static regex")
-});
-static IR_FULFILMENT_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:laid\s+on|fulfilled\s+on|date\s+of\s+(?:fulfilment|fulfillment|implementation)|implementation\s+report\s*(?:dated|on)?)[^\n]{0,40}?(?:(\d{1,2})[./-](\d{1,2})[./-](20\d{2})|(20\d{2})-(\d{2})-(\d{2}))",
     )
     .expect("valid static regex")
 });
@@ -194,88 +221,33 @@ fn format_ministry_entity(ministry: &str) -> String {
     format!("Ministry of {cleaned}")
 }
 
-fn normalize_recorded_status(raw_status: &str) -> String {
-    let text = MULTI_SPACE_RE
-        .replace_all(raw_status, " ")
-        .trim()
-        .to_uppercase();
-    if text.is_empty() {
-        return "unknown".to_string();
-    }
-    // Check partly-implemented and dropped BEFORE substring "PENDING" so statuses like
-    // "PARTLY IMPLEMENTED (PENDING)" or "DROPPED (PENDING CONFIRMATION)" are classified accurately.
-    if matches!(
-        text.as_str(),
-        "PARTLY IMPLEMENTED" | "PIMP" | "PARTIALLY IMPLEMENTED" | "PARTLY FULFILLED" | "PARTIAL"
-    ) || (text.contains("PART")
-        && (text.contains("IMPL") || text.contains("FULF"))
-        && !text.contains("NOT PART"))
-    {
-        return "partly_implemented".to_string();
-    }
-    if matches!(text.as_str(), "DROPPED" | "DROP" | "DRP")
-        || (text.contains("DROP") && !text.contains("NOT DROP"))
-    {
-        return "dropped".to_string();
-    }
-    if matches!(
-        text.as_str(),
-        "FULLY IMPLEMENTED" | "FIMP" | "IMPLEMENTED" | "FULFILLED" | "FULLY FULFILLED"
-    ) {
-        return "fully_implemented".to_string();
-    }
-    if text == "PENDING"
-        || text == "P"
-        || (text.contains("PENDING") && !text.contains("NOT PENDING"))
-    {
-        return "pending".to_string();
-    }
-    let fallback = NON_ALNUM_SPACE_RE
-        .replace_all(&text.to_lowercase(), "_")
-        .replace(' ', "_")
-        .trim_matches('_')
-        .to_string();
-    if fallback.is_empty() {
-        "unknown".to_string()
-    } else {
-        fallback
-    }
-}
-
 fn parse_parliament_date(val: Option<&Value>) -> Option<NaiveDate> {
-    let raw = val_to_str(val).trim().to_string();
-    if raw.is_empty()
-        || matches!(
-            raw.to_lowercase().as_str(),
-            "null" | "none" | "na" | "n/a" | "-" | "--"
-        )
-    {
+    let raw = val?.as_str()?.trim();
+    if raw.is_empty() {
         return None;
     }
-    if let Some(ist_dt) = parse_rfc3339_date_ist(&raw) {
-        return Some(ist_dt);
-    }
-    let head = raw
-        .split('T')
-        .next()
-        .unwrap_or(&raw)
-        .split(' ')
-        .next()
-        .unwrap_or(&raw)
-        .trim();
-    for fmt in [
-        "%Y-%m-%d", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%d-%b-%Y", "%d/%b/%Y",
-    ] {
-        if let Ok(dt) = NaiveDate::parse_from_str(head, fmt) {
-            return Some(dt);
-        }
-    }
-    for fmt in ["%d %b %Y", "%d %B %Y"] {
-        if let Ok(dt) = NaiveDate::parse_from_str(&raw, fmt) {
-            return Some(dt);
-        }
-    }
-    None
+    parse_reporting_date(raw)
+        .or_else(|| {
+            ["%d.%m.%Y", "%d-%b-%Y", "%d/%b/%Y", "%d %b %Y", "%d %B %Y"]
+                .iter()
+                .find_map(|fmt| NaiveDate::parse_from_str(raw, fmt).ok())
+        })
+        .or_else(|| {
+            [
+                "%d/%m/%Y %H:%M:%S%.f",
+                "%d/%m/%Y %H:%M",
+                "%d-%m-%Y %H:%M:%S%.f",
+                "%d-%m-%Y %H:%M",
+                "%d.%m.%Y %H:%M:%S%.f",
+                "%d.%m.%Y %H:%M",
+            ]
+            .iter()
+            .find_map(|fmt| {
+                NaiveDateTime::parse_from_str(raw, fmt)
+                    .ok()
+                    .map(|dt| dt.date())
+            })
+        })
 }
 
 fn parse_ls_imp_record_no(val: Option<&Value>) -> (Option<String>, Option<NaiveDate>) {
@@ -288,60 +260,53 @@ fn parse_ls_imp_record_no(val: Option<&Value>) -> (Option<String>, Option<NaiveD
     {
         return (None, None);
     }
-    if let Some(caps) = LS_IMP_DATE_RE.captures(&raw) {
-        let d = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
-        let mo = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
-        let y = caps.get(3).and_then(|m| m.as_str().parse::<i32>().ok());
-        let dt = match (y, mo, d) {
-            (Some(yr), Some(m), Some(day)) => NaiveDate::from_ymd_opt(yr, m, day),
-            _ => None,
-        };
-        return (Some(raw), dt);
-    }
-    if let Some(caps) = ANY_ISO_DATE_RE.captures(&raw) {
-        let y = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok());
-        let mo = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
-        let d = caps.get(3).and_then(|m| m.as_str().parse::<u32>().ok());
-        let dt = match (y, mo, d) {
-            (Some(yr), Some(m), Some(day)) => NaiveDate::from_ymd_opt(yr, m, day),
-            _ => None,
-        };
-        return (Some(raw), dt);
-    }
-    (Some(raw), None)
+    let date = LS_IMP_DATE_RE
+        .captures(&raw)
+        .and_then(|caps| parse_followup_date(&caps[1]));
+    (Some(raw), date)
+}
+
+fn parse_followup_date(raw: &str) -> Option<NaiveDate> {
+    ["%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%Y-%m-%d"]
+        .iter()
+        .find_map(|fmt| NaiveDate::parse_from_str(raw, fmt).ok())
+}
+
+fn recorded_action(
+    text: &str,
+    event: &Regex,
+    promise: Option<NaiveDate>,
+) -> Option<(NaiveDate, usize)> {
+    event.captures_iter(text).find_map(|caps| {
+        let start = caps.get(0)?.start();
+        // Inspect only nearby words, even on long unpunctuated PDF pages.
+        let from = text[..start]
+            .char_indices()
+            .rev()
+            .nth(120)
+            .map_or(0, |(i, _)| i);
+        let clause = text[from..start].rsplit(['.', ';', '!', '?', ',']).next()?;
+        let cleaned_may = MONTH_MAY_RE.replace_all(clause, " ");
+        let cleaned_clause = PENDING_ASSURANCE_LABEL_RE.replace_all(&cleaned_may, " ");
+        if INCOMPLETE_ACTION_RE.is_match(&cleaned_clause) {
+            return None;
+        }
+        parse_followup_date(&caps[1])
+            .filter(|&date| Some(date) != promise)
+            .map(|date| (date, start))
+    })
+}
+
+fn recorded_action_date(
+    text: &str,
+    event: &Regex,
+    promise: Option<NaiveDate>,
+) -> Option<NaiveDate> {
+    recorded_action(text, event, promise).map(|(date, _)| date)
 }
 
 fn parse_remarks_date(remarks: Option<&str>, promise_dt: Option<NaiveDate>) -> Option<NaiveDate> {
-    let raw = remarks?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    for caps in REMARKS_FULFILMENT_DATE_RE.captures_iter(raw) {
-        let candidate = if caps.get(1).is_some() {
-            let d = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
-            let mo = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
-            let y = caps.get(3).and_then(|m| m.as_str().parse::<i32>().ok());
-            match (y, mo, d) {
-                (Some(yr), Some(m), Some(day)) => NaiveDate::from_ymd_opt(yr, m, day),
-                _ => None,
-            }
-        } else {
-            let y = caps.get(4).and_then(|m| m.as_str().parse::<i32>().ok());
-            let mo = caps.get(5).and_then(|m| m.as_str().parse::<u32>().ok());
-            let d = caps.get(6).and_then(|m| m.as_str().parse::<u32>().ok());
-            match (y, mo, d) {
-                (Some(yr), Some(m), Some(day)) => NaiveDate::from_ymd_opt(yr, m, day),
-                _ => None,
-            }
-        };
-        if let Some(dt) = candidate {
-            if promise_dt.is_some_and(|pd| dt == pd) {
-                continue;
-            }
-            return Some(dt);
-        }
-    }
-    None
+    recorded_action_date(remarks?, &FULFILMENT_DATE_RE, promise_dt)
 }
 
 fn indian_fy_from_date(dt: Option<NaiveDate>, fallback_session: &str) -> String {
@@ -413,6 +378,13 @@ fn extract_minister_from_pdf(pdf_pages: &[Record]) -> Option<String> {
     }
 }
 
+fn pdf_page_number(rec: &Record, index: usize) -> u32 {
+    aiwatchdogs_core::numbers::to_int_opt(rec.get("page"))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or((index + 1) as u32)
+}
+
 fn extract_question_pdf_excerpt(pdf_pages: &[Record], subject: &str) -> (u32, String, usize) {
     if pdf_pages.is_empty() {
         return (1, String::new(), 0);
@@ -428,13 +400,7 @@ fn extract_question_pdf_excerpt(pdf_pages: &[Record], subject: &str) -> (u32, St
         .collect();
 
     for (i, rec) in pdf_pages.iter().enumerate() {
-        let idx = (i + 1) as u32;
-        let page_num = rec
-            .get("page")
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u32::try_from(p).ok())
-            .filter(|&p| p > 0)
-            .unwrap_or(idx);
+        let page_num = pdf_page_number(rec, i);
         let raw_txt = first_non_empty_val(rec, &["raw_text", "text"])
             .and_then(Value::as_str)
             .unwrap_or("");
@@ -515,74 +481,63 @@ fn strip_eoffice_stamps(page_text: &str) -> String {
     collapsed
 }
 
+#[derive(Default)]
+struct ImplementationReport {
+    chars: usize,
+    excerpt: String,
+    date: Option<NaiveDate>,
+    page: Option<u32>,
+}
+
 fn extract_ir_pdf_summary(
     pdf_pages: &[Record],
-) -> (&'static str, usize, usize, String, Option<NaiveDate>) {
-    let num_pages = pdf_pages.len();
-    if num_pages == 0 {
-        return ("ir_pdf_empty", 0, 0, String::new(), None);
-    }
-
-    let mut cleaned_pages: Vec<String> = Vec::new();
-    let mut total_chars = 0_usize;
-    for rec in pdf_pages {
+    promise_dt: Option<NaiveDate>,
+) -> ImplementationReport {
+    let mut report = ImplementationReport::default();
+    let mut best = 0;
+    for (index, rec) in pdf_pages.iter().enumerate() {
         let txt = first_non_empty_val(rec, &["raw_text", "text"])
             .and_then(Value::as_str)
             .unwrap_or("");
         let compact = strip_eoffice_stamps(txt);
-        total_chars += compact.chars().count();
-        if !compact.is_empty() {
-            cleaned_pages.push(compact);
+        report.chars += compact.chars().count();
+        if compact.is_empty() || best == 4 {
+            continue;
         }
-    }
 
-    if total_chars < MIN_READABLE_PDF_CHARS {
-        return (
-            "scanned_ir_pdf_no_text_layer",
-            num_pages,
-            total_chars,
-            String::new(),
-            None,
-        );
-    }
-
-    let combined = cleaned_pages.join(" ");
-    let mut extracted_date: Option<NaiveDate> = None;
-    if let Some(caps) = IR_FULFILMENT_DATE_RE.captures(&combined) {
-        if let (Some(d), Some(mo), Some(y)) = (caps.get(1), caps.get(2), caps.get(3)) {
-            if let (Ok(yr), Ok(m), Ok(day)) = (
-                y.as_str().parse::<i32>(),
-                mo.as_str().parse::<u32>(),
-                d.as_str().parse::<u32>(),
-            ) {
-                extracted_date = NaiveDate::from_ymd_opt(yr, m, day);
-            }
-        } else if let (Some(y), Some(mo), Some(d)) = (caps.get(4), caps.get(5), caps.get(6)) {
-            if let (Ok(yr), Ok(m), Ok(day)) = (
-                y.as_str().parse::<i32>(),
-                mo.as_str().parse::<u32>(),
-                d.as_str().parse::<u32>(),
-            ) {
-                extracted_date = NaiveDate::from_ymd_opt(yr, m, day);
-            }
+        // An explicit date of implementation/fulfilment (rank 4) outranks a bare
+        // "reply dated ..." reference (rank 3, which must not early-exit scanning),
+        // a section heading (rank 2), or a cover page (rank 1).
+        // Extract and cite only that page, scrubbing before taking a window.
+        let text = scrub_pii(&compact);
+        let (rank, offset, date) = if let Some((date, start)) =
+            recorded_action(&text, &IR_EXPLICIT_FULFILMENT_DATE_RE, promise_dt)
+        {
+            (4, start, Some(date))
+        } else if let Some((date, start)) = recorded_action(&text, &IR_REPLY_DATE_RE, promise_dt) {
+            (3, start, Some(date))
+        } else if let Some(section) = IR_SECTION_RE.find(&text) {
+            (2, section.start(), None)
+        } else {
+            (1, 0, None)
+        };
+        if rank <= best {
+            continue;
         }
+        best = rank;
+        let start = text[..offset].chars().count().saturating_sub(80);
+        let snippet = slice_scrubbed_char_window(&text, start, start + 420);
+        report.excerpt = clean_parliament_text(&snippet, Some(380));
+        report.page = Some(pdf_page_number(rec, index));
+        report.date = date;
     }
-
-    let scrubbed_combined = scrub_pii(&combined);
-    let snippet = if let Some(m_sec) = IR_SECTION_RE.find(&scrubbed_combined) {
-        let char_start = scrubbed_combined[..m_sec.start()].chars().count();
-        slice_scrubbed_char_window(&scrubbed_combined, char_start, char_start + 420)
-    } else {
-        slice_scrubbed_char_window(&scrubbed_combined, 0, 420)
-    };
-
-    (
-        "readable_ir_pdf",
-        num_pages,
-        total_chars,
-        clean_parliament_text(&snippet, Some(380)),
-        extracted_date,
-    )
+    if report.chars < MIN_READABLE_PDF_CHARS {
+        return ImplementationReport {
+            chars: report.chars,
+            ..Default::default()
+        };
+    }
+    report
 }
 
 fn unwrap_possible_json_records(records: &[Record]) -> Vec<Record> {
@@ -674,15 +629,16 @@ fn norm_qtype(val: Option<&Value>) -> String {
     if s.is_empty() {
         return String::new();
     }
-    if matches!(s.as_str(), "SQ" | "STARRED" | "STARRED QUESTION" | "S") || s.starts_with("STARRED")
-    {
+    if matches!(
+        s.as_str(),
+        "SQ" | "STARRED" | "STARRED QUESTION" | "STARRED QUESTIONS" | "S"
+    ) {
         return "SQ".to_string();
     }
     if matches!(
         s.as_str(),
-        "USQ" | "UNSTARRED" | "UNSTARRED QUESTION" | "U" | "US"
-    ) || s.starts_with("UNSTARRED")
-    {
+        "USQ" | "UNSTARRED" | "UNSTARRED QUESTION" | "UNSTARRED QUESTIONS" | "U" | "US"
+    ) {
         return "USQ".to_string();
     }
     s
@@ -711,31 +667,9 @@ fn is_placeholder_extension_text(s: &str) -> bool {
 }
 
 fn extract_int_opt(val: Option<&Value>) -> i64 {
-    let Some(v) = val else {
-        return 0;
-    };
-    if matches!(
-        v,
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)
-    ) {
-        return 0;
-    }
-    let parsed_opt = match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                trimmed.parse::<f64>().ok()
-            }
-        }
-        _ => None,
-    };
-    match parsed_opt {
-        Some(f) if f.is_finite() && f >= 0.0 && f <= (i64::MAX as f64) => f as i64,
-        _ => 0,
-    }
+    aiwatchdogs_core::numbers::to_int_opt(val)
+        .filter(|&n| n >= 0)
+        .unwrap_or_default()
 }
 
 fn extract_positive_int_opt(val: Option<&Value>) -> Option<i64> {
@@ -749,6 +683,49 @@ enum RowMatchOutcome<'a> {
     NotFound,
 }
 
+// The two registers use different identifiers. Infer the chamber only
+// when all available evidence agrees, including on fallback matches.
+fn assurance_house(spec: &Context, row: &Record) -> Option<&'static str> {
+    let reference = norm_ref(spec.get("assurance_ref"));
+    let mut rs = reference.starts_with("RS-")
+        || !norm_ref(spec.get("oassu_no")).is_empty()
+        || !norm_ref(row.get("oassuNo")).is_empty();
+    let mut ls = ["LS-", "SQ-", "USQ-"]
+        .iter()
+        .any(|prefix| reference.starts_with(prefix))
+        || !norm_ref(row.get("assuNo")).is_empty();
+    for fields in [spec, row] {
+        ls |= extract_int_opt(fields.get("loksabha")) > 0;
+        for field in ["house_code", "house"] {
+            match norm_ref(fields.get(field)).as_str() {
+                "LS" | "LOKSABHA" => ls = true,
+                "RS" | "RAJYASABHA" => rs = true,
+                _ => {}
+            }
+        }
+    }
+    match (rs, ls) {
+        (true, true) => None,
+        (true, false) => Some("RS"),
+        _ => Some("LS"),
+    }
+}
+
+fn question_number(value: Option<&Value>) -> String {
+    let raw = val_to_str(value);
+    let s = raw.trim();
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        let n = s.trim_start_matches('0');
+        if n.is_empty() {
+            "0".into()
+        } else {
+            n.into()
+        }
+    } else {
+        s.to_owned()
+    }
+}
+
 fn select_matching_assurance_rows<'a>(
     primary_rows: &'a [Record],
     spec: &Map<String, Value>,
@@ -757,26 +734,15 @@ fn select_matching_assurance_rows<'a>(
         return RowMatchOutcome::NotFound;
     }
 
-    let house_code = val_to_str(spec.get("house_code")).trim().to_uppercase();
     let target_ref = norm_ref(spec.get("assurance_ref"));
-    let target_oassu = {
-        let explicit = norm_ref(spec.get("oassu_no"));
-        if !explicit.is_empty() {
-            explicit
-        } else {
-            target_ref
-                .strip_prefix("RS-")
-                .unwrap_or(&target_ref)
-                .to_string()
-        }
-    };
-    let target_ls = if house_code != "RS" {
-        extract_int_opt(spec.get("loksabha"))
-    } else {
-        0
-    };
-    let target_session = val_to_str(spec.get("session")).trim().to_string();
-    let target_qno = val_to_str(spec.get("question_no")).trim().to_string();
+    let target_oassu = target_ref.strip_prefix("RS-").unwrap_or(&target_ref);
+    let explicit = norm_ref(spec.get("oassu_no"));
+    if !explicit.is_empty() && explicit.strip_prefix("RS-").unwrap_or(&explicit) != target_oassu {
+        return RowMatchOutcome::NotFound;
+    }
+    let target_ls = extract_int_opt(spec.get("loksabha"));
+    let target_session = question_number(spec.get("session"));
+    let target_qno = question_number(spec.get("question_no"));
     let target_qtype = norm_qtype(spec.get("question_type"));
     let target_member = MULTI_SPACE_RE
         .replace_all(&val_to_str(spec.get("member")), " ")
@@ -787,77 +753,48 @@ fn select_matching_assurance_rows<'a>(
     let mut fallback_matches: Vec<&'a Record> = Vec::new();
 
     for row in primary_rows {
-        let has_oassu = !norm_ref(row.get("oassuNo")).is_empty();
-        let has_assu = !norm_ref(row.get("assuNo")).is_empty();
-        let row_ls_num = extract_int_opt(row.get("loksabha"));
-        let row_house_raw = val_to_str(first_non_empty_val(row, &["house", "house_code"]))
-            .trim()
-            .to_uppercase();
-        let is_rs_row =
-            (has_oassu && !has_assu) || matches!(row_house_raw.as_str(), "RS" | "RAJYA SABHA");
-        let is_ls_row = (has_assu && !has_oassu)
-            || matches!(row_house_raw.as_str(), "LS" | "LOK SABHA")
-            || (!has_oassu && row_ls_num > 0);
+        let Some(house) = assurance_house(spec, row) else {
+            continue;
+        };
+        let row_ls = extract_int_opt(row.get("loksabha"));
+        let row_session = question_number(row.get("session"));
+        let row_qno = question_number(first_non_empty_val(row, &["qno", "qNo", "questionNo"]));
+        let row_qtype = norm_qtype(first_non_empty_val(
+            row,
+            &["qtype", "qType", "questionType"],
+        ));
 
-        if house_code == "RS" || (house_code.is_empty() && is_rs_row) {
-            if is_ls_row {
-                continue;
-            }
-            let row_oassu = norm_ref(row.get("oassuNo"));
-            let row_sess = val_to_str(row.get("session")).trim().to_string();
-            let row_qno = val_to_str(row.get("qno")).trim().to_string();
-            let row_qtype = norm_qtype(first_non_empty_val(row, &["qtype", "questionType"]));
-
-            if (!target_oassu.is_empty() && !row_oassu.is_empty() && row_oassu == target_oassu)
-                || (!target_ref.is_empty()
-                    && !row_oassu.is_empty()
-                    && (row_oassu == target_ref || format!("RS-{row_oassu}") == target_ref))
-            {
-                exact_matches.push(row);
-                continue;
-            }
-
-            let has_conflicting_id =
-                !row_oassu.is_empty() && (!target_oassu.is_empty() || !target_ref.is_empty());
-            if !has_conflicting_id
-                && !target_session.is_empty()
-                && !target_qno.is_empty()
-                && row_sess == target_session
-                && row_qno == target_qno
-                && (target_qtype.is_empty() || (!row_qtype.is_empty() && row_qtype == target_qtype))
-            {
-                fallback_matches.push(row);
-            }
+        // Exact references can stand alone, but cannot override contrary
+        // details from a different question or parliamentary session.
+        let conflicts = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
+        if (target_ls > 0 && row_ls > 0 && row_ls != target_ls)
+            || conflicts(&target_session, &row_session)
+            || conflicts(&target_qno, &row_qno)
+            || conflicts(&target_qtype, &row_qtype)
+        {
+            continue;
+        }
+        let (id, target) = if house == "RS" {
+            (norm_ref(row.get("oassuNo")), target_oassu)
         } else {
-            if is_rs_row {
-                continue;
-            }
-            let row_assu = norm_ref(row.get("assuNo"));
-            let row_ls = extract_int_opt(row.get("loksabha"));
-            let row_sess = val_to_str(row.get("session")).trim().to_string();
-            let row_qno = val_to_str(row.get("qno")).trim().to_string();
-            let row_qtype = norm_qtype(first_non_empty_val(row, &["qtype", "questionType"]));
-
-            if target_ls > 0 && row_ls > 0 && row_ls != target_ls {
-                continue;
-            }
-
-            if !target_ref.is_empty() && !row_assu.is_empty() && row_assu == target_ref {
+            (norm_ref(row.get("assuNo")), target_ref.as_str())
+        };
+        let row_ref = if house == "RS" {
+            id.strip_prefix("RS-").unwrap_or(&id)
+        } else {
+            &id
+        };
+        if !row_ref.is_empty() {
+            if row_ref == target {
                 exact_matches.push(row);
-                continue;
             }
-
-            let has_conflicting_id = !row_assu.is_empty() && !target_ref.is_empty();
-            if !has_conflicting_id
-                && !target_session.is_empty()
-                && !target_qno.is_empty()
-                && row_sess == target_session
-                && row_qno == target_qno
-                && (target_ls == 0 || row_ls == 0 || row_ls == target_ls)
-                && (target_qtype.is_empty() || (!row_qtype.is_empty() && row_qtype == target_qtype))
-            {
-                fallback_matches.push(row);
-            }
+        } else if !target_session.is_empty()
+            && row_session == target_session
+            && !target_qno.is_empty()
+            && row_qno == target_qno
+            && (target_qtype.is_empty() || row_qtype == target_qtype)
+        {
+            fallback_matches.push(row);
         }
     }
 
@@ -1000,8 +937,7 @@ fn evaluate_assurance(
     }
 
     if recorded_status == "dropped" {
-        let closed_elapsed = fulfillment_days.or(days_elapsed);
-        let severity = if closed_elapsed.is_some_and(|de| de > HIGH_PENDING_DAYS) {
+        let severity = if fulfillment_days.is_some_and(|de| de > HIGH_PENDING_DAYS) {
             Severity::Medium
         } else {
             Severity::Low
@@ -1237,22 +1173,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     };
 
-    let house_code = {
-        let s = val_to_str(spec.get("house_code")).trim().to_uppercase();
-        let has_oassu = !norm_ref(row.get("oassuNo")).is_empty();
-        let has_assu = !norm_ref(row.get("assuNo")).is_empty();
-        let row_house_raw = val_to_str(first_non_empty_val(row, &["house", "house_code"]))
-            .trim()
-            .to_uppercase();
-        if !s.is_empty() {
-            s
-        } else if (has_oassu && !has_assu) || matches!(row_house_raw.as_str(), "RS" | "RAJYA SABHA")
-        {
-            "RS".to_string()
-        } else {
-            "LS".to_string()
-        }
-    };
+    let house_code = assurance_house(spec, row).unwrap_or("LS").to_string();
     let house = if house_code == "RS" {
         "Rajya Sabha"
     } else {
@@ -1277,9 +1198,12 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         && scan_forbidden_terms(&secondary_url).is_empty())
     .then(|| secondary_url.clone());
     let question_type = {
-        let r = val_to_str(first_non_empty_val(row, &["qtype", "questionType"]))
-            .trim()
-            .to_string();
+        let r = val_to_str(first_non_empty_val(
+            row,
+            &["qtype", "qType", "questionType"],
+        ))
+        .trim()
+        .to_string();
         if !r.is_empty() {
             r
         } else {
@@ -1287,7 +1211,9 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     };
     let question_no = {
-        let r = val_to_str(row.get("qno")).trim().to_string();
+        let r = val_to_str(first_non_empty_val(row, &["qno", "qNo", "questionNo"]))
+            .trim()
+            .to_string();
         if !r.is_empty() {
             r
         } else {
@@ -1360,8 +1286,12 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let subject = clean_parliament_text(&subject_raw, Some(240));
 
-    let promise_dt = parse_parliament_date(row.get("date"))
-        .or_else(|| parse_parliament_date(spec.get("promise_date")));
+    let row_date_present = row.get("date").is_some_and(is_non_empty_val);
+    let promise_dt = if row_date_present {
+        parse_parliament_date(row.get("date"))
+    } else {
+        parse_parliament_date(spec.get("promise_date"))
+    };
     let promise_date_iso = promise_dt
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default();
@@ -1380,22 +1310,11 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let fiscal_year = indian_fy_from_date(promise_dt, &safe_session);
 
-    let raw_status_src = {
-        let r = val_to_str(row.get("status")).trim().to_string();
-        if !r.is_empty() {
-            r
-        } else {
-            val_to_str(spec.get("raw_status")).trim().to_string()
-        }
-    };
+    // The task records the catalog snapshot. Only the selected register
+    // row can attest to its status. Classify before shortening for display.
+    let raw_status_src = val_to_str(row.get("status"));
+    let recorded_status = normalize_recorded_status(&raw_status_src);
     let raw_status = clean_parliament_text(&raw_status_src, Some(60));
-    let recorded_status = normalize_recorded_status(if !raw_status.is_empty() {
-        &raw_status
-    } else {
-        spec.get("recorded_status")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    });
 
     let secondary_role_raw = val_to_str(spec.get("secondary_role")).trim().to_lowercase();
     let secondary_role: Option<&str> = match secondary_role_raw.as_str() {
@@ -1407,11 +1326,9 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut minister: Option<String> = None;
     let mut question_pdf_page: Option<u32> = None;
     let mut question_pdf_excerpt = String::new();
-    let mut secondary_pdf_pages = secondary_pages.len();
+    let secondary_pdf_pages = secondary_pages.len();
     let mut secondary_pdf_chars = 0_usize;
-    let mut ir_text_status = "";
-    let mut ir_excerpt = String::new();
-    let mut ir_extracted_date: Option<NaiveDate> = None;
+    let mut ir = ImplementationReport::default();
 
     if secondary_role == Some("question_pdf") && !secondary_pages.is_empty() {
         minister = extract_minister_from_pdf(&secondary_pages);
@@ -1420,20 +1337,20 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         question_pdf_excerpt = qex;
         secondary_pdf_chars = qchars;
     } else if secondary_role == Some("implementation_report_pdf") && !secondary_pages.is_empty() {
-        let (st, np, nc, ex, dt) = extract_ir_pdf_summary(&secondary_pages);
-        ir_text_status = st;
-        secondary_pdf_pages = np;
-        secondary_pdf_chars = nc;
-        ir_excerpt = ex;
-        ir_extracted_date = dt;
+        ir = extract_ir_pdf_summary(&secondary_pages, promise_dt);
+        secondary_pdf_chars = ir.chars;
     }
+    let ir_excerpt = &ir.excerpt;
 
     let raw_promise = val_to_str(first_non_empty_val(
         row,
         &["textOfAssurance", "extent", "assuranceText"],
     ));
     let mut original_promise = clean_parliament_text(&raw_promise, Some(460));
-    if original_promise.is_empty() && !question_pdf_excerpt.is_empty() {
+    let promise_pdf = safe_secondary_url
+        .as_ref()
+        .filter(|_| original_promise.is_empty() && !question_pdf_excerpt.is_empty());
+    if promise_pdf.is_some() {
         original_promise = question_pdf_excerpt.clone();
     }
     if original_promise.is_empty() {
@@ -1459,6 +1376,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             (!is_placeholder_extension_text(&s)).then_some(s)
         })
     };
+    let remarks = row.get("remarks").and_then(Value::as_str);
     let remarks_clean = {
         let s = clean_parliament_text(&val_to_str(row.get("remarks")), Some(280));
         if s.is_empty() {
@@ -1526,18 +1444,18 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             raw_status.as_str()
         };
         (
-            "no_implementation_statement",
+            "pending_in_register",
             format!(
-                "No Implementation Statement has been laid on the Table of the {house}{as_of_clause}; Digital Sansad still lists {assurance_ref} as {status_lbl} ({elapsed_clause}{ext_clause})."
+                "Digital Sansad lists {house} assurance {assurance_ref} as {status_lbl}{as_of_clause} ({elapsed_clause}{ext_clause})."
             ),
         )
     } else if recorded_status == "partly_implemented" {
         followup_date = imp_laid_date
-            .or(ir_extracted_date)
-            .or_else(|| parse_remarks_date(remarks_clean.as_deref(), promise_dt));
+            .or(ir.date)
+            .or_else(|| parse_remarks_date(remarks, promise_dt));
         fulfillment_days = compute_fulfillment_days(followup_date, &mut chronology_error);
         if secondary_role == Some("implementation_report_pdf") && !secondary_pages.is_empty() {
-            if ir_text_status == "readable_ir_pdf" && !ir_excerpt.is_empty() {
+            if !ir_excerpt.is_empty() {
                 (
                     "readable_ir_pdf",
                     format!(
@@ -1598,7 +1516,8 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             )
         }
     } else if recorded_status == "dropped" {
-        followup_date = parse_remarks_date(remarks_clean.as_deref(), promise_dt);
+        followup_date =
+            remarks.and_then(|text| recorded_action_date(text, &CLOSURE_DATE_RE, promise_dt));
         fulfillment_days = compute_fulfillment_days(followup_date, &mut chronology_error);
         let remark_clause = remarks_clean
             .as_deref()
@@ -1611,9 +1530,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
         (
             "dropped_by_committee",
-            format!(
-                "Assurance was closed as {status_lbl} without a laid Implementation Statement{remark_clause}."
-            ),
+            format!("Digital Sansad records the assurance as {status_lbl}{remark_clause}."),
         )
     } else if recorded_status == "fully_implemented" {
         let mut explicit_rs_date: Option<NaiveDate> = None;
@@ -1633,12 +1550,12 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
         followup_date = imp_laid_date
             .or(explicit_rs_date)
-            .or(ir_extracted_date)
-            .or_else(|| parse_remarks_date(remarks_clean.as_deref(), promise_dt));
+            .or(ir.date)
+            .or_else(|| parse_remarks_date(remarks, promise_dt));
         fulfillment_days = compute_fulfillment_days(followup_date, &mut chronology_error);
 
         if secondary_role == Some("implementation_report_pdf") && !secondary_pages.is_empty() {
-            if ir_text_status == "readable_ir_pdf" && !ir_excerpt.is_empty() {
+            if !ir_excerpt.is_empty() {
                 let date_clause = match (followup_date, fulfillment_days) {
                     (Some(fd), Some(fday)) => {
                         format!(", fulfilled in {fday} days ({})", fd.format("%Y-%m-%d"))
@@ -1848,16 +1765,24 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     );
     let safe_source_locator = neutral_text(&source_locator);
 
+    // Only pending assurances use the reporting cutoff as their action clock.
+    let elapsed_clause = if recorded_status == "pending" {
+        match (days_elapsed, as_of_iso.as_deref()) {
+            (Some(de), Some(a)) => format!("{de} days pending as of {a}"),
+            _ => "duration unrecorded".to_string(),
+        }
+    } else {
+        match (fulfillment_days, followup_date_iso.as_deref()) {
+            (Some(days), Some(date)) => format!("action on {date}, {days} days after the promise"),
+            (_, Some(date)) => format!("action on {date}"),
+            _ => "action date unrecorded".to_string(),
+        }
+    };
     if !flagged {
-        let elapsed_part = match (days_elapsed, as_of_iso.as_deref()) {
-            (Some(de), Some(a)) => format!(" ({de} days elapsed as of {a})"),
-            (Some(de), None) => format!(" ({de} days elapsed)"),
-            _ => String::new(),
-        };
         let orig_short = truncate_scrubbed_then_neutralize(&original_promise, 220, false);
         let cleared_summary = clean_parliament_text(
             &format!(
-                "P6 cleared {safe_house_code} {safe_assurance_ref} ({ministry}): Original promise ({safe_promise_date_iso}): \"{orig_short}\". Recorded status: {raw_status_display}{elapsed_part}. Follow-up: {followup_answer_clean}"
+                "P6 cleared {safe_house_code} {safe_assurance_ref} ({ministry}): Original promise ({safe_promise_date_iso}): \"{orig_short}\". Recorded status: {raw_status_display} ({elapsed_clause}). Follow-up: {followup_answer_clean}"
             ),
             Some(1200),
         );
@@ -1880,11 +1805,11 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             days_elapsed.unwrap_or(0)
         )
     } else if signal_category == "partly_implemented_assurance" {
-        let elapsed_txt = days_elapsed
-            .map(|d| format!("{d} days"))
-            .unwrap_or_else(|| "open".to_string());
+        let elapsed_txt = fulfillment_days
+            .map(|d| format!(" after {d} days"))
+            .unwrap_or_default();
         format!(
-            "{ministry} ({safe_house_code} {safe_assurance_ref}): partly implemented ({elapsed_txt}) — {subject_short}"
+            "{ministry} ({safe_house_code} {safe_assurance_ref}): partly implemented{elapsed_txt} — {subject_short}"
         )
     } else if signal_category == "dropped_without_fulfillment" {
         format!(
@@ -1916,12 +1841,6 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         )
     } else {
         String::new()
-    };
-    let elapsed_clause = match (days_elapsed, as_of_iso.as_deref()) {
-        (Some(de), Some(a)) => format!("{de} days elapsed as of {a}"),
-        (Some(de), None) => format!("{de} days elapsed"),
-        (None, Some(a)) => format!("checked as of {a}"),
-        (None, None) => "as-of date unrecorded".to_string(),
     };
     let ext_clause = if extensions_count > 0 || extension_upto.is_some() {
         let upto = extension_upto
@@ -1958,23 +1877,34 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     {
         let mut extra = Map::new();
         extra.insert("title".into(), json!("Original Promise"));
-        extra.insert(
-            "document".into(),
-            json!(format!(
-                "Digital Sansad {house} Assurances API ({safe_assurance_ref})"
-            )),
-        );
+        let (url, sha, page, document, locator) = if let Some(url) = promise_pdf {
+            (
+                url.clone(),
+                resolved_sec_sha.clone(),
+                question_pdf_page,
+                format!("{house} {safe_question_type} {safe_question_no} Official Answer PDF"),
+                format!(
+                    "{safe_assurance_ref} Question PDF p.{}",
+                    question_pdf_page.unwrap_or(1)
+                ),
+            )
+        } else {
+            (
+                primary_url.clone(),
+                primary_citation_sha.clone(),
+                None,
+                format!("Digital Sansad {house} Assurances API ({safe_assurance_ref})"),
+                format!("{house} {safe_assurance_ref} · {safe_promise_date_iso} · {ministry}"),
+            )
+        };
+        extra.insert("document".into(), json!(document));
         extra.insert("landing_url".into(), json!(portal_url));
         extra.insert("official_publisher".into(), json!(official_publisher));
-        extra.insert(
-            "source_locator".into(),
-            json!(format!(
-                "{house} {safe_assurance_ref} · {safe_promise_date_iso} · {ministry}"
-            )),
-        );
+        extra.insert("source_locator".into(), json!(locator));
         citations.push(Citation {
-            source_url: Some(primary_url.clone()),
-            source_sha256: primary_citation_sha.clone(),
+            source_url: Some(url),
+            source_sha256: sha,
+            page,
             role: Some("original_promise".to_string()),
             excerpt: Some(original_promise.clone()),
             extra,
@@ -1983,20 +1913,16 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     // Optional Citation 1b: Lok Sabha Question & Answer PDF
-    if secondary_role == Some("question_pdf")
-        && !secondary_url.is_empty()
-        && secondary_pdf_pages > 0
+    if let Some(url) = safe_secondary_url
+        .as_ref()
+        .filter(|_| secondary_role == Some("question_pdf") && !question_pdf_excerpt.is_empty())
     {
         let qpg = question_pdf_page.unwrap_or(1);
         let qpdf_prefix = minister
             .as_deref()
             .map(|m| format!("Minister: {m}. "))
             .unwrap_or_default();
-        let qpdf_body = if question_pdf_excerpt.is_empty() {
-            subject.as_str()
-        } else {
-            question_pdf_excerpt.as_str()
-        };
+        let qpdf_body = &question_pdf_excerpt;
         let mut extra = Map::new();
         extra.insert("title".into(), json!("Original Question & Answer PDF"));
         extra.insert(
@@ -2011,15 +1937,9 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "source_locator".into(),
             json!(format!("{safe_assurance_ref} Question PDF p.{qpg}")),
         );
-        let qpdf_cit_url = safe_secondary_url
-            .clone()
-            .unwrap_or_else(|| portal_url.clone());
-        let qpdf_cit_sha = safe_secondary_url
-            .as_ref()
-            .and_then(|_| resolved_sec_sha.clone());
         citations.push(Citation {
-            source_url: Some(qpdf_cit_url),
-            source_sha256: qpdf_cit_sha,
+            source_url: Some(url.clone()),
+            source_sha256: resolved_sec_sha.clone(),
             role: Some("original_question_pdf".to_string()),
             page: Some(qpg),
             excerpt: Some(clean_parliament_text(
@@ -2045,9 +1965,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             ),
             format!("As Of={}", as_of_iso.as_deref().unwrap_or("unrecorded")),
         ];
-        if let Some(de) = days_elapsed {
-            status_parts.push(format!("Elapsed={de} days (90-day norm)"));
-        }
+        status_parts.push(elapsed_clause.clone());
         if extensions_count > 0 {
             status_parts.push(format!("Extensions={extensions_count}"));
         }
@@ -2092,18 +2010,23 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     // Citation 3: Follow-Up / Implementation Statement
     {
-        let is_ir_pdf = secondary_role == Some("implementation_report_pdf")
-            && !secondary_url.is_empty()
-            && secondary_pdf_pages > 0;
-        let doc_title = if is_ir_pdf {
+        let has_ir_pdf_followup = matches!(
+            followup_text_status,
+            "readable_ir_pdf" | "scanned_ir_pdf_no_text_layer"
+        );
+        let is_ir_pdf = safe_secondary_url.is_some() && has_ir_pdf_followup;
+        let doc_title = if has_ir_pdf_followup {
             format!("Rajya Sabha Implementation Report PDF ({safe_assurance_ref})")
         } else if let Some(ref imp) = safe_imp_record_no {
             format!("Lok Sabha Implementation Statement {imp}")
         } else {
             format!("Digital Sansad Follow-Up Status ({safe_assurance_ref})")
         };
-        let loc = if is_ir_pdf {
-            format!("RS Implementation Report PDF ({safe_assurance_ref}, {secondary_pdf_pages}p)")
+        let loc = if has_ir_pdf_followup {
+            let page = ir.page.map(|n| format!(", p.{n}")).unwrap_or_default();
+            format!(
+                "RS Implementation Report PDF ({safe_assurance_ref}, {secondary_pdf_pages}p{page})"
+            )
         } else if let Some(ref imp) = safe_imp_record_no {
             format!("Implementation Statement {imp}")
         } else if let Some(ref a) = as_of_iso {
@@ -2122,22 +2045,21 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         extra.insert("official_publisher".into(), json!(official_publisher));
         extra.insert("source_locator".into(), json!(loc));
 
-        let ir_use_sec = is_ir_pdf && safe_secondary_url.is_some();
+        let (cit_url, cit_sha) = if has_ir_pdf_followup {
+            if is_ir_pdf {
+                (safe_secondary_url.clone(), resolved_sec_sha)
+            } else {
+                (None, None)
+            }
+        } else {
+            (Some(primary_url.clone()), primary_citation_sha.clone())
+        };
+
         citations.push(Citation {
-            source_url: Some(if ir_use_sec {
-                safe_secondary_url
-                    .clone()
-                    .unwrap_or_else(|| primary_url.clone())
-            } else {
-                primary_url.clone()
-            }),
-            source_sha256: if ir_use_sec {
-                resolved_sec_sha
-            } else {
-                primary_citation_sha.clone()
-            },
+            source_url: cit_url,
+            source_sha256: cit_sha,
             role: Some("follow_up_answer".to_string()),
-            page: if is_ir_pdf { Some(1) } else { None },
+            page: if has_ir_pdf_followup { ir.page } else { None },
             excerpt: Some(followup_answer_clean.clone()),
             extra,
             ..Default::default()
@@ -2249,6 +2171,491 @@ mod tests {
 
     fn rec(val: Value) -> Record {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn exact_assurance_ids_do_not_override_conflicting_question_details() {
+        for (house, id_key, reference, id) in [
+            ("RS", "oassuNo", "RS-260/84", "260/84"),
+            ("LS", "assuNo", "SQ-18/07/544", "SQ-18/07/544"),
+        ] {
+            let spec = rec(
+                json!({"house_code":house,"assurance_ref":reference,"session":"7","question_no":"544","question_type":"SQ"}),
+            );
+            for (field, wrong) in [
+                ("session", "8"),
+                ("qno", "543"),
+                ("qtype", "USQ"),
+                ("questionType", "Starredness"),
+            ] {
+                let mut row = rec(json!({id_key:id,"status":"PENDING"}));
+                row.insert(field.into(), json!(wrong));
+                assert!(
+                    matches!(
+                        select_matching_assurance_rows(&[row], &spec),
+                        RowMatchOutcome::NotFound
+                    ),
+                    "{house} {field}"
+                );
+            }
+            let row = rec(json!({id_key:id,"session":"07","qno":544,"qtype":"Starred Question"}));
+            assert!(matches!(
+                select_matching_assurance_rows(&[row], &spec),
+                RowMatchOutcome::Matched(..)
+            ));
+        }
+    }
+
+    #[test]
+    fn house_and_register_columns_must_resolve_to_the_same_chamber() {
+        let rs = rec(json!({"assurance_ref":"RS-260/84","session":"260","question_no":"1718"}));
+        for row in [
+            json!({"house":"LS","qno":"1718","session":260}),
+            json!({"oassuNo":"260/84","assuNo":"LS-123"}),
+            json!({"oassuNo":"260/84","house":"Rajya Sabha","house_code":"LS"}),
+        ] {
+            assert!(matches!(
+                select_matching_assurance_rows(&[rec(row)], &rs),
+                RowMatchOutcome::NotFound
+            ));
+        }
+        let bad = rec(json!({"house_code":"RS","assurance_ref":"RS-260/84","oassu_no":"260/99"}));
+        assert!(matches!(
+            select_matching_assurance_rows(&[rec(json!({"oassuNo":"260/99"}))], &bad),
+            RowMatchOutcome::NotFound
+        ));
+    }
+
+    #[test]
+    fn extension_counts_and_lok_sabha_numbers_require_exact_integers() {
+        for v in [
+            json!(2.9),
+            json!("3.2"),
+            json!("9223372036854775808"),
+            json!(-2),
+        ] {
+            assert_eq!(extract_int_opt(Some(&v)), 0);
+        }
+        assert_eq!(extract_int_opt(Some(&json!("02"))), 2);
+        assert_eq!(extract_int_opt(Some(&json!(2.0))), 2);
+    }
+
+    #[test]
+    fn pinned_register_queries_and_statuses_match_the_catalog() {
+        // Build the lookup row from the URL independently of the task's
+        // identity. No primary response or follow-up PDF is requested.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/parliaments-to-do-list.json");
+        let project: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let tasks = project["tasks"].as_array().unwrap();
+        assert!(!tasks.is_empty());
+        for task in tasks {
+            let p = &task["payload"];
+            let spec = p["context"]["parliaments_to_do_list"].as_object().unwrap();
+            assert_eq!(
+                normalize_recorded_status(spec["raw_status"].as_str().unwrap()),
+                spec["recorded_status"].as_str().unwrap(),
+                "{}",
+                task["id"]
+            );
+            assert!(parse_parliament_date(spec.get("promise_date")).is_some());
+            let url = url::Url::parse(p["retrieval_url"].as_str().unwrap()).unwrap();
+            let mut row = Record::new();
+            for (key, value) in url.query_pairs() {
+                let field = match key.as_ref() {
+                    "qNo" | "qType" | "loksabha" | "session" => key.as_ref(),
+                    "sessionFrom" | "sessionTo" => "session",
+                    _ => continue,
+                };
+                if let Some(previous) = row.insert(field.to_owned(), json!(value)) {
+                    assert_eq!(previous, json!(value));
+                }
+            }
+            assert!(
+                matches!(
+                    select_matching_assurance_rows(&[row], spec),
+                    RowMatchOutcome::Matched(..)
+                ),
+                "{}",
+                task["id"]
+            );
+        }
+    }
+
+    #[test]
+    fn only_established_register_statuses_can_decide_an_assurance() {
+        let ctx = rec(json!({"as_of_date":"2025-01-01","parliaments_to_do_list":{
+            "assurance_ref":"LS-101","house_code":"LS","raw_status":"PENDING",
+            "recorded_status":"pending","ministry":"Finance"
+        }}));
+        for status in [
+            Value::Null,
+            json!(""),
+            json!("DROP REQUEST PENDING"),
+            json!("NOT YET DROPPED"),
+            json!("NO LONGER PENDING"),
+            json!("DEPARTMENT IMPLEMENTATION NOTE"),
+            json!("PROPOSED TO BE PARTLY IMPLEMENTED"),
+            json!("PENDING?"),
+        ] {
+            let row = rec(json!({"assuNo":"LS-101","status":status,"date":"2024-01-01"}));
+            let out = run_p6(&[row], &ctx).unwrap();
+            assert_eq!(out.unevaluable_count, 1, "{status}");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 0);
+        }
+        for (raw, expected) in [
+            ("PENDING", "pending"),
+            ("FIMP", "fully_implemented"),
+            ("Fully Implemented", "fully_implemented"),
+            ("DROPPED", "dropped"),
+            ("PARTLY IMPLEMENTED", "partly_implemented"),
+            ("PARTLY IMPLEMENTED (PENDING)", "partly_implemented"),
+            ("DROPPED (PENDING CONFIRMATION)", "dropped"),
+        ] {
+            assert_eq!(normalize_recorded_status(raw), expected);
+        }
+    }
+
+    #[test]
+    fn parliamentary_dates_require_the_entire_value_and_a_valid_time() {
+        for raw in [
+            "2024-01-01T29:70:00",
+            "2024-01-01Tbad",
+            "2024-01-01 revised",
+            "03/01/2024 tentative",
+            "2024-01-01 25:05",
+            "2024-01-01T00:00:00+27:00",
+        ] {
+            assert!(parse_parliament_date(Some(&json!(raw))).is_none(), "{raw}");
+        }
+        for raw in [
+            "2024-04-01T05:00:00",
+            "01/04/2024 11:05",
+            "01.04.2024",
+            "01-Apr-2024",
+            "1 April 2024",
+            "2024-03-31T19:00:00Z",
+        ] {
+            assert_eq!(
+                parse_parliament_date(Some(&json!(raw))),
+                NaiveDate::from_ymd_opt(2024, 4, 1),
+                "{raw}"
+            );
+        }
+        let row = rec(json!({"assuNo":"LS-100","status":"PENDING","date":"2024-01-01T25:01:00"}));
+        let ctx = rec(
+            json!({"as_of_date":"2025-01-01","parliaments_to_do_list":{"assurance_ref":"LS-100","house_code":"LS","ministry":"Finance"}}),
+        );
+        assert_eq!(run_p6(&[row], &ctx).unwrap().unevaluable_count, 1);
+    }
+
+    #[test]
+    fn parliamentary_dates_require_an_affirmative_completed_action() {
+        for text in [
+            "The statement was not laid on 06/02/2024.",
+            "The assurance will be fulfilled on 2024-03-10.",
+            "Implementation Report: original question dated 01/03/2024.",
+            "To be laid on 20/02/2024 after approval.",
+            "Action taken is pending until 20/02/2024.",
+            "Implementation statement not issued as of 20/02/2024.",
+            "The statement was laid on 100/03/2024.",
+        ] {
+            assert_eq!(parse_remarks_date(Some(text), None), None, "{text}");
+            let page = rec(json!({"text":format!("House committee progress note. {text}")}));
+            assert_eq!(extract_ir_pdf_summary(&[page], None).date, None, "{text}");
+        }
+        let expected = NaiveDate::from_ymd_opt(2024, 3, 10);
+        assert_eq!(
+            parse_remarks_date(
+                Some("Not laid on 01/03/2024. Laid before the House on 10/03/2024."),
+                None
+            ),
+            expected
+        );
+        assert_eq!(
+            parse_remarks_date(Some("Implemented on 2024-03-10"), None),
+            expected
+        );
+        assert_eq!(
+            parse_ls_imp_record_no(Some(&json!("SS-1/28/10.03.2024"))).1,
+            expected
+        );
+        assert_eq!(
+            parse_ls_imp_record_no(Some(&json!("SS-1/28/110.03.2024"))).1,
+            None
+        );
+        assert_eq!(
+            parse_ls_imp_record_no(Some(&json!("SS-1/28/2024-03-10"))).1,
+            expected
+        );
+    }
+
+    #[test]
+    fn an_ir_caption_cannot_borrow_a_date_from_the_next_page() {
+        let pages = [
+            rec(json!({"text":"Ministry of Health, statement before the House. Laid on"})),
+            rec(json!({"text":"02/02/2024. Original question and background."})),
+        ];
+        assert_eq!(extract_ir_pdf_summary(&pages, None).date, None);
+    }
+
+    #[test]
+    fn malformed_row_date_does_not_fall_back_to_spec_promise_date() {
+        let row = rec(json!({
+            "assuNo": "LS-BADDATE-1",
+            "status": "PENDING",
+            "date": "2024-01-01T25:01:00"
+        }));
+        let ctx = rec(json!({
+            "as_of_date": "2025-01-01",
+            "parliaments_to_do_list": {
+                "assurance_ref": "LS-BADDATE-1",
+                "house_code": "LS",
+                "ministry": "Finance",
+                "promise_date": "2024-01-01"
+            }
+        }));
+        let out = run_p6(&[row], &ctx).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(
+            out.engine_meta.get("reason"),
+            Some(&json!("missing_promise_date"))
+        );
+
+        // Missing/empty row.date may still fall back to spec.promise_date.
+        let row_empty = rec(json!({
+            "assuNo": "LS-BADDATE-1",
+            "status": "PENDING",
+            "date": ""
+        }));
+        let out_ok = run_p6(&[row_empty], &ctx).unwrap();
+        assert_eq!(out_ok.leads.len(), 1);
+    }
+
+    #[test]
+    fn ir_pdf_ignores_promise_reply_date_and_does_not_early_exit_on_bare_reply_dated() {
+        let promise = NaiveDate::from_ymd_opt(2024, 1, 1);
+        let pages_same_date = vec![
+            rec(
+                json!({"document":"secondary","page":1,"text":"Implementation Report in pursuance of reply dated 01/01/2024 to RS USQ No. 100."}),
+            ),
+            rec(
+                json!({"document":"secondary","page":2,"text":"Action taken: the promised portal was fulfilled on 01/11/2024 and laid before the House."}),
+            ),
+        ];
+        let ir = extract_ir_pdf_summary(&pages_same_date, promise);
+        assert_eq!(ir.date, NaiveDate::from_ymd_opt(2024, 11, 1));
+        assert_eq!(ir.page, Some(2));
+
+        // Even when page 1 has a different "reply dated" (interim reply), page 2's explicit
+        // fulfillment date must still be found (no early exit on bare reply dated).
+        let pages_interim = vec![
+            rec(
+                json!({"document":"secondary","page":1,"text":"Reference: interim ministry reply dated 15/01/2024 regarding committee query."}),
+            ),
+            rec(
+                json!({"document":"secondary","page":2,"text":"Final action taken: assurance fulfilled on 01/11/2024."}),
+            ),
+        ];
+        let ir2 = extract_ir_pdf_summary(&pages_interim, promise);
+        assert_eq!(ir2.date, NaiveDate::from_ymd_opt(2024, 11, 1));
+        assert_eq!(ir2.page, Some(2));
+
+        // End-to-end: reply dated <promise_dt> on page 1 must NOT falsely clear as 0-day fulfillment!
+        let ctx = rec(json!({
+            "as_of_date": "2025-03-01",
+            "retrieval_url": "https://sansad.in/assurances",
+            "secondary_url": "https://sansad.in/ir.pdf",
+            "expected_sha256": "a".repeat(64),
+            "secondary_expected_sha256": "b".repeat(64),
+            "parliaments_to_do_list": {
+                "assurance_ref": "RS-260/99",
+                "house_code": "RS",
+                "ministry": "Health",
+                "secondary_role": "implementation_report_pdf"
+            }
+        }));
+        let records = vec![
+            rec(json!({"oassuNo":"260/99","status":"FIMP","date":"2024-01-01"})),
+            pages_same_date[0].clone(),
+            pages_same_date[1].clone(),
+        ];
+        let out = run_p6(&records, &ctx).unwrap();
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("fulfillment_days"),
+            Some(&json!(305))
+        );
+    }
+
+    #[test]
+    fn month_may_and_pending_assurance_label_do_not_reject_completed_dates() {
+        let expected = NaiveDate::from_ymd_opt(2024, 5, 20);
+        for text in [
+            "Statement of 15 May 2024 laid on 20/05/2024.",
+            "Report for May 2024 fulfilled on 20/05/2024.",
+            "Pending assurance: laid on 20/05/2024.",
+            "The pending assurance was fulfilled on 20/05/2024.",
+        ] {
+            assert_eq!(parse_remarks_date(Some(text), None), expected, "{text}");
+        }
+        // Modal "may" and genuinely pending actions must still be rejected.
+        for bad in [
+            "The assurance may be fulfilled on 20/05/2024.",
+            "Pending assurance will be laid on 20/05/2024.",
+            "Pending approval laid on 20/05/2024.",
+        ] {
+            assert_eq!(parse_remarks_date(Some(bad), None), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ir_pdf_citation_without_safe_secondary_url_never_attributes_to_primary_api() {
+        let pri_sha = "a".repeat(64);
+        let ctx = rec(json!({
+            "as_of_date": "2025-03-01",
+            "retrieval_url": "https://sansad.in/assurances",
+            "expected_sha256": pri_sha,
+            "parliaments_to_do_list": {
+                "assurance_ref": "RS-260/88",
+                "house_code": "RS",
+                "ministry": "Health",
+                "secondary_role": "implementation_report_pdf"
+            }
+        }));
+        let records = vec![
+            rec(json!({"oassuNo":"260/88","status":"FIMP","date":"2024-01-01"})),
+            rec(
+                json!({"document":"secondary","page":3,"text":"Action taken: the promised survey was fulfilled on 01/11/2024 and laid before the House."}),
+            ),
+        ];
+        let out = run_p6(&records, &ctx).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        let cite = out.leads[0]
+            .citations
+            .iter()
+            .find(|c| c.role.as_deref() == Some("follow_up_answer"))
+            .unwrap();
+        assert_eq!(
+            cite.source_url, None,
+            "IR PDF quotation without safe_secondary_url must not cite primary register API"
+        );
+        assert_eq!(
+            cite.source_sha256, None,
+            "IR PDF quotation without safe_secondary_url must not bind primary SHA-256"
+        );
+        assert_eq!(cite.page, Some(3));
+    }
+
+    #[test]
+    fn proposed_or_dropped_dates_cannot_clear_a_fully_implemented_entry() {
+        let ctx = rec(
+            json!({"as_of_date":"2025-01-01","parliaments_to_do_list":{"assurance_ref":"LS-1","house_code":"LS","ministry":"Finance"}}),
+        );
+        for remarks in [
+            "The statement was not laid on 10/01/2024.",
+            "Dropped on 10/01/2024.",
+        ] {
+            let row = rec(
+                json!({"assuNo":"LS-1","date":"2024-01-01","status":"FULLY IMPLEMENTED","impRecordNo":"SS-1/12","remarks":remarks}),
+            );
+            let out = run_p6(&[row], &ctx).unwrap();
+            assert_eq!(out.cleared_count, 0);
+            assert_eq!(out.unevaluable_count, 1);
+        }
+        let row = rec(
+            json!({"assuNo":"LS-1","date":"2024-01-01","status":"FULLY IMPLEMENTED","impRecordNo":"SS-1/12","remarks":format!("{} Laid on 10/01/2024.", "Background. ".repeat(30))}),
+        );
+        let out = run_p6(&[row], &ctx).unwrap();
+        assert_eq!(out.cleared_count, 1);
+    }
+
+    #[test]
+    fn an_implementation_citation_tracks_the_page_with_the_answer() {
+        let sha = "b".repeat(64);
+        let url = "https://sansad.in/implementation.pdf";
+        let ctx = rec(json!({"as_of_date":"2025-03-01",
+            "retrieval_url":"https://sansad.in/assurances","secondary_url":url,
+            "expected_sha256":"a".repeat(64),"secondary_expected_sha256":sha,
+            "parliaments_to_do_list":{"assurance_ref":"RS-260/84","house_code":"RS","ministry":"Health","secondary_role":"implementation_report_pdf"}
+        }));
+        let records = vec![
+            rec(json!({"oassuNo":"260/84","status":"FIMP","date":"2024-01-01"})),
+            rec(
+                json!({"document":"secondary","page":1,"text":"Implementation Report. Index of reports and members."}),
+            ),
+            rec(
+                json!({"document":"secondary","page":"7","text":"Action taken. The promised survey was fulfilled on 01/11/2024 and the results were published."}),
+            ),
+            rec(json!({"document":"secondary","page":8,"text":"Next unrelated ministry."})),
+        ];
+        let out = crate::registry::run_engine("P6", &records, &ctx).unwrap();
+        let cite = out.leads[0]
+            .citations
+            .iter()
+            .find(|c| c.role.as_deref() == Some("follow_up_answer"))
+            .unwrap();
+        assert_eq!(cite.page, Some(7));
+        assert_eq!(cite.source_url.as_deref(), Some(url));
+        assert_eq!(cite.source_sha256.as_ref(), Some(&sha));
+        assert!(cite.extra["source_locator"]
+            .as_str()
+            .unwrap()
+            .contains("p.7"));
+        let excerpt = cite.excerpt.as_deref().unwrap();
+        assert!(excerpt.contains("promised survey"));
+        assert!(!excerpt.contains("Index of reports") && !excerpt.contains("Next unrelated"));
+        let scanned = vec![
+            records[0].clone(),
+            rec(json!({"document":"secondary","page":7,"text":""})),
+        ];
+        let out = run_p6(&scanned, &ctx).unwrap();
+        let cite = out.leads[0]
+            .citations
+            .iter()
+            .find(|c| c.role.as_deref() == Some("follow_up_answer"))
+            .unwrap();
+        assert_eq!(cite.page, None);
+    }
+
+    #[test]
+    fn question_pdf_fallback_is_never_attributed_to_the_assurance_api() {
+        let url = "https://sansad.in/question.pdf";
+        let sha = "b".repeat(64);
+        let ctx = rec(json!({"as_of_date":"2025-03-01",
+            "retrieval_url":"https://sansad.in/assurances","secondary_url":url,
+            "expected_sha256":"a".repeat(64),"secondary_expected_sha256":sha,
+            "parliaments_to_do_list":{"assurance_ref":"LS-201","house_code":"LS","ministry":"Health","secondary_role":"question_pdf"}
+        }));
+        let records = vec![
+            rec(json!({"assuNo":"LS-201","status":"PENDING","date":"2024-01-01"})),
+            rec(
+                json!({"document":"secondary","page":"6","text":"ANSWER: The Ministry will publish the final survey."}),
+            ),
+        ];
+        let out = crate::registry::run_engine("P6", &records, &ctx).unwrap();
+        let cites = &out.leads[0].citations;
+        for role in ["original_promise", "original_question_pdf"] {
+            let cite = cites
+                .iter()
+                .find(|c| c.role.as_deref() == Some(role))
+                .unwrap();
+            assert_eq!(cite.page, Some(6));
+            assert_eq!(cite.source_url.as_deref(), Some(url));
+            assert_eq!(cite.source_sha256.as_ref(), Some(&sha));
+        }
+        let status = cites
+            .iter()
+            .find(|c| c.role.as_deref() == Some("recorded_status"))
+            .unwrap();
+        assert_eq!(
+            status.source_url.as_deref(),
+            Some("https://sansad.in/assurances")
+        );
+        assert_eq!(status.page, None);
     }
 
     #[test]
@@ -2690,6 +3097,47 @@ mod tests {
         let out_cross = run_p6(&ls_only, &ctx_cross).expect("p6 no cross-house");
         assert!(out_cross.leads.is_empty());
         assert_eq!(out_cross.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn a_cutoff_does_not_date_an_action_or_prove_a_statement_is_absent() {
+        let mut ctx = Context::new();
+        ctx.insert("as_of_date".into(), json!("2026-01-01"));
+        ctx.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref":"LS-12","house_code":"LS","ministry":"Railways"
+            }),
+        );
+        for status in ["DROPPED", "PARTLY IMPLEMENTED", "PENDING"] {
+            let out = run_p6(
+                &[rec(json!({"assuNo":"LS-12", "date":"2024-01-01",
+                "status":status,"impRecordNo":"712 dated 15/01/2024"}))],
+                &ctx,
+            )
+            .unwrap();
+            let lead = &out.leads[0];
+            assert!(
+                !lead.summary.contains("without a laid")
+                    && !lead.summary.contains("No Implementation Statement"),
+                "{}",
+                lead.summary
+            );
+            if status == "DROPPED" {
+                assert_eq!(lead.severity, Severity::Low);
+                assert_eq!(lead.anomaly_metrics["fulfillment_days"], Value::Null);
+            }
+            if status == "PARTLY IMPLEMENTED" {
+                assert!(!lead.title.contains("731 days"), "{}", lead.title);
+            }
+            if status != "PENDING" {
+                assert!(
+                    !lead.summary.contains("731 days elapsed"),
+                    "{}",
+                    lead.summary
+                );
+            }
+        }
     }
 
     #[test]
@@ -3305,7 +3753,7 @@ mod tests {
             "page": 1,
             "raw_text": format!("Action Taken: {pii_pad}Prevention of Corruption Act 1988 Aadhaar 2345 6789 0123")
         }))];
-        let (_, _, _, exc, _) = extract_ir_pdf_summary(&ir_pages);
+        let exc = extract_ir_pdf_summary(&ir_pages, None).excerpt;
         assert!(!exc.contains("2345 6789"), "Aadhaar prefix leaked: {exc}");
         assert!(
             scan_forbidden_terms(&exc).is_empty(),

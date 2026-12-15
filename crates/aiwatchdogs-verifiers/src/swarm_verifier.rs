@@ -19,12 +19,14 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use url::Url;
 
+#[cfg(test)]
+use crate::reading_verifier::MAX_EXTRACTION_ROWS;
 use crate::reading_verifier::{
     collapse_valid_digit_commas, extract_numeric_token_spans, extract_numeric_tokens,
     extract_scale_multipliers_in_text, first_nonempty_str, norm_quote_matches_text, norm_text,
-    round2, round4, sanitize_nul_chars_checked, to_float, try_unit_to_inr_multiplier,
-    unwrap_extraction_wrapper, within_tol, DEFAULT_ABS_TOLERANCE, DEFAULT_REL_TOLERANCE,
-    MAX_EXTRACTION_ROWS, MAX_FORBIDDEN_TERM_SCAN_DEPTH,
+    normalize_reading_rows, round2, round4, sanitize_nul_chars_checked, to_float,
+    try_unit_to_inr_multiplier, unwrap_extraction_wrapper, within_tol, DEFAULT_ABS_TOLERANCE,
+    DEFAULT_REL_TOLERANCE, MAX_FORBIDDEN_TERM_SCAN_DEPTH,
 };
 use crate::VerificationOutcome;
 
@@ -1687,14 +1689,29 @@ fn extract_col_sums(val: Option<&Value>) -> BTreeMap<String, f64> {
     out
 }
 
-fn row_page_opt(row: &Map<String, Value>, sub: &Value) -> Option<i64> {
-    let raw = row.get("page").or_else(|| sub.get("page"))?;
-    if raw.is_boolean() {
+fn positive_page_value(raw: Option<&Value>) -> Option<i64> {
+    let val = raw?;
+    if val.is_boolean() || val.is_null() {
         return None;
     }
-    let p = raw.as_i64()?;
-    let _ = usize::try_from(p).ok().filter(|&v| v >= 1)?;
+    let p = val.as_i64()?;
+    usize::try_from(p).ok().filter(|&v| v >= 1)?;
     Some(p)
+}
+
+fn single_page_array_value(raw: Option<&Value>) -> Option<i64> {
+    let arr = raw?.as_array()?;
+    if arr.len() != 1 {
+        return None;
+    }
+    positive_page_value(arr.first())
+}
+
+fn row_page_opt(row: &Map<String, Value>, sub: &Value) -> Option<i64> {
+    positive_page_value(row.get("page"))
+        .or_else(|| positive_page_value(sub.get("page")))
+        .or_else(|| positive_page_value(sub.get("evidence_page")))
+        .or_else(|| single_page_array_value(sub.get("pages")))
 }
 
 fn decode_unreserved_percent(input: &str) -> String {
@@ -1831,6 +1848,8 @@ fn compute_row_column_sums(rows: &[&Map<String, Value>]) -> BTreeMap<String, f64
 fn is_blank_or_null_val(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => true,
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Object(o)) => o.is_empty(),
         Some(Value::String(s)) => s.trim().is_empty(),
         _ => false,
     }
@@ -1929,8 +1948,16 @@ pub fn verify_generalized_reading_agreement(
         Err(msg) => return fail_quorum(vec![format!("reader2: {msg}")], [0, 0]),
     };
 
-    let r1_unwrapped = unwrap_extraction_wrapper(&r1_sanitized);
-    let r2_unwrapped = unwrap_extraction_wrapper(&r2_sanitized);
+    let mut r1_unwrapped = unwrap_extraction_wrapper(&r1_sanitized).clone();
+    let mut r2_unwrapped = unwrap_extraction_wrapper(&r2_sanitized).clone();
+    for (reader, extraction) in [
+        ("reader1", &mut r1_unwrapped),
+        ("reader2", &mut r2_unwrapped),
+    ] {
+        if let Err(err) = normalize_reading_rows(extraction) {
+            return fail_quorum(vec![format!("{reader}: {err}")], [0, 0]);
+        }
+    }
     let r1 = &r1_unwrapped;
     let r2 = &r2_unwrapped;
 
@@ -1963,37 +1990,28 @@ pub fn verify_generalized_reading_agreement(
         _ => {}
     }
 
-    let clean_type = context
-        .get("document_type")
+    let setting = |key: &str| {
+        context
+            .get(key)
+            .or_else(|| context.get("reading").and_then(|r| r.get(key)))
+    };
+    let clean_type = setting("document_type")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "public_record".to_string());
-    let abs_tol = context
-        .get("abs_tolerance")
+    let abs_tol = setting("abs_tolerance")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(DEFAULT_ABS_TOLERANCE);
-    let rel_tol = context
-        .get("rel_tolerance")
+    let rel_tol = setting("rel_tolerance")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(DEFAULT_REL_TOLERANCE);
 
-    // Check raw `rows` array length BEFORE filtering/allocating (`VB-H42`).
+    // Type, size and every element have been checked before matching.
     let raw_rows_1 = r1.get("rows").and_then(Value::as_array);
     let raw_rows_2 = r2.get("rows").and_then(Value::as_array);
-    let raw_n1 = raw_rows_1.map_or(0, Vec::len);
-    let raw_n2 = raw_rows_2.map_or(0, Vec::len);
-    if raw_n1 > MAX_EXTRACTION_ROWS || raw_n2 > MAX_EXTRACTION_ROWS {
-        return fail_quorum(
-            vec![format!(
-                "Row count exceeds maximum {MAX_EXTRACTION_ROWS} rows per document ({raw_n1} vs {raw_n2})."
-            )],
-            [raw_n1, raw_n2],
-        );
-    }
-
     let rows_1: Vec<&Map<String, Value>> = raw_rows_1
         .map(|a| a.iter().filter_map(Value::as_object).collect())
         .unwrap_or_default();
@@ -2043,9 +2061,7 @@ pub fn verify_generalized_reading_agreement(
     }
 
     let parse_ctx_fields = |key: &str| -> BTreeSet<String> {
-        context
-            .get(key)
-            .or_else(|| context.get("reading").and_then(|r| r.get(key)))
+        setting(key)
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -2058,16 +2074,56 @@ pub fn verify_generalized_reading_agreement(
     };
     let ctx_required_fields = parse_ctx_fields("required_fields");
     let ctx_numeric_fields = parse_ctx_fields("numeric_fields");
-    let ctx_expected_gt: BTreeSet<String> = context
-        .get("expected_grand_total")
-        .or_else(|| {
-            context
-                .get("reading")
-                .and_then(|r| r.get("expected_grand_total"))
-        })
+    let ctx_expected_gt: BTreeSet<String> = setting("expected_grand_total")
         .and_then(Value::as_object)
         .map(|m| m.keys().map(|k| k.trim().to_string()).collect())
         .unwrap_or_default();
+    // Absence on both sides is not affirmative evidence. Null is allowed
+    // for a genuinely unprinted, non-monetary column beside a printed one.
+    for (reader, rows) in [("reader1", &rows_1), ("reader2", &rows_2)] {
+        for (idx, row) in rows.iter().enumerate() {
+            let nullable = |key: &str| {
+                row.get(key) == Some(&Value::Null)
+                    && ctx_numeric_fields.contains(key)
+                    && !matches!(key, "amount_printed" | "amount_inr")
+                    && !ctx_expected_gt.contains(key)
+            };
+            if let Some(key) = ctx_required_fields
+                .iter()
+                .find(|key| is_blank_or_null_val(row.get(*key)) && !nullable(key))
+            {
+                return fail_quorum(
+                    vec![format!(
+                        "{reader} rows[{idx}] missing required field '{key}'."
+                    )],
+                    [n1, n2],
+                );
+            }
+            let mut printed = false;
+            for key in &ctx_numeric_fields {
+                if nullable(key) {
+                    continue;
+                }
+                if row.get(key).and_then(to_float).is_none() {
+                    return fail_quorum(
+                        vec![format!(
+                            "{reader} rows[{idx}] missing valid numeric field '{key}'."
+                        )],
+                        [n1, n2],
+                    );
+                }
+                printed = true;
+            }
+            if !ctx_numeric_fields.is_empty() && !printed {
+                return fail_quorum(
+                    vec![format!(
+                        "{reader} rows[{idx}] has no declared numeric value."
+                    )],
+                    [n1, n2],
+                );
+            }
+        }
+    }
     let has_explicit_schema = !ctx_required_fields.is_empty() || !ctx_numeric_fields.is_empty();
     let schema_has_monetary = ctx_required_fields.contains("amount_printed")
         || ctx_required_fields.contains("amount_inr")
@@ -2179,7 +2235,7 @@ pub fn verify_generalized_reading_agreement(
     }
 
     let max_n = n1.max(n2);
-    let min_required = ((0.75 * max_n as f64) as usize).max(1);
+    let min_required = (3 * max_n).div_ceil(4);
     if n1.min(n2) < min_required {
         mismatches.push(format!("row counts diverge: {n1} vs {n2}"));
     }
@@ -2494,6 +2550,7 @@ pub fn verify_generalized_reading_agreement(
     let mut matched_rows = 0usize;
     let mut consistent_rows = 0usize;
     let mut corroborated_rows: Vec<Value> = Vec::new();
+    let mut corroborated_rows_r2: Vec<Value> = Vec::new();
     let mut uncorroborated_rows_r1: Vec<Value> = Vec::new();
     let mut uncorroborated_rows_r2_disputed: Vec<Value> = Vec::new();
     let mut row_field_mismatches: Vec<String> = Vec::new();
@@ -2705,8 +2762,12 @@ pub fn verify_generalized_reading_agreement(
                         // encloses the other, preventing uncorroborated suffix stuffing.
                         let nq1 = &keys_1[i1].1;
                         let nq2 = &keys_2[m_idx].1;
-                        if nq1 != nq2 && !nq2.is_empty() && nq1.contains(nq2.as_str()) {
-                            corroborated_quote_override = Some(q2_raw.to_string());
+                        if !nq1.is_empty() && !nq2.is_empty() && nq1 != nq2 {
+                            if nq1.contains(nq2.as_str()) {
+                                corroborated_quote_override = Some(q2_raw.to_string());
+                            } else if nq2.contains(nq1.as_str()) {
+                                corroborated_quote_override = Some(q1_raw.to_string());
+                            }
                         }
                     }
                 } else {
@@ -2718,20 +2779,23 @@ pub fn verify_generalized_reading_agreement(
 
         if row_ok {
             consistent_rows += 1;
-            if uncorroborated_row_keys.is_empty() && corroborated_quote_override.is_none() {
-                corroborated_rows.push(Value::Object(row1.clone()));
-            } else {
-                let mut clean_row = Map::with_capacity(row1.len());
-                for (k, v) in row1 {
-                    if !uncorroborated_row_keys.contains(k) {
-                        clean_row.insert(k.clone(), v.clone());
+            // Keep both original transcriptions in matched order. Accepted
+            // label variants and rounding differences belong to their own
+            // readers, while unilateral columns are unavailable to either.
+            let project_row = |row: &Map<String, Value>| {
+                let mut approved = Map::with_capacity(row.len());
+                for (key, value) in row {
+                    if !uncorroborated_row_keys.contains(key) {
+                        approved.insert(key.clone(), value.clone());
                     }
                 }
-                if let Some(q_override) = corroborated_quote_override {
-                    clean_row.insert("verbatim_quote".to_string(), Value::String(q_override));
+                if let Some(quote) = &corroborated_quote_override {
+                    approved.insert("verbatim_quote".into(), Value::String(quote.clone()));
                 }
-                corroborated_rows.push(Value::Object(clean_row));
-            }
+                Value::Object(approved)
+            };
+            corroborated_rows.push(project_row(row1));
+            corroborated_rows_r2.push(project_row(row2));
         } else {
             uncorroborated_rows_r1.push(Value::Object(row1.clone()));
             uncorroborated_rows_r2_disputed.push(Value::Object(row2.clone()));
@@ -2826,7 +2890,10 @@ pub fn verify_generalized_reading_agreement(
         errors: mismatches,
         warnings: Vec::new(),
         checks,
-        sanitized: json!({"corroborated_rows": corroborated_rows}),
+        sanitized: json!({
+            "corroborated_rows": corroborated_rows,
+            "corroborated_rows_r2": corroborated_rows_r2
+        }),
         meta,
     }
 }
@@ -2857,6 +2924,94 @@ fn extract_configured_seed_urls(context: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+fn landing_matches_default(landing_raw: &str, default_landing: &str) -> bool {
+    let canon_raw = canonical_dedup_url(landing_raw);
+    let canon_default = canonical_dedup_url(default_landing);
+    if canon_raw == canon_default {
+        return true;
+    }
+    let (Ok(raw_url), Ok(def_url)) = (Url::parse(&canon_raw), Url::parse(&canon_default)) else {
+        return false;
+    };
+    if raw_url.scheme() != def_url.scheme()
+        || !raw_url.username().is_empty()
+        || raw_url.password().is_some()
+        || raw_url.port_or_known_default() != def_url.port_or_known_default()
+        || raw_url.query().is_some()
+        || raw_url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(raw_host) = raw_url.host_str().map(canonical_github_host) else {
+        return false;
+    };
+    let Some(def_host) = def_url.host_str().map(canonical_github_host) else {
+        return false;
+    };
+    if def_host != "github.com" || raw_host != "github.com" {
+        return false;
+    }
+    let Some((scope_host, raw_owner, raw_repo)) = extract_github_repo_scope(landing_raw) else {
+        return false;
+    };
+    if scope_host != "github.com" {
+        return false;
+    }
+    let raw_segs: Vec<&str> = raw_url
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_segs.len() != 2 {
+        return false;
+    }
+    def_url
+        .path()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(&format!("/{raw_owner}/{raw_repo}"))
+}
+
+/// Default landing page for an already validated source. Repository
+/// mirrors belong to the specific project, never to the bare file host.
+pub fn discovery_landing_page(url: &str) -> String {
+    if let Some((host, owner, repo)) = extract_github_repo_scope(url) {
+        return match host.as_str() {
+            "raw.githubusercontent.com"
+            | "media.githubusercontent.com"
+            | "github.com"
+            | "api.github.com" => format!("https://github.com/{owner}/{repo}"),
+            _ => url.to_owned(),
+        };
+    }
+    Url::parse(url)
+        .ok()
+        .map(|p| format!("{}/", p.origin().ascii_serialization()))
+        .unwrap_or_default()
+}
+
+/// Older CLI and HTTP bundles contained prompts long enough to satisfy
+/// the structural length checks. Match the prompts, leaving real excerpts
+/// (including XML or other angle-bracketed text) eligible for review.
+fn discovery_prompt(text: &str) -> bool {
+    if !text.trim_start().starts_with('<') {
+        return false;
+    }
+    matches!(
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+            .as_str(),
+        "<copy a short verbatim excerpt proving relevance>"
+            | "<short verbatim excerpt from document showing relevance>"
+            | "<short verbatim excerpt from the document showing relevance to audit_question>"
+            | "<neutral descriptive title of this official document>"
+            | "<official publisher>"
+            | "<government body from untrusted_source_metadata.official_publisher>"
+            | "<neutral factual notes >= 20 chars>"
+    )
 }
 
 /// Deterministically verify a Stage 1 (S1) scout submission of official public-record files.
@@ -3017,7 +3172,7 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
                             .chars()
                             .take(300)
                             .collect();
-                        if s_notes.chars().count() < 20 {
+                        if s_notes.chars().count() < 20 || discovery_prompt(&s_notes) {
                             empty_errs.push(format!(
                                 "seed_outcomes[{o_idx}].notes must be >= 20 chars documenting what was checked on '{s_url}'."
                             ));
@@ -3249,6 +3404,18 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
         }
 
         schema_checked = true;
+        if let Some(field) = ["title", "official_publisher", "relevance_quote"]
+            .into_iter()
+            .find(|key| {
+                item.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(discovery_prompt)
+            })
+        {
+            schema_failed = true;
+            errors.push(format!("{where_str}.{field} still contains a template prompt. Replace it with evidence from the document."));
+            continue;
+        }
         let title = item
             .get("title")
             .and_then(Value::as_str)
@@ -3294,36 +3461,25 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let landing = if !landing_raw.is_empty() {
-            if let Err(land_reason) =
-                check_official_public_record_url(landing_raw, &allowed_domains)
-            {
-                domain_failed = true;
-                errors.push(format!(
-                    "{where_str}.source_landing_page rejected: {land_reason}"
-                ));
-                continue;
-            }
-            landing_raw.to_string()
-        } else if let Some((canon_host, owner, repo)) = extract_github_repo_scope(&url) {
-            // Default raw/GitHub repo files to `https://github.com/{owner}/{repo}` instead of
-            // invalid bare `https://raw.githubusercontent.com/` (`VB-M72`).
-            match canon_host.as_str() {
-                "raw.githubusercontent.com"
-                | "media.githubusercontent.com"
-                | "github.com"
-                | "api.github.com" => format!("https://github.com/{owner}/{repo}"),
-                _ => url.clone(),
-            }
-        } else if let Ok(p) = Url::parse(&url) {
-            let host_str = p.host_str().unwrap_or("");
-            match p.port() {
-                Some(port) => format!("{}://{host_str}:{port}/", p.scheme()),
-                None => format!("{}://{host_str}/", p.scheme()),
-            }
-        } else {
-            String::new()
-        };
+        let default_landing = discovery_landing_page(&url);
+        // A validated, pinned source may point back to its own repository.
+        // Only the canonical derived metadata URL gets this treatment. The file
+        // and every other supplied landing URL still require their usual checks.
+        let landing =
+            if landing_raw.is_empty() || landing_matches_default(landing_raw, &default_landing) {
+                default_landing
+            } else {
+                if let Err(land_reason) =
+                    check_official_public_record_url(landing_raw, &allowed_domains)
+                {
+                    domain_failed = true;
+                    errors.push(format!(
+                        "{where_str}.source_landing_page rejected: {land_reason}"
+                    ));
+                    continue;
+                }
+                landing_raw.to_string()
+            };
 
         let doc_type = item
             .get("document_type")
@@ -3666,6 +3822,14 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
                     .chars()
                     .take(300)
                     .collect();
+                if discovery_prompt(&s_notes) {
+                    schema_checked = true;
+                    schema_failed = true;
+                    errors.push(format!(
+                        "seed_outcomes[{o_idx}].notes still contains a template prompt."
+                    ));
+                    continue;
+                }
                 reported_outcomes.insert(canon_s_url, (s_status, s_notes));
             }
         }
@@ -4783,6 +4947,7 @@ type PageIndexedRows = BTreeMap<i64, Vec<(usize, Map<String, Value>, String)>>;
 
 struct IndexedReading {
     document_sha256: String,
+    paired: bool,
     source_url: String,
     rows_by_page: PageIndexedRows,
 }
@@ -4810,11 +4975,15 @@ fn index_verified_readings(verified_readings: &[Value]) -> BTreeMap<String, Inde
         let url = first_nonempty_str(obj, &["source_url", "retrieval_url"])
             .unwrap_or("")
             .to_string();
-        let default_page = extraction
-            .get("page")
-            .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
-            .filter(|&p| p >= 1)
-            .unwrap_or(1);
+        let pages_len = extraction
+            .get("pages")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let default_page = positive_page_value(extraction.get("page"))
+            .or_else(|| positive_page_value(extraction.get("evidence_page")))
+            .or_else(|| single_page_array_value(extraction.get("pages")))
+            .or_else(|| (pages_len <= 1).then_some(1));
 
         let mut rows_by_page: PageIndexedRows = BTreeMap::new();
         if let Some(rows) = extraction.get("rows").and_then(Value::as_array) {
@@ -4822,11 +4991,9 @@ fn index_verified_readings(verified_readings: &[Value]) -> BTreeMap<String, Inde
                 let Some(row) = rval.as_object() else {
                     continue;
                 };
-                let rp = row
-                    .get("page")
-                    .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
-                    .filter(|&p| p >= 1)
-                    .unwrap_or(default_page);
+                let Some(rp) = positive_page_value(row.get("page")).or(default_page) else {
+                    continue;
+                };
                 // Ground `evidence_quotes[*].verbatim_quote` strictly against each row's
                 // `verbatim_quote` (falling back to `label` ONLY when `verbatim_quote` is absent),
                 // never concatenating all BTreeMap values to synthesize fake quotes (`VB-H40`).
@@ -4843,12 +5010,23 @@ fn index_verified_readings(verified_readings: &[Value]) -> BTreeMap<String, Inde
             tid,
             IndexedReading {
                 document_sha256: sha,
+                paired: obj.get("corroborated_pair").and_then(Value::as_bool) == Some(true),
                 source_url: url,
                 rows_by_page,
             },
         );
     }
     map
+}
+
+fn cross_check_doc_key(sha: &str, source_url: &str, rtid: &str) -> String {
+    if !sha.is_empty() {
+        format!("sha:{sha}")
+    } else if !source_url.is_empty() {
+        format!("url:{}", canonical_dedup_url(source_url))
+    } else {
+        format!("task:{rtid}")
+    }
 }
 
 /// Deterministically verify a Stage 3 (X1) cross-check submission against verified Stage 2 readings.
@@ -5450,6 +5628,8 @@ pub fn verify_cross_check_submission(
             q_idx: usize,
             rtid: String,
             doc_pair: (String, String),
+            page: i64,
+            paired: bool,
             clean_quote: Map<String, Value>,
             hits: Vec<(usize, &'a Map<String, Value>)>,
         }
@@ -5583,6 +5763,8 @@ pub fn verify_cross_check_submission(
                 q_idx,
                 rtid: rtid.to_string(),
                 doc_pair: (r_entry.document_sha256.clone(), r_entry.source_url.clone()),
+                page: q_page,
+                paired: r_entry.paired,
                 clean_quote: cq,
                 hits: quote_hits,
             });
@@ -5641,7 +5823,13 @@ pub fn verify_cross_check_submission(
             .unwrap_or("");
         let mut clean_quotes: Vec<Map<String, Value>> = Vec::new();
         let mut f_doc_pairs: Vec<(String, String)> = Vec::new();
-        let mut matched_rows_by_key: BTreeMap<(String, usize), &Map<String, Value>> =
+        // Independent readers of the same source do not represent additional
+        // expenditure. The hub aligns paired rows. For older bundles, use
+        // the complete printed quote (or normalized row fields when quote is
+        // absent), distinguish same-label rows within one reading, and never
+        // collapse distinct SHA-less documents onto "".
+        let mut matched_rows_by_key = BTreeMap::new();
+        let mut unpaired_sig_rank: BTreeMap<(String, String, i64, String), BTreeMap<usize, usize>> =
             BTreeMap::new();
 
         let rows_carry_entity = quote_records.iter().any(|qr| {
@@ -5685,7 +5873,40 @@ pub fn verify_cross_check_submission(
                 }
                 any_entity_match = true;
                 for (r_idx, r_dict) in kept_hits {
-                    matched_rows_by_key.insert((qr.rtid.clone(), r_idx), r_dict);
+                    let doc_key = cross_check_doc_key(&qr.doc_pair.0, &qr.doc_pair.1, &qr.rtid);
+                    let source_row = if qr.paired {
+                        (Some(r_idx), String::new(), 0usize)
+                    } else {
+                        let sig = if let Some(vq) = first_nonempty_str(r_dict, &["verbatim_quote"])
+                        {
+                            norm_text_for_quote(vq)
+                        } else {
+                            let mut parts: Vec<String> = r_dict
+                                .iter()
+                                .filter(|(k, _)| !matches!(k.as_str(), "page" | "verbatim_quote"))
+                                .filter_map(|(k, v)| match v {
+                                    Value::Null => None,
+                                    Value::String(s) => {
+                                        let n = norm_text_for_quote(s);
+                                        (!n.is_empty()).then(|| format!("{k}={n}"))
+                                    }
+                                    Value::Number(n) => Some(format!("{k}={n}")),
+                                    Value::Bool(b) => Some(format!("{k}={b}")),
+                                    _ => None,
+                                })
+                                .collect();
+                            parts.sort();
+                            parts.join("|")
+                        };
+                        let seen_for_reading = unpaired_sig_rank
+                            .entry((qr.rtid.clone(), doc_key.clone(), qr.page, sig.clone()))
+                            .or_default();
+                        let next_rank = seen_for_reading.len();
+                        let occ = *seen_for_reading.entry(r_idx).or_insert(next_rank);
+                        (None, sig, occ)
+                    };
+                    let key = (doc_key, qr.page, source_row);
+                    matched_rows_by_key.entry(key).or_insert(r_dict);
                 }
                 clean_quotes.push(qr.clean_quote);
                 if !all_cited_ids.iter().any(|x| x == &qr.rtid) {
@@ -6182,6 +6403,62 @@ mod tests {
     }
 
     #[test]
+    fn cross_check_counts_a_printed_row_once_across_independent_readers() {
+        let text = "State Power Board recorded 5.0 crore shortfall";
+        let reading = |task: &str, page: i64| {
+            json!({
+                "reading_task_id": task, "document_sha256": SHA_A,
+                "source_url": "https://cag.gov.in/rep.pdf",
+                "extraction":{"rows":[{"page":page, "entity_name":"State Power Board",
+                    "label":"Shortfall", "amount_printed":5, "unit":"crore", "verbatim_quote":text}]}
+            })
+        };
+        let report = |amount: i64, page: i64| {
+            json!({
+                "outcome":"finding", "findings":[{
+                    "title":"Shortfall in recorded funding for the power board",
+                    "summary":"The published report lists a shortfall for the State Power Board.",
+                    "severity":"medium", "entity_name":"State Power Board",
+                    "monetary_exposure_inr":amount*10_000_000, "anomaly_metrics":{"amount_crore":amount},
+                    "benign_explanations":["The report may precede the final settlement.",
+                        "Some allocations may have moved to a later year."],
+                    "evidence_quotes":[
+                        {"reading_task_id":"r1","document_sha256":SHA_A,"page":1,"verbatim_quote":text},
+                        {"reading_task_id":"r2","document_sha256":SHA_A,"page":page,"verbatim_quote":text}
+                    ]
+                }]
+            })
+        };
+        let same = [reading("r1", 1), reading("r2", 1)];
+        let once = verify_cross_check_submission(&report(5, 1), &same, &json!({}));
+        assert!(once.accepted, "{:?}", once.errors);
+        let doubled = verify_cross_check_submission(&report(10, 1), &same, &json!({}));
+        assert!(
+            !doubled.accepted,
+            "duplicate readings must not double the amount"
+        );
+        let mut aligned = same.clone();
+        for original in &mut aligned {
+            original["corroborated_pair"] = json!(true);
+        }
+        aligned[1]["extraction"]["rows"][0]["verbatim_quote"] = json!(format!("The {text}"));
+        assert!(verify_cross_check_submission(&report(5, 1), &aligned, &json!({})).accepted);
+        assert!(!verify_cross_check_submission(&report(10, 1), &aligned, &json!({})).accepted);
+
+        let mut two_docs = same.clone();
+        let mut two_quotes = report(10, 1);
+        let other_sha = "b".repeat(64);
+        two_docs[1]["document_sha256"] = json!(other_sha);
+        two_quotes["findings"][0]["evidence_quotes"][1]["document_sha256"] = json!(other_sha);
+        let distinct = verify_cross_check_submission(&two_quotes, &two_docs, &json!({}));
+        assert!(distinct.accepted, "{:?}", distinct.errors);
+
+        let separate = [reading("r1", 1), reading("r2", 2)];
+        let twice = verify_cross_check_submission(&report(10, 2), &separate, &json!({}));
+        assert!(twice.accepted, "{:?}", twice.errors);
+    }
+
+    #[test]
     fn cross_check_deduplicates_benign_explanations_and_never_all_pass_on_reject() {
         let reading = json!({
             "reading_task_id": "r-1",
@@ -6532,6 +6809,59 @@ mod tests {
     }
 
     #[test]
+    fn discovery_templates_cannot_supply_evidence_for_a_publication() {
+        let publication = json!({
+            "url":"https://cag.gov.in/reports/audit-2025.pdf",
+            "sha256":SHA_A,"byte_length":4096,"content_type":"application/pdf",
+            "title":"Official CAG Audit Report 2025","official_publisher":"CAG of India",
+            "relevance_quote":"Official CAG audit report for FY 2024-25"
+        });
+        assert!(verify_source_discovery(&json!([publication]), &json!({})).accepted);
+        for (field, prompt) in [
+            (
+                "relevance_quote",
+                "<copy a short verbatim excerpt proving relevance>",
+            ),
+            (
+                "relevance_quote",
+                "<short verbatim excerpt from document showing relevance>",
+            ),
+            (
+                "relevance_quote",
+                "<short verbatim excerpt from the document showing relevance to audit_question>",
+            ),
+            (
+                "title",
+                "<neutral descriptive title of this official document>",
+            ),
+            ("official_publisher", "<official publisher>"),
+            (
+                "official_publisher",
+                "<government body from untrusted_source_metadata.official_publisher>",
+            ),
+        ] {
+            let mut supplied = publication.clone();
+            supplied[field] = json!(prompt);
+            let result = verify_source_discovery(&json!([supplied]), &json!({}));
+            assert!(!result.accepted, "{prompt}");
+            assert_eq!(result.checks["metadata_schema"], "fail");
+        }
+    }
+
+    #[test]
+    fn discovery_templates_do_not_settle_an_empty_seed_review() {
+        let seed = "https://sansad.in/rs/questions/2024";
+        let ctx = json!({"seed_urls":[seed]});
+        let report = json!({"discovered_sources":[],"seed_outcomes":[{
+            "seed_url":seed,"status":"checked_no_qualifying_report",
+            "notes":"<neutral factual notes >= 20 chars>"
+        }]});
+        let result = verify_source_discovery(&report, &ctx);
+        assert!(!result.accepted);
+        assert!(result.errors.iter().any(|s| s.contains("notes")));
+    }
+
+    #[test]
     fn ec22_source_discovery_bounds_table_pages_and_normalizes_dedup_urls() {
         let base_item = |url: &str, sha: &str, tp: Value| {
             json!({
@@ -6566,6 +6896,44 @@ mod tests {
         );
         assert!(dedup.accepted, "errors: {:?}", dedup.errors);
         assert_eq!(dedup.sanitized.as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn reading_agreement_rejects_malformed_rows_and_missing_shared_fields() {
+        let good = json!({"label": "District A", "count": 11, "verbatim_quote": "District A 11"});
+        for malformed in [json!(null), json!("extra"), json!({}), json!(false)] {
+            let first = json!({"rows": [good, malformed]});
+            let second = json!({"rows": [good]});
+            for (a, b) in [(&first, &second), (&second, &first)] {
+                assert!(
+                    !verify_generalized_reading_agreement(a, b, &json!({})).accepted,
+                    "{a} vs {b}"
+                );
+            }
+        }
+        let ctx = json!({"required_fields":["label", "district"], "numeric_fields":["count"]});
+        let missing = json!({"rows":[good]});
+        assert!(!verify_generalized_reading_agreement(&missing, &missing, &ctx).accepted);
+        let null =
+            json!({"rows":[{"label":"District A","district":"A","count":null,"unrelated":14}]});
+        assert!(!verify_generalized_reading_agreement(&null, &null, &ctx).accepted);
+    }
+
+    #[test]
+    fn reading_agreement_resolves_pages_and_refuses_hidden_records() {
+        let a = json!({"pages":[3], "rows":[{"label":"District A","count":11}]});
+        let b = json!({"pages":[4], "rows":[{"label":"District A","count":11}]});
+        assert!(!verify_generalized_reading_agreement(&a, &b, &json!({})).accepted);
+        let mut both = b.clone();
+        both["rows"][0]["page"] = json!(3);
+        assert!(verify_generalized_reading_agreement(&a, &both, &json!({})).accepted);
+        for bad in [json!([null]), json!("none"), json!({"label":"District A"})] {
+            let neg = json!({"no_qualifying_records":true,"rows":bad});
+            assert!(!verify_generalized_reading_agreement(&neg, &neg, &json!({})).accepted);
+        }
+        let hidden =
+            json!({"no_qualifying_records":true, "rows":[], "records":[{"label":"District A"}]});
+        assert!(!verify_generalized_reading_agreement(&hidden, &hidden, &json!({})).accepted);
     }
 
     #[test]
@@ -8215,5 +8583,203 @@ mod tests {
             "W3-AWD-H10 genuine total_expenditure_lakh_crore=5.0 must pass: {:?}",
             res_tril.errors
         );
+    }
+
+    #[test]
+    fn default_page_null_fallthrough_and_multipage_guard_pr270() {
+        // 1. Explicit `page: null` must fall through to `evidence_page` and 1-element `pages`.
+        let r_null_ev = json!({
+            "reading_task_id": "r-null-ev",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/rep.pdf",
+            "extraction": {
+                "page": null,
+                "evidence_page": 4,
+                "rows": [{
+                    "page": null,
+                    "entity_name": "Water Board",
+                    "label": "Shortfall",
+                    "amount_printed": 5.0,
+                    "unit": "crore",
+                    "verbatim_quote": "Water Board Shortfall Rs 5 crore"
+                }]
+            }
+        });
+        let indexed_ev = index_verified_readings(&[r_null_ev]);
+        assert!(indexed_ev["r-null-ev"].rows_by_page.contains_key(&4));
+        assert!(!indexed_ev["r-null-ev"].rows_by_page.contains_key(&1));
+
+        // 2. Multi-page `pages: [2, 5]` without row-level `page` must NOT default rows to page 1 or 2.
+        let r_multi = json!({
+            "reading_task_id": "r-multi",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/rep.pdf",
+            "extraction": {
+                "page": null,
+                "evidence_page": null,
+                "pages": [2, 5],
+                "rows": [
+                    {"label": "Ambiguous Row", "verbatim_quote": "Ambiguous Row Rs 5 crore"},
+                    {"page": 5, "label": "Explicit Page Row", "verbatim_quote": "Explicit Page Row Rs 7 crore"}
+                ]
+            }
+        });
+        let indexed_multi = index_verified_readings(&[r_multi]);
+        assert!(!indexed_multi["r-multi"].rows_by_page.contains_key(&1));
+        assert!(!indexed_multi["r-multi"].rows_by_page.contains_key(&2));
+        assert_eq!(indexed_multi["r-multi"].rows_by_page[&5].len(), 1);
+
+        // 3. `row_page_opt` is order-independent on multi-page `pages: [2, 5]` vs `[5, 2]`.
+        let sub_a =
+            json!({"page": null, "pages": [2, 5], "rows": [{"label": "District A", "count": 11}]});
+        let sub_b =
+            json!({"page": null, "pages": [5, 2], "rows": [{"label": "District A", "count": 11}]});
+        assert!(verify_generalized_reading_agreement(&sub_a, &sub_b, &json!({})).accepted);
+    }
+
+    #[test]
+    fn punctuation_quote_does_not_wipe_valid_quote_and_unpaired_dedup_keys_pr271() {
+        // 1. Punctuation-only `verbatim_quote: "---"` must NOT overwrite a valid quote on agreement.
+        let r1 = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "status": "Active",
+                "verbatim_quote": "Scheme Alpha active district status"
+            }]
+        });
+        let r2 = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "status": "Active",
+                "verbatim_quote": "---"
+            }]
+        });
+        let agree = verify_generalized_reading_agreement(&r1, &r2, &json!({}));
+        assert!(agree.accepted, "errors: {:?}", agree.errors);
+        assert_eq!(
+            agree.sanitized["corroborated_rows"][0]["verbatim_quote"],
+            json!("Scheme Alpha active district status")
+        );
+
+        // 2. Distinct same-label rows within one unpaired reading must NOT collapse,
+        //    and SHA-less readings from different URLs must NOT collide on `""`.
+        let one_reading_two_rows = json!({
+            "reading_task_id": "r-same-lbl",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/rep.pdf",
+            "extraction": {
+                "rows": [
+                    {"page": 1, "entity_name": "State Power Board", "label": "Shortfall", "year": "2023-24", "amount_printed": 5, "unit": "crore"},
+                    {"page": 1, "entity_name": "State Power Board", "label": "Shortfall", "year": "2024-25", "amount_printed": 7, "unit": "crore"}
+                ]
+            }
+        });
+        let sum_report = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Combined two-year shortfall for State Power Board",
+                "summary": "The published report records Rs 5 crore and Rs 7 crore shortfalls totaling Rs 12 crore.",
+                "severity": "medium",
+                "entity_name": "State Power Board",
+                "monetary_exposure_inr": 120_000_000,
+                "anomaly_metrics": {"amount_crore": 12},
+                "benign_explanations": [
+                    "Timing differences across fiscal years.",
+                    "Pending reconciliation with state accounts."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-same-lbl",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Shortfall"
+                }]
+            }]
+        });
+        let res_two_rows =
+            verify_cross_check_submission(&sum_report, &[one_reading_two_rows], &json!({}));
+        assert!(
+            res_two_rows.accepted,
+            "distinct same-label rows in one reading must sum to 12 crore: {:?}",
+            res_two_rows.errors
+        );
+
+        // SHA-less documents from different URLs or tasks must NOT collide on empty SHA `""`.
+        assert_ne!(
+            cross_check_doc_key("", "https://cag.gov.in/report-2023.pdf", "r-nolink-1"),
+            cross_check_doc_key("", "https://cag.gov.in/report-2024.pdf", "r-nolink-2"),
+            "distinct SHA-less URLs must not collide on empty SHA"
+        );
+        assert_eq!(
+            cross_check_doc_key("", "https://CAG.GOV.IN/report-2023.pdf", "r-nolink-1"),
+            cross_check_doc_key("", "https://cag.gov.in/report-2023.pdf", "r-nolink-2"),
+            "same SHA-less canonical URL across two readers must still dedup"
+        );
+        assert_ne!(
+            cross_check_doc_key("", "", "r-nolink-1"),
+            cross_check_doc_key("", "", "r-nolink-2"),
+            "SHA-less and URL-less tasks must not collide on empty string"
+        );
+    }
+
+    #[test]
+    fn discovery_raw_github_only_seed_accepts_canonical_repo_landing_variants_pr301() {
+        let raw_seed = format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/data.csv");
+        let ctx = json!({"discovery": {"max_sources": 5, "seed_urls": [raw_seed]}});
+        for landing in [
+            "https://github.com/orgA/repoA",
+            "https://github.com/orga/repoa/",
+            "https://GITHUB.COM/OrgA/RepoA/",
+            "https://www.github.com/orgA/repoA",
+        ] {
+            let res = verify_source_discovery(
+                &json!([{
+                    "url": format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/data.csv"),
+                    "sha256": SHA_A,
+                    "byte_length": 4096,
+                    "content_type": "text/csv",
+                    "title": "Official Dataset Mirror CSV",
+                    "official_publisher": "CAG of India",
+                    "relevance_quote": "Official dataset mirror containing FY 2024-25 records",
+                    "source_landing_page": landing
+                }]),
+                &ctx,
+            );
+            assert!(
+                res.accepted,
+                "raw.githubusercontent.com-only seed must accept canonical landing {landing}: {:?}",
+                res.errors
+            );
+            assert_eq!(
+                res.sanitized[0]["source_landing_page"],
+                json!("https://github.com/orga/repoa")
+            );
+        }
+
+        // Non-root or different-repo GitHub landing URLs must still be rejected on raw-only allowlist.
+        for bad_landing in [
+            "https://github.com/orgA/repoA/issues",
+            "https://github.com/orgA/otherRepo",
+            "https://github.com/orgA/repoA/foo/..",
+        ] {
+            let res = verify_source_discovery(
+                &json!([{
+                    "url": format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/data.csv"),
+                    "sha256": SHA_A,
+                    "byte_length": 4096,
+                    "content_type": "text/csv",
+                    "title": "Official Dataset Mirror CSV",
+                    "official_publisher": "CAG of India",
+                    "relevance_quote": "Official dataset mirror containing FY 2024-25 records",
+                    "source_landing_page": bad_landing
+                }]),
+                &ctx,
+            );
+            assert!(
+                !res.accepted,
+                "out-of-scope landing {bad_landing} must still be rejected on raw-only seed"
+            );
+        }
     }
 }

@@ -6,6 +6,7 @@
   "generated_on": "2026-11-28",
   "as_of_date": "2026-11-28",
   "scorecard_scope": "Counts and percentages summarize the 885 curated SHA-256-pinned examination conduct checks (disrupted notices plus flawless-conduct benchmarks), not an exhaustive or random sample rate across all Indian government examinations.",
+  "severity_basis": "For entries without a finding ID, severity is a projection from the catalog fields using the P9 rules. A live finding requires documentary checks and can have a different severity.",
   "audit_window": {
     "start_date": "2023-11-28",
     "end_date": "2026-11-28",
@@ -1969,6 +1970,7 @@
       "exam_category": "police_and_defence",
       "scheduled_date": "2026-11-26",
       "actual_or_event_date": "2026-12-02",
+      "notice_date": "2026-11-27",
       "delay_days": 6,
       "disruption_type": "cancelled_after_conduct",
       "disruption_reason_category": "paper_integrity_compromise",
@@ -2016,7 +2018,7 @@
       "source_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/Notice_21082025.pdf",
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/Notice_26082025_2.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
-      "severity": "critical"
+      "severity": "high"
     },
     {
       "task_id": "p9-union-ncet-0003",
@@ -2049,7 +2051,7 @@
       "source_url": "https://nta.ac.in/Download/Notice/Notice_20240612222507.pdf",
       "secondary_url": "https://nta.ac.in/Download/Notice/Notice_20240628232223.pdf",
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
-      "severity": "critical"
+      "severity": "high"
     },
     {
       "task_id": "p9-union-ssc-cgle-0016",
@@ -2082,7 +2084,7 @@
       "source_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/CGLE_2025_Update_26092025.pdf",
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/CGLE%2014%20Oct_Final.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
-      "severity": "critical",
+      "severity": "high",
       "cohort_dedup_key": "ssc-cgle:2025-cycle"
     },
     {
@@ -2116,7 +2118,7 @@
       "source_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/Approved%20Writeup%20Final%20Result%20%20SI%20CPO-2024_20102025.pdf",
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/writeup_26112025.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
-      "severity": "medium",
+      "severity": "high",
       "cohort_dedup_key": "ssc-si-dp-capf:2024-cycle"
     },
     {
@@ -2150,7 +2152,7 @@
       "source_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/notice_steno_19062026.pdf",
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/writeup_31072026.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
-      "severity": "medium"
+      "severity": "high"
     }
   ],
   "sample_leads": [
@@ -2515,6 +2517,7 @@
       "exam_category": "police_and_defence",
       "scheduled_date": "2026-11-26",
       "actual_or_event_date": "2026-12-02",
+      "notice_date": "2026-11-27",
       "delay_days": 6,
       "disruption_type": "cancelled_after_conduct",
       "disruption_reason_category": "paper_integrity_compromise",
@@ -2570,7 +2573,7 @@
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/Notice_26082025_2.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -2608,7 +2611,7 @@
       "secondary_url": "https://nta.ac.in/Download/Notice/Notice_20240628232223.pdf",
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -2646,7 +2649,7 @@
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/CGLE%2014%20Oct_Final.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued",
       "cohort_dedup_key": "ssc-cgle:2025-cycle"
     },
@@ -2685,7 +2688,7 @@
       "secondary_url": "https://nta.ac.in/Download/Notice/Notice_20240629113919.pdf",
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -2706,6 +2709,7 @@
       "exam_category": "clerical_and_subordinate",
       "scheduled_date": "2026-07-01",
       "actual_or_event_date": "2026-11-19",
+      "notice_date": "2026-11-19",
       "delay_days": 141,
       "disruption_type": "delayed",
       "disruption_reason_category": "administrative_or_logistical",
@@ -2761,7 +2765,7 @@
       "secondary_url": null,
       "portal_url": "https://apsc.nic.in/notifications_2026.php",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -2799,7 +2803,7 @@
       "secondary_url": null,
       "portal_url": "https://bceceboard.bihar.gov.in/",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -2875,7 +2879,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/result",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -2913,7 +2917,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -2951,7 +2955,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/result",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -2989,7 +2993,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/result",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3027,7 +3031,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3065,7 +3069,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3103,7 +3107,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3141,7 +3145,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3162,6 +3166,7 @@
       "exam_category": "police_and_defence",
       "scheduled_date": "2026-07-18",
       "actual_or_event_date": "2026-07-10",
+      "notice_date": "2026-07-10",
       "delay_days": null,
       "disruption_type": "postponed",
       "disruption_reason_category": "administrative_or_logistical",
@@ -3179,7 +3184,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3217,7 +3222,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3255,7 +3260,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3293,7 +3298,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3331,7 +3336,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3369,7 +3374,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3407,7 +3412,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3445,7 +3450,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3483,7 +3488,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3521,7 +3526,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3559,7 +3564,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3597,7 +3602,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3635,7 +3640,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3673,7 +3678,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/publicNotice",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3711,7 +3716,7 @@
       "secondary_url": null,
       "portal_url": "https://hssc.gov.in/result",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3749,7 +3754,7 @@
       "secondary_url": null,
       "portal_url": "https://www.tnpsc.gov.in/English/Notification.aspx",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3787,7 +3792,7 @@
       "secondary_url": "https://cdnbbsr.s3waas.gov.in/s3443dec3062d0286986e21dc0631734c9/uploads/2026/09/20260914325514446.pdf",
       "portal_url": "https://ctet.nic.in/",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3825,7 +3830,7 @@
       "secondary_url": "https://nta.ac.in/Download/Notice/Notice_20240728183125.pdf",
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3863,7 +3868,7 @@
       "secondary_url": "https://nta.ac.in/Download/Notice/Notice_20250523171158.pdf",
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3901,7 +3906,7 @@
       "secondary_url": "https://nta.ac.in/Download/Notice/Notice_20260608081249.pdf",
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3939,7 +3944,7 @@
       "secondary_url": null,
       "portal_url": "https://sansad.in/rs/questions/questions-and-answers",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -3977,7 +3982,7 @@
       "secondary_url": "https://www.ibps.in/wp-content/uploads/Revised_IBPS_CALENDAR_2025-26-for-Website_updated_16.6.25.pdf",
       "portal_url": "https://www.ibps.in/",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4015,7 +4020,7 @@
       "secondary_url": "https://csirnet.nta.ac.in/images/public-noticerevised-schedulecity-intimation-slipcsir-june-2024.pdf",
       "portal_url": "https://csirnet.nta.ac.in/",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4053,7 +4058,7 @@
       "secondary_url": null,
       "portal_url": "https://sansad.in/ls/questions/questions-and-answers",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4091,7 +4096,7 @@
       "secondary_url": null,
       "portal_url": "https://sansad.in/rs/questions/questions-and-answers",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4129,7 +4134,7 @@
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/Corrigendum%20to%20the%20notice%20of%20re-examination%20of%20CT(GD)%20Exam,%202024.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4167,7 +4172,7 @@
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/CTGD_2026_Notice_11042026.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4205,7 +4210,7 @@
       "secondary_url": "https://www.upsc.gov.in/uploads/2026/10/Revised-II-AnnualCalendar-2025-Engl-071124.pdf",
       "portal_url": "https://www.upsc.gov.in/examinations/active-exams",
       "is_anchor_case": true,
-      "severity": "critical",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4281,7 +4286,7 @@
       "secondary_url": null,
       "portal_url": "https://sansad.in/ls/questions/questions-and-answers",
       "is_anchor_case": true,
-      "severity": "high",
+      "severity": "critical",
       "status": "corpus_queued"
     },
     {
@@ -4357,7 +4362,7 @@
       "secondary_url": null,
       "portal_url": "https://sansad.in/ls/questions/questions-and-answers",
       "is_anchor_case": true,
-      "severity": "high",
+      "severity": "critical",
       "status": "corpus_queued"
     },
     {
@@ -4395,7 +4400,7 @@
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/writeup_26112025.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": true,
-      "severity": "medium",
+      "severity": "high",
       "status": "corpus_queued",
       "cohort_dedup_key": "ssc-si-dp-capf:2024-cycle"
     },
@@ -4434,7 +4439,7 @@
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/writeup_31072026.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": true,
-      "severity": "medium",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4472,7 +4477,7 @@
       "secondary_url": "https://www.upsc.gov.in/uploads/2026/05/CDSE-Final-Result2-E.pdf",
       "portal_url": "https://www.upsc.gov.in/examinations/active-exams",
       "is_anchor_case": true,
-      "severity": "medium",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4510,7 +4515,7 @@
       "secondary_url": null,
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": true,
-      "severity": "medium",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4548,7 +4553,7 @@
       "secondary_url": "https://nta.ac.in/Download/Notice/Notice_20240726213317.pdf",
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": true,
-      "severity": "medium",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4586,7 +4591,7 @@
       "secondary_url": "https://ssc.gov.in/api/attachment/uploads/masterData/NoticeBoards/20240607_Reschedule%20of%20Examinations.pdf",
       "portal_url": "https://ssc.gov.in/home/notice-board",
       "is_anchor_case": true,
-      "severity": "medium",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -4624,7 +4629,7 @@
       "secondary_url": null,
       "portal_url": "https://nta.ac.in/NoticeboardArchive",
       "is_anchor_case": true,
-      "severity": "medium",
+      "severity": "high",
       "status": "corpus_queued"
     },
     {
@@ -5370,6 +5375,7 @@
       "exam_category": "engineering_and_higher_ed",
       "scheduled_date": "2025-09-18",
       "actual_or_event_date": "2025-05-09",
+      "notice_date": "2025-05-09",
       "delay_days": null,
       "disruption_type": "postponed",
       "disruption_reason_category": "administrative_or_logistical",
@@ -5387,7 +5393,7 @@
       "secondary_url": null,
       "portal_url": "https://appsc.gov.in/Index/sub_page/doc12233/Notifications",
       "is_anchor_case": false,
-      "severity": "high",
+      "severity": "medium",
       "status": "corpus_queued"
     },
     {
@@ -6510,7 +6516,7 @@
       "exam_category": "teaching_and_faculty",
       "scheduled_date": "2025-09-01",
       "actual_or_event_date": "2026-05-29",
-      "delay_days": 366,
+      "delay_days": null,
       "disruption_type": "postponed",
       "disruption_reason_category": "judicial_or_policy_review",
       "signal_category": "postponed",
@@ -6527,7 +6533,7 @@
       "secondary_url": null,
       "portal_url": "https://sansad.in/ls/questions/questions-and-answers",
       "is_anchor_case": false,
-      "severity": "high",
+      "severity": "medium",
       "status": "corpus_queued"
     },
     {
@@ -6548,7 +6554,7 @@
       "exam_category": "teaching_and_faculty",
       "scheduled_date": "2025-09-01",
       "actual_or_event_date": "2026-05-29",
-      "delay_days": 366,
+      "delay_days": null,
       "disruption_type": "postponed",
       "disruption_reason_category": "judicial_or_policy_review",
       "signal_category": "postponed",
@@ -6565,7 +6571,7 @@
       "secondary_url": null,
       "portal_url": "https://sansad.in/ls/questions/questions-and-answers",
       "is_anchor_case": false,
-      "severity": "high",
+      "severity": "medium",
       "status": "corpus_queued"
     },
     {

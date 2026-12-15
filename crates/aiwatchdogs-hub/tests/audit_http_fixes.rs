@@ -1128,6 +1128,49 @@ async fn vb_h26_m42_m50_m52_l28_l31_l32_l34_protocol_hardening_and_readonly() {
     .await;
     assert_eq!(st_sub1, StatusCode::OK, "first submit: {sub1}");
 
+    let exact_retry = json!({
+        "artifact": {"notes":"All checks passed cleanly.", "metrics":{"records_audited":1}},
+        "outcome":"cleared"
+    });
+    let replay_headers = [
+        ("Authorization", auth.as_str()),
+        ("Idempotency-Key", "idem-conflict-key-1"),
+    ];
+    let submit_path = format!("/v1/desk/leases/{m1_lease}/submit");
+    let (status, _, replay) =
+        post_json(&app, &submit_path, exact_retry.clone(), &replay_headers).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sub1, replay);
+    assert!(replay.get("_settlement_request_sha256").is_none());
+
+    // The unversioned endpoint must not accept changed evidence under a /v1 key.
+    let (status, _, _) = post_json(
+        &app,
+        "/api/desk/submit",
+        json!({
+            "lease_id":m1_lease, "outcome":"cleared", "metrics":{"records_audited":999},
+            "submission_sha256":sub1["submission_sha256"], "protocol_outcome":"cleared"
+        }),
+        &replay_headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A cached response predating the private request digest still has
+    // the original /v1 artifact digest and outcome in output_json.
+    {
+        let mut tx = state.db.tx().await.unwrap();
+        let updated=tx.execute(
+            r#"UPDATE tasks SET settlement_response_json = '{"status":"cleared"}' WHERE id = 't-m1-idem'"#,
+            &[],
+        ).await.unwrap();
+        assert_eq!(updated, 1);
+        tx.commit().await.unwrap();
+    }
+    let (status, _, legacy) = post_json(&app, &submit_path, exact_retry, &replay_headers).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["submission_sha256"], sub1["submission_sha256"]);
+
     let (st_sub2_conflict, _, sub2) = post_json(
         &app,
         &format!("/v1/desk/leases/{m1_lease}/submit"),
@@ -1149,6 +1192,8 @@ async fn vb_h26_m42_m50_m52_l28_l31_l32_l34_protocol_hardening_and_readonly() {
         StatusCode::CONFLICT,
         "VB-L28: divergent payload on same Idempotency-Key must return 409 Conflict: {sub2}"
     );
+
+    assert_eq!(sub2["error"], "idempotency_conflict");
 
     // VB-I10 (T-6): `POST /v1/agents/revoke` invalidates token immediately!
     let (st_rev, _, rev_body) = post_json(
@@ -1790,7 +1835,7 @@ async fn vb_h10_cli_init_db_only_initializes_schema_and_exits_zero() {
 // ---------------------------------------------------------------------------
 // 9. VB2-AWD-C01, M10, M11: Cache TTL, CDN headers, /api/swarm/live 3-query split,
 //    /api/contributors OR-free window + last_check_at (>24h task beats older PV),
-//    and v3 visual_summary_version_stamp invalidation (planned/is_demo_sample/editorial)
+//    and visual_summary_version_stamp invalidation (planned/is_demo_sample/editorial)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1969,7 +2014,7 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
         "VB2-AWD-M10: load_handle_window_metrics must not shadow newer >24h task with older PV: {bob_prof}"
     );
 
-    // 4) VB2-AWD-M11: `visual_summary_version_stamp` v3 invalidation on `editorial_status` intra-group
+    // 4) VB2-AWD-M11: `visual_summary_version_stamp` invalidation on `editorial_status` intra-group
     // transition (`corrected` -> `retracted`), `is_demo_sample`, and `planned_tasks`.
     let (st_m1, _, m1) = get_json(&app, "/api/missions/c01-p1-mission").await;
     assert_eq!(st_m1, StatusCode::OK);
@@ -1999,7 +2044,7 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
     assert_eq!(
         m2["visual_summary"]["budget_audit"]["verified_count"],
         json!(0),
-        "VB2-AWD-M11 & H12: stamp v3 must invalidate summary_cache when editorial_status moves corrected->retracted: {}",
+        "VB2-AWD-M11 & H12: stamp must invalidate summary_cache when editorial_status moves corrected->retracted: {}",
         m2["visual_summary"]
     );
 
@@ -2039,10 +2084,35 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
     assert_eq!(
         m4["visual_summary"]["budget_audit"]["verified_count"],
         json!(0),
-        "VB2-AWD-M11 & H12: stamp v3 must invalidate on is_demo_sample toggle: {}",
+        "VB2-AWD-M11 & H12: stamp must invalidate on is_demo_sample toggle: {}",
         m4["visual_summary"]
     );
-    // Verify `summary_cache` actually stored a `v3:` stamp!
+    // A previous release could keep stale classifications after a sync. Only
+    // change the version prefix, leaving all invalidation inputs the same.
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        let changed = tx
+            .execute(
+                r#"UPDATE summary_cache
+               SET version_stamp = 'v4:' || substr(version_stamp, 4),
+                   payload_json = '{"budget_audit":{"verified_count":99}}'
+               WHERE cache_key = 'visual_summary:v1:m-c01'"#,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+        tx.commit().await.unwrap();
+    }
+    state
+        .read_cache
+        .invalidate("/api/missions/{slug}", "c01-p1-mission");
+    let (status, _, restored) = get_json(&app, "/api/missions/c01-p1-mission").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        restored["visual_summary"]["budget_audit"]["verified_count"],
+        json!(0)
+    );
     {
         let read = state.db.read().await;
         let row = read
@@ -2054,8 +2124,8 @@ async fn w2_c01_m10_m11_cache_cdn_swarm_live_contributors_last_check_and_stamp()
             .unwrap()
             .expect("summary_cache row");
         assert!(
-            row.get_str("version_stamp").starts_with("v3:"),
-            "VB2-AWD-M11: expected v3: stamp, got {}",
+            row.get_str("version_stamp").starts_with("v5:P1:"),
+            "VB2-AWD-M11: expected v5 P1 stamp, got {}",
             row.get_str("version_stamp")
         );
     }

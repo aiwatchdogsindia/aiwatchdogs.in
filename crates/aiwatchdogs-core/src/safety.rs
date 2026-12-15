@@ -1073,6 +1073,80 @@ fn has_local_aadhaar_cue(view_str: &str, start: usize, end: usize) -> bool {
     aadhaar_context_cue_re().is_match(before) || aadhaar_context_cue_re().is_match(after)
 }
 
+fn is_fiscal_year_header_sequence(matched: &str) -> bool {
+    let bytes = matched.as_bytes();
+    let mut groups: [(usize, usize); 3] = [(0, 0); 3];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if count >= 3 || i - start != 4 {
+                return false;
+            }
+            groups[count] = (start, i);
+            count += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if count != 3 || groups[0].0 != 0 || groups[2].1 != bytes.len() {
+        return false;
+    }
+
+    let sep1 = &matched[groups[0].1..groups[1].0];
+    let sep2 = &matched[groups[1].1..groups[2].0];
+    let is_ws_only = |s: &str| !s.is_empty() && s.chars().all(char::is_whitespace);
+    let is_dash_or_slash = |s: &str| {
+        let mut marks = 0usize;
+        for c in s.chars() {
+            if DASH_CHARS.contains(&c) || c == '/' {
+                marks += 1;
+            } else if !c.is_whitespace() {
+                return false;
+            }
+        }
+        marks == 1
+    };
+
+    let (Ok(y1), Ok(y2), Ok(y3)) = (
+        matched[groups[0].0..groups[0].1].parse::<u16>(),
+        matched[groups[1].0..groups[1].1].parse::<u16>(),
+        matched[groups[2].0..groups[2].1].parse::<u16>(),
+    ) else {
+        return false;
+    };
+    if !(1900..=2100).contains(&y1) || !(1900..=2100).contains(&y2) || !(1900..=2100).contains(&y3)
+    {
+        return false;
+    }
+
+    let first_fy = y2 == y1 + 1 && (y3 == y2 || y3 == y1 + 2 || y3 == y1 || y3 + 1 == y1);
+    let second_fy = y3 == y2 + 1 && (y1 == y2 || y1 == y3 || y1 + 1 == y2 || y1 == y2 + 2);
+    let monotonic_asc = y2 == y1 + 1 && y3 == y2 + 1;
+    let monotonic_desc = y1 == y2 + 1 && y2 == y3 + 1;
+
+    match (
+        is_dash_or_slash(sep1),
+        is_ws_only(sep1),
+        is_dash_or_slash(sep2),
+        is_ws_only(sep2),
+    ) {
+        // e.g. "2024 - 2025    2025", "2023-2024  2024", "2025 - 2026  2025", "2026 - 2027  2025"
+        (true, false, false, true) => first_fy,
+        // e.g. "2025    2025 - 2026", "2026    2025 - 2026", "2024  2025 - 2026"
+        (false, true, true, false) => second_fy,
+        // e.g. "2023 2024 2025", "2024  2025  2025", "2025 2024 2023"
+        (false, true, false, true) => first_fy || second_fy || monotonic_desc,
+        // e.g. "2023-2024-2025", "2023/2024/2025"
+        (true, false, true, false) => monotonic_asc || monotonic_desc,
+        _ => false,
+    }
+}
+
 fn aadhaar_spans(
     text: &str,
     skip_spans: &[(usize, usize)],
@@ -1187,6 +1261,12 @@ fn aadhaar_spans(
                         pos = skip_leading_digit_run(view_str, s);
                         continue;
                     }
+                }
+                // Preserve budget/table fiscal-year column headers (e.g. "2024 - 2025    2025",
+                // "2023-2024  2024", "2023 2024 2025") whose 12 digits happen to pass Verhoeff.
+                if is_fiscal_year_header_sequence(matched) {
+                    pos = skip_leading_digit_run(view_str, s);
+                    continue;
                 }
                 // Preserve comma-grouped currency / financial figures when no cue.
                 if matched.contains(',') {
@@ -5365,6 +5445,48 @@ mod tests {
             assert!(
                 scan_forbidden_terms(&sanitized).is_empty(),
                 "sanitized accusatory text must pass scan_forbidden_terms: {sanitized}"
+            );
+        }
+    }
+
+    #[test]
+    fn aadhaar_scrubber_preserves_fiscal_year_table_headers_without_weakening_real_aadhaar() {
+        // Confirm "202420252025" is genuinely Verhoeff-valid so the test exercises the exemption.
+        assert!(verhoeff_validate("202420252025"));
+
+        for header in [
+            "2024 - 2025    2025",
+            "2024 - 2025    2025 - 2026    2025 - 2026    2026 - 2027",
+            "2023-2024  2024",
+            "2024-2025 2025",
+            "2026 - 2027    2025 - 2026    2025 - 2026    2024 - 2025",
+            "2023 2024 2025",
+        ] {
+            let (out, tags) = scrub_pii_with_tags(header);
+            assert_eq!(out, header, "year header must not be redacted: {header}");
+            assert!(
+                !tags.iter().any(|t| t == "aadhaar"),
+                "year header must not emit aadhaar tag: {header} -> {tags:?}"
+            );
+        }
+
+        // Valid Verhoeff Aadhaar numbers — including 12-digit contiguous, non-year 2024 prefix,
+        // and explicit Aadhaar cue beside year-like groups — must still be redacted.
+        let non_year_2024 = format!(
+            "2024 1234 567{}",
+            verhoeff_generate("20241234567").expect("valid check digit")
+        );
+        for sensitive in [
+            "2345 6789 0124",
+            "202420252025",
+            non_year_2024.as_str(),
+            "Aadhaar: 2024 - 2025    2025",
+            "2024 - 2025    2025 2345 6789 0124",
+        ] {
+            let (out, tags) = scrub_pii_with_tags(sensitive);
+            assert!(
+                out.contains("[REDACTED_AADHAAR]") && tags.iter().any(|t| t == "aadhaar"),
+                "expected Aadhaar redaction for {sensitive:?}, got {out:?} ({tags:?})"
             );
         }
     }

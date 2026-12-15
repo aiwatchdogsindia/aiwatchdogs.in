@@ -198,6 +198,10 @@ if not parsed:
 latest_dt, latest_raw = max(parsed, key=lambda x: x[0])
 now_utc = datetime.datetime.now(datetime.timezone.utc)
 age_secs = int((now_utc - latest_dt).total_seconds())
+# Allow modest clock skew between the VPS and the restore runner.
+if age_secs < -300:
+    print("ERROR: latest activity is over five minutes in the future", file=sys.stderr)
+    sys.exit(1)
 if age_secs > max_age:
     print(
         f"ERROR: backup is stale: latest timestamp {latest_raw} is {age_secs}s old (limit {max_age}s)",

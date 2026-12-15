@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use futures_util::{stream, StreamExt};
 use parking_lot::Mutex;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -31,7 +31,11 @@ use url::Url;
 
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
-use aiwatchdogs_core::models::{AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS};
+use aiwatchdogs_core::metrics::metric_leaves;
+use aiwatchdogs_core::models::{
+    AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS, METHODOLOGY_CONTEXT_OWNERS,
+};
+use aiwatchdogs_core::numbers::within_tolerance;
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
     compute_sha256, contains_pii, lint_lead_neutrality, scan_forbidden_terms, scrub_pii,
@@ -61,7 +65,7 @@ use crate::reading::{extract_records_to_reading_pages, run_llm_budget_extraction
 
 pub const CLI_USER_AGENT: &str = concat!("AIWatchdogs-India-AgentCLI/", env!("CARGO_PKG_VERSION"));
 pub const MAX_HUB_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
-pub const MATH_TOLERANCE: f64 = 0.01;
+pub use aiwatchdogs_core::numbers::METRIC_TOLERANCE as MATH_TOLERANCE;
 
 pub const CHECK_PASS: &str = "pass";
 pub const CHECK_FAIL: &str = "fail";
@@ -235,23 +239,6 @@ pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "max_parse_rows",
     "max_pdf_pages",
     "max_pdf_chars",
-];
-
-/// Methodology-scoped context blocks (mirrors `aiwatchdogs-projects/src/schema.rs`, `CP-11`).
-/// Foreign blocks are stripped before passing context to `loader.rs` or deterministic engines.
-const METHODOLOGY_CONTEXT_OWNERS: &[(&str, &str)] = &[
-    ("budget_lines", "P1"),
-    ("union_budget", "UB1"),
-    ("reading", "R1"),
-    ("discovery", "S1"),
-    ("cross_check", "X1"),
-    ("one_road_two_bills", "OR1"),
-    ("one_teacher_five_grades", "P5"),
-    ("parliaments_to_do_list", "P6"),
-    ("only_one_bid", "P7"),
-    ("sovereign_lies", "P8"),
-    ("auditing_government_exams", "P9"),
-    ("innocent_but_locked_up", "P10"),
 ];
 
 pub const CRITICAL_SEMANTIC_METRIC_KEYS: &[&str] = &[
@@ -710,12 +697,6 @@ fn is_finite_number(val: Option<&Value>) -> Option<f64> {
         Some(Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()),
         _ => None,
     }
-}
-
-fn within_tolerance(expected: f64, actual: f64, rel_tol: f64) -> bool {
-    let diff = (expected - actual).abs();
-    let scale = expected.abs().max(actual.abs());
-    diff <= (rel_tol * scale).max(1e-6)
 }
 
 fn norm_exact(val: Option<&Value>) -> String {
@@ -1230,22 +1211,16 @@ pub fn extract_observed_secondary_sha256(dataset: &LoadedDataset) -> String {
     String::new()
 }
 
-/// Validate an `YYYY-MM-DD` (or ISO-8601 date-prefixed) string as a real calendar date
-/// that is NOT in the future relative to UTC today (`VB-H45`).
+/// Keep the worker's IST cutoff on the same reporting date used for replay.
+fn parse_valid_non_future_as_of_date_at(raw: &str, now: DateTime<Utc>) -> Option<String> {
+    let parsed = aiwatchdogs_engines::parse_reporting_date(raw)?;
+    let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("valid IST offset");
+    let today_ist = now.with_timezone(&ist).date_naive();
+    (parsed <= today_ist).then(|| parsed.to_string())
+}
+
 fn parse_valid_non_future_as_of_date(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() < 10 || !trimmed.is_char_boundary(10) {
-        return None;
-    }
-    if trimmed.len() > 10 && !matches!(trimmed.as_bytes()[10], b'T' | b't' | b' ' | b'Z' | b'z') {
-        return None;
-    }
-    let date_part = &trimmed[..10];
-    let parsed = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
-    if parsed > Utc::now().date_naive() {
-        return None;
-    }
-    Some(date_part.to_string())
+    parse_valid_non_future_as_of_date_at(raw, Utc::now())
 }
 
 pub fn extract_as_of_date(
@@ -1253,7 +1228,6 @@ pub fn extract_as_of_date(
     finding: Option<&Map<String, Value>>,
     default_today_utc: bool,
 ) -> Option<String> {
-    let ctx = payload.get("context").and_then(Value::as_object);
     let f_obj = finding.or_else(|| payload.get("finding").and_then(Value::as_object));
     let f_trace = f_obj
         .and_then(|f| f.get("agent_trace"))
@@ -1264,24 +1238,16 @@ pub fn extract_as_of_date(
 
     // VB-H45: Server-pinned task payload dates strictly take precedence over untrusted finding fields,
     // and any invalid or future date beyond UTC today is rejected.
-    let candidates = [
-        payload.get("as_of_date").and_then(Value::as_str),
-        ctx.and_then(|c| c.get("as_of_date"))
-            .and_then(Value::as_str),
-        f_obj
-            .and_then(|f| f.get("as_of_date"))
-            .and_then(Value::as_str),
-        f_trace
-            .and_then(|t| t.get("as_of_date"))
-            .and_then(Value::as_str),
-        f_metrics
-            .and_then(|m| m.get("as_of_date"))
-            .and_then(Value::as_str),
-    ];
-    for cand in candidates.into_iter().flatten() {
-        if let Some(valid) = parse_valid_non_future_as_of_date(cand) {
-            return Some(valid);
-        }
+    let finding_dates = [f_obj, f_trace, f_metrics]
+        .into_iter()
+        .flatten()
+        .filter_map(|obj| obj.get("as_of_date"));
+    if let Some(valid) = aiwatchdogs_engines::task_reporting_dates(payload)
+        .chain(finding_dates)
+        .filter_map(Value::as_str)
+        .find_map(parse_valid_non_future_as_of_date)
+    {
+        return Some(valid);
     }
     if default_today_utc {
         return Some(Utc::now().format("%Y-%m-%d").to_string());
@@ -1446,22 +1412,21 @@ pub fn build_task_context_for_methodology(
             .or_insert_with(|| Value::String(expected_sec));
     }
 
-    if let Some(date) = as_of_date {
-        if let Some(valid) = parse_valid_non_future_as_of_date(date) {
-            ctx.insert("as_of_date".to_string(), Value::String(valid));
-        } else {
-            ctx.remove("as_of_date");
-        }
-    } else if let Some(existing_date) = ctx
-        .get("as_of_date")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    {
-        if let Some(valid) = parse_valid_non_future_as_of_date(&existing_date) {
-            ctx.insert("as_of_date".to_string(), Value::String(valid));
-        } else {
-            ctx.remove("as_of_date");
-        }
+    let date = match as_of_date {
+        Some(raw) => parse_valid_non_future_as_of_date(raw),
+        None => aiwatchdogs_engines::task_reporting_dates(payload)
+            .filter_map(Value::as_str)
+            .find_map(parse_valid_non_future_as_of_date)
+            .or_else(|| {
+                ctx.get("as_of_date")
+                    .and_then(Value::as_str)
+                    .and_then(parse_valid_non_future_as_of_date)
+            }),
+    };
+    if let Some(valid) = date {
+        ctx.insert("as_of_date".to_string(), Value::String(valid));
+    } else {
+        ctx.remove("as_of_date");
     }
 
     for forbidden in FORBIDDEN_CONTEXT_KEYS {
@@ -1951,6 +1916,49 @@ pub fn compare_complete_metric_set(
         }
     }
 
+    // Nested values carry per-record figures. Matching a total alone does
+    // not reproduce the breakdown. Visit both sides to catch extra leaves
+    // as well as missing amounts and keep object keys distinct from indices.
+    for (source, target, from_submission) in
+        [(sub_m, cand_metrics, true), (cand_metrics, sub_m, false)]
+    {
+        let leaves = match metric_leaves(source) {
+            Ok(leaves) => leaves,
+            Err(reason) => {
+                type_or_null_mismatches.push(json!({"key":"anomaly_metrics","reason":reason}));
+                break;
+            }
+        };
+        for leaf in leaves.into_iter().filter(|v| v.is_nested()) {
+            let Some(number) = is_finite_number(Some(leaf.value)) else {
+                continue;
+            };
+            let Some(other) = leaf.lookup(target) else {
+                if from_submission {
+                    missing_in_reproduced.push(json!(leaf.label()));
+                } else {
+                    missing_in_submitted.push(json!(leaf.label()));
+                }
+                continue;
+            };
+            let Some(reproduced) = is_finite_number(Some(other)) else {
+                type_or_null_mismatches
+                    .push(json!({"key":leaf.label(),"reason":"expected numeric value"}));
+                continue;
+            };
+            // Compare each matched pair just once, in the submitted direction.
+            if from_submission {
+                if within_tolerance(number, reproduced, rel_tol) {
+                    matched_numeric_keys.push(json!(leaf.label()));
+                } else {
+                    diverged_numeric_keys.push(
+                        json!({"key":leaf.label(),"submitted":number,"reproduced":reproduced}),
+                    );
+                }
+            }
+        }
+    }
+
     let has_failure = !diverged_numeric_keys.is_empty()
         || !missing_in_submitted.is_empty()
         || !missing_in_reproduced.is_empty()
@@ -2361,6 +2369,13 @@ pub struct HubResponse {
     pub body: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+enum LeaseAction<'a> {
+    Heartbeat,
+    Submit(&'a str),
+    Release,
+}
+
 impl HubResponse {
     pub fn json_value(&self) -> Result<Value, HubError> {
         if self.body.len() > MAX_HUB_RESPONSE_BYTES {
@@ -2368,6 +2383,61 @@ impl HubResponse {
         }
         serde_json::from_slice(&self.body)
             .map_err(|e| HubError::InvalidResponse(format!("JSON decode error: {e}")))
+    }
+
+    /// Validate the action before updating local recovery state. A 200
+    /// maintenance page or an async 202 is not confirmation. Older hubs
+    /// can omit the echoed ID or return an explicit 204 No Content.
+    fn lease_ack(&self, lease_id: &str, action: LeaseAction<'_>) -> Result<Value, HubError> {
+        let (name, fallback) = match action {
+            LeaseAction::Heartbeat => ("heartbeat", "ok"),
+            LeaseAction::Submit(_) => ("submission", "submitted"),
+            LeaseAction::Release => ("release", "released"),
+        };
+        if self.status == 204 {
+            return Ok(json!({"status":fallback, "lease_id":lease_id}));
+        }
+        let unconfirmed = || {
+            HubError::InvalidResponse(format!(
+                "Hub did not confirm {name} for lease {lease_id} (HTTP {})",
+                self.status
+            ))
+        };
+        if self.status != 200 {
+            return Err(unconfirmed());
+        }
+        let data = self.json_value().map_err(|_| unconfirmed())?;
+        if !data.is_object() {
+            return Err(unconfirmed());
+        }
+        if data
+            .get("lease_id")
+            .is_some_and(|id| !id.is_null() && id.as_str() != Some(lease_id))
+        {
+            return Err(unconfirmed());
+        }
+        let status = data.get("status").and_then(Value::as_str);
+        let confirmed = match action {
+            LeaseAction::Heartbeat => {
+                matches!(status, Some("active" | "ok"))
+                    && data.get("lease_expires_at").is_none_or(|exp| match exp {
+                        Value::Null => true,
+                        Value::String(s) => DateTime::parse_from_rfc3339(s.trim()).is_ok(),
+                        _ => false,
+                    })
+            }
+            LeaseAction::Submit(outcome) => {
+                let norm_outcome = outcome.trim().to_ascii_lowercase();
+                matches!(status, Some("completed" | "submitted" | "accepted"))
+                    || (norm_outcome == "cleared" && status == Some("cleared"))
+            }
+            LeaseAction::Release => matches!(status, Some("released" | "quarantined" | "retired")),
+        };
+        if confirmed {
+            Ok(data)
+        } else {
+            Err(unconfirmed())
+        }
     }
 
     pub fn text_lossy(&self) -> String {
@@ -3516,7 +3586,7 @@ impl AgentRunner {
 
             let safe_handle_prefix = format!("{}.", Self::safe_lease_slug(&handle, 40));
             let mut active_siblings: Vec<Value> = Vec::new();
-            let mut to_recover: Vec<(PathBuf, String)> = Vec::new();
+            let mut to_recover: Vec<(PathBuf, String, Option<String>)> = Vec::new();
 
             for (path, is_legacy) in candidates {
                 let note = Self::read_lease_note(&path);
@@ -3575,7 +3645,12 @@ impl AgentRunner {
                     continue;
                 }
 
-                to_recover.push((path, lease_id));
+                let expires_at = note
+                    .as_ref()
+                    .and_then(|n| n.get("expires_at"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                to_recover.push((path, lease_id, expires_at));
             }
             (active_siblings, to_recover)
         })
@@ -3594,7 +3669,7 @@ impl AgentRunner {
         let mut recovered_any = false;
         let mut seen_lease_ids: HashSet<String> = HashSet::new();
 
-        for (path, lease_id) in to_recover {
+        for (path, lease_id, expires_at) in to_recover {
             if seen_lease_ids.contains(&lease_id) {
                 if !self.unreleased_leases.lock().iter().any(|x| x == &lease_id) {
                     let lid_c = lease_id.clone();
@@ -3607,8 +3682,8 @@ impl AgentRunner {
             }
             seen_lease_ids.insert(lease_id.clone());
 
-            let released = self
-                .release(
+            match self
+                .release_with_hub_error(
                     &lease_id,
                     "interrupted",
                     Some("Earlier run was interrupted; returning the task."),
@@ -3616,20 +3691,38 @@ impl AgentRunner {
                     2,
                     MAX_TRANSPORT_RETRIES,
                 )
-                .await;
-            let Some(rel_val) = released else {
-                self.emit("lease_recover_failed", &json!({"lease_id": lease_id}));
-                continue;
-            };
-            let lid_c = lease_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                Self::unlink_note_if_safe(&path, Some(&lid_c));
-            })
-            .await;
-            if rel_val.get("status").and_then(Value::as_str) != Some("gone") {
-                self.emit("lease_recovered", &json!({"lease_id": lease_id}));
+                .await
+            {
+                Ok(rel_val) => {
+                    let lid_c = lease_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        Self::unlink_note_if_safe(&path, Some(&lid_c));
+                    })
+                    .await;
+                    if rel_val.get("status").and_then(Value::as_str) != Some("gone") {
+                        self.emit("lease_recovered", &json!({"lease_id": lease_id}));
+                    }
+                    recovered_any = true;
+                }
+                Err(HubError::HttpStatus {
+                    status: 403 | 422, ..
+                }) if is_expired_iso(expires_at.as_deref()) => {
+                    // Permanent 403/422 on an already-expired non-manual recovery note:
+                    // Hub can no longer hold this lease active, so prune the stale note
+                    // instead of permanently bricking `aiwatchdogs run`.
+                    self.clear_active_lease(Some(&lease_id));
+                    self.forget_unreleased(&lease_id);
+                    let lid_c = lease_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        Self::unlink_note_if_safe(&path, Some(&lid_c));
+                    })
+                    .await;
+                    self.clear_lease_note_async(Some(&lease_id)).await;
+                }
+                Err(_) => {
+                    self.emit("lease_recover_failed", &json!({"lease_id": lease_id}));
+                }
             }
-            recovered_any = true;
         }
         recovered_any
     }
@@ -4203,11 +4296,15 @@ impl AgentRunner {
             return Ok(true);
         }
         self.hub.ensure_success("/api/desk/beat", &resp)?;
-        // VB-M87: Stamp `last_heartbeat_at` strictly on HTTP 2xx success.
-        *self.last_heartbeat_at.lock() = Instant::now();
-        if let Some(exp) = Self::extract_lease_expires_at(&resp) {
-            self.note_lease_async(lease_id, Some(&exp)).await;
-        }
+        let Ok(data) = resp.lease_ack(lease_id, LeaseAction::Heartbeat) else {
+            // Keep trying transient failures without advancing the renewal clock.
+            self.emit(
+                "heartbeat_skipped",
+                &json!({"lease_id":lease_id, "reason":"Unconfirmed heartbeat"}),
+            );
+            return Ok(true);
+        };
+        self.record_heartbeat(lease_id, &data).await;
         self.emit(
             "heartbeat",
             &json!({
@@ -4294,16 +4391,10 @@ impl AgentRunner {
         self.hub
             .ensure_success("/api/desk/beat", &resp)
             .map_err(|e| e.to_string())?;
-        *self.last_heartbeat_at.lock() = Instant::now();
-        if let Some(exp) = Self::extract_lease_expires_at(&resp) {
-            self.note_lease_async(lease_id, Some(&exp)).await;
-        }
-        let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
-            json!({"status": "ok", "lease_id": lease_id})
-        } else {
-            resp.json_value()
-                .unwrap_or_else(|_| json!({"status": "ok", "lease_id": lease_id}))
-        };
+        let data = resp
+            .lease_ack(lease_id, LeaseAction::Heartbeat)
+            .map_err(|e| e.to_string())?;
+        self.record_heartbeat(lease_id, &data).await;
         Ok(data)
     }
 
@@ -4415,14 +4506,11 @@ impl AgentRunner {
         resp.json_value()
     }
 
-    fn extract_lease_expires_at(resp: &HubResponse) -> Option<String> {
-        resp.json_value().ok().and_then(|v| {
-            v.get("lease_expires_at")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        })
+    async fn record_heartbeat(&self, lease_id: &str, data: &Value) {
+        *self.last_heartbeat_at.lock() = Instant::now();
+        if let Some(exp) = data.get("lease_expires_at").and_then(Value::as_str) {
+            self.note_lease_async(lease_id, Some(exp.trim())).await;
+        }
     }
 
     /// Spawn a background Tokio lease keepalive task that stops immediately on `stop()`
@@ -4518,8 +4606,16 @@ impl AgentRunner {
                     )
                     .await;
 
-                match send_res {
-                    Ok(resp) if resp.status == 410 => {
+                let confirmation = send_res.and_then(|resp| {
+                    if resp.status == 410 {
+                        Ok(None)
+                    } else {
+                        resp.lease_ack(&lease_id_owned, LeaseAction::Heartbeat)
+                            .map(Some)
+                    }
+                });
+                match confirmation {
+                    Ok(None) => {
                         lease_lost.store(true, Ordering::SeqCst);
                         {
                             let mut active = active_lease_id.lock();
@@ -4546,15 +4642,16 @@ impl AgentRunner {
                         }
                         break;
                     }
-                    Ok(resp) if (200..300).contains(&resp.status) => {
-                        // VB-M87: Stamp `last_heartbeat_at` strictly on HTTP 2xx success.
+                    Ok(Some(data)) => {
                         *last_heartbeat_at.lock() = Instant::now();
                         consecutive_failures = 0;
                         wait_for = interval_secs;
                         // CL-07 + VB-M84: Never rewrite lease note files if keepalive stop was signaled,
                         // and offload disk writes to `spawn_blocking`.
                         if !*stop_rx.borrow() {
-                            if let Some(exp) = Self::extract_lease_expires_at(&resp) {
+                            if let Some(exp) = data.get("lease_expires_at").and_then(Value::as_str)
+                            {
+                                let exp = exp.trim().to_string();
                                 let leg = legacy_note_path.clone();
                                 let per = per_lease_note_path.clone();
                                 let ho = hub_origin.clone();
@@ -4575,7 +4672,7 @@ impl AgentRunner {
                         }
                     }
                     Err(HubError::Stopped) => break,
-                    Ok(_) | Err(_) => {
+                    Err(_) => {
                         // VB-M87: Do NOT reset `last_heartbeat_at` on transient errors; retry after
                         // a short 15s -> 30s backoff (clamped to `interval_secs` for short intervals).
                         consecutive_failures = consecutive_failures.saturating_add(1);
@@ -4628,6 +4725,27 @@ impl AgentRunner {
         rate_limit_waits: usize,
         transport_retries: usize,
     ) -> Result<Value, String> {
+        self.release_with_hub_error(
+            lease_id,
+            reason,
+            notes,
+            timeout_override,
+            rate_limit_waits,
+            transport_retries,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    async fn release_with_hub_error(
+        &self,
+        lease_id: &str,
+        reason: &str,
+        notes: Option<&str>,
+        timeout_override: Option<Duration>,
+        rate_limit_waits: usize,
+        transport_retries: usize,
+    ) -> Result<Value, HubError> {
         if let Some(ref cap) = self.protocol_capture {
             let safe_notes = sanitize_whisper(
                 Some(notes.unwrap_or(&format!("Released by deterministic executor ({reason})"))),
@@ -4677,11 +4795,13 @@ impl AgentRunner {
             Ok(r) => r,
             Err(e) => {
                 self.record_unreleased(lease_id);
-                return Err(e.to_string());
+                return Err(e);
             }
         };
 
-        if resp.status == 404 || resp.status == 410 {
+        // Hub returns HTTP 410 Gone for permanently gone/expired leases.
+        // Do NOT treat HTTP 404 as gone: a 404 can be a transient deploy/proxy routing blip.
+        if resp.status == 410 {
             self.clear_active_lease(Some(lease_id));
             self.clear_lease_note_async(Some(lease_id)).await;
             self.forget_unreleased(lease_id);
@@ -4689,14 +4809,13 @@ impl AgentRunner {
         }
         if let Err(e) = self.hub.ensure_success("/api/desk/release", &resp) {
             self.record_unreleased(lease_id);
-            return Err(e.to_string());
+            return Err(e);
         }
-        let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
-            json!({"status": "released"})
-        } else {
-            resp.json_value()
-                .unwrap_or_else(|_| json!({"status": "released"}))
-        };
+        let data = resp
+            .lease_ack(lease_id, LeaseAction::Release)
+            .inspect_err(|_| {
+                self.record_unreleased(lease_id);
+            })?;
         self.clear_active_lease(Some(lease_id));
         self.clear_lease_note_async(Some(lease_id)).await;
         self.forget_unreleased(lease_id);
@@ -4712,7 +4831,8 @@ impl AgentRunner {
     }
 
     /// Best-effort fast release on SIGINT/SIGTERM with bounded timeout.
-    pub async fn release_on_interrupt(&self, lease_id: &str) {
+    /// Returns true if the Hub confirmed the lease ended or was already gone.
+    pub async fn release_on_interrupt(&self, lease_id: &str) -> bool {
         let safe_req_timeout = if self.request_timeout.is_finite() {
             self.request_timeout.clamp(1.0, 300.0)
         } else {
@@ -4730,10 +4850,10 @@ impl AgentRunner {
                 0,
             )
             .await;
-        if released.is_none() {
-            self.record_unreleased(lease_id);
-        }
+        // Stop local work even if the Hub could not be reached. release_detailed
+        // retains the recovery note and tracks all unconfirmed releases.
         self.clear_active_lease(Some(lease_id));
+        released.is_some()
     }
 
     fn engine_usage(&self) -> Option<Value> {
@@ -4762,17 +4882,87 @@ impl AgentRunner {
         metrics: Option<Value>,
         idempotency_key: Option<&str>,
     ) -> Result<Value, HubError> {
+        self.submit_inner(
+            lease_id,
+            outcome,
+            whisper,
+            finding,
+            findings,
+            observations,
+            extraction,
+            discovered_sources,
+            seed_outcomes,
+            verification,
+            metrics,
+            idempotency_key,
+            0,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_for_task(
+        &self,
+        lease_id: &str,
+        outcome: &str,
+        whisper: Option<&str>,
+        finding: Option<Value>,
+        findings: Option<Vec<Value>>,
+        observations: Option<Vec<Value>>,
+        extraction: Option<Value>,
+        discovered_sources: Option<Vec<Value>>,
+        seed_outcomes: Option<Vec<Value>>,
+        verification: Option<Value>,
+        metrics: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, HubError> {
+        self.submit_inner(
+            lease_id,
+            outcome,
+            whisper,
+            finding,
+            findings,
+            observations,
+            extraction,
+            discovered_sources,
+            seed_outcomes,
+            verification,
+            metrics,
+            idempotency_key,
+            MAX_TRANSPORT_RETRIES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_inner(
+        &self,
+        lease_id: &str,
+        outcome: &str,
+        whisper: Option<&str>,
+        finding: Option<Value>,
+        findings: Option<Vec<Value>>,
+        observations: Option<Vec<Value>>,
+        extraction: Option<Value>,
+        discovered_sources: Option<Vec<Value>>,
+        seed_outcomes: Option<Vec<Value>>,
+        verification: Option<Value>,
+        metrics: Option<Value>,
+        idempotency_key: Option<&str>,
+        invalid_response_retries: usize,
+    ) -> Result<Value, HubError> {
+        let norm_outcome = outcome.trim().to_ascii_lowercase();
         if let Some(ref cap) = self.protocol_capture {
-            let proto_outcome = if outcome == "finding" {
+            let proto_outcome = if norm_outcome == "finding" {
                 "result".to_string()
             } else {
-                outcome.to_string()
+                norm_outcome.clone()
             };
             let mut artifact = Map::new();
             if let Some(w) = whisper {
                 let safe = sanitize_whisper(
                     Some(w),
-                    &format!("Submitted deterministic {outcome} audit result."),
+                    &format!("Submitted deterministic {norm_outcome} audit result."),
                     MAX_WHISPER_CHARS,
                 );
                 if !safe.is_empty() {
@@ -4812,21 +5002,21 @@ impl AgentRunner {
                 usage: self.engine_usage(),
             });
             self.clear_active_lease(Some(lease_id));
-            return Ok(json!({"status": "captured", "outcome": outcome}));
+            return Ok(json!({"status": "captured", "outcome": norm_outcome}));
         }
 
         let idem_owned = idempotency_key
             .map(ToString::to_string)
-            .unwrap_or_else(|| format!("settle-{lease_id}-{outcome}"));
+            .unwrap_or_else(|| format!("settle-{lease_id}-{norm_outcome}"));
 
         let mut body = Map::new();
         body.insert("lease_id".to_string(), json!(lease_id));
-        body.insert("outcome".to_string(), json!(outcome));
+        body.insert("outcome".to_string(), json!(norm_outcome));
         body.insert("idempotency_key".to_string(), json!(idem_owned));
         if let Some(w) = whisper {
             let safe = sanitize_whisper(
                 Some(w),
-                &format!("Submitted deterministic {outcome} audit result."),
+                &format!("Submitted deterministic {norm_outcome} audit result."),
                 MAX_WHISPER_CHARS,
             );
             if !safe.is_empty() {
@@ -4866,32 +5056,51 @@ impl AgentRunner {
             body.insert("usage".to_string(), u);
         }
 
-        let resp = self
-            .hub
-            .send(
-                Method::POST,
-                "/api/desk/submit",
-                true,
-                &[("Idempotency-Key", idem_owned.as_str())],
-                Some(&Value::Object(body)),
-                HubSendOptions {
-                    what: "submit",
-                    on_event: self.on_event.as_ref(),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        self.hub.ensure_success("/api/desk/submit", &resp)?;
-        let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
-            json!({"status": "submitted"})
-        } else {
-            resp.json_value()?
+        let body_val = Value::Object(body);
+        let mut ack_retried: usize = 0;
+        let data = loop {
+            let resp = self
+                .hub
+                .send(
+                    Method::POST,
+                    "/api/desk/submit",
+                    true,
+                    &[("Idempotency-Key", idem_owned.as_str())],
+                    Some(&body_val),
+                    HubSendOptions {
+                        what: "submit",
+                        on_event: self.on_event.as_ref(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            self.hub.ensure_success("/api/desk/submit", &resp)?;
+            match resp.lease_ack(lease_id, LeaseAction::Submit(&norm_outcome)) {
+                Ok(data) => break data,
+                Err(HubError::InvalidResponse(_)) if ack_retried < invalid_response_retries => {
+                    ack_retried += 1;
+                    let base = self.poll_interval.clamp(0.01, 2.0);
+                    let delay = (base * (2.0_f64.powi((ack_retried - 1) as i32))).min(10.0);
+                    self.emit(
+                        "hub_retry",
+                        &json!({
+                            "what": "submit",
+                            "reason": "unconfirmed_response",
+                            "attempt": ack_retried,
+                            "delay": (delay * 10.0).round() / 10.0,
+                        }),
+                    );
+                    HubClient::sleep_or_stop(delay, None).await?;
+                }
+                Err(err) => return Err(err),
+            }
         };
+        self.forget_unreleased(lease_id);
         self.clear_active_lease(Some(lease_id));
         self.clear_lease_note_async(Some(lease_id)).await;
         self.emit(
             "task_submitted",
-            &json!({"lease_id": lease_id, "outcome": outcome, "response": data}),
+            &json!({"lease_id": lease_id, "outcome": norm_outcome, "response": data}),
         );
         Ok(data)
     }
@@ -5612,7 +5821,7 @@ impl AgentRunner {
             }
             keepalive.stop().await;
             let response = self
-                .submit(
+                .submit_for_task(
                     lease_id,
                     "observations",
                     None,
@@ -5779,7 +5988,7 @@ impl AgentRunner {
             let short_label: String = artifact_label.chars().take(80).collect();
             keepalive.stop().await;
             let response = self
-                .submit(
+                .submit_for_task(
                     lease_id,
                     "reading_extraction",
                     Some(&format!(
@@ -5988,7 +6197,7 @@ impl AgentRunner {
             );
             keepalive.stop().await;
             let resp = self
-                .submit(
+                .submit_for_task(
                     lease_id,
                     "cleared",
                     Some(&sub_whisper),
@@ -6424,7 +6633,7 @@ impl AgentRunner {
         keepalive.stop().await;
         // VB-M90: Pass `None` for redundant `finding` whenever `findings` is non-empty.
         let resp = self
-            .submit(
+            .submit_for_task(
                 lease_id,
                 "finding",
                 Some(&whisper_msg),
@@ -6916,7 +7125,7 @@ impl AgentRunner {
             }
             keepalive.stop().await;
             let resp = self
-                .submit(
+                .submit_for_task(
                     lease_id,
                     "verification",
                     Some(&format!(
@@ -7368,7 +7577,7 @@ impl AgentRunner {
 
         keepalive.stop().await;
         let resp = self
-            .submit(
+            .submit_for_task(
                 lease_id,
                 "verification",
                 Some(&format!(
@@ -7492,13 +7701,16 @@ impl AgentRunner {
                 val
             }
             Err(TaskExecError::Cancelled) => {
-                if !lease_id.is_empty() {
-                    self.release_on_interrupt(&lease_id).await;
-                }
+                let released = if !lease_id.is_empty() {
+                    self.release_on_interrupt(&lease_id).await
+                } else {
+                    true
+                };
                 json!({
                     "status": "interrupted",
                     "task_id": task_id,
                     "outcome": "interrupted",
+                    "released": released,
                     "lease_id": lease_id,
                 })
             }
@@ -8158,7 +8370,11 @@ impl AgentRunner {
         }
 
         if summary.stopped_reason == "interrupted" {
-            self.disconnect_best_effort(true).await;
+            if !self.disconnected_on_cancel.swap(false, Ordering::SeqCst) {
+                let need_release =
+                    self.get_active_lease().is_some() || !self.unreleased_snapshot().is_empty();
+                self.disconnect_best_effort(need_release).await;
+            }
         } else if self.get_active_lease().is_none() {
             self.disconnect_best_effort(false).await;
         }
@@ -8567,6 +8783,748 @@ fn count_forbidden_terms_in_value(val: &Value, depth: usize) -> usize {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn release_confirmation_requires_a_matching_terminal_result() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Router};
+        use tokio::net::TcpListener;
+        let app = Router::new().route(
+            "/api/desk/release",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                let id = body["lease_id"].as_str().unwrap();
+                if body["reason"] == "retry" {
+                    return axum::Json(json!({"status":"released","lease_id":id})).into_response();
+                }
+                match id {
+                    "lse-html" => {
+                        axum::response::Html("<html>Temporary maintenance</html>").into_response()
+                    }
+                    "lse-empty" => StatusCode::OK.into_response(),
+                    "lse-queued" => (
+                        StatusCode::ACCEPTED,
+                        axum::Json(json!({"status":"released"})),
+                    )
+                        .into_response(),
+                    "lse-wrong" => {
+                        axum::Json(json!({"status":"released","lease_id":"other"})).into_response()
+                    }
+                    "lse-404" => StatusCode::NOT_FOUND.into_response(),
+                    "lse-error" => axum::Json(json!({"status":"error"})).into_response(),
+                    "lse-204" => StatusCode::NO_CONTENT.into_response(),
+                    "lse-gone" => StatusCode::GONE.into_response(),
+                    "lse-retired" => axum::Json(json!({"status":"retired"})).into_response(),
+                    "lse-quarantined" => {
+                        axum::Json(json!({"status":"quarantined"})).into_response()
+                    }
+                    _ => axum::Json(json!({"status":"released"})).into_response(),
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = AgentConfig::new("lease_check", format!("http://{addr}"));
+        cfg.api_token = "awd_test_release".into();
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: true,
+                config_path: Some(tmp.path().join("profile.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for id in [
+            "lse-html",
+            "lse-empty",
+            "lse-wrong",
+            "lse-404",
+            "lse-error",
+            "lse-queued",
+        ] {
+            runner.note_lease(id, Some("2099-01-01T00:00:00Z"));
+            let path = runner.per_lease_note_path(id).unwrap();
+            assert!(path.exists());
+            let result = runner
+                .release_detailed(id, "interrupted", None, None, 0, 0)
+                .await;
+            assert!(result.is_err(), "{id} accepted as {result:?}");
+            assert!(!runner.release_on_interrupt(id).await);
+            assert_eq!(runner.unreleased_snapshot(), vec![id]);
+            assert!(
+                path.exists(),
+                "failed release erased recovery note for {id}"
+            );
+            runner
+                .release_detailed(id, "retry", None, None, 0, 0)
+                .await
+                .unwrap();
+            assert!(runner.unreleased_snapshot().is_empty());
+            assert!(!path.exists());
+        }
+        for id in [
+            "lse-valid",
+            "lse-204",
+            "lse-retired",
+            "lse-quarantined",
+            "lse-gone",
+        ] {
+            runner.note_lease(id, Some("2099-01-01T00:00:00Z"));
+            assert!(runner
+                .release(id, "interrupted", None, None, 0, 0)
+                .await
+                .is_some());
+            assert!(!runner.per_lease_note_path(id).unwrap().exists());
+        }
+        assert!(runner.release_on_interrupt("lse-valid").await);
+        server.abort();
+    }
+
+    async fn confirmation_runner(tmp: &Path) -> (AgentRunner, tokio::task::JoinHandle<()>) {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+        async fn reply(Json(body): Json<Value>) -> axum::response::Response {
+            let id = body["lease_id"].as_str().unwrap();
+            let submit = body.get("outcome").is_some();
+            let status = if submit { "completed" } else { "active" };
+            let data = match id {
+                "lse-empty" => return StatusCode::OK.into_response(),
+                "lse-204" => return StatusCode::NO_CONTENT.into_response(),
+                "lse-html" => {
+                    return axum::response::Html("<html>maintenance</html>").into_response()
+                }
+                "lse-pending" => {
+                    return (StatusCode::ACCEPTED, Json(json!({"status": status}))).into_response()
+                }
+                "lse-expired" => {
+                    json!({"status": "active", "lease_expires_at": "2001-01-01T00:00:00Z"})
+                }
+                "lse-null-fields" => {
+                    json!({"status": "active", "lease_id": null, "lease_expires_at": null})
+                }
+                "lse-bad-exp-type" => {
+                    json!({"status": "active", "lease_expires_at": 12345})
+                }
+                "lse-invalid" => json!({"status": "active", "lease_expires_at": "later"}),
+                "lse-error" => json!({"status": "error"}),
+                "lse-null" => Value::Null,
+                "lse-legacy" => json!({"status": if submit { "accepted" } else { "ok" }}),
+                "lse-cleared" => json!({"status": "cleared"}),
+                _ => json!({
+                    "status": status,
+                    "lease_id": if id == "lse-wrong" { "lse-other" } else { id },
+                    "lease_expires_at": "2099-12-30T00:00:00Z"
+                }),
+            };
+            Json(data).into_response()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/api/desk/beat", post(reply))
+            .route("/api/desk/submit", post(reply));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut cfg = AgentConfig::new("confirm_test", format!("http://{addr}"));
+        cfg.api_token = "awd_test_confirmation".into();
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: true,
+                config_path: Some(tmp.join("profile.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (runner, server)
+    }
+
+    const UNCONFIRMED_SUBMIT_LEASES: [&str; 9] = [
+        "lse-empty",
+        "lse-error",
+        "lse-null",
+        "lse-wrong",
+        "lse-pending",
+        "lse-html",
+        "lse-expired",
+        "lse-invalid",
+        "lse-bad-exp-type",
+    ];
+
+    const UNCONFIRMED_HEARTBEAT_LEASES: [&str; 8] = [
+        "lse-empty",
+        "lse-error",
+        "lse-null",
+        "lse-wrong",
+        "lse-pending",
+        "lse-html",
+        "lse-invalid",
+        "lse-bad-exp-type",
+    ];
+
+    #[tokio::test]
+    async fn lease_confirmation_submit_keeps_unacknowledged_task() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (runner, server) = confirmation_runner(tmp.path()).await;
+        for id in UNCONFIRMED_SUBMIT_LEASES.into_iter().chain([
+            "lse-current",
+            "lse-legacy",
+            "lse-cleared",
+            "lse-204",
+        ]) {
+            runner.set_active_lease(Some(id.to_string()));
+            runner.note_lease(id, Some("2099-01-01T00:00:00Z"));
+            let result = runner
+                .submit(
+                    id, "cleared", None, None, None, None, None, None, None, None, None, None,
+                )
+                .await;
+            let unconfirmed = UNCONFIRMED_SUBMIT_LEASES.contains(&id);
+            assert_eq!(result.is_err(), unconfirmed, "{id}: {result:?}");
+            assert_eq!(
+                runner.per_lease_note_path(id).unwrap().exists(),
+                unconfirmed,
+                "{id}"
+            );
+            assert_eq!(
+                runner.get_active_lease().as_deref(),
+                unconfirmed.then_some(id)
+            );
+        }
+        // Outcome string normalization (.trim().to_ascii_lowercase()) accepts " CLEARED " / "Cleared".
+        for outcome in [" CLEARED ", "Cleared"] {
+            runner.set_active_lease(Some("lse-cleared".to_string()));
+            runner.note_lease("lse-cleared", Some("2099-01-01T00:00:00Z"));
+            assert!(
+                runner
+                    .submit(
+                        "lse-cleared",
+                        outcome,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .is_ok(),
+                "normalized outcome '{outcome}' must confirm status='cleared'"
+            );
+            assert!(!runner.per_lease_note_path("lse-cleared").unwrap().exists());
+        }
+        assert!(runner
+            .submit(
+                "lse-cleared",
+                "verification",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .await
+            .is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lease_confirmation_heartbeat_preserves_previous_expiry_until_acknowledged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (runner, server) = confirmation_runner(tmp.path()).await;
+        // Valid RFC 3339 timestamps (even in the past under local clock skew) and explicit JSON
+        // null fields must be accepted; only malformed/non-string timestamps are rejected.
+        for id in UNCONFIRMED_HEARTBEAT_LEASES.into_iter().chain([
+            "lse-current",
+            "lse-legacy",
+            "lse-204",
+            "lse-expired",
+            "lse-null-fields",
+        ]) {
+            runner.note_lease(id, Some("2099-01-01T00:00:00Z"));
+            let path = runner.per_lease_note_path(id).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let last = *runner.last_heartbeat_at.lock();
+            let result = runner
+                .heartbeat_once_detailed(id, None, None, None, None)
+                .await;
+            let unconfirmed = UNCONFIRMED_HEARTBEAT_LEASES.contains(&id);
+            assert_eq!(result.is_err(), unconfirmed, "{id}: {result:?}");
+            assert!(runner.heartbeat(id, None, None, None).await.unwrap());
+            if unconfirmed {
+                assert_eq!(last, *runner.last_heartbeat_at.lock());
+                assert_eq!(before, std::fs::read(&path).unwrap());
+            } else if id == "lse-current" {
+                assert!(std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("2099-12-30"));
+            } else if id == "lse-null-fields" {
+                assert!(std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("2099-01-01"));
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn recover_interrupted_lease_prunes_expired_403_422_and_keeps_unexpired_or_404() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/api/desk/release",
+            post(|Json(body): Json<Value>| async move {
+                match body["lease_id"].as_str().unwrap_or("") {
+                    "lse-exp-403" | "lse-live-403" => (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"detail": "Lease belongs to another agent."})),
+                    )
+                        .into_response(),
+                    "lse-exp-422" | "lse-live-422" => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({"detail": "Invalid lease_id"})),
+                    )
+                        .into_response(),
+                    "lse-exp-404" => StatusCode::NOT_FOUND.into_response(),
+                    _ => Json(json!({"status": "released"})).into_response(),
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = AgentConfig::new("recover_test", format!("http://{addr}"));
+        cfg.api_token = "awd_test_recover".into();
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: true,
+                config_path: Some(tmp.path().join("profile.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Expired stale notes hitting permanent 403 / 422 are pruned and do NOT brick recovery.
+        for id in ["lse-exp-403", "lse-exp-422"] {
+            runner.note_lease(id, Some("2020-01-01T00:00:00Z"));
+            let path = runner.per_lease_note_path(id).unwrap();
+            assert!(path.exists());
+            runner.recover_interrupted_lease().await;
+            assert!(
+                !path.exists(),
+                "expired recovery note hitting 403/422 must be pruned for {id}"
+            );
+            assert!(
+                runner.unreleased_snapshot().is_empty(),
+                "pruned expired note {id} must not remain in unreleased_leases"
+            );
+        }
+
+        // 2. Unexpired notes hitting 403 / 422 and any note hitting 404 MUST be retained.
+        for (id, exp) in [
+            ("lse-live-403", "2099-01-01T00:00:00Z"),
+            ("lse-live-422", "2099-01-01T00:00:00Z"),
+            ("lse-exp-404", "2020-01-01T00:00:00Z"),
+        ] {
+            runner.note_lease(id, Some(exp));
+            let path = runner.per_lease_note_path(id).unwrap();
+            assert!(path.exists());
+            runner.recover_interrupted_lease().await;
+            assert!(
+                path.exists(),
+                "recovery note must NOT be pruned for {id} (exp={exp})"
+            );
+            assert!(
+                runner.unreleased_snapshot().contains(&id.to_string()),
+                "retained note {id} must remain recorded as unreleased"
+            );
+            // Clean up before next subcase
+            runner.forget_unreleased(id);
+            let _ = std::fs::remove_file(&path);
+            if let Some(leg) = runner.legacy_lease_note_path() {
+                let _ = std::fs::remove_file(leg);
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_task_with_cancel_retries_idempotent_submit_on_invalid_response() {
+        use axum::{
+            extract::State, http::HeaderMap, response::IntoResponse, routing::post, Json, Router,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        #[derive(Clone)]
+        struct SubmitRetryState {
+            submit_attempts: Arc<AtomicUsize>,
+            idem_keys: Arc<Mutex<Vec<String>>>,
+            releases: Arc<Mutex<Vec<Value>>>,
+        }
+
+        let st = SubmitRetryState {
+            submit_attempts: Arc::new(AtomicUsize::new(0)),
+            idem_keys: Arc::new(Mutex::new(Vec::new())),
+            releases: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/desk/beat",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "status": "active",
+                        "lease_id": body["lease_id"],
+                        "lease_expires_at": "2099-01-01T00:00:00Z",
+                    }))
+                }),
+            )
+            .route(
+                "/api/desk/submit",
+                post(
+                    |State(s): State<SubmitRetryState>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let n = s.submit_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(k) =
+                            headers.get("idempotency-key").and_then(|v| v.to_str().ok())
+                        {
+                            s.idem_keys.lock().push(k.to_string());
+                        }
+                        match n {
+                            1 => axum::response::Html("<html>502 proxy glitch</html>")
+                                .into_response(),
+                            2 => (axum::http::StatusCode::OK, "{\"truncated").into_response(),
+                            _ => Json(json!({
+                                "status": "completed",
+                                "lease_id": body["lease_id"],
+                            }))
+                            .into_response(),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/desk/release",
+                post(
+                    |State(s): State<SubmitRetryState>, Json(body): Json<Value>| async move {
+                        s.releases.lock().push(body);
+                        Json(json!({"status": "released"}))
+                    },
+                ),
+            )
+            .with_state(st.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = AgentConfig::new("submit_retry", format!("http://{addr}"));
+        cfg.api_token = "awd_test_submit_retry".into();
+        let loader: CustomDatasetLoader = Arc::new(|_, _, _, _, _| {
+            Box::pin(async {
+                let mut ds = LoadedDataset {
+                    records: vec![json!({
+                        "tender_id": "T-1",
+                        "buyer_name": "Public Works Department",
+                        "vendor_name": "Infra Works Pvt Ltd",
+                        "procurement_method": "open",
+                        "bid_count": 4,
+                        "award_amount_inr": 100_000,
+                        "fiscal_year": "2024-25",
+                        "jurisdiction": "Union of India",
+                        "bid_window_days": 21
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone()],
+                    source_ref: "https://example.gov.in/tenders.csv".to_string(),
+                    retrieval_url: Some("https://example.gov.in/tenders.csv".to_string()),
+                    sha256: "a".repeat(64),
+                    observed_sha256: "a".repeat(64),
+                    format: "csv".to_string(),
+                    byte_size: 128,
+                    digest_verified: Some(true),
+                    ..LoadedDataset::default()
+                };
+                ds.populate_observed_provenance();
+                Ok(ds)
+            })
+        });
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: true,
+                config_path: Some(tmp.path().join("profile.json")),
+                poll_interval: 0.1,
+                keepalive_interval: 0.0,
+                custom_dataset_loader: Some(loader),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let lease_id = "lse-retry-submit";
+        runner.set_active_lease(Some(lease_id.to_string()));
+        runner.note_lease(lease_id, Some("2099-01-01T00:00:00Z"));
+        let lease = json!({
+            "lease_id": lease_id,
+            "lease_expires_at": "2099-01-01T00:00:00Z",
+            "task": {
+                "id": "tsk-retry-submit",
+                "task_type": "anomaly_scan",
+                "methodology_code": "M1",
+                "payload": {
+                    "retrieval_url": "https://example.gov.in/tenders.csv",
+                    "expected_sha256": "a".repeat(64)
+                }
+            }
+        });
+
+        let result = runner.execute_task_with_cancel(&lease, None).await;
+        assert_eq!(result["status"], "completed", "result={result}");
+        assert_eq!(st.submit_attempts.load(Ordering::SeqCst), 3);
+        let keys = st.idem_keys.lock().clone();
+        assert_eq!(keys.len(), 3);
+        assert!(
+            keys.iter().all(|k| k == &keys[0]),
+            "all idempotent submit retries must reuse the exact same Idempotency-Key: {keys:?}"
+        );
+        assert!(
+            st.releases.lock().is_empty(),
+            "transient unconfirmed submit must retry instead of calling release(network_error)"
+        );
+        assert!(!runner.per_lease_note_path(lease_id).unwrap().exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_loop_interrupt_disconnects_with_release_leases_false_when_release_confirmed() {
+        use axum::{
+            extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
+        };
+        use tokio::net::TcpListener;
+
+        #[derive(Clone)]
+        struct IntState {
+            fail_release: Arc<AtomicBool>,
+            disconnects: Arc<Mutex<Vec<Value>>>,
+            fetch_started: Arc<tokio::sync::Notify>,
+        }
+
+        for fail_release in [false, true] {
+            let st = IntState {
+                fail_release: Arc::new(AtomicBool::new(fail_release)),
+                disconnects: Arc::new(Mutex::new(Vec::new())),
+                fetch_started: Arc::new(tokio::sync::Notify::new()),
+            };
+            let app = Router::new()
+                .route(
+                    "/api/desk/beat",
+                    post(|Json(body): Json<Value>| async move {
+                        Json(json!({
+                            "status": "active",
+                            "lease_id": body["lease_id"],
+                            "lease_expires_at": "2099-01-01T00:00:00Z",
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/desk/next",
+                    post(|| async {
+                        Json(json!({
+                            "lease_id": "lse-int-disc",
+                            "lease_expires_at": "2099-01-01T00:00:00Z",
+                            "task": {
+                                "id": "tsk-int-disc",
+                                "task_type": "anomaly_scan",
+                                "methodology_code": "M1",
+                                "payload": {
+                                    "retrieval_url": "https://example.gov.in/slow.csv"
+                                }
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/desk/release",
+                    post(|State(s): State<IntState>| async move {
+                        if s.fail_release.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({"detail": "release error"})),
+                            )
+                                .into_response()
+                        } else {
+                            Json(json!({"status": "released", "lease_id": "lse-int-disc"}))
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/api/agents/disconnect",
+                    post(
+                        |State(s): State<IntState>, Json(body): Json<Value>| async move {
+                            s.disconnects.lock().push(body);
+                            Json(json!({"status": "disconnected"}))
+                        },
+                    ),
+                )
+                .with_state(st.clone());
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let notify_loader = Arc::clone(&st.fetch_started);
+            let loader: CustomDatasetLoader = Arc::new(move |_, _, _, _, _| {
+                let n = Arc::clone(&notify_loader);
+                Box::pin(async move {
+                    n.notify_waiters();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Err(ConnectorError::Timeout("slow".to_string()))
+                })
+            });
+            let mut cfg = AgentConfig::new("int_disc", format!("http://{addr}"));
+            cfg.api_token = "awd_test_int_disc".into();
+            let mut runner = AgentRunner::new(
+                cfg,
+                AgentRunnerOptions {
+                    allow_insecure_http: true,
+                    record_lease_note: false,
+                    keepalive_interval: 0.0,
+                    custom_dataset_loader: Some(loader),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let (tx, rx) = watch::channel(false);
+            let wait_fetch = Arc::clone(&st.fetch_started);
+            tokio::spawn(async move {
+                wait_fetch.notified().await;
+                let _ = tx.send(true);
+            });
+
+            let summary = runner
+                .run_loop(Some(1), false, None, None, false, false, Some(rx))
+                .await
+                .unwrap();
+            server.abort();
+
+            assert_eq!(summary.stopped_reason, "interrupted");
+            let calls = st.disconnects.lock().clone();
+            assert_eq!(calls.len(), 1, "fail_release={fail_release}: {calls:?}");
+            assert_eq!(
+                calls[0]["release_leases"],
+                json!(fail_release),
+                "fail_release={fail_release}: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reporting_cutoff_ist_window_accepts_late_utc_timestamps_and_rejects_future() {
+        // 2026-12-13T19:00:00Z is 2026-12-14 00:30:00 IST (18:30-23:59 UTC window).
+        let now = DateTime::parse_from_rfc3339("2026-12-13T19:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            parse_valid_non_future_as_of_date_at("2026-12-13T19:00:00Z", now).as_deref(),
+            Some("2026-12-14")
+        );
+        assert_eq!(
+            parse_valid_non_future_as_of_date_at("2026-12-13T18:30:00Z", now).as_deref(),
+            Some("2026-12-14")
+        );
+        assert_eq!(
+            parse_valid_non_future_as_of_date_at("2026-12-14", now).as_deref(),
+            Some("2026-12-14")
+        );
+        // Genuinely future dates beyond IST today must still be rejected.
+        assert_eq!(
+            parse_valid_non_future_as_of_date_at("2026-12-15", now),
+            None
+        );
+        assert_eq!(
+            parse_valid_non_future_as_of_date_at("2026-12-14T19:00:00Z", now),
+            None
+        );
+    }
+
+    #[test]
+    fn reporting_cutoff_matches_the_engine_and_honors_saved_task_dates() {
+        for bad in [
+            "2025-01-01Tbad",
+            "2025-01-01T34:65:00",
+            "2025-01-01 extra",
+            "2025-01-01Zjunk",
+        ] {
+            assert_eq!(parse_valid_non_future_as_of_date(bad), None, "{bad}");
+        }
+        for (stamp, expected) in [
+            ("2025-01-01T19:00:00Z", "2025-01-02"),
+            ("2025-01-01 23:45:00", "2025-01-01"),
+            ("2025-01-01", "2025-01-01"),
+        ] {
+            let payload = json!({"as_of_date":stamp});
+            let canonical = build_canonical_fingerprint_context(&payload);
+            let parsed = extract_as_of_date(payload.as_object().unwrap(), None, false);
+            assert_eq!(parsed.as_deref(), Some(expected));
+            assert_eq!(canonical["as_of_date"], expected);
+        }
+        let snapshot = json!({"audit_context_fields":{"as_of_date":"2025-01-03"},"finding":{"as_of_date":"2025-02-20"}});
+        assert_eq!(
+            extract_as_of_date(snapshot.as_object().unwrap(), None, false).as_deref(),
+            Some("2025-01-03")
+        );
+        let fallback = json!({"as_of_date":"2099-10-01","context":{"as_of_date":"2025-01-01"}});
+        let task = build_task_context_for_methodology(
+            fallback.as_object().unwrap(),
+            Some("M1"),
+            false,
+            None,
+            false,
+        );
+        assert_eq!(task["as_of_date"], "2025-01-01");
+        let malformed = json!({"context":{"as_of_date":{"extra":42}}});
+        let task = build_task_context_for_methodology(
+            malformed.as_object().unwrap(),
+            Some("M1"),
+            false,
+            None,
+            false,
+        );
+        assert!(!task.contains_key("as_of_date"));
+    }
+
     #[test]
     fn build_task_context_strips_forbidden_keys_and_clamps_limits() {
         let payload = json!({
@@ -8598,6 +9556,39 @@ mod tests {
         assert_eq!(ctx.get("max_leads"), Some(&json!(50)));
         assert_eq!(ctx.get("jurisdiction"), Some(&json!("Kerala")));
         assert_eq!(ctx.get("as_of_date"), Some(&json!("2026-11-28")));
+    }
+
+    #[test]
+    fn nested_metric_cli_checks_both_sides_and_preserves_array_positions() {
+        let lead = AuditLead {
+            monetary_exposure_inr: 100.0,
+            anomaly_metrics: json!({"total":100,"lots":[{"amount":80},{"amount":20}]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            ..AuditLead::default()
+        };
+        let compare = |lots: Value| {
+            let submitted = json!({
+                "monetary_exposure_inr":100.0, "anomaly_metrics":{"total":100,"lots":lots}
+            });
+            compare_complete_metric_set(submitted.as_object().unwrap(), &lead, MATH_TOLERANCE)
+        };
+        for bad in [
+            json!([{"amount":20},{"amount":80}]),
+            json!([{"amount":80}]),
+            json!([{"amount":80},{"amount":20,"extra":2}]),
+            json!([{"amount":80},{"amount":"20"}]),
+            json!({"0":{"amount":80},"1":{"amount":20}}),
+        ] {
+            assert_eq!(compare(bad.clone()).0, CHECK_FAIL, "{bad}");
+        }
+        let (state, details) = compare(json!([{"amount":80.1},{"amount":19.9}]));
+        assert_eq!(state, CHECK_PASS);
+        assert!(details["matched_numeric_keys"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("lots[1].amount")));
     }
 
     #[test]
@@ -10109,6 +11100,43 @@ mod tests {
     fn cl24_pid_is_alive_self_and_zero() {
         assert!(pid_is_alive(std::process::id(), None, None));
         assert!(!pid_is_alive(0, None, None));
+    }
+
+    #[test]
+    fn peer_snapshot_reproduces_original_engine_hash_without_routing_fields() {
+        let audit = json!({
+            "jurisdiction":"Union of India",
+            "max_rows":125,
+            "retrieval_url":"https://www.indiabudget.gov.in/doc/eb/sbe87.pdf",
+            "context":{"pages":[2]}
+        });
+        let mut peer = json!({
+            "methodology_code":"M5", "review_type":"peer",
+            "context":audit["context"], "retrieval_url":audit["retrieval_url"],
+            "finding":{"jurisdiction":"OTHER","filter_buyer":"Other buyer"}
+        });
+        let hash = |payload: &Value| {
+            let ctx = build_task_context_for_methodology(
+                payload.as_object().unwrap(),
+                Some("M5"),
+                false,
+                None,
+                false,
+            );
+            get_engine_script_hash("M5", &ctx).unwrap()
+        };
+        let original = hash(&audit);
+        assert_ne!(hash(&peer), original);
+        peer["audit_context_fields"] = json!({
+            "jurisdiction":audit["jurisdiction"], "max_rows":audit["max_rows"],
+            "retrieval_url":audit["retrieval_url"]
+        });
+        assert_eq!(hash(&peer), original);
+        // Even a task with no optional top-level audit fields needs an empty
+        // snapshot to keep peer routing fields out of the fingerprint.
+        let bare = json!({"context":{"pages":[2]}});
+        peer["audit_context_fields"] = json!({});
+        assert_eq!(hash(&peer), hash(&bare));
     }
 
     #[test]

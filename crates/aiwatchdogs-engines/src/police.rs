@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::is_valid_comma_grouping;
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, unicode_nd_digit, validate_safe_http_url_opts,
 };
@@ -65,8 +66,6 @@ fn resolve_max_leads(ctx: &Context, default_cap: usize) -> usize {
         .map(|v| v.clamp(1, 50) as usize)
         .unwrap_or(default_clamped)
 }
-
-const MAX_WINDOW_LINES: usize = 12;
 
 static NUM_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[-\u{2212}]?\d[\d,]*(?:\.\d+)?$").expect("valid NUM_TOKEN_RE"));
@@ -125,6 +124,20 @@ fn neutralize_text(text: &str) -> String {
     sanitize_external_neutrality_text(cleaned.as_ref())
 }
 
+// Some state budgets print thousands or lakhs with two-digit groups
+// after the major unit (351,12,33 or 10,763,07,20). The major unit may
+// itself have standard grouping. Keep this convention local to P1.
+fn valid_budget_groups(integer: &str) -> bool {
+    let mut prefix = integer;
+    while let Some((left, right)) = prefix.rsplit_once(',') {
+        if right.len() != 2 {
+            return is_valid_comma_grouping(prefix);
+        }
+        prefix = left;
+    }
+    !prefix.is_empty()
+}
+
 pub fn parse_number(token: &str) -> Option<f64> {
     if NIL_TOKENS.contains(&token) {
         return Some(0.0);
@@ -135,32 +148,122 @@ pub fn parse_number(token: &str) -> Option<f64> {
         // the token would be dropped and every later figure on the line would shift a position.
         let normalized: String = token
             .chars()
-            .filter(|&c| c != ',')
             .map(|c| match c {
                 '\u{2212}' => '-',
                 c => unicode_nd_digit(c).unwrap_or(c),
             })
             .collect();
-        let val: f64 = normalized.parse().ok()?;
+        let integer = normalized.split('.').next()?.trim_start_matches('-');
+        if !valid_budget_groups(integer) {
+            return None;
+        }
+        let val: f64 = normalized.replace(',', "").parse().ok()?;
         return val.is_finite().then_some(val);
     }
     None
 }
 
-pub fn numbers_on_line(line: &str) -> Vec<f64> {
-    line.split_whitespace()
-        .filter_map(|tok| parse_number(tok.trim()))
-        .collect()
+fn is_non_amount_code_token(token: &str) -> bool {
+    let norm: String = token
+        .chars()
+        .map(|c| match c {
+            '\u{2212}' => '-',
+            c => unicode_nd_digit(c).unwrap_or(c),
+        })
+        .collect();
+    if norm.contains(',') || norm.contains('+') {
+        return false;
+    }
+    // Trailing-dot section or item numbers (e.g., "5.", "1.1.", "1.2.3.") at any column position.
+    if let Some(stem) = norm.strip_suffix('.') {
+        if !stem.is_empty() && !stem.contains('-') {
+            let segs: Vec<&str> = stem.split('.').collect();
+            if segs
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return true;
+            }
+        }
+    }
+    // Fiscal years ("2024-25", "2025-26", "2024-2025") and hyphenated Indian budget head codes
+    // ("2055-00-109", "2055-00-109-01", "4055-00-207", "2055-00").
+    if norm.contains('-') && !norm.contains('.') {
+        let segs: Vec<&str> = norm.split('-').collect();
+        if segs.len() >= 2
+            && segs
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            if segs.len() == 2 {
+                let is_fy = segs[0].len() == 4
+                    && (segs[0].starts_with("19") || segs[0].starts_with("20"))
+                    && (segs[1].len() == 2 || segs[1].len() == 4);
+                let is_short_head = (segs[0].len() == 4 && (2..=3).contains(&segs[1].len()))
+                    || (segs[0].len() == 2 && segs[1].len() == 3);
+                if is_fy || is_short_head {
+                    return true;
+                }
+            } else if segs[0].len() >= 2 && segs[1].len() >= 2 {
+                return true;
+            }
+        }
+    }
+    // Dotted Indian Major/Sub-Major/Minor budget head codes ("2055.00.109", "00.109.01",
+    // "2055.00.109.01"), excluding malformed decimal figures like "120.0.0".
+    if norm.contains('.') && !norm.contains('-') {
+        let segs: Vec<&str> = norm.split('.').collect();
+        if segs.len() >= 3
+            && segs
+                .iter()
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let is_major_dotted = segs[0].len() == 4
+                && (segs[1].len() == 2 || segs[1].len() == 3)
+                && segs[2..].iter().all(|s| (2..=3).contains(&s.len()));
+            let is_submajor_dotted = segs[0].len() == 2
+                && segs[1].len() == 3
+                && segs[2..].iter().all(|s| (2..=3).contains(&s.len()));
+            if is_major_dotted || is_submajor_dotted {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-fn parse_window(raw: Option<&Value>) -> usize {
-    match raw {
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .map(|v| v.clamp(0, MAX_WINDOW_LINES as i64) as usize)
-            .unwrap_or(0),
-        _ => 0,
+fn checked_numbers(line: &str) -> Option<Vec<f64>> {
+    let mut values = Vec::new();
+    for token in line.split_whitespace() {
+        if let Some(n) = parse_number(token) {
+            values.push(n);
+            continue;
+        }
+        // Section/item numbers ("5.", "1.1."), fiscal years ("2024-25"), and Indian
+        // Major/Minor head codes ("2055-00-109", "2055.00.109") do not occupy figure positions.
+        if is_non_amount_code_token(token) {
+            continue;
+        }
+        let digit = |c: char| unicode_nd_digit(c).is_some();
+        if token.chars().any(digit)
+            && token
+                .chars()
+                .all(|c| digit(c) || matches!(c, '-' | '−' | '+' | ',' | '.'))
+        {
+            return None;
+        }
     }
+    Some(values)
+}
+
+pub fn numbers_on_line(line: &str) -> Vec<f64> {
+    checked_numbers(line).unwrap_or_default()
+}
+
+struct PrintedRow {
+    text: String,
+    // (physical page line, position within the line, value)
+    figures: Vec<(usize, usize, f64)>,
 }
 
 fn find_line(
@@ -168,9 +271,10 @@ fn find_line(
     doc_role: &str,
     page: i64,
     pattern: &str,
+    year_header: Option<&[&str]>,
     before: usize,
     after: usize,
-) -> Option<String> {
+) -> Option<PrintedRow> {
     let text = pages.get(&(doc_role.to_string(), page))?;
     if pattern.trim().is_empty() || is_unsafe_regex(pattern) {
         return None;
@@ -180,23 +284,41 @@ fn find_line(
         .build()
         .ok()?;
     let lines: Vec<&str> = text.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        if rx.is_match(line) {
-            if before > 0 || after > 0 {
-                let start = i.saturating_sub(before);
-                let end = (i + after + 1).min(lines.len());
-                let joined = lines[start..end]
-                    .iter()
-                    .map(|p| p.trim())
-                    .filter(|p| !p.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                return Some(joined);
-            }
-            return Some(line.trim().to_string());
+    // Specifications may use single spaces where pdftotext pads columns.
+    // Match within one physical row and take the evidence from the original.
+    // A second match, even with different padding, makes the head ambiguous.
+    let mut matches = lines.iter().enumerate().filter(|(_, line)| {
+        rx.is_match(line) || rx.is_match(&line.split_whitespace().collect::<Vec<_>>().join(" "))
+    });
+    let (i, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    // Some readers reverse the financial years. Only accept the printed
+    // column mapping when its year sequence precedes the selected row.
+    if let Some(expected) = year_header {
+        if !lines[..i]
+            .iter()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>().ends_with(expected))
+        {
+            return None;
         }
     }
-    None
+    let start = i.saturating_sub(before);
+    let end = i.saturating_add(after).saturating_add(1).min(lines.len());
+    let mut figures = Vec::new();
+    for (relative, line) in lines[start..end].iter().enumerate() {
+        for (index, value) in checked_numbers(line)?.into_iter().enumerate() {
+            figures.push((start + relative, index, value));
+        }
+    }
+    let text = lines[start..end]
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(PrintedRow { text, figures })
 }
 
 fn figure_label(name: &str, years: &Map<String, Value>) -> String {
@@ -295,6 +417,85 @@ fn parse_page_val(raw: Option<&Value>) -> Option<i64> {
     }
 }
 
+struct ComparisonEvidence {
+    citations: Vec<Citation>,
+    url: Option<String>,
+    sha: Option<String>,
+    locator: Option<String>,
+}
+
+fn comparison_evidence(
+    citations: &[Citation],
+    figure_sources: &BTreeMap<String, usize>,
+    figures: [&str; 2],
+) -> ComparisonEvidence {
+    // Keep facing pages from the same document. One of them may be the
+    // only place where the budget head is printed. Static references,
+    // however, support only the particular figure named in the reference.
+    let selected: Vec<_> = figures
+        .iter()
+        .filter_map(|name| figure_sources.get(*name).copied())
+        .collect();
+    let citations: Vec<_> = citations
+        .iter()
+        .enumerate()
+        .filter(|(index, citation)| {
+            selected.iter().any(|i| {
+                i == index
+                    || (citation.extra["verification_basis"] == "pdf_parsed"
+                        && citations[*i].role == citation.role)
+            })
+        })
+        .map(|(_, c)| c.clone())
+        .collect();
+
+    // PDF citations are collected before static references.
+    let source = citations.iter().find(|c| c.source_url.is_some());
+    let url = source.and_then(|c| c.source_url.clone());
+    let sha = source.and_then(|c| c.source_sha256.clone());
+    let mut pages = Vec::new();
+    for c in &citations {
+        let Some(page) = c.page.filter(|&p| p > 0) else {
+            continue;
+        };
+        let locator = match c.role.as_deref() {
+            Some(role) if role != "primary" => format!("{role} p.{page}"),
+            _ => format!("p.{page}"),
+        };
+        if !pages.contains(&locator) {
+            pages.push(locator);
+        }
+    }
+    ComparisonEvidence {
+        citations,
+        url,
+        sha,
+        locator: (!pages.is_empty()).then(|| pages.join(", ")),
+    }
+}
+
+fn invalid_configuration(heads: usize, reason: &str, detail: &str) -> EngineOutput {
+    let amount_type = "budget_and_treasury_expenditure";
+    let meta = Map::from_iter([
+        ("verdict".into(), json!("unevaluable")),
+        ("reason".into(), json!(reason)),
+        ("omitted_leads".into(), json!(0)),
+        ("unevaluable_count".into(), json!(heads)),
+        ("amount_type".into(), json!(amount_type)),
+        ("readings".into(), json!([])),
+        (
+            "summary".into(),
+            json!(format!("P1 unevaluable: {detail}.")),
+        ),
+    ]);
+    EngineOutput {
+        unevaluable_count: heads,
+        amount_type: amount_type.into(),
+        engine_meta: meta,
+        ..Default::default()
+    }
+}
+
 /// Run the P1 deterministic police budget-head variance engine.
 pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
     if let Some(fail) =
@@ -303,70 +504,47 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         return Ok(fail);
     }
 
-    let lines: Vec<&Map<String, Value>> = ctx
+    let lines = ctx
         .get("budget_lines")
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+        .map(Vec::as_slice)
         .unwrap_or_default();
-
-    let default_comp_val = json!([
-        {
-            "a": "re",
-            "b": "be",
-            "label": "Revised estimate vs budget estimate (same year)",
-            "threshold_pct": 10.0
+    if lines.is_empty() {
+        return Ok(invalid_configuration(
+            1,
+            "missing_budget_lines",
+            "no budget lines supplied",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for line in lines {
+        let key = line
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !line.is_object() || key.is_some_and(|k| !seen.insert(k)) {
+            return Ok(invalid_configuration(
+                lines.len(),
+                "invalid_budget_lines",
+                "a budget line is malformed or a key is repeated",
+            ));
         }
-    ]);
-    let explicit_comparisons = ctx.get("comparisons").and_then(Value::as_array);
-    let comparisons: Vec<&Map<String, Value>> = match explicit_comparisons {
-        Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
-        _ => default_comp_val
-            .as_array()
-            .map(|arr| arr.iter().filter_map(Value::as_object).collect())
-            .unwrap_or_default(),
+    }
+    let comparisons = match aiwatchdogs_projects::police::comparisons(ctx) {
+        Ok(comparisons) => comparisons,
+        Err(detail) => {
+            return Ok(invalid_configuration(
+                lines.len(),
+                "invalid_comparisons",
+                detail,
+            ))
+        }
     };
-
     let flag_equal = ctx
         .get("flag_re_equals_be")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-
-    if lines.is_empty()
-        || (comparisons.is_empty() && !flag_equal)
-        || (explicit_comparisons.is_some_and(|a| !a.is_empty()) && comparisons.is_empty())
-    {
-        let uneval = lines.len().max(1);
-        let reason = if lines.is_empty() {
-            "missing_budget_lines"
-        } else {
-            "invalid_comparisons"
-        };
-        let summary = if lines.is_empty() {
-            "P1 unevaluable: no valid budget_lines configured in task context.".to_string()
-        } else {
-            "P1 unevaluable: comparisons contains no valid comparison objects.".to_string()
-        };
-        let mut meta = Map::new();
-        meta.insert("verdict".into(), Value::String("unevaluable".into()));
-        meta.insert("reason".into(), Value::String(reason.into()));
-        meta.insert("omitted_leads".into(), json!(0));
-        meta.insert("unevaluable_count".into(), json!(uneval));
-        meta.insert(
-            "amount_type".into(),
-            Value::String("budget_and_treasury_expenditure".into()),
-        );
-        meta.insert("readings".into(), Value::Array(Vec::new()));
-        meta.insert("summary".into(), Value::String(summary));
-        return Ok(EngineOutput {
-            leads: Vec::new(),
-            cleared_count: 0,
-            unevaluable_count: uneval,
-            monetary_audited_inr: 0.0,
-            omitted_leads: 0,
-            amount_type: "budget_and_treasury_expenditure".into(),
-            engine_meta: meta,
-        });
-    }
     let raw_src = first_non_blank_value(ctx, &["retrieval_url", "source_url"])
         .and_then(Value::as_str)
         .unwrap_or("");
@@ -468,7 +646,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut audited_inr = 0.0f64;
     let mut readings: Vec<Value> = Vec::new();
 
-    for spec in &lines {
+    for spec in lines.iter().filter_map(Value::as_object) {
         let key = spec
             .get("key")
             .and_then(Value::as_str)
@@ -487,73 +665,61 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .get("years")
             .and_then(Value::as_object)
             .unwrap_or(&empty_years);
-        let parts: Vec<&Map<String, Value>> = match spec.get("parts").and_then(Value::as_array) {
-            Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
-            _ => vec![*spec],
+        let parts = match aiwatchdogs_projects::police::budget_parts(spec) {
+            Ok(parts) => parts,
+            Err(reason) => {
+                unevaluable += 1;
+                readings.push(
+                    json!({"key": neutralize_text(&key), "status":"unevaluable","reason":reason}),
+                );
+                continue;
+            }
         };
-
         let Some(mult_val) = mult else {
             unevaluable += 1;
+            readings.push(json!({"key":neutralize_text(&key), "status":"unevaluable","reason":"unknown budget unit"}));
             continue;
         };
-        if parts.is_empty() {
-            unevaluable += 1;
-            continue;
-        }
-
+        let mut used_cells = BTreeSet::new();
         let mut values: BTreeMap<String, f64> = BTreeMap::new();
         let mut cites: Vec<Citation> = Vec::new();
+        let mut figure_sources = BTreeMap::new();
         let mut static_ref_figures: BTreeSet<String> = BTreeSet::new();
         let mut ok = true;
 
         for part in parts {
-            let Some(page) = parse_page_val(part.get("page")) else {
-                ok = false;
-                break;
-            };
-            let part_doc_role = part
-                .get("document")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "primary".to_string());
-            let pattern = part.get("pattern").and_then(Value::as_str).unwrap_or("");
-            let line_opt = find_line(
+            let page = i64::from(part.page);
+            let part_doc_role = part.document;
+            let Some(row) = find_line(
                 &pages,
                 &part_doc_role,
                 page,
-                pattern,
-                parse_window(part.get("lines_before")),
-                parse_window(part.get("lines_after")),
-            );
-            let Some(line) = line_opt else {
+                part.pattern,
+                part.year_header.as_deref(),
+                part.before,
+                part.after,
+            ) else {
                 ok = false;
                 break;
             };
-            let nums = numbers_on_line(&line);
-            let Some(val_map) = part
-                .get("values")
-                .and_then(Value::as_object)
-                .filter(|m| !m.is_empty())
-            else {
-                ok = false;
-                break;
-            };
-            for (name, idx_val) in val_map {
-                let idx_opt = idx_val.as_i64().and_then(|v| usize::try_from(v).ok());
-                match idx_opt {
-                    Some(idx) if idx < nums.len() => {
-                        values.insert(name.clone(), nums[idx]);
-                    }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
+            for (name, idx) in part.positions {
+                let Some(&(line, column, value)) = row.figures.get(idx) else {
+                    ok = false;
+                    break;
+                };
+                // Overlapping windows can expose the same number at different
+                // offsets. It cannot establish equality between two estimates.
+                if !used_cells.insert((part_doc_role.clone(), page, line, column)) {
+                    ok = false;
+                    break;
                 }
+                figure_sources.insert(name.to_owned(), cites.len());
+                values.insert(name.to_owned(), value);
             }
             if !ok {
                 break;
             }
+            let line = row.text;
             let (rec_url, rec_sha) = role_page_meta
                 .get(&(part_doc_role.clone(), page))
                 .cloned()
@@ -603,7 +769,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             readings.push(json!({
                 "key": neutralize_text(&key),
                 "status": "unevaluable",
-                "reason": "printed line not found as specified"
+                "reason": "could not identify distinct figures on the specified printed lines"
             }));
             continue;
         }
@@ -668,6 +834,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 );
                 values.insert(name.clone(), fval);
                 static_ref_figures.insert(name.clone());
+                figure_sources.insert(name.clone(), cites.len());
                 cites.push(Citation {
                     source_url: ref_source_url,
                     source_sha256: ref_source_sha,
@@ -695,29 +862,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "static_reference_figures": safe_static_ref_figures,
         }));
 
-        let (lead_source_url, lead_artifact_sha) = cites
-            .iter()
-            .find(|c| {
-                c.extra.get("verification_basis").and_then(Value::as_str) == Some("pdf_parsed")
-                    && c.source_url.is_some()
-            })
-            .or_else(|| cites.iter().find(|c| c.source_url.is_some()))
-            .map(|c| {
-                let url = c.source_url.clone();
-                let sha_opt = url.as_ref().and_then(|_| c.source_sha256.clone());
-                (url, sha_opt)
-            })
-            .unwrap_or((None, None));
-
-        let locator = cites
-            .iter()
-            .filter_map(|c| c.page.filter(|&p| p > 0).map(|p| format!("p.{p}")))
-            .collect::<Vec<_>>()
-            .join(", ");
-
         for comp in &comparisons {
-            let a_name = comp.get("a").and_then(Value::as_str).unwrap_or("");
-            let b_name = comp.get("b").and_then(Value::as_str).unwrap_or("");
+            let (a_name, b_name) = (comp.a, comp.b);
             let (Some(&a_val), Some(&b_val)) = (values.get(a_name), values.get(b_name)) else {
                 unevaluable += 1;
                 continue;
@@ -733,16 +879,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 unevaluable += 1;
                 continue;
             }
-            let threshold = comp
-                .get("threshold_pct")
-                .and_then(|v| match v {
-                    Value::Number(n) => n.as_f64(),
-                    Value::String(s) => s.trim().parse::<f64>().ok(),
-                    _ => None,
-                })
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(10.0);
-            let kind = comp.get("kind").and_then(Value::as_str).unwrap_or("re_be");
+            let threshold = comp.threshold;
+            let kind = comp.kind;
 
             // Strict `>` threshold comparison (with IEEE-754 epsilon): matches rule_triggered `>{threshold:.0}%`
             if pct.abs() <= threshold + 1e-9 {
@@ -756,11 +894,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
 
             let default_comp_lbl = format!("{a_name} vs {b_name}");
-            let comp_label = neutralize_text(
-                comp.get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&default_comp_lbl),
-            );
+            let comp_label = neutralize_text(comp.label.unwrap_or(&default_comp_lbl));
             let a_year = years
                 .get(a_name)
                 .and_then(Value::as_str)
@@ -861,6 +995,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 )
             };
 
+            let evidence = comparison_evidence(&cites, &figure_sources, [a_name, b_name]);
             leads.push(AuditLead {
                 title: format!(
                     "{entity}: {comp_label} is {:.1}% {direction} ({label})",
@@ -879,12 +1014,12 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     b_name.to_uppercase()
                 )),
                 anomaly_metrics: metrics,
-                citations: cites.clone(),
+                citations: evidence.citations,
                 benign_explanations: benign_for(kind),
                 suggested_authority: authority.clone(),
-                source_url: lead_source_url.clone(),
-                artifact_sha256: lead_artifact_sha.clone(),
-                source_locator: (!locator.is_empty()).then(|| locator.clone()),
+                source_url: evidence.url,
+                artifact_sha256: evidence.sha,
+                source_locator: evidence.locator,
                 amount_type: Some("budget_and_treasury_expenditure".into()),
                 ..Default::default()
             });
@@ -930,6 +1065,14 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                             .into(),
                         ),
                     );
+                    metrics.insert("pdf_verified_all_figures".into(), json!(!eq_static));
+                    if eq_static {
+                        let names: Vec<_> = ["re", "be"]
+                            .into_iter()
+                            .filter(|k| static_ref_figures.contains(*k))
+                            .collect();
+                        metrics.insert("static_reference_figures".into(), json!(names));
+                    }
                     let eq_summary = if eq_static {
                         format!(
                             "Compares identical BE and RE figures ({}){re_years} on {label} using an unverified static context reference (PDF not parsed for all figures). Statistical observation for public review.",
@@ -941,6 +1084,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                             fmt_val(be_val, &unit)
                         )
                     };
+                    let evidence = comparison_evidence(&cites, &figure_sources, ["re", "be"]);
                     leads.push(AuditLead {
                         title: format!(
                             "{entity}: revised estimate repeats the budget estimate exactly ({label})"
@@ -954,12 +1098,12 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         severity: Severity::Low,
                         rule_triggered: "P1-RE-EQUALS-BE".into(),
                         anomaly_metrics: metrics,
-                        citations: cites,
+                        citations: evidence.citations,
                         benign_explanations: benign_for("re_equals_be"),
                         suggested_authority: authority.clone(),
-                        source_url: lead_source_url,
-                        artifact_sha256: lead_artifact_sha,
-                        source_locator: (!locator.is_empty()).then_some(locator),
+                        source_url: evidence.url,
+                        artifact_sha256: evidence.sha,
+                        source_locator: evidence.locator,
                         amount_type: Some("budget_and_treasury_expenditure".into()),
                         ..Default::default()
                     });
@@ -1016,6 +1160,292 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn invalid_comparisons_cannot_become_default_signals_or_clearances() {
+        let records: Vec<Record> =
+            serde_json::from_value(json!([{"page":1,"raw_text":"Police 100 125"}])).unwrap();
+        let comp = json!({"a":"re","b":"be"});
+        let mut ctx: Context = serde_json::from_value(json!({"budget_lines":[
+            {"page":1,"pattern":"Police","values":{"be":0,"re":1}}
+        ]}))
+        .unwrap();
+        let default_out = run_p1(&records, &ctx).unwrap();
+        assert_eq!(default_out.leads.len(), 1);
+        assert_eq!(default_out.leads[0].rule_triggered, "P1-RE-VS-BE>10%");
+        for comparisons in [
+            json!(false),
+            json!({}),
+            json!([comp, null]),
+            json!([comp, comp]),
+            json!([{"a":"be","b":"be"}]),
+            json!([{"a":"re","b":"be","threshold_pct":-5}]),
+            json!([{"a":"re","b":"be","threshold_pct":true}]),
+            json!([{"a":"re","b":"be","threshold_pct":"n/a"}]),
+            json!([{"a":"re","b":"be","threshold_pct":"NaN"}]),
+        ] {
+            ctx.insert("comparisons".into(), comparisons.clone());
+            let out = run_p1(&records, &ctx).unwrap();
+            assert_eq!(out.unevaluable_count, 1, "{comparisons}");
+            assert_eq!(out.cleared_count, 0);
+            assert!(out.leads.is_empty());
+        }
+    }
+
+    #[test]
+    fn partially_malformed_heads_do_not_silently_disappear() {
+        let records =
+            serde_json::from_value::<Vec<Record>>(json!([{"page":1,"raw_text":"Police 100 107"}]))
+                .unwrap();
+        let valid = json!({"key":"A","page":1,"pattern":"Police","values":{"be":0,"re":1}});
+        for heads in [json!([valid, "bad"]), json!([valid, valid])] {
+            let ctx = serde_json::from_value(json!({"budget_lines":heads})).unwrap();
+            let out = run_p1(&records, &ctx).unwrap();
+            assert!(out.unevaluable_count > 0, "{heads}");
+            assert!(out.cleared_count < 2);
+        }
+    }
+
+    #[test]
+    fn a_budget_figure_needs_a_distinct_printed_position() {
+        let records: Vec<Record> = serde_json::from_value(json!([
+            {"page":1,"raw_text":"Header 200\nPolice 100 130"},
+            {"page":2,"raw_text":"Other 90"},
+            {"page":0,"raw_text":"Police 110 110"},
+        ]))
+        .unwrap();
+        let valid = json!({"page":1,"pattern":"Police","values":{"be":0,"re":1}});
+        for parts in [
+            json!([{"page":1,"pattern":"Police","values":{"be":0,"re":0}}]),
+            json!([{"page":1,"pattern":"Police","values":{"be":0}},{"page":1,"pattern":"^Police","values":{"re":0}}]),
+            json!([valid,{"page":2,"pattern":"Other","values":{"re":0}}]),
+            json!([valid, false]),
+            json!([{"page":1,"pattern":"Header","lines_after":1,"values":{"be":1}},
+                    {"page":1,"pattern":"Police","values":{"re":0}}]),
+            json!([{"page":0,"pattern":"Police","values":{"be":0,"re":1}}]),
+            json!([{"page":1,"pattern":"Police","values":{"be":0,"re":1},"lines_after":99}]),
+        ] {
+            let ctx = serde_json::from_value(
+                json!({"flag_re_equals_be":true, "budget_lines":[{"parts":parts}]}),
+            )
+            .unwrap();
+            let out = run_p1(&records, &ctx).unwrap();
+            assert!(out.leads.is_empty(), "{parts}");
+            assert_eq!(
+                (out.cleared_count, out.unevaluable_count),
+                (0, 1),
+                "{parts}"
+            );
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+    }
+
+    #[test]
+    fn comparisons_cite_only_used_editions_and_identify_the_reference_page() {
+        let records = serde_json::from_value::<Vec<Record>>(json!([
+            {"page":1,"raw_text":"Police 90 90 150 80"}
+        ]))
+        .unwrap();
+        let ctx = serde_json::from_value(json!({
+            "retrieval_url":"https://police.gov.in/new.pdf",
+            "expected_sha256":"a".repeat(64), "flag_re_equals_be":true,
+            "budget_lines":[{
+                "key":"police", "unit":"crore",
+                "parts":[{"page":1,"pattern":"Police", "values":{"be":0,"re":1,"be_next":2,"actual":3}}],
+                "references":{"be_of_actual_year":{"value":100,"page":1,"printed_line":"Police 100",
+                    "source_url":"https://police.gov.in/old.pdf","sha256":"b".repeat(64)}}
+            }],
+            "comparisons":[{"a":"be_next","b":"re"},{"a":"actual","b":"be_of_actual_year"}]
+        })).unwrap();
+        let out = run_p1(&records, &ctx).unwrap();
+        assert_eq!(out.leads.len(), 3);
+        for lead in out.leads {
+            let prior = lead.anomaly_metrics["verification_basis"] == "static_context_reference";
+            assert_eq!(
+                lead.citations.len(),
+                if prior { 2 } else { 1 },
+                "{}",
+                lead.rule_triggered
+            );
+            assert_eq!(
+                lead.source_locator.as_deref(),
+                Some(if prior {
+                    "p.1, reference:be_of_actual_year p.1"
+                } else {
+                    "p.1"
+                })
+            );
+            assert_eq!(
+                lead.source_url.as_deref(),
+                Some("https://police.gov.in/new.pdf")
+            );
+            if prior {
+                assert_eq!(
+                    lead.citations[1].source_url.as_deref(),
+                    Some("https://police.gov.in/old.pdf")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_secondary_comparison_does_not_point_to_an_unrelated_primary_page() {
+        let records = serde_json::from_value::<Vec<Record>>(json!([
+            {"page":1,"raw_text":"Police 100"},
+            {"page":2,"document":"secondary","raw_text":"Police 200 280"}
+        ]))
+        .unwrap();
+        let ctx = serde_json::from_value(json!({
+            "retrieval_url":"https://police.gov.in/new.pdf",
+            "secondary_url":"https://police.gov.in/old.pdf",
+            "budget_lines":[{"key":"police","unit":"crore","parts":[
+                {"page":1,"pattern":"Police","values":{"be_next":0}},
+                {"page":2,"document":"secondary","pattern":"Police","values":{"be":0,"re":1}}
+            ]}]
+        }))
+        .unwrap();
+        let out = run_p1(&records, &ctx).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].citations.len(), 1);
+        assert_eq!(
+            out.leads[0].source_url.as_deref(),
+            Some("https://police.gov.in/old.pdf")
+        );
+        assert_eq!(
+            out.leads[0].source_locator.as_deref(),
+            Some("secondary p.2")
+        );
+    }
+
+    #[test]
+    fn layout_spacing_can_match_but_citations_keep_the_printed_line() {
+        let printed =
+            "13592452       29388908       15350148    2055  Police.  19819718   19819718";
+        let records = vec![serde_json::from_value(json!({"page":11, "raw_text":printed})).unwrap()];
+        let ctx = serde_json::from_value(json!({"budget_lines":[{
+            "key":"ap","unit":"thousand","parts":[{"page":11,
+                "pattern":r"^\d+ \d+ \d+ 2055 Police\.\s+\d", "values":{"be":1,"re":2}}]
+        }]}))
+        .unwrap();
+        let out = run_p1(&records, &ctx).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].citations[0].extra["printed_line"], printed);
+        assert_eq!(out.engine_meta["readings"][0]["values"]["re"], 15350148.0);
+    }
+
+    #[test]
+    fn two_matching_lines_cannot_silently_choose_the_first_budget() {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            ("primary".to_string(), 1),
+            "2055 Police 100 180\n 2055   Police    500  600".to_string(),
+        );
+        assert_eq!(
+            find_line(&pages, "primary", 1, r"^2055 Police ", None, 0, 0).map(|row| row.text),
+            None
+        );
+        assert_eq!(
+            find_line(&pages, "primary", 1, r"^2055 Police 500", None, 0, 0).map(|row| row.text),
+            Some("2055   Police    500  600".to_string())
+        );
+        assert_eq!(
+            find_line(&pages, "primary", 1, r"180 2055", None, 0, 0).map(|row| row.text),
+            None
+        );
+    }
+
+    #[test]
+    fn regional_digit_groups_are_not_empty_or_broken_separators() {
+        for (token, expected) in [
+            ("47,46,878", 4746878.),
+            ("10,763,07,20", 107630720.),
+            ("9152,28.61", 915228.61),
+            ("10900,00.32", 1090000.32),
+            ("९,२७,८२", 92782.),
+            ("351,12,33", 3511233.),
+            ("1,490.25", 1490.25),
+        ] {
+            assert_eq!(parse_number(token), Some(expected), "{token}");
+        }
+        for token in [
+            "1,",
+            "1,,00",
+            "1,3,456",
+            "20,1",
+            "१,,००",
+            "2,3456.00",
+            "17,.10",
+        ] {
+            assert_eq!(parse_number(token), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn unreadable_numeric_cells_do_not_shift_later_columns() {
+        let ctx = serde_json::from_value(json!({"budget_lines":[{"key":"line","page":1,
+            "pattern":"Police","values":{"be":0,"re":1}}]}))
+        .unwrap();
+        for invalid in ["1,2,30", "120.0.0", "1,,2", "1.0,0", "10,,110.00", ",100"] {
+            let rows: Vec<Record> = serde_json::from_value(
+                json!([{"page":1,"raw_text":format!("5. Police {invalid} 150 150")}]),
+            )
+            .unwrap();
+            let out = run_p1(&rows, &ctx).unwrap();
+            assert_eq!(
+                (out.leads.len(), out.cleared_count, out.unevaluable_count),
+                (0, 0, 1),
+                "{invalid}"
+            );
+            assert_eq!(out.monetary_audited_inr, 0.0);
+        }
+    }
+
+    #[test]
+    fn fiscal_years_budget_head_codes_and_section_numbers_do_not_reject_valid_rows() {
+        for (line, expected) in [
+            ("2055-00-109 District Police 100 130", vec![100.0, 130.0]),
+            ("2055-00-109-01 District Police 100 130", vec![100.0, 130.0]),
+            ("4055-00-207 Capital Outlay 50.5 75.5", vec![50.5, 75.5]),
+            ("Total 2024-25 100 130", vec![100.0, 130.0]),
+            ("Total 2024-2025 100 130", vec![100.0, 130.0]),
+            ("2055.00.109 Police 100 130", vec![100.0, 130.0]),
+            ("00.109.01 Police 100 130", vec![100.0, 130.0]),
+            ("Police 1.1. 100 130", vec![100.0, 130.0]),
+            ("Major Head 5. Police 100 130", vec![100.0, 130.0]),
+        ] {
+            assert_eq!(checked_numbers(line), Some(expected), "{line}");
+        }
+        // Genuine malformed amount figures must still return None.
+        for bad in [
+            "Police 1,2,30 100",
+            "Police 120.0.0 100",
+            "Police 1,,2 100",
+            "Police 1.0,0 100",
+            "Police 10,,110.00 100",
+            "Police ,100 100",
+            "Police 1, 100",
+            "Police 17,.10 100",
+            "Police 2,3456.00 100",
+            "Police 100-130 150",
+        ] {
+            assert_eq!(checked_numbers(bad), None, "{bad}");
+        }
+        // End-to-end run_p1 verification with head code and FY on the line.
+        let ctx = serde_json::from_value(json!({"budget_lines":[
+            {"key":"head_code","page":1,"pattern":"2055-00-109 District Police","values":{"be":0,"re":1}},
+            {"key":"fy_line","page":1,"pattern":"Total 2024-25","values":{"be":0,"re":1}},
+            {"key":"dotted_head","page":1,"pattern":"2055\\.00\\.109 Police","values":{"be":0,"re":1}}
+        ]}))
+        .unwrap();
+        let rows: Vec<Record> = serde_json::from_value(json!([{
+            "page": 1,
+            "raw_text": "2055-00-109 District Police 100 130\nTotal 2024-25 100 130\n2055.00.109 Police 100 130"
+        }]))
+        .unwrap();
+        let out = run_p1(&rows, &ctx).unwrap();
+        assert_eq!(out.unevaluable_count, 0);
+        assert_eq!(out.leads.len(), 3);
+    }
 
     #[test]
     fn unicode_digit_figures_keep_their_position() {
@@ -1621,8 +2051,12 @@ mod tests {
             Some(&json!(100.0))
         );
         assert_eq!(lead.anomaly_metrics.get("re"), Some(&json!(130.0)));
-        // Reference SHA normalized to lowercase trimmed
-        let ref_cit = lead
+        assert_eq!(lead.citations.len(), 1);
+        // Verify reference normalization when the comparison actually uses it.
+        let mut with_reference = ctx.clone();
+        with_reference.insert("comparisons".into(), json!([{"a":"re","b":"extra_ref"}]));
+        let compared = crate::run_engine("P1", &records, &with_reference).unwrap();
+        let ref_cit = compared.leads[0]
             .citations
             .iter()
             .find(|c| c.role.as_deref() == Some("reference:extra_ref"))

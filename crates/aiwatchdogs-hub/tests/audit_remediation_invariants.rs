@@ -141,6 +141,9 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
                 "expected_sha256": sha,
                 "official_publisher": "Ministry of Finance",
                 "source_landing_page": landing_url,
+                "jurisdiction": "Union of India",
+                "max_rows": 125,
+                "archive_url": "https://www.indiabudget.gov.in/archives/doc/eb/sbe87.pdf",
                 "context": {
                     "pages": [2]
                 }
@@ -156,7 +159,9 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     // Write a 2-domain W1 batch CSV and project to verify C2 partial-batch rejection
     let w1_dir = pdir.join("gov-in-public-information");
     std::fs::create_dir_all(&w1_dir).expect("mkdir w1");
-    let w1_csv = "domain,state\nalpha.gov.in,Union\nbeta.gov.in,Union\n";
+    // A leading BOM, a quoted newline and a trailing FQDN dot must agree
+    // with local verification of the same pinned batch.
+    let w1_csv = "\u{feff}\n  \nstate,domain\n\"Union,\nIndia\",alpha.gov.in.\nUnion,beta.gov.in\n";
     std::fs::write(w1_dir.join("batch-0001.csv"), w1_csv).expect("write w1 csv");
     let w1_sha = aiwatchdogs_core::safety::compute_sha256(w1_csv.as_bytes());
     let w1_manifest = json!({
@@ -241,7 +246,7 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     )
     .expect("write r1");
 
-    let (app, _state) = create_hub(HubConfig {
+    let (app, state) = create_hub(HubConfig {
         db_path: Some(tmp.path().join("inv.db")),
         database_url: None,
         projects_dir: Some(pdir),
@@ -388,6 +393,18 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
         assert_eq!(vc["task"]["payload"]["retrieval_url"], json!(pdf_url));
         assert_eq!(vc["task"]["payload"]["expected_sha256"], json!(sha));
         assert_eq!(vc["task"]["payload"]["context"]["pages"], json!([2]));
+        let peer = &vc["task"]["payload"];
+        assert_eq!(
+            peer["audit_context_fields"]["jurisdiction"],
+            json!("Union of India")
+        );
+        assert_eq!(peer["audit_context_fields"]["max_rows"], json!(125));
+        assert_eq!(peer["audit_context_fields"]["expected_sha256"], json!(sha));
+        assert_eq!(peer["methodology_code"], "M5");
+        assert!(peer["audit_context_fields"]
+            .get("methodology_code")
+            .is_none());
+        assert_eq!(peer["archive_url"], c1["task"]["payload"]["archive_url"]);
 
         let v_lease = vc["lease_id"].as_str().expect("v_lease");
 
@@ -692,6 +709,8 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
         "C2: expected incomplete batch error, got: {w1_partial}"
     );
 
+    let mut with_extra = valid_w1_obs("alpha.gov.in");
+    with_extra["local_notes"] = json!({"data":"local-only-marker"});
     let (st_w1_full, w1_full) = post_json(
         &app,
         "/api/desk/submit",
@@ -699,7 +718,7 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
             "lease_id": w1_lease,
             "outcome": "observations",
             "observations": [
-                valid_w1_obs("alpha.gov.in"),
+                with_extra,
                 valid_w1_obs("beta.gov.in")
             ]
         }),
@@ -711,6 +730,31 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
         StatusCode::OK,
         "C2: complete 2-of-2 W1 batch should succeed: {w1_full}"
     );
+
+    let w1_id = w1_full["task_id"].as_str().unwrap();
+    let (st, public) = get_json(
+        &app,
+        &format!("/api/missions/gov-in-public-information/observations/{w1_id}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        public["observations"],
+        json!([valid_w1_obs("alpha.gov.in"), valid_w1_obs("beta.gov.in")])
+    );
+    let stored = state
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT output_json FROM tasks WHERE id = ?",
+            &[aiwatchdogs_hub::db::DbValue::from(w1_id)],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("output_json");
+    assert!(!stored.contains("local-only-marker"));
 
     // 10. H3: Harness/model spelling & punctuation variants are blocked in pairwise independence
     let author_id = ParticipantIdentity {

@@ -33,6 +33,7 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  formatIndexDateNote,
   resolveMissionDataUrl,
 } from './shared';
 import {
@@ -1289,15 +1290,14 @@ export function AuditingGovernmentExamsVisualiser({
               Method <ExternalLink size={11} aria-hidden="true" className="pv-ub-ext" />
             </a>
           </div>
-          {p9?.generated_on ? (
-            <p className="pv-chart-note">
-              P9 exam corpus index built {p9.generated_on}
-              {p9.as_of_date && p9.as_of_date !== p9.generated_on
-                ? ` · as of ${p9.as_of_date}`
-                : ''}
-              .
-            </p>
-          ) : null}
+          {(() => {
+            const note = formatIndexDateNote(
+              'P9 exam corpus index built',
+              p9?.generated_on,
+              p9?.as_of_date,
+            );
+            return note ? <p className="pv-chart-note">{note}</p> : null;
+          })()}
         </div>
       </div>
 

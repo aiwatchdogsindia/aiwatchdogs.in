@@ -945,10 +945,15 @@ fn pct_share(value: Option<&Value>) -> Option<f64> {
 
 fn award_total(finding: &Value, m: &Map<String, Value>, wins: i64) -> Option<i64> {
     let share = pct_share(m.get("winner_share_by_count_pct"))?;
-    let summary = finding.get("summary").and_then(Value::as_str)?;
-    let caps = award_total_re().captures(summary)?;
-    let raw = caps.get(1)?.as_str().replace(',', "");
-    let total: i64 = raw.parse().ok()?;
+    let total = if let Some(raw) = m.get("authority_awarded_tenders") {
+        int_opt(Some(raw))?
+    } else {
+        // Earlier findings only recorded the denominator in the summary.
+        let summary = finding.get("summary").and_then(Value::as_str)?;
+        let caps = award_total_re().captures(summary)?;
+        let raw = caps.get(1)?.as_str().replace(',', "");
+        raw.parse::<i64>().ok()?
+    };
     if total < wins
         || (total as f64) > MAX_PLAUSIBLE_COUNT
         || (round_to((wins as f64) / (total as f64) * 100.0, 2) - share).abs() > 0.011
@@ -1149,7 +1154,7 @@ fn repeat_winner(
     let worth = if worth_raw.is_empty() {
         String::new()
     } else {
-        format!(", worth {worth_raw} in all")
+        format!(", with {worth_raw} in recorded award value")
     };
     let contracts = if shown.is_empty() {
         "contracts from one public body".to_string()
@@ -1192,7 +1197,7 @@ fn repeat_winner(
         if let Some(vs) = value_share {
             if trigs.contains("P7-HIGH-AWARD-VALUE-SHARE") {
                 share_variants.push(format!(
-                    "{share_core}, and {} of their value.",
+                    "{share_core}, and {} of recorded award value.",
                     fmt_pct_f64(vs)
                 ));
             }
@@ -1612,6 +1617,34 @@ pub fn render(finding: &Value) -> (String, String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn allocations_use_the_checked_award_denominator_and_label_partial_values() {
+        let mut finding = json!({
+            "rule_triggered":"P7-REPEAT-WINNER","entity_name":"Public Works Department",
+            "anomaly_metrics":{"winner_total_wins":3,"winner_share_by_count_pct":25,
+                "winner_cohort_total_inr":2000000,"authority_awarded_tenders":12,
+                "authority_valued_awards":4}
+        });
+        assert_eq!(
+            award_total(&finding, metrics(&finding).unwrap(), 3),
+            Some(12)
+        );
+        let (_, brief) = render(&finding);
+        assert!(brief.contains("recorded"), "{brief}");
+        assert!(!brief.contains("in all"), "{brief}");
+        finding["summary"] = json!("25.0% of 12 authority awards");
+        finding["anomaly_metrics"]["authority_awarded_tenders"] = json!(50);
+        assert_eq!(award_total(&finding, metrics(&finding).unwrap(), 3), None);
+        finding["anomaly_metrics"]
+            .as_object_mut()
+            .unwrap()
+            .remove("authority_awarded_tenders");
+        assert_eq!(
+            award_total(&finding, metrics(&finding).unwrap(), 3),
+            Some(12)
+        );
+    }
 
     #[test]
     fn fy_val_handles_devanagari_and_multibyte_utf8_without_panic() {

@@ -22,7 +22,9 @@ Total: **`100` deterministic tasks** across three consecutive academic cycles (`
 2. **Severe Single-Teacher Overcrowding (`students_per_single_teacher_gt_30`)**: `single_teacher_enrolments / single_teacher_schools > 30.0` (exceeding the RTE Act 2009 Schedule `30:1` Primary PTR norm) AND `single_teacher_schools >= 500`.
 3. **Under-Staffed Government Primary I–V Schools (`gov_primary_avg_teachers_lt_2`)**: `gov_primary_1_5_teachers / gov_primary_1_5_schools < 2.0` (below the RTE Act 2009 statutory 2-teacher minimum for Primary schools) AND `gov_primary_1_5_schools >= 100`.
 
-States and UTs below all thresholds are published as **Cleared** with equal standing and full extracted figures.
+States and UTs that trigger none of these rules are marked **Cleared**. If the four source tables do not give consistent counts for the same state and year, the reading is **Unevaluable**.
+
+The single-teacher share uses all schools as its denominator. The government-only share is unavailable unless every school in the row is government-managed. When a state has zero single-teacher schools, its single-teacher share is zero and the pupils-per-single-teacher average is unavailable.
 
 ## Transparent Methodological Boundaries
 - In UDISE+ national booklets, **Table 2.2** reports single-teacher school counts across **all school managements combined**, whereas **Tables 3.3, 4.3, and 5.2** isolate **Government schools** specifically (Government Primary I–V schools account for 612,066 of all 722,498 Primary I–V schools nationally in 2025-26). Every `P5` output explicitly publishes both sets of figures without conflating them.

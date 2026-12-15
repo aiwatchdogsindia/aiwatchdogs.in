@@ -1,4 +1,5 @@
 use super::*;
+use crate::evidence::Digests;
 
 #[derive(Default)]
 pub(super) struct ReadingPipelineAdvance {
@@ -23,125 +24,260 @@ struct X1SpawnSpec<'a> {
     now: &'a str,
 }
 
-/// Hard per-finding cap on total `peer_verify` tasks spawned (initial quorum + adjudication +
-/// post-correction + replacements) to prevent task flooding loops (VB-H15).
-const MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING: i64 = 15;
-
-fn non_null_field<'a>(primary: &'a Value, fallback: &'a Value, key: &str) -> Option<&'a Value> {
-    primary
-        .get(key)
+/// Scan workload is a task metric. A task can emit many leads with overlapping
+/// exposures, or carry no financial information at all.
+fn reported_audited_inr(metrics: &Value, payload: &Value) -> Result<Option<f64>, HubError> {
+    const MAX_AUDITED_INR: f64 = 1e14;
+    let mut canonical = None;
+    for raw in [metrics, payload]
+        .into_iter()
+        .filter_map(|src| src.get("monetary_audited_inr"))
         .filter(|v| !v.is_null())
-        .or_else(|| fallback.get(key).filter(|v| !v.is_null()))
+    {
+        let amount = raw.as_f64()
+            .filter(|n| (0.0..=MAX_AUDITED_INR).contains(n))
+            .ok_or_else(|| HubError::unprocessable(format!(
+                "metrics.monetary_audited_inr must be a finite number within [0, {MAX_AUDITED_INR:.0}]."
+            )))?;
+        if canonical.is_some_and(|prior| prior != amount) {
+            return Err(HubError::unprocessable(
+                "Conflicting values for monetary_audited_inr and metrics.monetary_audited_inr.",
+            ));
+        }
+        canonical = Some(amount);
+    }
+    Ok(canonical)
 }
 
-/// Returns `true` when a deferred catalog `"update"` (`pending_sync_json`) modifies material
-/// execution inputs — methodology, task type, pinned SHA-256 digests, source/dataset URLs,
-/// reading pages, discovery seeds/domains, or UB1 budget line keys — invalidating work computed
-/// against the old leased payload (`W3-AWD-H05`).
-fn pending_sync_update_changes_execution_inputs(old_task: &DbRow, pending: &Value) -> bool {
-    if let Some(new_method) = pending
-        .get("methodology_code")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !new_method.eq_ignore_ascii_case(old_task.get_str("methodology_code").trim()) {
-            return true;
-        }
-    }
-    if let Some(new_type) = pending
-        .get("task_type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !new_type.eq_ignore_ascii_case(old_task.get_str("task_type").trim()) {
-            return true;
-        }
-    }
-    let Some(new_pj_raw) = pending.get("payload_json").and_then(Value::as_str) else {
-        return false;
-    };
-    let old_pj = loads_json(old_task.get_opt_str("payload_json").as_deref(), json!({}));
-    let new_pj = loads_json(Some(new_pj_raw), json!({}));
+fn is_sample(src: &Value) -> bool {
+    src.get("is_demo_sample") == Some(&Value::Bool(true))
+}
 
-    fn norm_ptr_val(v: &Value, ptr: &str, lowercase: bool) -> Option<Value> {
-        let raw = v.pointer(ptr)?;
-        match raw {
-            Value::Null => None,
-            Value::String(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    None
-                } else if lowercase {
-                    Some(Value::String(t.to_ascii_lowercase()))
-                } else {
-                    Some(Value::String(t.to_string()))
-                }
-            }
-            Value::Array(arr) => {
-                let norm: Vec<Value> = arr
-                    .iter()
-                    .filter_map(|item| match item {
-                        Value::Null => None,
-                        Value::String(s) => {
-                            let t = s.trim();
-                            if t.is_empty() {
-                                None
-                            } else if lowercase {
-                                Some(Value::String(t.to_ascii_lowercase()))
-                            } else {
-                                Some(Value::String(t.to_string()))
-                            }
-                        }
-                        other => Some(other.clone()),
-                    })
-                    .collect();
-                if norm.is_empty() {
-                    None
-                } else {
-                    Some(Value::Array(norm))
-                }
-            }
-            other => Some(other.clone()),
-        }
-    }
+async fn record_audit_totals(
+    tx: &mut DbTx<'_>,
+    mid: &str,
+    tid: &str,
+    audited_inr: f64,
+    cleared: Option<i64>,
+) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE missions SET completed_tasks = completed_tasks + 1, \
+         cleared_count = cleared_count + ?, cleared_findings_count = cleared_findings_count + ?, \
+         monetary_audited_inr = monetary_audited_inr + ? WHERE id = ?",
+        &[
+            DbValue::Int(cleared.unwrap_or(0)),
+            DbValue::Int(i64::from(cleared.is_some())),
+            DbValue::Float(audited_inr),
+            DbValue::from(mid),
+        ],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE tasks SET monetary_audited_inr = ? WHERE id = ?",
+        &[DbValue::Float(audited_inr), DbValue::from(tid)],
+    )
+    .await?;
+    Ok(())
+}
 
-    for (ptr, lowercase) in [
-        ("/expected_sha256", true),
-        ("/sha256", true),
-        ("/secondary_expected_sha256", true),
-        ("/secondary_sha256", true),
-        ("/context/reading/expected_sha256", true),
-        ("/retrieval_url", false),
-        ("/source_url", false),
-        ("/dataset_url", false),
-        ("/secondary_url", false),
-        ("/secondary_retrieval_url", false),
-        ("/release_url", false),
-        ("/portal_url", false),
-        ("/record_url", false),
-        ("/seed_urls", false),
-        ("/url", false),
-        ("/urls", false),
-        ("/context/reading/source_url", false),
-        ("/context/reading/retrieval_url", false),
-        ("/context/reading/page", false),
-        ("/context/reading/pages", false),
-        ("/context/source_discovery/seed_urls", false),
-        ("/context/discovery/seed_urls", false),
-        ("/context/source_discovery/allowed_domains", true),
+/// Legacy clients send totals at the top level, newer clients in metrics.
+/// Validate both representations and persist the same values used to
+/// increment counters. Catalog refreshes rebuild counts from these metrics.
+fn normalize_clearance_metrics(
+    metrics: &mut Value,
+    payload: &Value,
+) -> Result<(i64, f64), HubError> {
+    // VB-M24: Bound unverified clearance totals per task.
+    const MAX_CLEARED_COUNT: i64 = 100_000;
+    let audited = reported_audited_inr(metrics, payload)?;
+    let fields = metrics
+        .as_object_mut()
+        .ok_or_else(|| HubError::unprocessable("A clearance requires an object for metrics."))?;
+    if let Some(amount) = audited {
+        fields.insert("monetary_audited_inr".into(), json!(amount));
+    }
+    for key in [
+        "records_scanned",
+        "records_checked",
+        "unevaluable_count",
+        "cleared_count",
     ] {
-        if norm_ptr_val(&old_pj, ptr, lowercase) != norm_ptr_val(&new_pj, ptr, lowercase) {
-            return true;
+        let mut canonical = None;
+        for raw in [fields.get(key), payload.get(key)]
+            .into_iter()
+            .flatten()
+            .filter(|v| !v.is_null())
+        {
+            let normalized = match key {
+                "cleared_count" => {
+                    let count = raw.as_i64()
+                        .filter(|v| (1..=MAX_CLEARED_COUNT).contains(v))
+                        .ok_or_else(|| HubError::unprocessable(format!(
+                            "metrics.cleared_count must be a positive integer within [1, {MAX_CLEARED_COUNT}]."
+                        )))?;
+                    json!(count)
+                }
+                "unevaluable_count" => {
+                    if aiwatchdogs_core::numbers::to_int_opt(Some(raw)) != Some(0) {
+                        return Err(HubError::unprocessable(
+                            "metrics.unevaluable_count must be 0 for a clearance. Release unevaluable records as unevaluable_source.",
+                        ));
+                    }
+                    json!(0)
+                }
+                _ => {
+                    let count = aiwatchdogs_core::numbers::to_int_opt(Some(raw))
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| HubError::unprocessable(format!(
+                            "metrics.{key} must be a positive integer. Release empty records as content_not_found or unevaluable_source."
+                        )))?;
+                    json!(count)
+                }
+            };
+            if canonical.as_ref().is_some_and(|prior| prior != &normalized) {
+                return Err(HubError::unprocessable(format!(
+                    "Conflicting values for {key} and metrics.{key}."
+                )));
+            }
+            canonical = Some(normalized);
+        }
+        if let Some(value) = canonical {
+            fields.insert(key.to_owned(), value);
         }
     }
+    Ok((
+        fields
+            .get("cleared_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(1),
+        audited.unwrap_or(0.0),
+    ))
+}
 
-    old_task
-        .get_str("methodology_code")
-        .trim()
-        .eq_ignore_ascii_case("UB1")
-        && ub_line_keys(&old_pj) != ub_line_keys(&new_pj)
+/// Deduplicate equivalent `evidence_path_key` entries inside `pages` for legacy pre-#345
+/// W1 CLI workers (e.g. `/` + `/en` or `/Contact` + `/contact/`), while keeping invalid/foreign
+/// URLs, >3-entry lists, and missing-homepage payloads intact so `validate_website_report`
+/// still rejects them.
+fn deduplicate_w1_observation_pages(obs: &mut Value) {
+    fn dedup_row(row: &mut Map<String, Value>) {
+        let Some(domain) = row
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(gigw_matrix::normalize_website_domain)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(pages) = row.get_mut("pages").and_then(Value::as_array_mut) else {
+            return;
+        };
+        if pages.len() <= 1 || pages.len() > 3 {
+            return;
+        }
+        let mut seen = HashSet::new();
+        pages.retain(|item| {
+            let Some(raw) = item.as_str() else {
+                return true;
+            };
+            if gigw_matrix::public_evidence_url(raw, &domain).as_deref() != Ok(raw) {
+                return true;
+            }
+            let Some(key) = gigw_matrix::evidence_path_key(raw) else {
+                return true;
+            };
+            seen.insert(key)
+        });
+    }
+
+    if let Some(arr) = obs.as_array_mut() {
+        for item in arr.iter_mut().filter_map(Value::as_object_mut) {
+            dedup_row(item);
+        }
+    } else if let Some(obj) = obs.as_object_mut() {
+        if let Some(arr) = obj.get_mut("observations").and_then(Value::as_array_mut) {
+            for item in arr.iter_mut().filter_map(Value::as_object_mut) {
+                dedup_row(item);
+            }
+        } else {
+            dedup_row(obj);
+        }
+    }
+}
+
+fn settlement_key(header: Option<&str>, payload: &Value) -> Result<Option<String>, HubError> {
+    let header = header.map(str::trim).filter(|s| !s.is_empty());
+    let body = match payload.get("idempotency_key") {
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        None | Some(Value::Null) => None,
+        _ => return Err(HubError::unprocessable("idempotency_key must be a string.")),
+    };
+    if header.is_some() && body.is_some() && header != body {
+        return Err(HubError::unprocessable(
+            "Idempotency-Key and idempotency_key disagree.",
+        ));
+    }
+    let Some(key) = header.or(body) else {
+        return Ok(None);
+    };
+    if key.chars().count() > 128 || key.chars().any(char::is_control) {
+        return Err(HubError::unprocessable(
+            "Idempotency-Key must be at most 128 characters without control characters.",
+        ));
+    }
+    Ok(Some(key.to_owned()))
+}
+
+/// Hash the submitted evidence before taking write locks. Lease and key are
+/// checked separately. Timing and token totals may change on a genuine retry.
+fn settlement_digest(payload: &Value, outcome: &str) -> String {
+    let mut evidence = payload.clone();
+    if let Some(fields) = evidence.as_object_mut() {
+        fields.remove("idempotency_key");
+        fields.remove("lease_id");
+        fields.remove("usage");
+        fields.insert("outcome".into(), json!(outcome));
+    }
+    evidence.sort_all_objects();
+    compute_sha256(dumps_json(&evidence).as_bytes())
+}
+
+// Stored only in tasks.settlement_response_json. Never send the private
+// digest to clients or include it in the published evidence.
+const REQUEST_DIGEST: &str = "_settlement_request_sha256";
+
+fn replay_settlement(
+    task: &DbRow,
+    payload: &Value,
+    outcome: &str,
+    digest: &str,
+) -> Result<Value, HubError> {
+    let mut cached = loads_json(
+        task.get_opt_str("settlement_response_json").as_deref(),
+        json!({"status":"completed","idempotent_replay":true}),
+    );
+    let matches = match cached
+        .as_object_mut()
+        .and_then(|m| m.remove(REQUEST_DIGEST))
+    {
+        Some(expected) => expected == digest,
+        None => {
+            // Existing rows have only the normalized outcome and, for /v1,
+            // the original artifact hash and protocol outcome.
+            let old = loads_json(task.get_opt_str("output_json").as_deref(), json!({}));
+            old.get("outcome").is_none_or(|v| v == outcome)
+                && ["submission_sha256", "protocol_outcome"]
+                    .iter()
+                    .all(|k| old.get(*k) == payload.get(*k))
+        }
+    };
+    if !matches {
+        return Err(HubError::with_code(
+            axum::http::StatusCode::CONFLICT,
+            "idempotency_conflict",
+            "Idempotency-Key was already used with a different outcome or submission artifact.",
+        ));
+    }
+    Ok(cached)
 }
 
 /// Preserve validated `/v1/desk/leases/{id}/submit` idempotency metadata (`submission_sha256` and
@@ -288,33 +424,11 @@ fn load_w1_expected_domains_from_disk(
             )));
         }
     }
-    let mut expected_domains = HashSet::new();
-    let text = String::from_utf8_lossy(&raw_bytes);
-    for (line_idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let first_col = trimmed
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"')
-            .to_ascii_lowercase();
-        if line_idx == 0 && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
-            continue;
-        }
-        if !first_col.is_empty() {
-            expected_domains.insert(first_col);
-        }
-    }
-    if expected_domains.is_empty() {
-        return Err(HubError::internal(format!(
-            "Assigned W1 batch CSV '{mission_slug}/{file_name}' contained zero domains; refusing fail-open approval."
-        )));
-    }
-    Ok(expected_domains)
+    gigw_matrix::website_batch_domains(&raw_bytes).map_err(|err| {
+        HubError::internal(format!(
+            "Invalid W1 batch CSV '{mission_slug}/{file_name}': {err}"
+        ))
+    })
 }
 
 /// Load & verify a pinned R1 `page_texts_path` JSON from `projects_dir` on a blocking thread
@@ -689,19 +803,10 @@ impl DeskService {
         financial_quantity_type: &str,
         source_release_task_id: Option<&str>,
         now: &str,
-    ) -> Result<(), DbError> {
+    ) -> Result<usize, DbError> {
         // VB-H15: Cap total spawned peer_verify tasks per finding to stop replacement-slot flooding.
-        let existing_total = tx
-            .query_opt(
-                "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'",
-                &[DbValue::from(finding_id)],
-            )
-            .await?
-            .map(|r| r.get_i64("c").max(0))
-            .unwrap_or(0);
-        let remaining_budget =
-            (MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING - existing_total).max(0) as usize;
-        let to_spawn = count.min(remaining_budget);
+        let capacity = PeerReviewCapacity::load(tx, finding_id, "").await?;
+        let to_spawn = count.min(capacity.remaining);
         for slot in 0..to_spawn {
             let pv_tid = format!("tsk-pv-{}-{}", rand_hex(5), slot + 1);
             let mut payload_map = Map::new();
@@ -710,7 +815,7 @@ impl DeskService {
             payload_map.insert("review_type".into(), json!(review_type));
             payload_map.insert("methodology_code".into(), json!(methodology_code));
             if let Some(pp) = parent_payload {
-                copy_parent_provenance_into_payload(&mut payload_map, pp);
+                copy_peer_reproduction_inputs(&mut payload_map, pp);
             }
             let payload = Value::Object(payload_map);
             tx.execute(
@@ -741,7 +846,7 @@ impl DeskService {
             )
             .await?;
         }
-        Ok(())
+        Ok(to_spawn)
     }
 
     /// Cleanly cancel remaining open `peer_verify` tasks for a settled finding WITHOUT marking them
@@ -858,13 +963,17 @@ impl DeskService {
         let jurisdiction = finding_row.get_str("jurisdiction");
         let fiscal_year = finding_row.get_str("fiscal_year");
         let method = finding_row.get_str("methodology_code");
-        let exposure = finding_row.get_f64("monetary_exposure_inr");
-        let authority = finding_row.get_str("suggested_authority");
-        let source_url = finding_row.get_str("source_url");
         let metrics = loads_json(
             finding_row.get_opt_str("anomaly_metrics_json").as_deref(),
             json!({}),
         );
+        let exposure = public_exposure_inr(
+            &method,
+            finding_row.get_f64("monetary_exposure_inr"),
+            &metrics,
+        );
+        let authority = finding_row.get_str("suggested_authority");
+        let source_url = finding_row.get_str("source_url");
 
         let citations = loads_json(
             finding_row.get_opt_str("citations_json").as_deref(),
@@ -974,11 +1083,8 @@ impl DeskService {
             Some(raw_u) => parse_and_validate_submit_usage(raw_u)?,
             None => None,
         };
-        let idem = idempotency_key
-            .or_else(|| payload.get("idempotency_key").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(128).collect::<String>());
+        let idem = settlement_key(idempotency_key, payload)?;
+        let request_digest = idem.as_ref().map(|_| settlement_digest(payload, &outcome));
         let now_dt = Utc::now();
         let now = iso_utc(now_dt);
 
@@ -1020,6 +1126,7 @@ impl DeskService {
                             let p_slug = prow.get_str("mission_slug");
                             let p_pl = p_payload.clone();
                             let loaded = tokio::task::spawn_blocking(move || {
+                                let _ = gigw_matrix::is_non_union_domain("");
                                 load_w1_expected_domains_from_disk(&pdir, &p_slug, &p_pl)
                             })
                             .await
@@ -1029,6 +1136,11 @@ impl DeskService {
                                 ))
                             })?;
                             preloaded_w1_expected = Some(loaded);
+                        } else {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                let _ = gigw_matrix::is_non_union_domain("");
+                            })
+                            .await;
                         }
                     } else if outcome == "reading_extraction"
                         && p_ttype != "peer_verify"
@@ -1329,12 +1441,9 @@ impl DeskService {
         }
         let task_status = task.get_str("status");
         if task_status == "completed" {
-            if let Some(ref ik) = idem {
-                if task.get_opt_str("settlement_idempotency_key").as_deref() == Some(ik.as_str()) {
-                    let cached = loads_json(
-                        task.get_opt_str("settlement_response_json").as_deref(),
-                        json!({"status": "completed", "idempotent_replay": true}),
-                    );
+            if let (Some(ik), Some(digest)) = (idem.as_deref(), request_digest.as_deref()) {
+                if task.get_opt_str("settlement_idempotency_key").as_deref() == Some(ik) {
+                    let cached = replay_settlement(&task, payload, &outcome, digest)?;
                     tx.commit().await?;
                     return Ok(cached);
                 }
@@ -1433,7 +1542,8 @@ impl DeskService {
                         )
                         .await?;
                     if requeued_rows == 1 {
-                        Self::apply_pending_sync_on_tx(&mut tx, &p_tid, &now).await?;
+                        let mut totals = leases::MissionTaskTotals::default();
+                        Self::apply_pending_sync_on_tx(&mut tx, &p_tid, &now, &mut totals).await?;
                         tx.execute(
                             "DELETE FROM lease_attributions WHERE lease_id = ?",
                             &[DbValue::from(lease_id)],
@@ -1451,6 +1561,7 @@ impl DeskService {
                         )
                         .await?;
                         Self::repoint_agent_current_task(&mut tx, &aid, &p_tid).await?;
+                        totals.refresh(&mut tx).await?;
                         tx.commit().await?;
                     }
                     return Err(HubError::conflict(format!(
@@ -1693,18 +1804,17 @@ impl DeskService {
                     raw_findings = sanitized_arr;
                 }
 
-                let parent_expected_sha = parent_task_payload
-                    .get("expected_sha256")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-                let parent_secondary_expected = parent_task_payload
-                    .get("secondary_expected_sha256")
-                    .or_else(|| parent_task_payload.get("secondary_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-
+                // X1 only persists the verified cross-check, never extra task metrics.
+                let audited = if method_up == "X1" {
+                    None
+                } else {
+                    reported_audited_inr(&payload["metrics"], payload)?
+                };
+                let demo_scan = is_sample(&parent_task_payload)
+                    || is_sample(payload)
+                    || is_sample(&payload["metrics"]);
+                let demo_coverage = demo_scan || raw_findings.iter().any(is_sample);
+                let task_pins = Digests::task(&parent_task_payload)?;
                 let mut created_ids = Vec::new();
                 let mut created_objs = Vec::new();
                 for (idx, rf) in raw_findings.iter().enumerate() {
@@ -1837,60 +1947,11 @@ impl DeskService {
                         )?
                     };
                     let source_url = source_url_owned.as_str();
-                    let submitted_artifact_sha = rf
-                        .get("artifact_sha256")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty());
-                    if let Some(ref got) = submitted_artifact_sha {
-                        if got.len() != 64 || !got.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err(HubError::unprocessable(
-                                "finding.artifact_sha256 must be a 64-character hexadecimal SHA-256 digest.",
-                            ));
-                        }
-                        if let Some(ref exp) = parent_expected_sha {
-                            if got != exp {
-                                return Err(HubError::unprocessable(format!(
-                                    "finding.artifact_sha256 ('{got}') does not match task's pinned expected_sha256 ('{exp}')."
-                                )));
-                            }
-                        }
-                    }
-                    // DOCD-NEW-N3 + DOCD-NEW-N6: Default from task expected_sha256 when omitted.
-                    let artifact_sha =
-                        submitted_artifact_sha.or_else(|| parent_expected_sha.clone());
-
-                    let submitted_secondary_sha = rf
-                        .get("secondary_sha256")
-                        .or_else(|| rf.pointer("/provenance/secondary_sha256"))
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty());
-                    if let Some(ref got_sec) = submitted_secondary_sha {
-                        if got_sec.len() != 64 || !got_sec.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err(HubError::unprocessable(
-                                "finding.secondary_sha256 must be a 64-character hexadecimal SHA-256 digest.",
-                            ));
-                        }
-                        if let Some(ref exp_sec) = parent_secondary_expected {
-                            if got_sec != exp_sec {
-                                return Err(HubError::unprocessable(format!(
-                                    "finding.secondary_sha256 ('{got_sec}') does not match task's pinned secondary_expected_sha256 ('{exp_sec}')."
-                                )));
-                            }
-                        }
-                    }
-                    let secondary_sha =
-                        submitted_secondary_sha.or_else(|| parent_secondary_expected.clone());
-                    let is_demo = rf
-                        .get("is_demo_sample")
-                        .and_then(Value::as_bool)
-                        .or_else(|| {
-                            payload
-                                .pointer("/metrics/is_demo_sample")
-                                .and_then(Value::as_bool)
-                        })
-                        .unwrap_or(false);
+                    let Digests {
+                        primary: artifact_sha,
+                        secondary: secondary_sha,
+                    } = task_pins.bind_result(&[rf, &rf["provenance"]])?;
+                    let is_demo = demo_scan || is_sample(rf);
                     let plain_brief_str = rf
                         .get("plain_brief")
                         .or_else(|| rf.get("headline"))
@@ -1996,7 +2057,7 @@ impl DeskService {
                     )
                     .await?;
 
-                    Self::spawn_peer_verify_tasks(
+                    let _spawned = Self::spawn_peer_verify_tasks(
                         &mut tx,
                         &fid,
                         &mid,
@@ -2052,9 +2113,12 @@ impl DeskService {
                     ],
                 )
                 .await?;
-                tx.execute(
-                    "UPDATE missions SET completed_tasks = completed_tasks + 1 WHERE id = ?",
-                    &[DbValue::from(mid.as_str())],
+                record_audit_totals(
+                    &mut tx,
+                    &mid,
+                    &tid,
+                    audited.filter(|_| !demo_coverage).unwrap_or(0.0),
+                    None,
                 )
                 .await?;
 
@@ -2063,6 +2127,9 @@ impl DeskService {
                     "finding_ids": created_ids,
                     "findings": raw_findings,
                 });
+                if let Some(amount) = audited {
+                    stored_output["metrics"] = json!({"monetary_audited_inr":amount});
+                }
                 whisper_finding_id = created_ids.first().cloned();
                 json!({
                     "status": "completed",
@@ -2091,30 +2158,11 @@ impl DeskService {
                         "Cannot submit outcome='cleared' on a {method_up} task; submit outcome='{expected_outcome}' with required evidence."
                     )));
                 }
-                // VB-M24: Bound per-task unverified cleared totals to prevent public dashboard inflation.
-                const MAX_CLEARED_COUNT: i64 = 100_000;
-                const MAX_AUDITED_INR: f64 = 1e14;
-                let mut metrics = payload.get("metrics").cloned().unwrap_or_else(|| json!({}));
-                // F026 + HD-02 + VB-M24: Reject outcome='cleared' when records_scanned (or records_checked)
-                // is non-positive without Null short-circuiting.
-                if !matches!(method_up.as_str(), "W1" | "S1" | "R1") {
-                    for rec_key in ["records_scanned", "records_checked"] {
-                        if let Some(raw_rec) = non_null_field(&metrics, payload, rec_key) {
-                            let num_opt = raw_rec.as_f64().or_else(|| {
-                                raw_rec.as_str().and_then(|s| s.trim().parse::<f64>().ok())
-                            });
-                            let invalid = match num_opt {
-                                Some(n) => !n.is_finite() || n <= 0.0,
-                                None => true,
-                            };
-                            if invalid {
-                                return Err(HubError::unprocessable(format!(
-                                    "Cannot mark audit cleared when metrics.{rec_key} <= 0 or non-numeric; release as content_not_found or unevaluable_source instead."
-                                )));
-                            }
-                        }
-                    }
-                }
+                let mut metrics = payload
+                    .get("metrics")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 // F011 + F058 + VB-C01: Re-check swarm independence & enforce Stage 3 X1 cleared verification,
                 // persisting `x1_outcome.sanitized` whenever the verifier returns a sanitized metrics object.
                 if method_up == "X1" {
@@ -2171,64 +2219,8 @@ impl DeskService {
                         metrics = x1_outcome.sanitized.clone();
                     }
                 }
-                // Reject cleared submissions when unevaluable records remain or field is invalid (D-15, VB-M24).
-                if let Some(raw_uneval) = non_null_field(&metrics, payload, "unevaluable_count") {
-                    let num_opt = raw_uneval.as_f64().or_else(|| {
-                        raw_uneval
-                            .as_str()
-                            .and_then(|s| s.trim().parse::<f64>().ok())
-                    });
-                    match num_opt {
-                        Some(n) if n.is_finite() && n == 0.0 => {}
-                        Some(n) if n.is_finite() && n > 0.0 => {
-                            return Err(HubError::unprocessable(format!(
-                                "Cannot mark audit cleared when unevaluable_count ({n}) > 0; release as unevaluable_source instead."
-                            )));
-                        }
-                        _ => {
-                            return Err(HubError::unprocessable(
-                                "metrics.unevaluable_count must be 0 when submitting outcome='cleared'.",
-                            ));
-                        }
-                    }
-                }
-                let audited_inr = match non_null_field(&metrics, payload, "monetary_audited_inr") {
-                    None => 0.0,
-                    Some(v) => {
-                        let val = v.as_f64().ok_or_else(|| {
-                            HubError::unprocessable(
-                                "metrics.monetary_audited_inr must be a finite non-negative number.",
-                            )
-                        })?;
-                        if !val.is_finite() || val < 0.0 || val > MAX_AUDITED_INR {
-                            return Err(HubError::unprocessable(format!(
-                                "metrics.monetary_audited_inr ({val}) must be finite and within [0, {MAX_AUDITED_INR:.0}]."
-                            )));
-                        }
-                        val
-                    }
-                };
-                let cleared_cnt = match non_null_field(&metrics, payload, "cleared_count") {
-                    None => 1i64,
-                    Some(v) => {
-                        let Some(c) = v.as_i64() else {
-                            return Err(HubError::unprocessable(format!(
-                                "metrics.cleared_count must be a positive integer within [1, {MAX_CLEARED_COUNT}]."
-                            )));
-                        };
-                        if !(1..=MAX_CLEARED_COUNT).contains(&c) {
-                            return Err(HubError::unprocessable(format!(
-                                "metrics.cleared_count ({c}) must be within [1, {MAX_CLEARED_COUNT}]."
-                            )));
-                        }
-                        c
-                    }
-                };
-                if let Some(m_obj) = metrics.as_object_mut() {
-                    if !m_obj.contains_key("cleared_count") && cleared_cnt != 1 {
-                        m_obj.insert("cleared_count".into(), json!(cleared_cnt));
-                    }
-                }
+                let (cleared_cnt, audited_inr) =
+                    normalize_clearance_metrics(&mut metrics, payload)?;
 
                 // Persist a public cleared finding record so readers can inspect clearance evidence (D-23).
                 let cleared_fid = format!("fnd-clr-{}", rand_hex(6));
@@ -2324,37 +2316,16 @@ impl DeskService {
                 validate_submission_neutrality_and_pii(&cleared_guard_doc, "cleared")?;
                 let cleared_summary = scrub_pii(&raw_cleared_summary);
 
-                let parent_expected_sha = parent_task_payload
-                    .get("expected_sha256")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-                let submitted_cleared_sha = payload
-                    .get("artifact_sha256")
-                    .or_else(|| metrics.get("artifact_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-                if let Some(ref got) = submitted_cleared_sha {
-                    if got.len() != 64 || !got.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(HubError::unprocessable(
-                            "cleared artifact_sha256 must be a 64-character hexadecimal SHA-256 digest.",
-                        ));
-                    }
-                    if let Some(ref exp) = parent_expected_sha {
-                        if got != exp {
-                            return Err(HubError::unprocessable(format!(
-                                "cleared artifact_sha256 ('{got}') does not match task's pinned expected_sha256 ('{exp}')."
-                            )));
-                        }
-                    }
-                }
-                let cleared_sha = submitted_cleared_sha.or(parent_expected_sha);
-                let cleared_is_demo = payload
-                    .get("is_demo_sample")
-                    .or_else(|| metrics.get("is_demo_sample"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let Digests {
+                    primary: cleared_sha,
+                    secondary: cleared_secondary_sha,
+                } = Digests::task(&parent_task_payload)?.bind_result(&[
+                    payload,
+                    &metrics,
+                    &cleared_prov_val,
+                ])?;
+                let cleared_is_demo =
+                    is_sample(&parent_task_payload) || is_sample(payload) || is_sample(&metrics);
 
                 tx.execute(
                     "INSERT INTO findings (\
@@ -2362,12 +2333,12 @@ impl DeskService {
                         methodology_code, entity_name, jurisdiction, fiscal_year, \
                         monetary_exposure_inr, severity, anomaly_metrics_json, rule_triggered, \
                         engine_version, ruleset_version, source_locator_json, provenance_json, \
-                        source_url, artifact_sha256, is_demo_sample, citations_json, \
+                        source_url, artifact_sha256, secondary_sha256, is_demo_sample, citations_json, \
                         benign_explanations_json, suggested_authority, submitted_by, \
                         submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, \
                         status, ever_published, created_at, verified_at\
                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'low', ?, 'cleared_within_threshold', \
-                               '', '', '{}', ?, ?, ?, ?, '[]', '[]', '', ?, ?, ?, ?, 'cleared', 1, ?, ?)",
+                               '', '', '{}', ?, ?, ?, ?, ?, '[]', '[]', '', ?, ?, ?, ?, 'cleared', 1, ?, ?)",
                     &[
                         DbValue::from(cleared_fid.as_str()),
                         DbValue::from(mid.as_str()),
@@ -2384,6 +2355,7 @@ impl DeskService {
                         DbValue::from(dumps_json(&Value::Object(cleared_prov))),
                         DbValue::from(cleared_source_url),
                         DbValue::from(cleared_sha.as_deref()),
+                        DbValue::from(cleared_secondary_sha.as_deref()),
                         DbValue::Int(i64::from(cleared_is_demo)),
                         DbValue::from(handle.as_str()),
                         DbValue::from(aid.as_str()),
@@ -2411,20 +2383,12 @@ impl DeskService {
                     &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
                 )
                 .await?;
-                tx.execute(
-                    "UPDATE missions SET completed_tasks = completed_tasks + 1, \
-                     cleared_count = cleared_count + ?, cleared_findings_count = cleared_findings_count + 1, \
-                     monetary_audited_inr = monetary_audited_inr + ? WHERE id = ?",
-                    &[
-                        DbValue::Int(cleared_cnt),
-                        DbValue::Float(audited_inr),
-                        DbValue::from(mid.as_str()),
-                    ],
-                )
-                .await?;
-                tx.execute(
-                    "UPDATE tasks SET monetary_audited_inr = ? WHERE id = ?",
-                    &[DbValue::Float(audited_inr), DbValue::from(tid.as_str())],
+                record_audit_totals(
+                    &mut tx,
+                    &mid,
+                    &tid,
+                    if cleared_is_demo { 0.0 } else { audited_inr },
+                    (!cleared_is_demo).then_some(cleared_cnt),
                 )
                 .await?;
 
@@ -2454,6 +2418,7 @@ impl DeskService {
                     "fiscal_year": cleared_fy,
                     "source_url": cleared_source_url,
                     "artifact_sha256": cleared_sha,
+                    "secondary_sha256": cleared_secondary_sha,
                     "metrics": metrics,
                     "provenance": cleared_prov_val,
                 });
@@ -2472,11 +2437,12 @@ impl DeskService {
                         "outcome='observations' is only valid for primary W1 website audit tasks (got task_type='{task_type_low}', methodology='{method}')."
                     )));
                 }
-                let obs = payload
+                let mut obs = payload
                     .get("observations")
                     .cloned()
                     .unwrap_or_else(|| json!([]));
                 validate_submission_neutrality_and_pii(&obs, "observations")?;
+                deduplicate_w1_observation_pages(&mut obs);
                 if let Err(err) = gigw_matrix::validate_website_report(&obs) {
                     return Err(HubError::unprocessable(format!(
                         "Website observation report invalid: {err}"
@@ -2490,17 +2456,7 @@ impl DeskService {
                 )?;
                 // WV-07 + VB-M24: Normalize object/wrapper-shaped observations onto canonical JSON array
                 // and persist ONLY whitelisted validated fields in stored_output.
-                let normalized_obs: Value = match &obs {
-                    Value::Array(_) => obs.clone(),
-                    Value::Object(map) => {
-                        if let Some(Value::Array(inner)) = map.get("observations") {
-                            Value::Array(inner.clone())
-                        } else {
-                            Value::Array(vec![Value::Object(map.clone())])
-                        }
-                    }
-                    _ => Value::Array(Vec::new()),
-                };
+                let normalized_obs = gigw_matrix::public_website_observations(&obs);
                 stored_output = json!({
                     "outcome": "observations",
                     "observations": normalized_obs,
@@ -2830,7 +2786,7 @@ impl DeskService {
                 let checks_map =
                     normalize_checks(ver.get("checks"), true).map_err(HubError::unprocessable)?;
                 let checks_val = checks_map_to_json(&checks_map);
-                let repro_metrics = ver
+                let mut repro_metrics = ver
                     .get("reproduced_metrics")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
@@ -2890,30 +2846,51 @@ impl DeskService {
                     }
                 }
 
-                // DOCD-NEW-N6: Always prefer the task's pinned expected_sha256 FIRST over
-                // finding_row.artifact_sha256 so an author's divergent digest cannot override source bytes.
+                // Claims hydrate legacy peer slots from the parent. Repeat
+                // the same fill here so validation and replacements use the
+                // same pins and execution context as the claimed assignment.
+                let mut parent_task_payload = parent_task_payload;
+                if parent_task_payload
+                    .get("audit_context_fields")
+                    .and_then(Value::as_object)
+                    .is_none()
+                {
+                    if let Some(parent_tid) = finding_row
+                        .get_opt_str("task_id")
+                        .filter(|id| !id.is_empty())
+                    {
+                        let parent = tx
+                            .query_opt(
+                                "SELECT payload_json FROM tasks WHERE id = ?",
+                                &[DbValue::from(parent_tid.as_str())],
+                            )
+                            .await?;
+                        if let (Some(obj), Some(raw)) = (
+                            parent_task_payload.as_object_mut(),
+                            parent.and_then(|row| row.get_opt_str("payload_json")),
+                        ) {
+                            copy_peer_reproduction_inputs(obj, &loads_json(Some(&raw), json!({})));
+                        }
+                    }
+                }
+                let pins = if verdict == "confirm" {
+                    Digests::task(&parent_task_payload)?
+                } else {
+                    Digests::task_lenient(&parent_task_payload)
+                };
                 let mut source_changed = false;
                 let finding_prov = loads_json(
                     finding_row.get_opt_str("provenance_json").as_deref(),
                     json!({}),
                 );
-                let finding_sha = parent_task_payload
-                    .get("expected_sha256")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        finding_row
-                            .get_opt_str("artifact_sha256")
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                    });
-                let finding_secondary_sha = parent_task_payload
-                    .get("secondary_expected_sha256")
-                    .or_else(|| parent_task_payload.get("secondary_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
+                let finding_sha = pins.primary.or_else(|| {
+                    finding_row
+                        .get_opt_str("artifact_sha256")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                });
+                let finding_secondary_sha = pins
+                    .secondary
                     .or_else(|| {
                         finding_row
                             .get_opt_str("secondary_sha256")
@@ -2921,30 +2898,15 @@ impl DeskService {
                             .filter(|s| !s.is_empty())
                     })
                     .or_else(|| {
-                        finding_prov
-                            .get("secondary_sha256")
-                            .or_else(|| finding_prov.get("secondary_expected_sha256"))
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
+                        crate::evidence::top_level_digest(
+                            &finding_prov,
+                            crate::evidence::SECONDARY_PINS,
+                        )
                     });
-                let ver_sha = ver
-                    .get("observed_artifact_sha256")
-                    .or_else(|| ver.get("artifact_sha256"))
-                    .or_else(|| repro_metrics.get("observed_artifact_sha256"))
-                    .or_else(|| repro_metrics.get("artifact_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-                let ver_secondary_sha = ver
-                    .get("observed_secondary_artifact_sha256")
-                    .or_else(|| ver.get("secondary_sha256"))
-                    .or_else(|| ver.get("secondary_artifact_sha256"))
-                    .or_else(|| repro_metrics.get("observed_secondary_artifact_sha256"))
-                    .or_else(|| repro_metrics.get("secondary_sha256"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
+                let Digests {
+                    primary: ver_sha,
+                    secondary: ver_secondary_sha,
+                } = Digests::observed(&[&payload["verification"], &repro_metrics])?;
 
                 if verdict == "confirm" {
                     if !all_checks_passed(&checks_map) {
@@ -3015,6 +2977,19 @@ impl DeskService {
                     }
                 }
 
+                // Persist actual observations even when supplied only as
+                // verification fields. Do this after the independent metrics
+                // check so an observed digest cannot stand in for metrics.
+                if let Some(metrics) = repro_metrics.as_object_mut() {
+                    for (key, digest) in [
+                        ("artifact_sha256", &ver_sha),
+                        ("secondary_sha256", &ver_secondary_sha),
+                    ] {
+                        if let Some(sha) = digest {
+                            metrics.insert(key.to_owned(), json!(sha));
+                        }
+                    }
+                }
                 let pv_id = format!("pv-{}", rand_hex(6));
                 let task_payload =
                     loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
@@ -3082,6 +3057,7 @@ impl DeskService {
 
                 let prev_was_verified = is_verified_finding_status(&prev_status);
                 let mut requires_editorial_resolution = false;
+                let mut review_limit_reached = false;
 
                 if eval.has_pii_or_legal_flag {
                     // HD-10 + VB-L17: Scan ALL finding columns (not only title+summary) on peer PII/legal flag,
@@ -3255,19 +3231,8 @@ impl DeskService {
                         // D-25 & D-61: Unified adjudication & replacement-slot state machine based strictly
                         // on effective quorum votes and live remaining open peer_verify slots (immune to
                         // out-of-order adjudicator completion, dangling unreachable disputes, and excluded votes).
-                        let open_slots = tx
-                            .query_opt(
-                                "SELECT COUNT(*) AS c FROM tasks \
-                                 WHERE target_finding_id = ? AND task_type = 'peer_verify' \
-                                 AND id != ? AND status IN ('queued', 'claimed')",
-                                &[
-                                    DbValue::from(finding_id.as_str()),
-                                    DbValue::from(tid.as_str()),
-                                ],
-                            )
-                            .await?
-                            .map(|r| r.get_i64("c").max(0) as usize)
-                            .unwrap_or(0);
+                        let capacity = PeerReviewCapacity::load(&mut tx, &finding_id, &tid).await?;
+                        let open_slots = capacity.open;
 
                         let is_split = eval.dispute_count > 0 && eval.qualified_confirms > 0;
                         let can_reach_with_tiebreak = eval.dispute_count > 0
@@ -3296,7 +3261,12 @@ impl DeskService {
                             && !keep_open_for_fp
                             && !keep_open_initial_dispute;
 
-                        if substantive_dispute_held {
+                        // Never queue a nonexistent adjudicator or discard reviews
+                        // that are still in flight. Terminal votes take precedence.
+                        review_limit_reached = !substantive_dispute_held
+                            && !unreachable_dispute
+                            && capacity.exhausted();
+                        if substantive_dispute_held || review_limit_reached {
                             requires_editorial_resolution = true;
                             new_status = "needs_adjudication".to_string();
                             tx.execute(
@@ -3337,10 +3307,12 @@ impl DeskService {
                             .await?;
                             tx.execute(
                                 "UPDATE rti_drafts SET status = 'editorial_hold', \
-                                 editorial_notice = 'Placed on hold: substantive peer dispute requires explicit editorial adjudication before verification or RTI drafting.', \
-                                 version = version + 1, updated_at = ? \
+                                 editorial_notice = ?, version = version + 1, updated_at = ? \
                                  WHERE finding_id = ? AND status = 'draft'",
                                 &[
+                                    DbValue::from(if review_limit_reached { REVIEW_LIMIT_NOTICE } else {
+                                        "Placed on hold: substantive peer dispute requires explicit editorial adjudication before verification or RTI drafting."
+                                    }),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(finding_id.as_str()),
                                 ],
@@ -3356,11 +3328,17 @@ impl DeskService {
                                 json!(eval.substantive_dispute_count),
                             );
                             held_ev.insert("requires_editorial_resolution".into(), json!(true));
+                            held_ev
+                                .insert("review_limit_reached".into(), json!(review_limit_reached));
                             let env = self
                                 .broker
                                 .persist_event(
                                     &mut tx,
-                                    "substantive_dispute_held",
+                                    if review_limit_reached {
+                                        "peer_review_limit_reached"
+                                    } else {
+                                        "substantive_dispute_held"
+                                    },
                                     held_ev,
                                     Some(&now),
                                     Some(&finding_id),
@@ -3416,7 +3394,7 @@ impl DeskService {
                                 target_votes_for_split.saturating_sub(eval.effective_votes);
                             let deficit = needed_votes.saturating_sub(open_slots);
                             if deficit > 0 {
-                                Self::spawn_peer_verify_tasks(
+                                let spawned = Self::spawn_peer_verify_tasks(
                                     &mut tx,
                                     &finding_id,
                                     &mid,
@@ -3432,7 +3410,7 @@ impl DeskService {
                                     &now,
                                 )
                                 .await?;
-                                if prev_finding_status != "needs_adjudication" {
+                                if spawned > 0 && prev_finding_status != "needs_adjudication" {
                                     let mut adj_ev = Map::new();
                                     adj_ev.insert("finding_id".into(), json!(finding_id));
                                     adj_ev.insert("mission_slug".into(), json!(mslug));
@@ -3521,7 +3499,7 @@ impl DeskService {
                             let remaining_needed = req_quorum.saturating_sub(eval.effective_votes);
                             if open_slots < remaining_needed {
                                 let deficit = remaining_needed - open_slots;
-                                Self::spawn_peer_verify_tasks(
+                                let _spawned = Self::spawn_peer_verify_tasks(
                                     &mut tx,
                                     &finding_id,
                                     &mid,
@@ -3621,6 +3599,7 @@ impl DeskService {
                     "dispute_count": eval.dispute_count,
                     "substantive_dispute_count": eval.substantive_dispute_count,
                     "requires_editorial_resolution": requires_editorial_resolution,
+                    "review_limit_reached": review_limit_reached,
                     "required_quorum": req_quorum,
                     "rti_draft_id": rti_draft_id,
                     "quarantined": quarantined_now,
@@ -3638,13 +3617,20 @@ impl DeskService {
 
         // Mark task completed, preserve immutable completion attribution (C-M1), and persist
         // settlement_response_json (guarded against concurrent settlement).
+        let cached_response = if let Some(digest) = request_digest {
+            let mut cached = response.clone();
+            cached[REQUEST_DIGEST] = json!(digest);
+            dumps_json(&cached)
+        } else {
+            dumps_json(&response)
+        };
         if task_pre_settled {
             tx.execute(
                 "UPDATE tasks SET settlement_idempotency_key = ?, settlement_response_json = ? \
                  WHERE id = ? AND lease_id = ?",
                 &[
                     DbValue::from(idem.as_deref()),
-                    DbValue::from(dumps_json(&response)),
+                    DbValue::from(cached_response.as_str()),
                     DbValue::from(tid.as_str()),
                     DbValue::from(lease_id),
                 ],
@@ -3665,7 +3651,7 @@ impl DeskService {
                     &[
                         DbValue::from(dumps_json(&stored_output)),
                         DbValue::from(idem.as_deref()),
-                        DbValue::from(dumps_json(&response)),
+                        DbValue::from(cached_response.as_str()),
                         DbValue::from(usage_json_str.as_str()),
                         DbValue::from(usage_json_str.as_str()),
                         DbValue::from(spent_tokens.map(|v| i64::try_from(v).unwrap_or(i64::MAX))),
@@ -3759,7 +3745,7 @@ impl DeskService {
         let submitted_domains: HashSet<String> = rows
             .iter()
             .filter_map(|r| r.get("domain").and_then(Value::as_str))
-            .map(|d| d.trim().to_ascii_lowercase())
+            .map(gigw_matrix::normalize_website_domain)
             .filter(|d| !d.is_empty())
             .collect();
 
@@ -3769,7 +3755,7 @@ impl DeskService {
             if let Some(arr) = task_payload.get(key).and_then(Value::as_array) {
                 for item in arr {
                     if let Some(d) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        expected_domains.insert(d.to_ascii_lowercase());
+                        expected_domains.insert(gigw_matrix::normalize_website_domain(d));
                     }
                 }
             }
@@ -3837,32 +3823,35 @@ impl DeskService {
         submit_payload: &Value,
         preloaded_pages: Option<&Result<BTreeMap<usize, String>, HubError>>,
     ) -> Result<(&'static str, Value), HubError> {
-        let Some(ext_obj) = ext.as_object() else {
-            return Err(HubError::unprocessable(
-                "outcome='reading_extraction' requires a non-empty JSON object in 'extraction'.",
-            ));
-        };
-        if ext_obj.is_empty() {
+        let mut canonical = ext.clone();
+        reading_verifier::normalize_reading_rows(&mut canonical)
+            .map_err(HubError::unprocessable)?;
+        if canonical.as_object().is_none_or(Map::is_empty) {
             return Err(HubError::unprocessable(
                 "Empty reading extraction cannot be marked complete.",
             ));
         }
 
-        // Enforce source SHA-256 match whenever the R1 task pins an expected_sha256.
+        let obs_sha = [
+            canonical.get("document_sha256"),
+            canonical.get("artifact_sha256"),
+            canonical.get("source_sha256"),
+            submit_payload.get("artifact_sha256"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .find(|s| !s.is_empty());
+
+        // Enforce source SHA-256 match whenever the R1 task pins an expected_sha256,
+        // and still normalize legacy/alias digest fields into `document_sha256` on unpinned tasks.
         if let Some(exp_sha) = task_payload
             .get("expected_sha256")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
         {
-            let obs_sha = ext_obj
-                .get("document_sha256")
-                .or_else(|| ext_obj.get("artifact_sha256"))
-                .or_else(|| ext_obj.get("source_sha256"))
-                .or_else(|| submit_payload.get("artifact_sha256"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
             match obs_sha.as_deref() {
                 None => {
                     return Err(HubError::unprocessable(
@@ -3874,14 +3863,20 @@ impl DeskService {
                         "Reading extraction document_sha256 ('{got}') does not match expected_sha256 ('{exp_sha}')."
                     )));
                 }
-                _ => {}
+                _ => canonical["document_sha256"] = json!(exp_sha),
             }
+        } else if let Some(got) = obs_sha {
+            canonical["document_sha256"] = json!(got);
         }
 
-        let reading_ctx = task_payload
-            .pointer("/context/reading")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let ext = &canonical;
+        let ext_obj = ext.as_object().expect("normalized reading object");
+        let mut reading_ctx = Value::Object(
+            task_payload
+                .as_object()
+                .map(aiwatchdogs_projects::reading::reading_settings)
+                .unwrap_or_default(),
+        );
 
         // D-22 + VB-L18: If the task pins a checked-in page_texts_path JSON under projects_dir, FAIL CLOSED
         // on any path, I/O, checksum, JSON parse, or empty-pages error; use preloaded pages when available.
@@ -3924,155 +3919,121 @@ impl DeskService {
             }
         }
 
-        // Evidence-backed negative extraction (`no_qualifying_records: true`) for R1 tasks
-        // without local pinned page_texts: enforce empty rows, pages_checked >= 1, neutral
-        // explanation >= 20 chars, and a verbatim evidence_quote (>= 12 chars) with positive page.
-        // Dual-model corroboration on the Hub still requires an independent 2nd reader before clearing.
-        if reading_verifier::is_no_qualifying_records_extraction(ext) {
-            if ext_obj
-                .get("rows")
-                .or_else(|| ext_obj.get("records"))
-                .or_else(|| ext_obj.get("sections"))
-                .or_else(|| ext_obj.get("findings"))
+        // Never upgrade a structural result to verified credit. When a
+        // project defines a schema, the same verifier can still check the
+        // digest, fields, pages, totals and arithmetic without page text.
+        let has_schema = ["numeric_fields", "required_fields"].iter().any(|key| {
+            reading_ctx
+                .get(key)
                 .and_then(Value::as_array)
-                .is_some_and(|arr| !arr.is_empty())
+                .is_some_and(|fields| !fields.is_empty())
+        }) || ["expected_grand_total", "golden_expected"]
+            .iter()
+            .any(|key| reading_ctx.get(key).is_some_and(|v| !v.is_null()))
+            || reading_ctx
+                .get("require_text_verification")
+                .and_then(Value::as_bool)
+                == Some(true);
+        let negative = reading_verifier::is_no_qualifying_records_extraction(ext);
+        let page_count = [
+            reading_ctx.get("max_page"),
+            reading_ctx.get("page_count"),
+            task_payload.get("page_count"),
+            ext_obj.get("page_count"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_u64);
+
+        if has_schema || negative {
+            if reading_ctx
+                .get("document_type")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
             {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true cannot be combined with non-empty extracted rows.",
-                ));
+                reading_ctx["document_type"] = json!("public_record");
             }
-            let pages_checked = ext_obj
-                .get("pages_checked")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if pages_checked == 0 {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true requires a positive integer 'pages_checked' (>= 1).",
-                ));
+            if let Some(max) = page_count {
+                reading_ctx["max_page"] = json!(max);
             }
-            let reason_txt = ext_obj
-                .get("no_qualifying_reason")
-                .or_else(|| ext_obj.get("reason"))
-                .or_else(|| ext_obj.get("notes"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if reason_txt.chars().count() < 20 {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true requires a factual 'no_qualifying_reason' (>= 20 chars) describing what the document actually contains.",
-                ));
+            if let Some(rows) = canonical.get_mut("rows").and_then(Value::as_array_mut) {
+                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                    if !row.contains_key("verbatim_quote") {
+                        if let Some(quote) = row.remove("quote") {
+                            row.insert("verbatim_quote".into(), quote);
+                        }
+                    }
+                }
             }
-            let ev_quote = ext_obj
-                .get("evidence_quote")
-                .or_else(|| ext_obj.get("verbatim_quote"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if ev_quote.chars().count() < 12 {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true requires a verbatim 'evidence_quote' (>= 12 chars) from the inspected document.",
-                ));
+            // Legacy clients sent the page only on the individual rows.
+            if !negative
+                && canonical.get("page").is_none_or(Value::is_null)
+                && canonical.get("pages").is_none_or(Value::is_null)
+            {
+                if let Some(rows) = canonical.get("rows").and_then(Value::as_array) {
+                    if !rows.is_empty()
+                        && rows
+                            .iter()
+                            .all(|row| row.get("page").is_some_and(|v| !v.is_null()))
+                    {
+                        canonical["page"] = rows[0]["page"].clone();
+                    }
+                }
             }
-            let ev_page = ext_obj
-                .get("evidence_page")
-                .or_else(|| ext_obj.get("page"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if ev_page == 0 {
-                return Err(HubError::unprocessable(
-                    "no_qualifying_records=true requires a positive integer 'evidence_page' (or 'page').",
-                ));
+            let outcome = reading_verifier::verify_document_extraction(
+                &canonical,
+                &BTreeMap::new(),
+                &reading_ctx,
+            );
+            if !outcome.accepted {
+                return Err(HubError::unprocessable(format!(
+                    "Reading extraction failed structural verification: {}",
+                    outcome.errors.join("; ")
+                )));
             }
-            return Ok(("structural_only", ext.clone()));
+            return Ok(("structural_only", outcome.sanitized));
         }
 
-        // Structural completeness guard for R1 tasks without local pinned page_texts:
-        // require non-empty extracted rows/records/sections meeting min_rows (>= 1).
-        // Mirror `reading_verifier.rs` exactly: allow 1 row ONLY when no grand total or
-        // multi-row golden exists AND either the document itself has 1 page (`max_page`/`page_count`
-        // == 1 — never `pages_checked`, which can be a 1-page slice of a multi-page PDF) OR
-        // `single_record_document: true` is paired with a factual reason/notes (>= 15 chars).
-        let raw_min_rows = reading_ctx
+        // Legacy tasks without an extraction schema need not have quotes
+        // or document-level pages. Retain the minimum and existing exception
+        // for a single record with an explanation or a one-page document.
+        let minimum = reading_ctx
             .get("min_rows")
-            .or_else(|| reading_ctx.pointer("/extraction_schema/min_rows"))
             .and_then(Value::as_u64)
             .unwrap_or(1)
-            .max(1) as usize;
-        let has_printed_grand_total = ext_obj
-            .get("printed_grand_total")
-            .or_else(|| ext_obj.get("grand_total"))
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
-        let has_expected_grand_total = reading_ctx
-            .get("expected_grand_total")
-            .or_else(|| reading_ctx.pointer("/extraction_schema/expected_grand_total"))
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
-        let has_multi_row_golden = reading_ctx
-            .get("golden_expected")
-            .and_then(Value::as_object)
-            .and_then(|o| o.get("rows"))
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.len() >= 2);
-        let has_gt_or_multi_golden =
-            has_printed_grand_total || has_expected_grand_total || has_multi_row_golden;
-        let single_record_declared = ext_obj
+            .max(1);
+        let has_total = ["printed_grand_total", "grand_total"].iter().any(|key| {
+            ext_obj
+                .get(*key)
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        });
+        let single_record = ext_obj
             .get("single_record_document")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-            && ext_obj
-                .get("single_record_reason")
-                .or_else(|| ext_obj.get("reason"))
-                .or_else(|| ext_obj.get("notes"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.trim().chars().count() >= 15);
-        let ctx_max_page = reading_ctx
-            .get("max_page")
-            .or_else(|| reading_ctx.get("page_count"))
-            .or_else(|| task_payload.get("page_count"))
-            .and_then(Value::as_u64);
-        let ext_page_count = ext_obj.get("page_count").and_then(Value::as_u64);
-        let is_single_page_doc =
-            ctx_max_page == Some(1) || (ctx_max_page.is_none() && ext_page_count == Some(1));
-        let min_rows = if raw_min_rows > 1
-            && !has_gt_or_multi_golden
-            && (is_single_page_doc || single_record_declared)
-        {
+            == Some(true)
+            && ["single_record_reason", "reason", "notes"]
+                .iter()
+                .any(|key| {
+                    ext_obj
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().chars().count() >= 15)
+                });
+        let required = if !has_total && (page_count == Some(1) || single_record) {
             1
         } else {
-            raw_min_rows
+            minimum
         };
-        let items_opt = ext_obj
+        let count = ext_obj
             .get("rows")
-            .or_else(|| ext_obj.get("records"))
-            .or_else(|| ext_obj.get("sections"))
-            .or_else(|| ext_obj.get("findings"))
-            .and_then(Value::as_array);
-        let Some(items) = items_opt else {
-            return Err(HubError::unprocessable(
-                "Reading extraction must include a non-empty 'rows' (or 'records'/'sections') array.",
-            ));
-        };
-        if items.len() < min_rows {
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if (count as u64) < required {
             return Err(HubError::unprocessable(format!(
-                "Incomplete reading extraction: got {} extracted item(s), expected at least {min_rows}.",
-                items.len()
-            )));
+                "Incomplete reading extraction: got {count} extracted item(s), expected at least {required}.")));
         }
-        let non_empty_items = items
-            .iter()
-            .filter(|it| match it {
-                Value::Object(m) => !m.is_empty(),
-                Value::String(s) => !s.trim().is_empty(),
-                _ => false,
-            })
-            .count();
-        if non_empty_items < min_rows {
-            return Err(HubError::unprocessable(format!(
-                "Reading extraction contains empty items ({non_empty_items} valid of {min_rows} required)."
-            )));
-        }
-        Ok(("structural_only", ext.clone()))
+        Ok(("structural_only", canonical))
     }
 
     /// D-7: Spawn two independent Stage 2 (`R1`) reading tasks per verified source discovered in
@@ -4098,6 +4059,7 @@ impl DeskService {
             .and_then(Value::as_str)
             .unwrap_or("Official Publisher");
 
+        let settings = aiwatchdogs_projects::reading::discovery_reading_settings(s1_payload);
         for (idx, src) in verified_sources.iter().enumerate() {
             let url = src
                 .get("url")
@@ -4157,10 +4119,15 @@ impl DeskService {
                             "second_model_for_task_id": sibling_id,
                             "source_url": url,
                             "document_title": doc_title,
-                            "min_rows": 1,
                         }
                     }
                 });
+                if let Some(reading) = r_payload["context"]["reading"].as_object_mut() {
+                    reading.extend(settings.clone());
+                    if let Some(quote) = src.get("relevance_quote").and_then(Value::as_str) {
+                        reading.insert("relevance_quote".into(), json!(quote));
+                    }
+                }
                 if let Some(rid) = s1_payload.get("release_id").cloned() {
                     if let Some(obj) = r_payload.as_object_mut() {
                         obj.insert("release_id".into(), rid);
@@ -4419,10 +4386,12 @@ impl DeskService {
         source_release_task_id: Option<&str>,
         now: &str,
     ) -> Result<ReadingPipelineAdvance, DbError> {
-        let reading_ctx = r1_payload
-            .pointer("/context/reading")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let reading_ctx = Value::Object(
+            r1_payload
+                .as_object()
+                .map(aiwatchdogs_projects::reading::reading_settings)
+                .unwrap_or_default(),
+        );
 
         // Subcase 2B: Tie-breaker 3rd reading (`prior_reading_task_ids`) completes.
         let prior_ids: Vec<String> = r1_payload

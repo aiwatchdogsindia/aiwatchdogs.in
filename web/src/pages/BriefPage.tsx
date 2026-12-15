@@ -249,6 +249,38 @@ const LIVE_PROJECTS = [
     summary:
       'Compares published AP excise and APSBCL procurement records, supplier shares, pricing, and revenue trends across 2019-20 to 2025-26.',
   },
+  {
+    code: 'P30',
+    slug: 'only-one-bid-round-2',
+    title: 'Only One Bid, Round 2',
+    tag: WORK_TYPE_TAGS.single_bid_procurement,
+    summary:
+      'Checks another 10,000 tenders for single bids and repeat winners, including 1,000 control tenders.',
+  },
+  {
+    code: 'P31',
+    slug: 'only-one-bid-round-3',
+    title: 'Only One Bid, Round 3',
+    tag: WORK_TYPE_TAGS.single_bid_procurement,
+    summary:
+      'Examines 6,337 additional tenders from award registers in Assam, Himachal Pradesh, Odisha and Uttar Pradesh.',
+  },
+  {
+    code: 'P32',
+    slug: 'greater-hyderabad-municipal-ulb-coverage',
+    title: 'Greater Hyderabad Municipal Coverage',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Checks which statewide municipal datasets include Greater Hyderabad in their list of urban local bodies.',
+  },
+  {
+    code: 'P33',
+    slug: 'constituency-size-before-delimitation',
+    title: 'Constituency Size Before Delimitation',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Compares electors and population per Lok Sabha and assembly seat across states.',
+  },
 ];
 
 interface BriefProjectCardItem {
@@ -353,7 +385,7 @@ export function BriefPage({
         setLiveProjects(mapMissions(missions));
       })
       .catch(() => {
-        // Keep full P1–P29 LIVE_PROJECTS fallback when the API is unreachable.
+        // Keep the checked-in project list when the API is unreachable.
       });
     return () => {
       cancelled = true;

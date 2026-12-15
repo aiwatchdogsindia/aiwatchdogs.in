@@ -13,7 +13,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
+use aiwatchdogs_connectors::ocds::{is_inactive_award_status, BidDetailCounts, SupplierAllocation};
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::{to_float_opt_strict, to_int_opt};
 use aiwatchdogs_core::safety::{
     sanitize_external_neutrality_text, scrub_pii, truncate_preserving_redaction_tokens,
 };
@@ -22,8 +24,8 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::registry::{
-    digest_gate_failure_reason, first_non_blank_value, record_is_secondary,
-    truncate_scrubbed_then_neutralize, validate_safe_citation_url,
+    digest_gate_failure_reason, record_is_secondary, truncate_scrubbed_then_neutralize,
+    validate_safe_citation_url,
 };
 use crate::{Context, EngineError, EngineOutput, Record};
 
@@ -121,28 +123,6 @@ const INR_CURRENCY_ALIASES: &[&str] = &[
     "INDIAN RUPEES",
 ];
 
-const QUALIFIED_BID_STATUSES: &[&str] = &[
-    "valid",
-    "qualified",
-    "responsive",
-    "accepted",
-    "awarded",
-    "shortlisted",
-    "technically_qualified",
-    "eligible",
-];
-
-const DISQUALIFIED_BID_STATUSES: &[&str] = &[
-    "disqualified",
-    "invalid",
-    "rejected",
-    "withdrawn",
-    "non_responsive",
-    "non-responsive",
-    "ineligible",
-    "not_qualified",
-];
-
 const BENIGN_EXPLANATIONS: &[&str] = &[
     "A valid Proprietary Article Certificate (PAC), Original Equipment Manufacturer (OEM) compatibility requirement, or patented spares/sole-authorized-dealer exemption under GFR 2017 Rule 166 or equivalent State procurement rules may exist on the physical procurement file even when omitted from tabular feeds.",
     "Specialized technical niches, remote or difficult geographical locations, or high-capital equipment markets can lawfully attract only one responsive bidder after full open advertisement.",
@@ -221,6 +201,7 @@ fn default_field_fallbacks(logical_key: &str) -> &'static [&'static str] {
             "qualified_bidders",
             "number_of_qualified_tenderers",
             "tender/numberOfQualifiedTenderers",
+            "tender/qualifiedTenderers",
             "valid_bids",
             "responsive_bids",
         ],
@@ -545,73 +526,11 @@ pub fn normalize_entity_name(name: &str) -> String {
 }
 
 fn parse_int_strict(val: Option<&Value>) -> Option<i64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                (i >= 0).then_some(i)
-            } else if let Some(u) = n.as_u64() {
-                i64::try_from(u).ok()
-            } else {
-                let f = n.as_f64()?;
-                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (i64::MAX as f64) {
-                    Some(f as i64)
-                } else {
-                    None
-                }
-            }
-        }
-        Value::String(s) => {
-            let trimmed = s.trim();
-            let low = trimmed.to_lowercase();
-            if trimmed.is_empty()
-                || matches!(
-                    low.as_str(),
-                    "--" | "-" | "na" | "n/a" | "null" | "none" | "unknown" | "not available"
-                )
-            {
-                return None;
-            }
-            let cleaned = trimmed.replace(',', "");
-            let f = cleaned.parse::<f64>().ok()?;
-            if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (i64::MAX as f64) {
-                Some(f as i64)
-            } else {
-                None
-            }
-        }
-    }
+    to_int_opt(val).filter(|&i| i >= 0)
 }
 
 fn parse_nonneg_float_opt(val: Option<&Value>) -> Option<f64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite() && *x >= 0.0),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            let low = trimmed.to_lowercase();
-            if trimmed.is_empty()
-                || matches!(
-                    low.as_str(),
-                    "--" | "-" | "na" | "n/a" | "null" | "none" | "unknown"
-                )
-            {
-                return None;
-            }
-            let cleaned = trimmed
-                .replace([',', '₹', '%'], "")
-                .replace("INR", "")
-                .replace("Rs.", "")
-                .replace("Rs", "");
-            cleaned
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|x| x.is_finite() && *x >= 0.0)
-        }
-    }
+    to_float_opt_strict(val).filter(|&x| x >= 0.0)
 }
 
 fn parse_float_opt(val: Option<&Value>) -> Option<f64> {
@@ -624,49 +543,67 @@ fn ist_offset() -> FixedOffset {
     FixedOffset::east_opt(IST_OFFSET_SECS).expect("valid IST +05:30 offset")
 }
 
-fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
+fn parse_datetime(val: Option<&Value>) -> Option<NaiveDateTime> {
     let raw = val_to_str(val).trim().to_string();
     let low = raw.to_lowercase();
     if raw.is_empty() || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none") {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&raw) {
-        return Some(dt.with_timezone(&ist_offset()).date_naive());
+        return Some(dt.with_timezone(&ist_offset()).naive_local());
     }
     if let Some(prefix) = raw.strip_suffix('z') {
         let cand = format!("{prefix}+00:00");
         if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&cand) {
-            return Some(dt.with_timezone(&ist_offset()).date_naive());
+            return Some(dt.with_timezone(&ist_offset()).naive_local());
         }
     }
-    let head = raw.split('T').next().unwrap_or(&raw).trim();
-    if let Ok(d) = NaiveDate::parse_from_str(head, "%Y-%m-%d") {
-        return Some(d);
+    for tz_fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(&raw, tz_fmt) {
+            return Some(dt.with_timezone(&ist_offset()).naive_local());
+        }
     }
     const DT_FMTS: &[&str] = &[
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
         "%d-%b-%Y %I:%M %p",
         "%d-%b-%Y %H:%M",
         "%d/%b/%Y %I:%M %p",
+        "%d/%b/%Y %H:%M",
         "%d-%m-%Y %H:%M:%S",
         "%d-%m-%Y %H:%M",
         "%d/%m/%Y %H:%M:%S",
         "%d/%m/%Y %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
     ];
     for fmt in DT_FMTS {
         if let Ok(dtm) = NaiveDateTime::parse_from_str(&raw, fmt) {
-            return Some(dtm.date());
+            return Some(dtm);
         }
     }
-    const D_FMTS: &[&str] = &["%d-%b-%Y", "%d/%b/%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"];
+    const D_FMTS: &[&str] = &[
+        "%Y-%m-%d", "%d-%b-%Y", "%d/%b/%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d",
+    ];
     for fmt in D_FMTS {
-        if let Ok(d) = NaiveDate::parse_from_str(head, fmt) {
-            return Some(d);
+        if let Ok(d) = NaiveDate::parse_from_str(&raw, fmt) {
+            return d.and_hms_opt(0, 0, 0);
+        }
+    }
+    if let Some((head, _)) = raw.split_once('T') {
+        if let Ok(d) = NaiveDate::parse_from_str(head.trim(), "%Y-%m-%d") {
+            return d.and_hms_opt(0, 0, 0);
         }
     }
     None
+}
+
+fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
+    parse_datetime(val).map(|dt| dt.date())
 }
 
 fn normalize_fy(raw_fy: Option<&Value>, fallback_date: Option<NaiveDate>) -> String {
@@ -819,74 +756,20 @@ fn inspect_raw_bids_qualification(rec: &Record, bids_received: Option<i64>) -> (
     if items.is_empty() {
         return (None, false);
     }
-    if bids_received.is_some_and(|br| br > 0 && (items.len() as i64) < br) {
-        return (None, true);
-    }
-
-    let mut qualified = 0_i64;
-    let mut seen_any = false;
-    for entry in items {
-        let Some(obj) = entry.as_object() else {
-            return (None, true);
-        };
-        seen_any = true;
-        let status_raw = first_non_blank_key(
-            obj,
-            &["status", "qualification_status", "evaluation_status"],
-        );
-        let status = clean_text(status_raw, 40).to_lowercase().replace(' ', "_");
-        if QUALIFIED_BID_STATUSES.contains(&status.as_str()) {
-            qualified += 1;
-        } else if DISQUALIFIED_BID_STATUSES.contains(&status.as_str()) {
-            continue;
-        } else {
-            return (None, true);
-        }
-    }
-    (if seen_any { Some(qualified) } else { None }, false)
+    let observed = BidDetailCounts::inspect(items, bids_received);
+    (observed.qualified, observed.qualified.is_none())
 }
 
-fn is_inactive_award_status(status: &str) -> bool {
-    let low = status.trim().to_ascii_lowercase();
-    if low.is_empty() {
-        return false;
+fn inconsistent_bid_counts(received: Option<i64>, qualified: Option<i64>) -> bool {
+    matches!((received,qualified),(Some(r),Some(q)) if q>r)
+}
+
+fn effective_bid_count(received: Option<i64>, qualified: Option<i64>) -> Option<i64> {
+    if inconsistent_bid_counts(received, qualified) {
+        None
+    } else {
+        qualified.or(received)
     }
-    const PREFIXES: &[&str] = &[
-        "cancel",
-        "unsuccessful",
-        "rejected-aoc",
-        "rejected_aoc",
-        "rejected-",
-        "rejected_",
-        "annul",
-        "revok",
-        "void",
-        "withdraw",
-        "retender",
-        "re-tender",
-    ];
-    if PREFIXES.iter().any(|p| low.starts_with(p)) {
-        return true;
-    }
-    matches!(
-        low.as_str(),
-        "cancelled"
-            | "canceled"
-            | "unsuccessful"
-            | "rejected"
-            | "revoked"
-            | "void"
-            | "voided"
-            | "annulled"
-            | "withdrawn"
-            | "failed"
-            | "aborted"
-            | "dropped"
-            | "retendered"
-            | "re-tendered"
-            | "superseded"
-            | "terminated"
-    )
 }
 
 struct ExtractedAwards {
@@ -900,72 +783,10 @@ struct ExtractedAwards {
     consortium_split_assumed_equal: bool,
 }
 
-fn parse_supplier_explicit_amt_and_share_with_currency(
-    s_obj: &Map<String, Value>,
-    enclosing_currency: &str,
-) -> (Option<f64>, Option<f64>) {
-    let mut amt = None;
-    for k in [
-        "award_amount_inr",
-        "amount_inr",
-        "value_inr",
-        "share_inr",
-        "share_amount_inr",
-        "supplier_value_inr",
-    ] {
-        if let Some(v) = parse_nonneg_float_opt(s_obj.get(k)) {
-            amt = Some(v);
-            break;
-        }
-    }
-    if amt.is_none() {
-        let flat_curr = normalize_currency(first_non_blank_value(
-            s_obj,
-            &["value/currency", "currency"],
-        ));
-        let eff_curr = if flat_curr.is_empty() {
-            enclosing_currency
-        } else {
-            flat_curr.as_str()
-        };
-        if !is_non_inr_currency(eff_curr) {
-            amt = parse_nonneg_float_opt(s_obj.get("value/amount"));
-        }
-    }
-    if amt.is_none() {
-        if let Some(Value::Object(vobj)) = s_obj.get("value") {
-            let curr = normalize_currency(
-                vobj.get("currency")
-                    .filter(|v| is_non_blank_value(Some(v)))
-                    .or_else(|| {
-                        s_obj
-                            .get("currency")
-                            .filter(|v| is_non_blank_value(Some(v)))
-                    }),
-            );
-            let eff_curr = if curr.is_empty() {
-                enclosing_currency
-            } else {
-                curr.as_str()
-            };
-            if !is_non_inr_currency(eff_curr) {
-                amt = parse_nonneg_float_opt(vobj.get("amount"));
-            }
-        }
-    }
-    let mut share = None;
-    for k in ["share_pct", "share_percent", "percentage", "share"] {
-        if let Some(v) = parse_nonneg_float_opt(s_obj.get(k)) {
-            share = Some(v);
-            break;
-        }
-    }
-    (amt, share)
-}
-
 #[cfg(test)]
 fn parse_supplier_explicit_amt_and_share(s_obj: &Map<String, Value>) -> (Option<f64>, Option<f64>) {
-    parse_supplier_explicit_amt_and_share_with_currency(s_obj, "")
+    let allocation = SupplierAllocation::from_supplier(s_obj, "");
+    (allocation.amount_inr, allocation.share)
 }
 
 fn extract_award_entries_and_suppliers(
@@ -993,6 +814,8 @@ fn extract_award_entries_and_suppliers(
     };
 
     let mut inr_award_sum = 0.0_f64;
+    // Check the reported total for overflow before capping individual allocations.
+    let mut reported_supplier_total = 0.0_f64;
     let mut has_inr_award_val = false;
     let mut saw_raw_awards = 0usize;
     let mut excluded_inactive_awards = 0usize;
@@ -1084,22 +907,42 @@ fn extract_award_entries_and_suppliers(
 
             let mut awd_supplier_names: Vec<String> = Vec::new();
             let mut awd_supplier_norms: Vec<String> = Vec::new();
-            let mut awd_supplier_meta: Vec<(String, Option<f64>, Option<f64>)> = Vec::new();
+            let mut awd_supplier_meta = Vec::new();
+            let mut has_percentages = false;
             if let Some(Value::Array(sup_list)) = awd.get("suppliers") {
                 for s_item in sup_list {
                     let (s_name, s_amt, s_share) = match s_item {
                         Value::Object(sobj) => {
-                            let (a, sh) = parse_supplier_explicit_amt_and_share_with_currency(
-                                sobj, &awd_curr,
-                            );
-                            (val_to_str(sobj.get("name")), a, sh)
+                            let allocation = SupplierAllocation::from_supplier(sobj, &awd_curr);
+                            has_percentages |= allocation.percentage;
+                            (
+                                val_to_str(sobj.get("name")),
+                                allocation.amount_inr,
+                                allocation.share,
+                            )
                         }
                         other => (val_to_str(Some(other)), None, None),
                     };
                     let snorm = add_supplier(&s_name);
                     if !snorm.is_empty() {
-                        awd_supplier_names.push(clean_str(&s_name, 200));
-                        if !awd_supplier_norms.contains(&snorm) {
+                        if let Some(pos) = awd_supplier_norms
+                            .iter()
+                            .position(|existing| existing == &snorm)
+                        {
+                            let (_, ref mut existing_amt, ref mut existing_share) =
+                                awd_supplier_meta[pos];
+                            *existing_amt = match (*existing_amt, s_amt) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                            *existing_share = match (*existing_share, s_share) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                        } else {
+                            awd_supplier_names.push(clean_str(&s_name, 200));
                             awd_supplier_norms.push(snorm.clone());
                             awd_supplier_meta.push((snorm, s_amt, s_share));
                         }
@@ -1120,21 +963,28 @@ fn extract_award_entries_and_suppliers(
                 if ai > 0.0 {
                     inr_award_sum += ai;
                     has_inr_award_val = true;
+                    let sum_amts: f64 = awd_supplier_meta.iter().filter_map(|(_, a, _)| *a).sum();
+                    reported_supplier_total += sum_amts;
                     if awd_supplier_meta.len() == 1 {
                         let (ref snorm, explicit_amt, _) = awd_supplier_meta[0];
-                        *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) +=
-                            explicit_amt.unwrap_or(ai);
+                        // Only honor an explicit sole-supplier amount when it reconciles
+                        // to the award value within a paisa; never let amount_inr: 0 or a
+                        // partial supplier amount wipe sole-supplier award attribution.
+                        let attributed = match explicit_amt {
+                            Some(sa) if sa > 0.0 && (sa - ai).abs() <= 0.01 => sa,
+                            _ => ai,
+                        };
+                        *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) += attributed;
                     } else if awd_supplier_meta.len() > 1 {
                         let all_amts = awd_supplier_meta.iter().all(|(_, a, _)| a.is_some());
-                        let sum_amts: f64 =
-                            awd_supplier_meta.iter().filter_map(|(_, a, _)| *a).sum();
                         let all_shares = awd_supplier_meta.iter().all(|(_, _, sh)| sh.is_some());
                         let sum_shares: f64 =
                             awd_supplier_meta.iter().filter_map(|(_, _, sh)| *sh).sum();
                         let shares_valid = all_shares
-                            && ((sum_shares - 1.0).abs() <= 0.05
+                            && ((!has_percentages && (sum_shares - 1.0).abs() <= 0.05)
                                 || (sum_shares - 100.0).abs() <= 1.0);
-                        if all_amts && sum_amts > 0.0 {
+                        // A complete split must reconcile to this award, within a paisa.
+                        if all_amts && sum_amts > 0.0 && (sum_amts - ai).abs() <= 0.01 {
                             for (snorm, amt_opt, _) in &awd_supplier_meta {
                                 if let Some(sa) = amt_opt {
                                     *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) += *sa;
@@ -1238,7 +1088,7 @@ fn extract_award_entries_and_suppliers(
 
     let explicit_total_inr = parse_float_opt(rec.get("total_award_value_inr"));
     let resolved_award_inr: Option<f64> = if has_inr_award_val {
-        if inr_award_sum.is_finite() {
+        if inr_award_sum.is_finite() && reported_supplier_total.is_finite() {
             Some(round_dp(inr_award_sum, 2))
         } else {
             Some(f64::INFINITY)
@@ -1384,18 +1234,26 @@ fn extract_row(
     } else {
         let br = parse_int_strict(get_field(rec, "bid_count", field_map));
         let mut qb = parse_int_strict(get_field(rec, "qualified_bid_count", field_map));
-        let (derived_q, has_unjudged_bidder) = inspect_raw_bids_qualification(rec, br);
-        if has_unjudged_bidder {
+        let explicit_qb_unknown = rec.get("qualified_bid_count_unknown")
+            == Some(&Value::Bool(true))
+            || rec.get("bidder_status_incomplete") == Some(&Value::Bool(true));
+        if explicit_qb_unknown && !inconsistent_bid_counts(br, qb) {
+            // Explicit incomplete/unknown qualification status overrides even a
+            // placeholder qualified_bid_count == 0 so multi-bidder records do not
+            // emit false zero-bidder or single-bidder outcomes.
             qb = None;
-        } else if qb.is_none() && derived_q.is_some() {
-            qb = derived_q;
+        } else if qb != Some(0) && !inconsistent_bid_counts(br, qb) {
+            // A disabled or explicitly mapped column must never fall through to
+            // status inference. A recorded zero without an explicit unknown/incomplete
+            // flag remains meaningful even on partial lists.
+            let (derived_q, has_unjudged_bidder) = inspect_raw_bids_qualification(rec, br);
+            if has_unjudged_bidder {
+                qb = None;
+            } else if qb.is_none() && !field_map.contains_key("qualified_bid_count") {
+                qb = derived_q;
+            }
         }
-        if rec.get("qualified_bid_count_unknown") == Some(&Value::Bool(true))
-            || rec.get("bidder_status_incomplete") == Some(&Value::Bool(true))
-        {
-            qb = None;
-        }
-        let eff = qb.or(br);
+        let eff = effective_bid_count(br, qb);
         (br, qb, eff)
     };
 
@@ -1482,20 +1340,39 @@ fn extract_row(
         (None, "unrecorded".to_string())
     };
 
-    let pub_dt = parse_date(get_field(rec, "publish_date", field_map));
-    let close_dt = parse_date(get_field(rec, "close_date", field_map));
+    let pub_dtm = parse_datetime(get_field(rec, "publish_date", field_map));
+    let close_dtm = parse_datetime(get_field(rec, "close_date", field_map));
+    let pub_dt = pub_dtm.map(|dt| dt.date());
+    let close_dt = close_dtm.map(|dt| dt.date());
     let award_dt = parse_date(get_field(rec, "award_date", field_map));
 
-    let raw_window =
-        parse_int_strict(get_field(rec, "bid_window_days", field_map)).filter(|&d| d >= 0);
-    let bid_window_days = if let (Some(p), Some(c)) = (pub_dt, close_dt) {
+    let (explicit_window, duration_fallback) = if field_map.contains_key("bid_window_days") {
+        (
+            parse_int_strict(get_field(rec, "bid_window_days", field_map)).filter(|&d| d >= 0),
+            None,
+        )
+    } else {
+        (
+            parse_int_strict(first_non_blank_path(
+                rec,
+                &["bid_window_days", "window_days"],
+            ))
+            .filter(|&d| d >= 0),
+            parse_int_strict(first_non_blank_path(
+                rec,
+                &["tender/tenderPeriod/durationInDays"],
+            ))
+            .filter(|&d| d >= 0),
+        )
+    };
+    let bid_window_days = if let (Some(p), Some(c)) = (pub_dtm, close_dtm) {
         if c < p {
             None
         } else {
-            raw_window.or_else(|| Some((c - p).num_days()))
+            explicit_window.or_else(|| Some((c - p).num_days()))
         }
     } else {
-        raw_window
+        explicit_window.or(duration_fallback)
     };
 
     let category = {
@@ -1784,7 +1661,7 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
 
     let bids_received = primary.bids_received.or(secondary.bids_received);
     let qualified_bids = primary.qualified_bids.or(secondary.qualified_bids);
-    let effective_bids = qualified_bids.or(bids_received);
+    let effective_bids = effective_bid_count(bids_received, qualified_bids);
 
     let mut merged_suppliers = primary.all_suppliers.clone();
     let mut seen_norm: HashSet<String> = merged_suppliers
@@ -2619,9 +2496,11 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
-    if target.effective_bids.is_none_or(|b| b == 0)
-        && target_winner_key.is_empty()
-        && target.normalized_suppliers.is_empty()
+    let inconsistent = inconsistent_bid_counts(target.bids_received, target.qualified_bids);
+    if inconsistent
+        || (target.effective_bids.is_none_or(|b| b == 0)
+            && target_winner_key.is_empty()
+            && target.normalized_suppliers.is_empty())
     {
         let aud = clamp_nonneg_finite(round_dp(target.value_inr.unwrap_or(0.0), 2));
         let mut meta = Map::new();
@@ -2630,12 +2509,18 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         meta.insert("amount_type".into(), json!(target.amount_type));
         meta.insert("case_key".into(), json!(safe_case_key_early));
         meta.insert("tender_id".into(), json!(safe_target_tender_id));
-        meta.insert(
-            "summary".into(),
-            json!(format!(
-                "P7 unevaluable ({safe_case_key_early}): bidder count and winner name are both blank/zero in verified record."
-            )),
-        );
+        let summary = if inconsistent {
+            meta.insert("reason".into(), json!("inconsistent_bid_counts"));
+            meta.insert("bid_count".into(), json!(target.bids_received));
+            meta.insert(
+                "technically_qualified_bids".into(),
+                json!(target.qualified_bids),
+            );
+            format!("P7 unevaluable ({safe_case_key_early}). The recorded qualified count exceeds the number of bids received.")
+        } else {
+            format!("P7 unevaluable ({safe_case_key_early}). The verified record lacks both a positive bidder count and a winner name.")
+        };
+        meta.insert("summary".into(), json!(summary));
         return Ok(EngineOutput {
             leads: Vec::new(),
             cleared_count: 0,
@@ -2695,10 +2580,11 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let has_non_finite_authority_row = awarded_authority_rows
         .iter()
         .any(|r| row_has_non_finite_award(r));
+    // A tender estimate can describe the target's scale. It is not an award to a supplier.
     let valued_award_rows: Vec<&ExtractedRow> = awarded_authority_rows
         .iter()
         .copied()
-        .filter(|r| r.value_inr.is_some_and(|v| v.is_finite() && v > 0.0))
+        .filter(|r| r.award_value_inr.is_some_and(|v| v.is_finite() && v > 0.0))
         .collect();
     let authority_valued_awards = valued_award_rows.len();
     let authority_total_value_inr: f64 = if has_non_finite_authority_row {
@@ -2706,10 +2592,26 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     } else {
         valued_award_rows
             .iter()
-            .map(|r| r.value_inr.unwrap_or(0.0))
+            .map(|r| r.award_value_inr.unwrap_or(0.0))
             .sum()
     };
 
+    let supplier_award_inr = |r: &ExtractedRow, wkey: &str| -> Option<f64> {
+        if row_has_non_finite_award(r) {
+            return Some(f64::INFINITY);
+        }
+        let value = r.award_value_inr.filter(|&v| v > 0.0)?;
+        if let Some(&allocation) = r.supplier_values_inr.get(wkey) {
+            return Some(allocation.min(value));
+        }
+        // Never transfer money from a different supplier or a different lot.
+        if r.supplier_values_inr.is_empty()
+            && (r.awards.len() <= 1 || !r.awards.iter().any(|a| a.value_inr.is_some()))
+        {
+            return Some(value / r.normalized_suppliers.len().max(1) as f64);
+        }
+        None
+    };
     let winner_cohort_for_key = |wkey: &str| -> (Vec<&ExtractedRow>, usize, usize, f64) {
         if wkey.is_empty() {
             return (Vec::new(), 0, 0, 0.0);
@@ -2732,28 +2634,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let sb_wins = wrows.iter().filter(|r| r.effective_bids == Some(1)).count();
         let raw_total: f64 = wrows
             .iter()
-            .map(|r| {
-                if row_has_non_finite_award(r) {
-                    return f64::INFINITY;
-                }
-                let Some(row_v) = r.value_inr.filter(|&v| v.is_finite() && v > 0.0) else {
-                    return 0.0;
-                };
-                if let Some(&sv) = r.supplier_values_inr.get(wkey) {
-                    if sv.is_finite() && sv > 0.0 {
-                        sv.min(row_v)
-                    } else {
-                        0.0
-                    }
-                } else if r.supplier_values_inr.is_empty()
-                    && (r.awards.len() <= 1 || !r.awards.iter().any(|a| a.value_inr.is_some()))
-                {
-                    let denom = r.normalized_suppliers.len().max(1) as f64;
-                    row_v / denom
-                } else {
-                    0.0
-                }
-            })
+            .filter_map(|r| supplier_award_inr(r, wkey))
             .sum();
         let total_val = if raw_total.is_finite() {
             round_dp(raw_total, 2)
@@ -2808,6 +2689,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let (winner_rows, winner_total_wins, winner_single_bid_wins, winner_cohort_total_inr) =
         winner_cohort_for_key(&target_winner_key);
 
+    let winner_valued_awards = winner_rows
+        .iter()
+        .filter(|r| supplier_award_inr(r, &target_winner_key).is_some())
+        .count();
     let target_has_non_finite_award = row_has_non_finite_award(target);
     let winner_row_has_non_finite_award = winner_rows.iter().any(|r| row_has_non_finite_award(r));
     if target_has_non_finite_award
@@ -3487,12 +3372,19 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let window_clause = target
         .bid_window_days
-        .map(|d| format!(" Bid window: {d} day(s)."))
+        .map(|d| format!(" The bid window was {d} day(s)."))
         .unwrap_or_default();
+    let cohort_value = if winner_cohort_total_inr > 0.0 {
+        format!(
+            "{} in recorded INR awards",
+            format_inr_brief(Some(winner_cohort_total_inr))
+        )
+    } else {
+        "no recorded positive INR award amount".to_string()
+    };
     let cohort_clause = if winner_total_wins >= 2 {
         format!(
-            " Same normalized winner ({winner_phrase}) holds {winner_total_wins} award(s) ({winner_single_bid_wins} single-bid) totaling {}{share_clause} with a max consecutive streak of {consecutive_win_streak}.",
-            format_inr_brief(Some(winner_cohort_total_inr))
+            " The same normalized winner ({winner_phrase}) appears on {winner_total_wins} award(s) ({winner_single_bid_wins} single-bid){share_clause}, with {cohort_value} and a maximum streak of {consecutive_win_streak}."
         )
     } else {
         String::new()
@@ -3500,25 +3392,36 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let consortium_split_assumed_equal = target.consortium_split_assumed_equal
         || (target.supplier_values_inr.is_empty()
-            && target.value_inr.is_some_and(|v| v > 0.0)
+            && target.award_value_inr.is_some_and(|v| v > 0.0)
             && target.normalized_suppliers.len() > 1)
         || winner_rows.iter().any(|r| {
             r.consortium_split_assumed_equal
                 || (r.supplier_values_inr.is_empty()
-                    && r.value_inr.is_some_and(|v| v > 0.0)
+                    && r.award_value_inr.is_some_and(|v| v > 0.0)
                     && r.normalized_suppliers.len() > 1)
         });
     let consortium_disclosure = if consortium_split_assumed_equal {
-        " Per-supplier shares were not reported on at least one multi-supplier award in scope, so award value attribution assumes equal consortium splitting (consortium_split_assumed_equal=true)."
+        " At least one multi-supplier award lacked a consistent breakdown, so the calculation assumes equal shares for that award (consortium_split_assumed_equal=true)."
     } else {
         ""
     };
 
     let safe_proc_method = neutralize_external_text(resolved_proc_method);
+    let amount_phrase = match target.amount_type.as_str() {
+        "tender_estimate" => format!(
+            "a tender estimate of {}",
+            format_inr_brief(target.value_inr)
+        ),
+        "award_value" => format!("an award value of {}", format_inr_brief(target.value_inr)),
+        _ => "no recorded INR value".to_string(),
+    };
+    let supplier_phrase = if safe_winner.is_empty() {
+        "The record names no supplier.".to_string()
+    } else {
+        format!("The record lists {winner_phrase} as a supplier.")
+    };
     let summary = format!(
-        "Public procurement observation on {safe_portal} ({safe_jurisdiction}, {target_fy}) for {safe_authority}: tender '{safe_title}' (ref: {safe_target_ref}, method: {safe_proc_method}, exemption: {exemption_status}) recorded {bid_phrase} and target {} of {} awarded to {winner_phrase}.{window_clause}{cohort_clause}{consortium_disclosure} Governing benchmark: {governing}.",
-        target.amount_type,
-        format_inr_brief(target.value_inr)
+        "Public procurement observation on {safe_portal} ({safe_jurisdiction}, {target_fy}) for {safe_authority}. Tender '{safe_title}' (ref. {safe_target_ref}, method {safe_proc_method}, exemption {exemption_status}) recorded {bid_phrase} and {amount_phrase}. {supplier_phrase}{window_clause}{cohort_clause}{consortium_disclosure} The governing benchmark is {governing}."
     );
 
     let mut citations: Vec<Citation> = Vec::new();
@@ -3598,8 +3501,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             source_url: opt_str(&cohort_url),
             source_sha256: cohort_sha,
             excerpt: Some(format!(
-                "Repeat-winner cohort for {winner_phrase} at {safe_authority}: {winner_total_wins} award(s) ({winner_single_bid_wins} single-bidder), cohort total {}, refs: {refs_joined}",
-                format_inr_brief(Some(winner_cohort_total_inr))
+                "Repeat-winner cohort for {winner_phrase} at {safe_authority}: {winner_total_wins} award(s) ({winner_single_bid_wins} single-bidder), {cohort_value}, refs: {refs_joined}"
             )),
             extra,
             ..Default::default()
@@ -3737,8 +3639,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     );
     metrics.insert(
         "winner_cohort_total_inr".into(),
-        json!(winner_cohort_total_inr),
+        json!((winner_valued_awards > 0).then_some(winner_cohort_total_inr)),
     );
+    metrics.insert("winner_valued_awards".into(), json!(winner_valued_awards));
     metrics.insert(
         "consortium_split_assumed_equal".into(),
         json!(consortium_split_assumed_equal),
@@ -3754,6 +3657,14 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     metrics.insert(
         "consecutive_win_streak".into(),
         json!(consecutive_win_streak),
+    );
+    metrics.insert(
+        "authority_awarded_tenders".into(),
+        json!(authority_awarded_tenders),
+    );
+    metrics.insert(
+        "authority_valued_awards".into(),
+        json!(authority_valued_awards),
     );
     metrics.insert(
         "authority_cohort_tenders".into(),
@@ -4240,6 +4151,134 @@ mod tests {
     }
 
     #[test]
+    fn allocations_survive_both_ocds_import_paths() {
+        use aiwatchdogs_connectors::ocds::{flatten_ocds_release, normalize_ocds_flat_row};
+        let nested = rec(json!({
+            "ocid":"O1", "tender":{"id":"T1","numberOfTenderers":1}, "buyer":{"name":"Metro Rail"},
+            "awards":[{"id":"A1","value":{"amount":10_000_000,"currency":"INR"},
+                "suppliers":[{"name":"Lead JV Partner","share_pct":"80%","other":"not needed"},
+                    {"name":"Minor JV Partner","share_pct":20}]}]
+        }));
+        let flat = rec(json!({
+            "ocid":"O1", "tender/id":"T1", "tender/numberOfTenderers":"1", "buyer/name":"Metro Rail",
+            "awards/0/id":"A1","awards/0/value/amount":"1,00,00,000","awards/0/value/currency":"INR",
+            "awards/0/suppliers/0/name":"Lead JV Partner","awards/0/suppliers/0/value/amount":"80,00,000",
+            "awards/0/suppliers/1/name":"Minor JV Partner","awards/0/suppliers/1/amount_inr":"20,00,000"
+        }));
+        let ctx = base_ctx(
+            json!({"case_key":"allocations","audit_mode":"single_bidder",
+            "record_selector":{"match_field":"tender_id","match_value":"T1"}}),
+        );
+        for row in [
+            flatten_ocds_release(&nested, &Map::new(), 1),
+            normalize_ocds_flat_row(&flat, "tenders.csv", 1),
+        ] {
+            assert!(row["awards"][0]["suppliers"][0].get("other").is_none());
+            let out = run_p7(&[row], &ctx).unwrap();
+            assert_eq!(out.leads.len(), 1);
+            let metrics = &out.leads[0].anomaly_metrics;
+            assert_eq!(metrics["winner_cohort_total_inr"], json!(8_000_000.0));
+            assert_eq!(metrics["consortium_split_assumed_equal"], false);
+        }
+    }
+
+    #[test]
+    fn allocations_inherit_the_award_currency_before_assuming_inr() {
+        use aiwatchdogs_connectors::ocds::{flatten_ocds_release, normalize_ocds_flat_row};
+        let nested = rec(
+            json!({"jurisdiction":"India", "tender":{"id":"T1","currency":"USD","value":{"amount":11}},
+            "awards":[{"currency":"USD","value":{"amount":10},"suppliers":[{"name":"A","value":{"amount":7}}]}]}),
+        );
+        let flat = rec(
+            json!({"jurisdiction":"India","tender/id":"T1","tender/currency":"USD","tender/value/amount":11,
+            "awards/0/currency":"USD","awards/0/value/amount":10,"awards/0/suppliers/0/name":"A",
+            "awards/0/suppliers/0/value/amount":7}),
+        );
+        for row in [
+            flatten_ocds_release(&nested, &Map::new(), 1),
+            normalize_ocds_flat_row(&flat, "tenders.csv", 1),
+        ] {
+            assert_eq!(row["award_value_inr"], Value::Null);
+            assert_eq!(row["tender_estimate_inr"], Value::Null);
+            assert_eq!(row["awards"][0]["currency"], "USD");
+            assert!(row["awards"][0]["suppliers"][0].get("value_inr").is_none());
+        }
+    }
+
+    #[test]
+    fn allocations_estimates_cannot_become_winner_revenue() {
+        let rows = [
+            rec(
+                json!({"tender_id":"T1","buyer_name":"Metro Rail","bid_count":1,
+            "award_value_inr":1_000_000.0,"vendor_name":"Acme"}),
+            ),
+            rec(
+                json!({"tender_id":"T2","buyer_name":"Metro Rail","bid_count":3,
+                "tender_estimate_inr":40_000_000.0,"vendor_name":"Acme"}),
+            ),
+            rec(
+                json!({"tender_id":"T3","buyer_name":"Metro Rail","bid_count":3,
+                "award_value_inr":3_000_000.0,"vendor_name":"Beta"}),
+            ),
+        ];
+        let ctx = base_ctx(
+            json!({"case_key":"allocations-estimates","audit_mode":"both",
+            "record_selector":{"match_field":"tender_id","match_value":"T1"}}),
+        );
+        let out = run_p7(&rows, &ctx).unwrap();
+        let metrics = &out.leads[0].anomaly_metrics;
+        assert_eq!(metrics["winner_total_wins"], 2);
+        assert_eq!(metrics["authority_awarded_tenders"], 3);
+        assert_eq!(metrics["authority_valued_awards"], 2);
+        assert_eq!(metrics["winner_valued_awards"], 1);
+        assert_eq!(metrics["winner_cohort_total_inr"], json!(1_000_000.0));
+        assert_eq!(metrics["winner_share_by_value_pct"], json!(25.0));
+    }
+
+    #[test]
+    fn allocations_missing_awards_remain_unknown_even_with_an_estimate() {
+        let row = rec(
+            json!({"tender_id":"T1","buyer_name":"Metro Rail","bid_count":1,
+            "tender_estimate_inr":1_000_000.0,"vendor_name":"Acme"}),
+        );
+        let ctx = base_ctx(json!({"case_key":"estimate","audit_mode":"both",
+            "record_selector":{"match_field":"tender_id","match_value":"T1"}}));
+        let out = run_p7(&[row], &ctx).unwrap();
+        let lead = &out.leads[0];
+        assert_eq!(lead.anomaly_metrics["winner_cohort_total_inr"], Value::Null);
+        assert_eq!(lead.anomaly_metrics["winner_valued_awards"], 0);
+        assert!(lead.summary.contains("a tender estimate"));
+        assert!(!lead.summary.contains("awarded to"));
+    }
+
+    #[test]
+    fn allocations_are_limited_by_each_lot_before_summing() {
+        let row = rec(json!({"awards":[
+            {"value":{"amount":100,"currency":"INR"},"suppliers":[{"name":"Alpha","amount_inr":1000}]},
+            {"value":{"amount":900,"currency":"INR"},"suppliers":[{"name":"Beta"}]}
+        ]}));
+        let awards = extract_award_entries_and_suppliers(&row, "", None, "", 1, "");
+        assert_eq!(awards.supplier_values_inr["alpha"], 100.0);
+        assert_eq!(awards.supplier_values_inr["beta"], 900.0);
+    }
+
+    #[test]
+    fn allocations_inconsistent_splits_do_not_inflate_supplier_totals() {
+        for suppliers in [
+            json!([{"name":"Alpha","share":"0.8%"},{"name":"Beta","share":"0.2%"}]),
+            json!([{"name":"Alpha","amount_inr":90},{"name":"Beta","amount_inr":70}]),
+        ] {
+            let row = rec(
+                json!({"awards":[{"value":{"amount":100,"currency":"INR"},"suppliers":suppliers}]}),
+            );
+            let awards = extract_award_entries_and_suppliers(&row, "", None, "", 1, "");
+            assert!(awards.consortium_split_assumed_equal);
+            assert_eq!(awards.supplier_values_inr["alpha"], 50.0);
+            assert_eq!(awards.supplier_values_inr["beta"], 50.0);
+        }
+    }
+
+    #[test]
     fn f069_consortium_uses_explicit_shares_or_discloses_equal_split() {
         // Case 1: Explicit per-supplier shares / amounts -> use explicit value, consortium_split_assumed_equal = false
         let explicit_recs = vec![rec(json!({
@@ -4675,6 +4714,92 @@ mod tests {
             Some(&json!(50.0)),
             "1 active SB / 2 active evaluable = 50% (has_award=false excluded)"
         );
+    }
+
+    fn bidder_fixture() -> (Record, Context) {
+        let row = rec(
+            json!({"tender_id":"T1","buyer_name":"Metro Rail","vendor_name":"Acme",
+            "award_value_inr":1_000_000.0,"bid_count":2}),
+        );
+        let ctx = base_ctx(json!({"case_key":"evidence","audit_mode":"single_bidder",
+            "record_selector":{"match_field":"tender_id","match_value":"T1"}}));
+        (row, ctx)
+    }
+
+    #[test]
+    fn bidder_evidence_ignores_gepnic_envelopes_and_raw_bid_statuses() {
+        let (mut row, mut ctx) = bidder_fixture();
+        row.insert("Status".into(), json!("Accepted-AOC"));
+        row.insert("No of Bids Received".into(), json!(1));
+        row.insert(
+            "bids".into(),
+            json!({"details":[{"status":"valid"},{"status":"invalid"}]}),
+        );
+        let spec = ctx.get_mut("only_one_bid").unwrap();
+        spec["source_format"] = json!("gepnic_aoc_csv");
+        spec["field_map"] = json!({"bid_count":null});
+        let out = run_p7(&[row], &ctx).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn bidder_evidence_cannot_exceed_the_received_count_even_across_shards() {
+        for (received, qualified) in [(0, 1), (1, 2), (2, 3)] {
+            let (mut row, ctx) = bidder_fixture();
+            row.insert("bid_count".into(), json!(received));
+            let secondary = rec(
+                json!({"document":"secondary","tender_id":"T1","qualified_bid_count":qualified}),
+            );
+            let mut direct = row.clone();
+            direct.insert("qualified_bid_count".into(), json!(qualified));
+            for rows in [vec![direct], vec![row, secondary]] {
+                let out = run_p7(&rows, &ctx).unwrap();
+                assert!(out.leads.is_empty());
+                assert_eq!(out.cleared_count, 0);
+                assert_eq!(out.unevaluable_count, 1);
+                assert_eq!(out.engine_meta["reason"], "inconsistent_bid_counts");
+            }
+        }
+    }
+
+    #[test]
+    fn bidder_evidence_duplicates_or_extra_details_cannot_imply_one_qualified_bidder() {
+        for details in [
+            json!([{"id":"B1","status":"valid"},{"id":"B1","status":"invalid"}]),
+            json!([{"status":"valid"},{"status":"invalid"},{"status":"invalid"}]),
+        ] {
+            let (mut row, ctx) = bidder_fixture();
+            row.insert("bids".into(), json!({"details":details}));
+            let out = run_p7(&[row], &ctx).unwrap();
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 1);
+        }
+    }
+
+    #[test]
+    fn bidder_evidence_honors_disabled_mapping_and_explicit_zero() {
+        let (mut row, mut ctx) = bidder_fixture();
+        row.insert(
+            "bids".into(),
+            json!({"details":[{"status":"valid"},{"status":"invalid"}]}),
+        );
+        let expected = run_p7(&[row.clone()], &ctx).unwrap();
+        assert_eq!(expected.leads.len(), 1);
+        for mapping in [json!(null), json!(""), json!("unused_column")] {
+            ctx.get_mut("only_one_bid").unwrap()["field_map"] =
+                json!({"qualified_bid_count":mapping});
+            let out = run_p7(&[row.clone()], &ctx).unwrap();
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 1);
+        }
+        ctx.get_mut("only_one_bid").unwrap()["field_map"] = json!({});
+        row.insert("bids".into(), json!({"details":[{"status":"pending"}]}));
+        row.insert("qualified_bid_count".into(), json!(0));
+        let out = run_p7(&[row], &ctx).unwrap();
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(out.engine_meta["reason"], "zero_qualified_bids");
     }
 
     #[test]
@@ -5222,6 +5347,30 @@ mod tests {
     }
 
     #[test]
+    fn quantities_p7_keeps_shares_separate_from_money() {
+        let supplier = json!({"share_pct":"19%","amount_inr":"19%"});
+        assert_eq!(
+            parse_supplier_explicit_amt_and_share(supplier.as_object().unwrap()),
+            (None, Some(19.0))
+        );
+        for share in ["₹1", "1%0", "12%%", "Rs. 2"] {
+            let supplier = json!({"share":share,"amount_inr":"₹1,20,000"});
+            assert_eq!(
+                parse_supplier_explicit_amt_and_share(supplier.as_object().unwrap()),
+                (Some(120000.0), None),
+                "{share}"
+            );
+        }
+        for count in [
+            json!("1.0000000000000001"),
+            json!("9223372036854775808"),
+            json!(9223372036854775808.0_f64),
+        ] {
+            assert_eq!(parse_int_strict(Some(&count)), None);
+        }
+    }
+
+    #[test]
     fn vb2_h27_h28_m39_m40_l14_l17_p7_fixes() {
         // VB2-AWD-M39: Statutory titles preserved (no ACB_RE / NEUTRAL_TERM_RE corruption)
         assert!(
@@ -5507,5 +5656,104 @@ mod tests {
             out_sib.engine_meta["reason"],
             json!("non_finite_award_total")
         );
+    }
+
+    #[test]
+    fn dec13_audit_supplier_reconciliation_unknown_qb_and_datetime_bid_windows() {
+        // 1. PR #273: single-supplier amount_inr: 0 or partial amount must NOT wipe or under-attribute award.
+        for sup_amt in [0.0, 2_000_000.0] {
+            let row = rec(json!({
+                "awards": [{
+                    "value": {"amount": 10_000_000.0, "currency": "INR"},
+                    "suppliers": [{"name": "Sole Builders", "amount_inr": sup_amt}]
+                }]
+            }));
+            let ext = extract_award_entries_and_suppliers(&row, "", None, "", 1, "");
+            assert_eq!(ext.supplier_values_inr["sole builders"], 10_000_000.0);
+        }
+
+        // 2. PR #273: duplicate normalized suppliers within one award aggregate amounts & deduplicate identity.
+        let dup_amt_row = rec(json!({
+            "awards": [{
+                "value": {"amount": 10_000_000.0, "currency": "INR"},
+                "suppliers": [
+                    {"name": "Alpha Infra", "amount_inr": 4_000_000.0},
+                    {"name": "Alpha Infra.", "amount_inr": 2_000_000.0},
+                    {"name": "Beta Works", "amount_inr": 4_000_000.0}
+                ]
+            }]
+        }));
+        let ext_dup = extract_award_entries_and_suppliers(&dup_amt_row, "", None, "", 1, "");
+        assert!(!ext_dup.consortium_split_assumed_equal);
+        assert_eq!(ext_dup.supplier_values_inr["alpha infra"], 6_000_000.0);
+        assert_eq!(ext_dup.supplier_values_inr["beta works"], 4_000_000.0);
+        assert_eq!(ext_dup.awards[0].suppliers.len(), 2);
+
+        // 3. PR #274: qualified_bid_count_unknown / bidder_status_incomplete honored even when qb == 0.
+        for flag in ["qualified_bid_count_unknown", "bidder_status_incomplete"] {
+            let mut row = rec(json!({
+                "tender_id": "T-QB-UNK-0",
+                "buyer_name": "PWD",
+                "vendor_name": "Alpha",
+                "procurement_method": "open",
+                "bid_count": 3,
+                "qualified_bid_count": 0,
+                "award_value_inr": 5_000_000.0
+            }));
+            row.insert(flag.into(), json!(true));
+            let ctx = base_ctx(json!({
+                "case_key": "qb-unk-0",
+                "audit_mode": "single_bidder",
+                "record_selector": {"match_field": "tender_id", "match_value": "T-QB-UNK-0"}
+            }));
+            let out = run_p7(&[row], &ctx).expect("p7 qb unknown 0");
+            assert!(out.leads.is_empty());
+            assert_eq!(out.cleared_count, 1);
+            assert_eq!(out.unevaluable_count, 0);
+        }
+
+        // 4. PR #297: RFC3339 / naive ISO datetimes preserve time-of-day in bid_window_days.
+        let fm = HashMap::new();
+        // 16 hours = 0.67 days -> 0 full days (NOT 1).
+        let sub_day = rec(json!({
+            "tender_id": "T-DT-1",
+            "tender_start_date": "2025-01-01T17:00:00Z",
+            "tender_end_date": "2025-01-02T09:00:00Z",
+            "bid_count": 1
+        }));
+        let er1 = extract_row(&sub_day, 1, &fm, "India", "FY2024-25", false);
+        assert_eq!(er1.bid_window_days, Some(0));
+
+        // 13.5 days -> 13 full days (NOT 14).
+        let thirteen_half = rec(json!({
+            "tender_id": "T-DT-2",
+            "tender_start_date": "2025-01-01T12:00:00",
+            "tender_end_date": "2025-01-15T00:00:00",
+            "bid_count": 1
+        }));
+        let er2 = extract_row(&thirteen_half, 1, &fm, "India", "FY2024-25", false);
+        assert_eq!(er2.bid_window_days, Some(13));
+
+        // Reversed same-day timestamps -> None (NOT 0).
+        let reversed = rec(json!({
+            "tender_id": "T-DT-3",
+            "tender_start_date": "2025-01-01T17:00:00Z",
+            "tender_end_date": "2025-01-01T09:00:00Z",
+            "bid_window_days": 0,
+            "bid_count": 1
+        }));
+        let er3 = extract_row(&reversed, 1, &fm, "India", "FY2024-25", false);
+        assert_eq!(er3.bid_window_days, None);
+
+        // Pre-computed bid_window_days preserved when dates are valid non-inverted.
+        let precomputed = rec(json!({
+            "tender_id": "T-DT-4",
+            "tender_start_date": "2025-01-01",
+            "tender_end_date": "2025-01-15",
+            "bid_window_days": 13,
+            "bid_count": 1
+        }));
+        let er4 = extract_row(&precomputed, 1, &fm, "India", "FY2024-25", false);
+        assert_eq!(er4.bid_window_days, Some(13));
     }
 }
