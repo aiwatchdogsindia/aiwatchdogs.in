@@ -37,6 +37,27 @@ type ModeFilter = 'all' | WebsiteVerificationMode;
 const W1_INITIAL_CHECKS = 10;
 const MATRIX_INITIAL_ROWS = 15;
 
+// The stacked bar covers all outcomes. The score only compares sites with a result.
+function checkpointResults(cp: VisualWebsiteCheckpoint) {
+  const obsCount = safeNum(cp.observed);
+  const notObsCount = safeNum(cp.not_observed);
+  const unassCount = safeNum(cp.unassessable);
+  const naCount = safeNum(cp.not_applicable);
+  const assessed = obsCount + notObsCount;
+  const rowTotal = assessed + unassCount + naCount;
+  // Older responses may supply percentages alone. Explicit zero counts mean no result.
+  const legacy =
+    cp.observed == null && cp.not_observed == null && cp.unassessable == null &&
+    cp.not_applicable == null && cp.observed_pct != null && Number.isFinite(Number(cp.observed_pct));
+  const obsPct = assessed > 0 ? calcPct(obsCount, assessed) : legacy ? safeNum(cp.observed_pct) : null;
+  const missingPct = assessed > 0 ? calcPct(notObsCount, assessed) : legacy ? safeNum(cp.not_observed_pct) : null;
+  return { obsCount, notObsCount, unassCount, naCount, assessed, rowTotal, obsPct, missingPct };
+}
+
+function restricted(item: VisualWebsiteMatrixItem) {
+  return item.applicability != null && item.applicability !== 'all_gov_in_websites';
+}
+
 const VERIFICATION_MODE_META: Record<
   WebsiteVerificationMode,
   { label: string; shortLabel: string; badgeClass: string; hint: string }
@@ -214,6 +235,7 @@ export function WebsiteAuditVisualizer({
   const [showAllMatrix, setShowAllMatrix] = useState(false);
   const [fetchedMatrix, setFetchedMatrix] = useState<{
     endpoint: string;
+    progress: string;
     matrix_summary?: VisualWebsiteAudit['matrix_summary'];
     sections?: VisualWebsiteSection[];
     matrix?: VisualWebsiteMatrixItem[];
@@ -228,6 +250,23 @@ export function WebsiteAuditVisualizer({
     [web?.matrix],
   );
   const matrixEndpoint = resolveMatrixEndpoint(web?.matrix_endpoint, mission.slug);
+
+  const batchesDone = Math.max(0, safeNum(web?.batches_done ?? mission.completed_tasks, 0));
+  const batchesTotal = Math.max(0, safeNum(web?.batches_total ?? mission.total_tasks, 0));
+  const hostsObserved = Math.max(0, safeNum(web?.hosts_observed, 0));
+  const hostsUnassessable = Math.max(0, safeNum(web?.hosts_unassessable, 0));
+  const hostsTotal = Math.max(0, safeNum(web?.hosts_total, hostsObserved + hostsUnassessable));
+  const totalDirectoryHosts = Math.max(0, safeNum(web?.total_directory_hosts, 0));
+  const hasObservations = batchesDone > 0 && hostsTotal > 0;
+
+  // A new object from polling is not necessarily a new observation. Include
+  // corrected indicators even when the completed batch count stays the same.
+  const matrixProgress = JSON.stringify([
+    batchesDone, hostsObserved, hostsUnassessable,
+    safeArr<VisualWebsiteCheckpoint>(web?.checkpoints).map((cp) => [
+      cp.key, cp.observed, cp.not_observed, cp.unassessable, cp.not_applicable, cp.observed_pct,
+    ]),
+  ]);
 
   useEffect(() => {
     if (inlineMatrixItems.length > 0 || !matrixEndpoint) {
@@ -245,6 +284,7 @@ export function WebsiteAuditVisualizer({
         if (cancelled || controller.signal.aborted) return;
         setFetchedMatrix({
           endpoint: matrixEndpoint,
+          progress: matrixProgress,
           matrix_summary: res.matrix_summary,
           sections: res.sections,
           matrix: res.matrix,
@@ -264,18 +304,12 @@ export function WebsiteAuditVisualizer({
       cancelled = true;
       controller.abort();
     };
-  }, [inlineMatrixItems.length, matrixEndpoint, matrixRetryTick]);
+  }, [inlineMatrixItems.length, matrixEndpoint, matrixProgress, matrixRetryTick]);
 
   const activeFetchedMatrix =
-    fetchedMatrix && fetchedMatrix.endpoint === matrixEndpoint ? fetchedMatrix : null;
-
-  const batchesDone = Math.max(0, safeNum(web?.batches_done ?? mission.completed_tasks, 0));
-  const batchesTotal = Math.max(0, safeNum(web?.batches_total ?? mission.total_tasks, 0));
-  const hostsObserved = Math.max(0, safeNum(web?.hosts_observed, 0));
-  const hostsUnassessable = Math.max(0, safeNum(web?.hosts_unassessable, 0));
-  const hostsTotal = Math.max(0, safeNum(web?.hosts_total, hostsObserved + hostsUnassessable));
-  const totalDirectoryHosts = Math.max(0, safeNum(web?.total_directory_hosts, 0));
-  const hasObservations = batchesDone > 0 && hostsTotal > 0;
+    fetchedMatrix && fetchedMatrix.endpoint === matrixEndpoint && fetchedMatrix.progress === matrixProgress
+      ? fetchedMatrix
+      : null;
 
   const matrixSummary = web?.matrix_summary ?? activeFetchedMatrix?.matrix_summary;
   const rawSections = useMemo(() => {
@@ -414,46 +448,23 @@ export function WebsiteAuditVisualizer({
     }));
   }, [web?.checkpoints, rawSections, checkMetaFromMatrix, hintByKey]);
 
-  // Live per-check applicable compliance % (excluding not_applicable) used to join onto
-  // Panel A sections and Panel C automated rows whenever the static matrix returns null (WV-06, WV-07).
-  // Unrun checks (all-zero counts emitted by hub with observed_pct: 0.0) are excluded so they remain
-  // "Pending" instead of dragging section averages down with fabricated 0.0% values (VF-H04).
+  // Legacy static matrices can use global indicator rates for unrestricted checks.
+  // A current matrix supplies its own assessed host count, including zero.
   const liveObsByKey = useMemo(() => {
-    const out = new Map<string, { obsPct: number; applicableCount: number }>();
+    const out = new Map<string, { obsPct: number; assessed: number }>();
     if (!hasObservations) return out;
     for (const cp of checkpoints) {
-      const obsCount = safeNum(cp.observed);
-      const notObsCount = safeNum(cp.not_observed);
-      const unassCount = safeNum(cp.unassessable);
-      const naCount = safeNum(cp.not_applicable);
-      const applicableTotal = obsCount + notObsCount + unassCount;
-      const rowTotal = applicableTotal + naCount;
-      const hasLegacyPctOnly =
-        rowTotal === 0 &&
-        cp.observed == null &&
-        cp.not_observed == null &&
-        cp.unassessable == null &&
-        cp.not_applicable == null &&
-        cp.observed_pct != null &&
-        Number.isFinite(Number(cp.observed_pct));
-      if (applicableTotal > 0) {
-        out.set(cp.key, {
-          obsPct: calcPct(obsCount, applicableTotal),
-          applicableCount: applicableTotal,
-        });
-      } else if (hasLegacyPctOnly) {
-        out.set(cp.key, {
-          obsPct: safeNum(cp.observed_pct),
-          applicableCount: 0,
-        });
-      }
+      const { obsPct, assessed } = checkpointResults(cp);
+      if (obsPct != null) out.set(cp.key, { obsPct, assessed });
     }
     return out;
   }, [checkpoints, hasObservations]);
 
   const sections = useMemo<VisualWebsiteSection[]>(() => {
+    const scoped = new Set(rawMatrixItems.filter(restricted).map((item) => item.section_id));
     return rawSections.map((sec) => {
-      if (sec.avg_observed_pct != null && Number.isFinite(Number(sec.avg_observed_pct))) {
+      if (sec.applicable_hosts_assessed === 0) return { ...sec, avg_observed_pct: null };
+      if (sec.avg_observed_pct != null || sec.applicable_hosts_assessed != null || scoped.has(sec.id)) {
         return sec;
       }
       const keys = safeArr<string>(sec.w1_check_keys);
@@ -464,29 +475,28 @@ export function WebsiteAuditVisualizer({
       const avg = vals.reduce((sum, v) => sum + v, 0) / vals.length;
       return { ...sec, avg_observed_pct: Math.round(avg * 100) / 100 };
     });
-  }, [rawSections, liveObsByKey]);
+  }, [rawSections, rawMatrixItems, liveObsByKey]);
 
   const matrixItems = useMemo<VisualWebsiteMatrixItem[]>(() => {
     return rawMatrixItems.map((item) => {
-      if (item.observed_pct != null && Number.isFinite(Number(item.observed_pct))) {
+      if (item.applicable_hosts_assessed === 0) return { ...item, observed_pct: null };
+      if (item.observed_pct != null || item.applicable_hosts_assessed != null || restricted(item) ||
+          item.verification_mode !== 'automated_http_html') {
         return item;
       }
       const keys = safeArr<string>(item.w1_check_keys);
       const entries = keys
         .map((k) => liveObsByKey.get(k))
-        .filter((e): e is { obsPct: number; applicableCount: number } => Boolean(e));
+        .filter((e): e is { obsPct: number; assessed: number } => Boolean(e));
       if (entries.length === 0) return item;
       const avg = entries.reduce((sum, e) => sum + e.obsPct, 0) / entries.length;
-      const maxApplicable = Math.max(...entries.map((e) => e.applicableCount));
+      // Different indicators can apply to different hosts. Aggregate counts alone
+      // cannot tell us how many distinct hosts were assessed across several checks.
+      const assessed = entries.length === 1 ? entries[0].assessed : 0;
       return {
         ...item,
         observed_pct: Math.round(avg * 100) / 100,
-        applicable_hosts_assessed:
-          item.applicable_hosts_assessed != null
-            ? item.applicable_hosts_assessed
-            : maxApplicable > 0
-              ? maxApplicable
-              : item.applicable_hosts_assessed,
+        applicable_hosts_assessed: assessed > 0 ? assessed : null,
       };
     });
   }, [rawMatrixItems, liveObsByKey]);
@@ -843,7 +853,7 @@ export function WebsiteAuditVisualizer({
               {filteredCheckpoints.length !== checkpoints.length ? ` of ${checkpoints.length}` : ''})
             </h3>
             <span className="pv-chart-note">
-              Deterministic read-only checks run across every reachable .gov.in host in each batch
+              Found rates use assessed sites. Bars also show unavailable and exempt sites.
             </span>
           </div>
 
@@ -919,48 +929,15 @@ export function WebsiteAuditVisualizer({
           <div className="pv-gigw-chart" onMouseLeave={() => setHoveredCell(null)}>
             {visibleCheckpoints.map((cp) => {
               const isRowHovered = activeCell?.key === cp.key;
-              const obsCount = safeNum(cp.observed);
-              const notObsCount = safeNum(cp.not_observed);
-              const unassCount = safeNum(cp.unassessable);
-              const naCount = safeNum(cp.not_applicable);
-              const applicableTotal = obsCount + notObsCount + unassCount;
-              const rowTotal = applicableTotal + naCount;
-              // Stacked bar segment widths share the total-host denominator so segments sum to 100%.
-              const barObsPct = rowTotal > 0 ? calcPct(obsCount, rowTotal) : safeNum(cp.observed_pct);
-              const barNotObsPct =
-                rowTotal > 0 ? calcPct(notObsCount, rowTotal) : safeNum(cp.not_observed_pct);
-              const barUnassPct =
-                rowTotal > 0 ? calcPct(unassCount, rowTotal) : safeNum(cp.unassessable_pct);
-              const barNaPct =
-                rowTotal > 0 ? calcPct(naCount, rowTotal) : safeNum(cp.not_applicable_pct);
-              // Headline compliance % excludes exempt/not_applicable hosts (WV-07).
-              // Unrun checks with all-zero counts remain Pending (null) instead of showing 0.0% (VF-H04).
-              const hasApplicable = applicableTotal > 0;
-              const hasLegacyPctOnly =
-                hasObservations &&
-                rowTotal === 0 &&
-                cp.observed == null &&
-                cp.not_observed == null &&
-                cp.unassessable == null &&
-                cp.not_applicable == null &&
-                cp.observed_pct != null &&
-                Number.isFinite(Number(cp.observed_pct));
-              const isMeasuredRow = hasObservations && (rowTotal > 0 || hasLegacyPctOnly);
-              const applicableObsPct = hasApplicable
-                ? calcPct(obsCount, applicableTotal)
-                : hasLegacyPctOnly
-                  ? safeNum(cp.observed_pct)
-                  : null;
-              const applicableNotObsPct = hasApplicable
-                ? calcPct(notObsCount, applicableTotal)
-                : hasLegacyPctOnly
-                  ? safeNum(cp.not_observed_pct)
-                  : 0;
-              const applicableUnassPct = hasApplicable
-                ? calcPct(unassCount, applicableTotal)
-                : hasLegacyPctOnly
-                  ? safeNum(cp.unassessable_pct)
-                  : 0;
+              const { obsCount, notObsCount, unassCount, naCount, assessed, rowTotal, obsPct, missingPct } =
+                checkpointResults(cp);
+              const barObsPct = calcPct(obsCount, rowTotal);
+              const barNotObsPct = calcPct(notObsCount, rowTotal);
+              const barUnassPct = calcPct(unassCount, rowTotal);
+              const barNaPct = calcPct(naCount, rowTotal);
+              const isMeasuredRow = hasObservations && (rowTotal > 0 || obsPct != null);
+              const foundRate = obsPct != null ? `${fmtPct(obsPct)} of assessed` : 'N/A';
+              const missingRate = missingPct != null ? `${fmtPct(missingPct)} of assessed` : 'N/A';
               const cpHint =
                 cp.description || hintByKey.get(cp.key) || 'Checked on landing page and linked public pages';
               const cpIds = cp.checkpoint_ids && cp.checkpoint_ids.length > 0 ? cp.checkpoint_ids : null;
@@ -984,18 +961,17 @@ export function WebsiteAuditVisualizer({
                         <div className="pv-tooltip-row tabular">
                           <span className={activeCell?.segment === 'observed' ? 'is-emph' : ''}>
                             {foundTag.label}: {obsCount.toLocaleString('en-IN')} (
-                            {applicableObsPct != null ? fmtPct(applicableObsPct) : 'N/A'}
-                            {naCount > 0 && hasApplicable ? ' of applicable' : ''})
+                            {foundRate})
                           </span>
                           <span>·</span>
                           <span className={activeCell?.segment === 'not_observed' ? 'is-emph' : ''}>
                             {missingTag.label}: {notObsCount.toLocaleString('en-IN')} (
-                            {fmtPct(applicableNotObsPct)})
+                            {missingRate})
                           </span>
                           <span>·</span>
                           <span className={activeCell?.segment === 'unassessable' ? 'is-emph' : ''}>
                             {unreachableTag.label}: {unassCount.toLocaleString('en-IN')} (
-                            {fmtPct(applicableUnassPct)})
+                            {fmtPct(barUnassPct)} of all)
                           </span>
                           {naCount > 0 ? (
                             <>
@@ -1023,7 +999,7 @@ export function WebsiteAuditVisualizer({
                     <div
                       className="pv-gigw-track"
                       role="group"
-                      aria-label={`${cp.label}: ${applicableObsPct != null ? `${fmtPct(applicableObsPct)} ${foundTag.label}` : 'all exempt or N/A'}, ${fmtPct(applicableNotObsPct)} ${missingTag.label}, ${fmtPct(applicableUnassPct)} ${unreachableTag.label}${naCount > 0 ? `, ${fmtPct(barNaPct)} exempt or N/A of all hosts` : ''}`}
+                      aria-label={`${cp.label}: ${foundTag.label} ${foundRate}, ${missingTag.label} ${missingRate}, ${unreachableTag.label} ${fmtPct(barUnassPct)} of all, exempt or N/A ${fmtPct(barNaPct)} of all`}
                     >
                       {obsCount > 0 ? (
                         <button
@@ -1045,7 +1021,7 @@ export function WebsiteAuditVisualizer({
                           }}
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'observed' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} ${foundTag.label}: ${obsCount} hosts (${applicableObsPct != null ? fmtPct(applicableObsPct) : 'N/A'}${naCount > 0 ? ' of applicable' : ''})`}
+                          aria-label={`${cp.label} ${foundTag.label}: ${obsCount} hosts (${foundRate})`}
                         />
                       ) : null}
                       {notObsCount > 0 ? (
@@ -1070,7 +1046,7 @@ export function WebsiteAuditVisualizer({
                           }}
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'not_observed' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} ${missingTag.label}: ${notObsCount} hosts (${fmtPct(applicableNotObsPct)}${naCount > 0 ? ' of applicable' : ''})`}
+                          aria-label={`${cp.label} ${missingTag.label}: ${notObsCount} hosts (${missingRate})`}
                         />
                       ) : null}
                       {unassCount > 0 ? (
@@ -1095,7 +1071,7 @@ export function WebsiteAuditVisualizer({
                           }}
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'unassessable' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} ${unreachableTag.label}: ${unassCount} hosts (${fmtPct(applicableUnassPct)}${naCount > 0 ? ' of applicable' : ''})`}
+                          aria-label={`${cp.label} ${unreachableTag.label}: ${unassCount} hosts (${fmtPct(barUnassPct)} of all)`}
                         />
                       ) : null}
                       {naCount > 0 ? (
@@ -1144,8 +1120,8 @@ export function WebsiteAuditVisualizer({
                   <div
                     className="pv-gigw-val tabular"
                     title={
-                      naCount > 0 && hasApplicable && applicableObsPct != null
-                        ? `${fmtPct(applicableObsPct)} of ${applicableTotal.toLocaleString('en-IN')} applicable hosts (${naCount.toLocaleString('en-IN')} exempt/N/A excluded)`
+                      assessed > 0 && obsPct != null
+                        ? `${fmtPct(obsPct)} of ${assessed.toLocaleString('en-IN')} assessed sites`
                         : undefined
                     }
                   >
@@ -1154,15 +1130,15 @@ export function WebsiteAuditVisualizer({
                         <strong>Pending</strong>
                         <span>Unrun</span>
                       </>
-                    ) : applicableObsPct != null ? (
+                    ) : obsPct != null ? (
                       <>
-                        <strong>{fmtPct(applicableObsPct)}</strong>
+                        <strong>{fmtPct(obsPct)}</strong>
                         <span>{foundTag.label}</span>
                       </>
                     ) : (
                       <>
                         <strong>N/A</strong>
-                        <span>Exempt/N/A</span>
+                        <span>{unassCount > 0 ? 'Unavailable' : 'Exempt/N/A'}</span>
                       </>
                     )}
                   </div>

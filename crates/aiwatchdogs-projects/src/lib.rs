@@ -2,8 +2,11 @@
 //! catalog loading, and CrowdsourceCompute (`crowdsourcecompute/1.0`) export.
 
 pub mod catalog;
+pub mod police;
+pub mod reading;
 pub mod redos;
 pub mod schema;
+pub mod udise;
 
 pub use catalog::{
     canonical_project_code, default_projects_dir, export_csc_manifest,
@@ -104,6 +107,28 @@ mod tests {
     }
 
     #[test]
+    fn project_code_ownership_and_range_match_for_headers_and_validation() {
+        let tmp = TempDir::new().unwrap();
+        for (slug, code) in [
+            ("only-one-bid-round-2", "P77"),
+            ("another-project", "P31"),
+            ("other-project", "P4294967296"),
+        ] {
+            let mut manifest = make_valid_project(slug, "M5", "active");
+            manifest["project_code"] = json!(code);
+            assert!(validate_project(&manifest, Some(slug))
+                .iter()
+                .any(|msg| msg.contains("project_code")));
+            fs::write(
+                tmp.path().join(format!("{slug}.json")),
+                manifest.to_string(),
+            )
+            .unwrap();
+        }
+        assert!(list_project_headers(tmp.path()).is_empty());
+    }
+
+    #[test]
     fn validates_all_real_checked_in_project_manifests() {
         let pdir = repo_projects_dir();
         assert!(
@@ -166,7 +191,13 @@ mod tests {
             }
         }
 
-        // Verify project codes map covers all 29 canonical codes.
+        // Reviewed codes must remain unique, contiguous and consistent with
+        // the checked-in manifests. Pending submissions can still omit a code.
+        for (i, &(slug, code)) in CANONICAL_PROJECT_CODES.iter().enumerate() {
+            assert_eq!(code, format!("P{}", i + 1));
+            let project = result.valid.iter().find(|pf| pf.slug() == slug).unwrap();
+            assert_eq!(project.project_code().as_deref(), Some(code), "{slug}");
+        }
         let codes = project_codes_by_slug(&pdir);
         assert_eq!(
             codes.get(POLICE_FINANCES_PROJECT_SLUG).map(String::as_str),
@@ -362,6 +393,33 @@ mod tests {
             errs_b.iter().any(|e| e.contains("40-character commit SHA")),
             "{errs_b:?}"
         );
+    }
+
+    #[test]
+    fn reading_schema_checks_minimum_against_verifier_row_cap() {
+        let mut r1 = make_valid_project("read-schema", "R1", "active");
+        r1["tasks"][0]["payload"]["context"] = json!({"reading":{"extraction_schema":{
+            "document_type":"district_counts", "min_rows":reading::MAX_EXTRACTION_ROWS
+        }}});
+        let errors = validate_project(&r1, None);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut s1 = make_valid_project("discover-schema", "S1", "active");
+        s1["tasks"][0]["payload"]["context"] = json!({"discovery":{
+            "audit_question":"Which districts are in the published roster?",
+            "seed_urls":["https://www.indiabudget.gov.in/"]
+        }});
+        for value in [
+            json!(0),
+            json!(reading::MAX_EXTRACTION_ROWS + 1),
+            json!("1"),
+        ] {
+            for (manifest, key) in [(&mut r1, "reading"), (&mut s1, "discovery")] {
+                manifest["tasks"][0]["payload"]["context"][key]["extraction_schema"]["min_rows"] =
+                    value.clone();
+                let errors = validate_project(manifest, None);
+                assert!(errors.iter().any(|e| e.contains("min_rows")), "{errors:?}");
+            }
+        }
     }
 
     #[test]
@@ -637,6 +695,66 @@ mod tests {
     }
 
     #[test]
+    fn police_comparisons_reject_bad_thresholds_and_repeated_pairs() {
+        let mut project = make_valid_project("police-comparisons", "P1", "active");
+        let valid = json!({"a":"re","b":"be","threshold_pct":10.0});
+        for comparisons in [
+            json!([valid, valid]),
+            json!([valid, false]),
+            json!([{"a":"re","b":"re"}]),
+            json!([{"a":"re","b":"be","threshold_pct":-1}]),
+        ] {
+            project["tasks"][0]["payload"]["context"] = json!({
+                "budget_lines":[{"key":"A","page":1,"pattern":"Police","values":{"be":0,"re":1}}],
+                "comparisons":comparisons,
+            });
+            let errors = validate_project(&project, Some("police-comparisons"));
+            assert!(
+                errors.iter().any(|e| e.contains("context.comparisons")),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn police_heads_require_distinct_printed_figures_and_valid_pages() {
+        let mut project = make_valid_project("police-layout", "P1", "active");
+        let row = json!({"page":1,"pattern":"Police","values":{"be":0,"re":1}});
+        for (parts, marker) in [
+            (
+                json!([{"page":1,"pattern":"Police","values":{"be":1,"re":1}}]),
+                "position",
+            ),
+            (
+                json!([row,{"page":2,"pattern":"Other","values":{"be":1}}]),
+                "defined twice",
+            ),
+            (
+                json!([{"page":0,"pattern":"Police","values":{"be":1}}]),
+                "page",
+            ),
+            (
+                json!([{"page":1,"pattern":"Police","values":{"be":-1}}]),
+                "position",
+            ),
+            (
+                json!([{"page":1,"pattern":"Police","values":{"be":1},"year_header":"2023-24"}]),
+                "year_header",
+            ),
+        ] {
+            project["tasks"][0]["payload"]["context"] =
+                json!({"budget_lines":[{"key":"head","parts":parts}]});
+            let errors = validate_project(&project, Some("police-layout"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("budget_lines") && e.contains(marker)),
+                "{parts} {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn validates_engine_specific_rules_p1_redos_ub1_or1_and_invalid_preservation() {
         // P1 task with nested {m,n} ReDoS regex rejected by validate_project
         let mut p1 = make_valid_project("redos-p1-proj", "P1", "active");
@@ -742,6 +860,21 @@ mod tests {
             !errs_empty.is_empty(),
             "empty tasks without planned_tasks must fail"
         );
+    }
+
+    #[test]
+    fn p5_requires_consistent_state_and_key() {
+        let mut project = make_valid_project("p5-state", "P5", "active");
+        project["tasks"][0]["financial_quantity_type"] = json!("school_staffing_and_enrolment");
+        project["tasks"][0]["payload"]["context"] = json!({
+            "one_teacher_five_grades": {
+                "academic_year":"2025-26", "state_name":"Assam", "state_key":"jharkhand",
+                "table_pages":{"table_2_2":32,"table_3_3":42,"table_4_3":54,"table_5_2":86},
+                "source_document_title":"UDISE+ 2025-26"
+            }
+        });
+        let errors = validate_project(&project, Some("p5-state"));
+        assert!(errors.iter().any(|e| e.contains("state_key")), "{errors:?}");
     }
 
     #[test]
@@ -858,6 +991,68 @@ mod tests {
     }
 
     #[test]
+    fn p8_catalog_events_respect_the_reporting_cutoff() {
+        let mut project: Value = serde_json::from_str(
+            &fs::read_to_string(repo_projects_dir().join("sovereign-lies.json")).unwrap(),
+        )
+        .unwrap();
+        project["tasks"].as_array_mut().unwrap().truncate(1);
+        let cutoff =
+            project["tasks"][0]["payload"]["context"]["sovereign_lies"]["walkback_date"].clone();
+        project["tasks"][0]["payload"]["context"]["as_of_date"] = cutoff;
+        assert_eq!(
+            validate_project(&project, Some("sovereign-lies")),
+            Vec::<String>::new()
+        );
+        project["tasks"][0]["payload"]["context"]["as_of_date"] = json!("2026-01-31");
+        let errors = validate_project(&project, Some("sovereign-lies"));
+        assert!(
+            errors
+                .iter()
+                .any(|s| s.contains("walkback_date") && s.contains("as_of_date")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn exam_delay_does_not_measure_an_unrelated_compliance_or_review_period() {
+        let pdir = repo_projects_dir();
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("auditing-government-exams.json")).unwrap(),
+        )
+        .unwrap();
+        let coverage: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("auditing-government-exams/coverage.json")).unwrap(),
+        )
+        .unwrap();
+        let tasks = manifest["tasks"].as_array().unwrap();
+        for id in [
+            "p9-state-west-bengal-wb-tet-inservice-2026-0270",
+            "p9-union-ncte-tet-inservice-2026-0771",
+            "p9-union-cbse-class-12-2026-0418",
+        ] {
+            let t = tasks.iter().find(|t| t["id"] == id).unwrap();
+            let spec = &t["payload"]["context"]["auditing_government_exams"];
+            assert_eq!(spec.get("delay_days"), Some(&Value::Null), "{id}");
+        }
+        for row in coverage["sample_leads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(coverage["anchor_cases"].as_array().unwrap())
+        {
+            let task = tasks.iter().find(|t| t["id"] == row["task_id"]).unwrap();
+            let spec = &task["payload"]["context"]["auditing_government_exams"];
+            assert_eq!(
+                row.get("delay_days"),
+                spec.get("delay_days"),
+                "{}",
+                row["task_id"]
+            );
+        }
+    }
+
+    #[test]
     fn f043_p9_rejects_notice_date_disagreeing_with_outcome_document_ref() {
         let mut p9 = make_valid_project("p9-notice-check", "P9", "active");
         p9["tasks"][0]["id"] = json!("p9-union-cuet-pg-0001");
@@ -910,6 +1105,18 @@ mod tests {
             validate_project(&p9, Some("p9-notice-check")),
             Vec::<String>::new()
         );
+
+        // Match the engine's preliminary check, before documentary evidence is loaded.
+        for (days, expected_error) in [(json!(82), false), (json!(83), true), (Value::Null, false)]
+        {
+            p9["tasks"][0]["payload"]["context"]["auditing_government_exams"]["delay_days"] = days;
+            let errors = validate_project(&p9, Some("p9-notice-check"));
+            assert_eq!(
+                errors.iter().any(|e| e.contains("delay_days")),
+                expected_error,
+                "{errors:?}"
+            );
+        }
     }
 
     #[test]
@@ -2065,6 +2272,29 @@ mod tests {
         assert_eq!(idx_fp, direct_fp);
         assert_eq!(idx_headers, direct_headers);
 
+        // A parseable index can still drop, duplicate or substitute a header.
+        for variant in ["missing", "duplicate", "unrelated"] {
+            let mut damaged = written.clone();
+            match variant {
+                "missing" => {
+                    damaged.headers.pop();
+                }
+                "duplicate" => damaged.headers[0] = damaged.headers[1].clone(),
+                _ => damaged.headers[1].slug = "extra-project".to_owned(),
+            }
+            fs::write(
+                pdir.join(CATALOG_INDEX_FILENAME),
+                serde_json::to_vec(&damaged).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                try_fingerprint_and_headers(pdir).unwrap().1,
+                direct_headers,
+                "{variant}"
+            );
+        }
+        write_catalog_index(pdir).unwrap();
+
         // Mutating a manifest file size immediately invalidates the stale index and recomputes.
         let mut updated = make_valid_project("alpha-proj", "M5", "active");
         updated["title"] = json!("Updated Public Audit Check Title With Different Length");
@@ -2593,5 +2823,216 @@ mod tests {
             Some(&Value::Null),
             "null optional URL field should remain untouched"
         );
+    }
+
+    #[test]
+    fn catalog_index_stays_fresh_when_archived_manifest_exists() {
+        let tmp = TempDir::new().expect("tmp");
+        let pdir = tmp.path();
+        fs::write(
+            pdir.join("active-proj.json"),
+            make_valid_project("active-proj", "M5", "active").to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("paused-proj.json"),
+            make_valid_project("paused-proj", "M5", "paused").to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("old-archived.json"),
+            make_valid_project("old-archived", "M5", "archived").to_string(),
+        )
+        .unwrap();
+
+        let direct_fp = try_files_fingerprint(pdir).expect("direct fp");
+        let direct_headers = list_project_headers(pdir);
+        assert_eq!(direct_headers.len(), 2);
+
+        let written = write_catalog_index(pdir).expect("write index");
+        assert_eq!(written.fingerprint_hex, direct_fp);
+        assert_eq!(written.headers, direct_headers);
+        assert_eq!(written.archived_slugs, vec!["old-archived".to_string()]);
+
+        let paths = try_project_paths(pdir).expect("paths");
+        assert_eq!(paths.len(), 3);
+        let cached = catalog::try_load_fresh_catalog_index(pdir, &paths);
+        assert_eq!(
+            cached,
+            Some((direct_fp.clone(), direct_headers.clone())),
+            "_catalog_index.json must load as fresh when archived manifests exist"
+        );
+
+        let (idx_fp, idx_headers) = try_fingerprint_and_headers(pdir).expect("from index");
+        assert_eq!(idx_fp, direct_fp);
+        assert_eq!(idx_headers, direct_headers);
+
+        // Dropping an active header or duplicating an archived slug must still fail closed.
+        for tamper in ["drop_header", "drop_archived", "dup_archived"] {
+            let mut bad = written.clone();
+            match tamper {
+                "drop_header" => {
+                    bad.headers.pop();
+                }
+                "drop_archived" => {
+                    bad.archived_slugs.clear();
+                }
+                _ => {
+                    bad.archived_slugs.push("active-proj".to_string());
+                }
+            }
+            fs::write(
+                pdir.join(CATALOG_INDEX_FILENAME),
+                serde_json::to_vec(&bad).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                catalog::try_load_fresh_catalog_index(pdir, &paths).is_none(),
+                "tampered index ({tamper}) must not load as fresh"
+            );
+        }
+    }
+
+    #[test]
+    fn s1_and_r1_validators_check_forwarded_fields_and_unmasked_raw_reading_fields() {
+        // S1: reject blank document_type, zero min_rows, and malformed extraction_goal,
+        // spawn_cross_check, expected_grand_total in discovery.extraction_schema.
+        let base_s1 = || {
+            let mut p = make_valid_project("s1-schema-audit", "S1", "active");
+            p["tasks"][0]["payload"]["context"] = json!({
+                "discovery": {
+                    "audit_question": "Which districts are covered in the official roster?",
+                    "seed_urls": ["https://www.indiabudget.gov.in/"],
+                    "extraction_schema": {
+                        "document_type": "district_roster",
+                        "min_rows": 2,
+                        "extraction_goal": "Extract district rows.",
+                        "spawn_cross_check": true,
+                        "expected_grand_total": {"total_inr": 1000.0}
+                    }
+                }
+            });
+            p
+        };
+        assert!(validate_project(&base_s1(), Some("s1-schema-audit")).is_empty());
+
+        for (field, bad_val) in [
+            ("document_type", json!("")),
+            ("min_rows", json!(0)),
+            ("extraction_goal", json!("   ")),
+            ("extraction_goal", json!(123)),
+            ("spawn_cross_check", json!("true")),
+            ("expected_grand_total", json!({})),
+            ("expected_grand_total", json!({"total_inr": "not-a-num"})),
+        ] {
+            let mut p = base_s1();
+            p["tasks"][0]["payload"]["context"]["discovery"]["extraction_schema"][field] = bad_val;
+            let errs = validate_project(&p, Some("s1-schema-audit"));
+            assert!(
+                errs.iter().any(|e| e.contains(field)),
+                "S1 extraction_schema.{field} must reject malformed value: {errs:?}"
+            );
+        }
+
+        // S1: direct malformed document_type / min_rows on discovery itself is also rejected.
+        let mut p_direct_s1 = base_s1();
+        p_direct_s1["tasks"][0]["payload"]["context"]["discovery"]["document_type"] = json!("");
+        p_direct_s1["tasks"][0]["payload"]["context"]["discovery"]["min_rows"] = json!(0);
+        let errs_direct_s1 = validate_project(&p_direct_s1, Some("s1-schema-audit"));
+        assert!(
+            errs_direct_s1.iter().any(|e| e.contains("document_type"))
+                && errs_direct_s1.iter().any(|e| e.contains("min_rows")),
+            "{errs_direct_s1:?}"
+        );
+
+        // R1: non-object extraction_schema, shadowed invalid extraction_schema.min_rows, and
+        // blank direct fields must all be caught before resolved_fields masks them.
+        for (reading_ctx, expected_key) in [
+            (
+                json!({"document_type": "sbe", "extraction_schema": "not-an-object"}),
+                "extraction_schema",
+            ),
+            (
+                json!({"document_type": "sbe", "min_rows": 5, "extraction_schema": {"min_rows": 0}}),
+                "min_rows",
+            ),
+            (
+                json!({"min_rows": "", "extraction_schema": {"document_type": "sbe", "min_rows": 5}}),
+                "min_rows",
+            ),
+            (
+                json!({"document_type": "", "extraction_schema": {"document_type": "sbe"}}),
+                "document_type",
+            ),
+            (
+                json!({"expected_grand_total": {}, "extraction_schema": {"document_type": "sbe", "expected_grand_total": {"total": 10.0}}}),
+                "expected_grand_total",
+            ),
+            (
+                json!({"document_type": "sbe", "extraction_schema": {"spawn_cross_check": "yes"}}),
+                "spawn_cross_check",
+            ),
+        ] {
+            let mut r1 = make_valid_project("r1-schema-audit", "R1", "active");
+            r1["tasks"][0]["payload"]["context"] = json!({"reading": reading_ctx});
+            let errs = validate_project(&r1, Some("r1-schema-audit"));
+            assert!(
+                errs.iter().any(|e| e.contains(expected_key)),
+                "R1 must catch unmasked {expected_key}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn police_context_treats_explicit_null_optional_fields_as_absent() {
+        let mut project = make_valid_project("police-null-optionals", "P1", "active");
+        project["tasks"][0]["payload"]["context"] = json!({
+            "flag_re_equals_be": null,
+            "comparisons": null,
+            "budget_lines": [{
+                "key": "head-a",
+                "parts": [{
+                    "page": 1,
+                    "document": null,
+                    "pattern": "^2055 Police",
+                    "year_header": null,
+                    "lines_before": null,
+                    "lines_after": null,
+                    "values": {"be": 0, "re": 1}
+                }]
+            }]
+        });
+        let errs = validate_project(&project, Some("police-null-optionals"));
+        assert!(errs.is_empty(), "{errs:?}");
+
+        let ctx_map = project["tasks"][0]["payload"]["context"]
+            .as_object()
+            .unwrap();
+        let comps = police::comparisons(ctx_map).expect("null comparisons defaults cleanly");
+        assert_eq!(comps.len(), 1);
+        assert_eq!(
+            (comps[0].a, comps[0].b, comps[0].threshold),
+            ("re", "be", 10.0)
+        );
+
+        let head_map = ctx_map["budget_lines"][0].as_object().unwrap();
+        let parts = police::budget_parts(head_map).expect("null part optionals default cleanly");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].year_header, None);
+        assert_eq!((parts[0].before, parts[0].after), (0, 0));
+
+        // Explicit null threshold_pct inside a comparison row defaults to 10.0.
+        project["tasks"][0]["payload"]["context"]["comparisons"] = json!([
+            {"a": "re", "b": "be", "threshold_pct": null}
+        ]);
+        let errs_thresh = validate_project(&project, Some("police-null-optionals"));
+        assert!(errs_thresh.is_empty(), "{errs_thresh:?}");
+        let comps_thresh = police::comparisons(
+            project["tasks"][0]["payload"]["context"]
+                .as_object()
+                .unwrap(),
+        )
+        .expect("null threshold_pct defaults cleanly");
+        assert_eq!(comps_thresh[0].threshold, 10.0);
     }
 }

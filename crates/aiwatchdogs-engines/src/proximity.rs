@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use aiwatchdogs_connectors::normalize_company_name;
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::{to_float_opt_strict as to_float_opt, to_int_opt};
 use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
 use chrono::{Datelike, NaiveDate};
 use serde_json::{json, Map, Value};
@@ -254,29 +255,6 @@ fn insert_thousands_commas(digits: &str) -> String {
     out
 }
 
-fn to_float_opt(val: Option<&Value>) -> Option<f64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
-        Value::String(s) => {
-            let cleaned = s.trim().replace([',', '₹'], "").replace("INR", "");
-            let cleaned = cleaned.trim();
-            let low = cleaned.to_lowercase();
-            if cleaned.is_empty()
-                || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none")
-            {
-                return None;
-            }
-            cleaned.parse::<f64>().ok().filter(|x| x.is_finite())
-        }
-    }
-}
-
-fn to_float(val: Option<&Value>, default: f64) -> f64 {
-    to_float_opt(val).unwrap_or(default)
-}
-
 fn first_num_opt(rec: &Record, keys: &[&str]) -> Option<f64> {
     for key in keys {
         if let Some(v) = to_float_opt(rec.get(*key)) {
@@ -291,21 +269,7 @@ fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
 }
 
 fn safe_int(val: Option<&Value>, default: i64) -> i64 {
-    let f = to_float(val, default as f64);
-    if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
-        return default;
-    }
-    f.round() as i64
-}
-
-fn to_int_opt(val: Option<&Value>) -> Option<i64> {
-    to_float_opt(val).and_then(|f| {
-        if f.is_finite() && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
-            Some(f.round() as i64)
-        } else {
-            None
-        }
-    })
+    to_int_opt(val).unwrap_or(default)
 }
 
 fn val_to_clean_str(val: Option<&Value>) -> String {

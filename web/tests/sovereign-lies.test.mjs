@@ -6,12 +6,17 @@ import React from 'react';
 import {
   assertRenderedA11y,
   loadWebModules,
+  mountDom,
   renderHtml,
   webDir,
 } from './helpers/renderHarness.mjs';
 
 const mods = await loadWebModules([
   'src/utils.ts',
+  'src/router.tsx',
+  'src/components/Toast.tsx',
+  'src/components/FindingCard.tsx',
+  'src/components/FindingDrawer.tsx',
   'src/components/visuals/p8Helpers.ts',
   'src/components/visuals/SovereignLiesVisualiser.tsx',
   'src/components/ProjectVisuals.tsx',
@@ -196,6 +201,100 @@ test('extractSovereignLiesMetrics parses full SGB anchor payload and returns nul
   assert.deepEqual(sgbExtracted.promiseTokensMatched, ['Sovereign Gold Bond', 'redemption', '47(viic)']);
   assert.deepEqual(sgbExtracted.triggeredRules, ['P8-RETROACTIVE-TAX-REVERSAL']);
   assert.equal(utilsMod.extractSovereignLiesMetrics({ unrelated_key: 123 }), null);
+});
+
+const schemeFinding = {
+  id: 'fnd-scheme-76',
+  mission_slug: 'sovereign-lies',
+  methodology_code: 'P8',
+  title: 'Scheme changes',
+  headline: 'Audit of a scheme',
+  summary: 'Review of the published terms.',
+  entity_name: 'Department',
+  jurisdiction: 'Union of India',
+  fiscal_year: '2024-25',
+  monetary_exposure_inr: 60_000_000,
+  severity: 'medium',
+  status: 'peer_review',
+  confirm_count: 0,
+  required_quorum: 3,
+  created_at: '2026-12-01T00:00:00Z',
+  anomaly_metrics: {
+    scheme_name: 'Savings plan',
+    walkback_mechanism: 'midstream_benefit_cut',
+    estimated_exposure_inr_verified: false,
+    estimated_exposure_inr: 60_000_000,
+    exposure_basis: 'SUPERSEDED-BASIS',
+    days_from_promise_to_walkback: -17,
+    is_sgb_anchor: true,
+  },
+};
+
+function schemeView(name, props) {
+  return React.createElement(mods['src/router.tsx'].RouterProvider, null,
+    React.createElement(mods['src/components/Toast.tsx'].ToastProvider, null,
+      React.createElement(mods[`src/components/${name}.tsx`][name], props)));
+}
+
+test('P8 rejected amounts and withdrawn figures cannot become headline amounts', () => {
+  const base = { scheme_name: 'Savings plan', walkback_mechanism: 'midstream_benefit_cut' };
+  for (const evidence of [
+    { estimated_exposure_inr_verified: false, estimated_exposure_inr: 60_000_000 },
+    { estimated_exposure_inr_verified: 'true' },
+    { unverified_estimated_exposure_claimed: 60_000_000 },
+    { estimated_exposure_inr: null },
+    { estimated_exposure_inr: 0 },
+    { estimated_exposure_inr: '0x100' },
+  ]) {
+    const finding = { ...schemeFinding, anomaly_metrics: { ...base, ...evidence } };
+    assert.equal(utilsMod.resolveFindingDrawerMetric(finding).label, 'Walk-Back Mechanism');
+    assert.doesNotMatch(utilsMod.resolveFindingCardMetric(finding).value, /₹/);
+    assert.equal(utilsMod.extractSovereignLiesMetrics(finding.anomaly_metrics).estimatedExposureInr, null);
+  }
+  const estimate = { ...base, estimated_exposure_inr: 40_000_000 };
+  assert.equal(utilsMod.resolveFindingDrawerMetric({
+    ...schemeFinding, monetary_exposure_inr: 0, anomaly_metrics: estimate,
+  }).label, 'Walk-Back Mechanism');
+  for (const [amount, metrics, expected] of [
+    [60_000_000, base, 60_000_000],
+    [null, estimate, 40_000_000],
+    [40_000_000, { ...estimate, estimated_exposure_inr_verified: true }, 40_000_000],
+  ]) {
+    const finding = { ...schemeFinding, monetary_exposure_inr: amount, anomaly_metrics: metrics };
+    assert.equal(utilsMod.resolveFindingCardMetric(finding).value, utilsMod.formatInr(expected));
+    assert.equal(utilsMod.resolveFindingDrawerMetric(finding).value, utilsMod.formatInr(expected));
+  }
+});
+
+test('P8 card requires review for the featured case and omits invalid elapsed days', () => {
+  const render = (status) => renderHtml(schemeView('FindingCard', {
+    finding: { ...schemeFinding, status }, onSelect: () => {},
+  }));
+  const pending = render('peer_review');
+  assert.doesNotMatch(pending, /SGB Anchor|₹|-17d/);
+  assert.match(render('verified'), /SGB Anchor/);
+  assertRenderedA11y(pending, 'Pending scheme finding');
+});
+
+test('P8 drawer omits a rejected amount and its basis throughout the report', async () => {
+  const originalFetch = globalThis.fetch;
+  let mounted;
+  try {
+    globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      return Response.json(url.endsWith('/api/findings/fnd-scheme-76') ? schemeFinding : { ok: true });
+    };
+    mounted = await mountDom(() => schemeView('FindingDrawer', {
+      findingId: schemeFinding.id, onClose: () => {},
+    }));
+    await mounted.act(async () => {});
+    const text = mounted.container.textContent;
+    assert.match(text, /Savings plan/);
+    assert.doesNotMatch(text, /Published Scheme Exposure|SUPERSEDED-BASIS|SGB Flagship Anchor|₹|-17d/);
+  } finally {
+    await mounted?.cleanup();
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('P8 FindingCard and FindingDrawer headline metrics avoid misleading ₹0 and handle exposure, deltas, cleared, and quarantined records cleanly', () => {

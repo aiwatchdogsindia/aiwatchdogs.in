@@ -278,3 +278,23 @@ export function fmtCount(n: number | null | undefined): string {
   return n != null && Number.isFinite(n) ? Number(n).toLocaleString('en-IN') : '—';
 }
 
+/** Formats index build date and/or reporting cutoff without gating `as_of_date` on `generated_on`. */
+export function formatIndexDateNote(
+  indexLabel: string,
+  generatedOn?: string | null,
+  asOfDate?: string | null,
+): string | null {
+  const gen = typeof generatedOn === 'string' ? generatedOn.trim() : '';
+  const asOf = typeof asOfDate === 'string' ? asOfDate.trim() : '';
+  if (gen && asOf && asOf !== gen) {
+    return `${indexLabel} ${gen} · as of ${asOf}.`;
+  }
+  if (gen) {
+    return `${indexLabel} ${gen}.`;
+  }
+  if (asOf) {
+    return `Records as of ${asOf}.`;
+  }
+  return null;
+}
+

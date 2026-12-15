@@ -567,7 +567,7 @@ test('WA-04: normalizeFinding and FindingCard never stamp "Corrected" on non-cor
   );
   assert.ok(corrHtml.includes('Corrected (1)'), 'Corrected finding should display Corrected (1) badge');
   assert.equal(getEditorialStatusTag('restored'), null);
-  assert.equal(getEditorialStatusTag('editorially_verified')?.id, 'verified');
+  assert.equal(getEditorialStatusTag('editorially_verified')?.id, 'editorially_verified');
 });
 
 /* ============================================================================
@@ -1343,4 +1343,27 @@ test('WA-15 & WA-16: W1 description exists, null numeric fields normalize to und
     api.getContributorProfile = origGetProfile;
     if (mounted) await mounted.cleanup();
   }
+});
+
+test('Finding cards keep editorial verification distinct from peer reproduction', () => {
+  const finding = normalizeFinding({
+    id: 'f-editor', title: 'Reviewed figures', status: 'verified',
+    editorial_status: 'editorially_verified', confirm_count: 0, required_quorum: 3,
+  });
+  const html = renderHtml(wrapProviders(React.createElement(FindingCard, { finding, onSelect: () => {} })));
+  assert.match(html, /Verified by editor/);
+  assert.doesNotMatch(html, /Three pairwise-independent agents/i);
+  assert.equal((html.match(/Verified by editor/g) || []).length, 1);
+});
+
+test('A stale verified row cannot advertise the previous quorum after correction', () => {
+  const finding = normalizeFinding({
+    id: 'f-revised', title: 'Revised figures', status: 'verified', editorial_status: 'corrected',
+    confirm_count: 3, required_quorum: 3,
+    reproduction_summary: { computational_confirm_count: 1, required_quorum: 3, quorum_stale: true },
+  });
+  const html = renderHtml(wrapProviders(React.createElement(FindingCard, { finding, onSelect: () => {} })));
+  assert.match(html, /Recheck pending/);
+  assert.match(html, /1\/3/);
+  assert.doesNotMatch(html, /Three pairwise-independent agents|3\/3/);
 });

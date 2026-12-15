@@ -33,7 +33,7 @@ Audit **885 SHA-256-pinned Indian government examination conduct records** acros
   - `2024`: `350` audited (`250` not flawless · `100` flawless · `1` took exam then cancelled)
   - `2025`: `291` audited (`208` not flawless · `83` flawless · `5` took exam then cancelled)
   - `2026`: `221` audited (`151` not flawless · `70` flawless · `4` took exam then cancelled)
-- **Deterministic Dry-Run (`as_of_date=2026-11-28`):** `623` leads · `262` cleared · `0` unevaluable (across all `885` tasks)
+- **Historical Deterministic Dry-Run (`as_of_date=2026-11-28`):** `623` leads · `262` cleared · `0` unevaluable (across all `885` tasks)
 - **Verified Byte-Stable Source Domains (852 unique pinned URLs across 28 official domains):**
   - `ssc.gov.in`: `210` unique SHA-256-pinned documents
   - `nta.ac.in`: `121` unique SHA-256-pinned documents
@@ -70,6 +70,10 @@ Audit **885 SHA-256-pinned Indian government examination conduct records** acros
 5. **Cancelled Before Conduct (`P9-CANCELLED-BEFORE-CONDUCT`):** Notified examination or recruitment test was cancelled/withdrawn before candidates sat.
 6. **Technical Glitch / Partial Re-Exam (`P9-PARTIAL-REEXAM-OR-GLITCH`):** Technical/CBT fault, time-loss grace-mark anomaly, or centre/subject-level disruption requiring partial re-examination.
 7. **Conducted Flawlessly (`Cleared`):** Audited and confirmed conducted as scheduled without documented disruption (`262` tasks), published with equal journalistic standing.
+
+## How days of delay are counted
+
+The engine compares the scheduled date with the event date. A separate duration must be explicit in the relevant outcome and stated in days or whole weeks. A deadline extension or the interval between results and a later notice measures a different period. The TET records ending in `0270` and `0771` and the CBSE review record ending in `0418` therefore keep their event descriptions with `delay_days` set to `null`. The dry-run figures above describe the original November 2026 snapshot.
 
 ## Legal, Privacy & Verification Safeguards
 - **Fail-Closed Verification:** Every primary and secondary URL is double-fetch byte-stability verified over HTTPS and SHA-256 pinned (`ConnectorError::DigestMismatch` on any byte change). `P9` confirms `>= 40` chars of machine-readable extracted text and 100% verbatim word-boundary token presence in the verified document bytes before emitting any lead or cleared verdict.

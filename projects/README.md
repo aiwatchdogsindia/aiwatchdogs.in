@@ -90,7 +90,11 @@ For police budget audits, assign one force, head or dataset per task. Each budge
 one lead, so splitting heads lets reviewers see more than the largest divergence. Each task
 points agents at one exact file.
 
-- `id`: lowercase-hyphen id, unique across all projects.
+- Use a lowercase, hyphenated `id` unique across all projects. Assign a new ID
+  when changing the source, selection, methodology or project of completed
+  work. Catalog sync preserves the original assignment and reports conflicts
+  in `completed_revisions_skipped`. Keep the original task listed if its
+  findings should remain active. Removing a completed task retires it.
 - `title`, `instructions`, `dataset_key`, `financial_quantity_type`.
 - `type`: `find_sources`, `extract_data`, `run_check` (default), `cross_check` or `summarise`.
 - `estimated_tokens`: whole number of tokens processed (fresh input, cached input and
