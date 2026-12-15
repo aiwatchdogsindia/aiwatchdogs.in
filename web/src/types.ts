@@ -248,10 +248,15 @@ export interface VisualWebsiteCheckpoint {
   not_observed: number;
   unassessable: number;
   not_applicable?: number;
-  observed_pct: number;
-  not_observed_pct: number;
-  unassessable_pct: number;
-  not_applicable_pct?: number;
+  applicable_count?: number;
+  assessed_count?: number;
+  assessed_observed_pct?: number | null;
+  assessed_not_observed_pct?: number | null;
+  measured?: boolean;
+  observed_pct: number | null;
+  not_observed_pct: number | null;
+  unassessable_pct: number | null;
+  not_applicable_pct?: number | null;
 }
 
 export interface VisualWebsiteMatrixSummary {
@@ -276,6 +281,7 @@ export interface VisualWebsiteSection {
   internal_count: number;
   w1_check_keys: string[];
   avg_observed_pct: number | null;
+  applicable_hosts_assessed?: number | null;
 }
 
 export interface VisualWebsiteMatrixItem {
@@ -396,6 +402,7 @@ export interface VisualOneRoadTwoBillsYear {
   open: number;
   pct: number;
   leads: number;
+  flagged_inr?: number;
   flagged_inr_cr: number;
 }
 
@@ -409,6 +416,7 @@ export interface VisualOneRoadTwoBillsLead {
   page: number | null;
   para_number: string;
   signal_category: string;
+  flagged_inr?: number;
   flagged_inr_cr: number;
 }
 
@@ -422,6 +430,7 @@ export interface VisualOneRoadTwoBills {
   verified: number;
   peer_review: number;
   cleared_tasks: number;
+  flagged_inr?: number;
   flagged_inr_cr: number;
   by_signal: Record<string, number>;
   years: VisualOneRoadTwoBillsYear[];
@@ -438,8 +447,11 @@ export interface VisualOneTeacherFiveGradesYear {
   open: number;
   pct: number;
   leads: number;
-  all_india_single_teacher_schools: number;
-  all_india_single_teacher_enrolments: number;
+  reviewed_state_years?: number;
+  flagged_single_teacher_schools?: number;
+  flagged_single_teacher_enrolments?: number;
+  all_india_single_teacher_schools: number | null;
+  all_india_single_teacher_enrolments: number | null;
   has_official_all_india_baseline?: boolean;
 }
 
@@ -454,7 +466,7 @@ export interface VisualOneTeacherFiveGradesState {
   single_teacher_share_pct: number | null;
   single_teacher_enrolments: number;
   students_per_single_teacher: number | null;
-  gov_primary_schools: number;
+  gov_primary_schools: number | null;
   gov_primary_teachers_per_school: number | null;
 }
 
@@ -471,9 +483,9 @@ export interface VisualOneTeacherFiveGrades {
     single_teacher_schools?: number;
     single_teacher_enrolments?: number;
     single_teacher_share_pct?: number;
-    students_per_single_teacher?: number;
-    gov_primary_1_5_schools?: number;
-    gov_primary_teachers_per_school?: number;
+    students_per_single_teacher?: number | null;
+    gov_primary_1_5_schools?: number | null;
+    gov_primary_teachers_per_school?: number | null;
   };
   leads: number;
   verified: number;
@@ -503,6 +515,7 @@ export interface VisualParliamentHouseCounts {
   partly_implemented_count?: number;
   dropped?: number;
   dropped_count?: number;
+  other_count?: number;
   leads?: number;
 }
 
@@ -519,8 +532,10 @@ export interface VisualParliamentAnchorCase {
   subject: string;
   recorded_status: string;
   days_elapsed?: number | null;
-  original_promise: string;
-  followup_answer: string;
+  fulfillment_days?: number | null;
+  followup_date?: string | null;
+  original_promise: string | null;
+  followup_answer: string | null;
   source_url?: string | null;
   secondary_url?: string | null;
 }
@@ -555,8 +570,10 @@ export interface VisualParliamentLead {
   recorded_status: string;
   signal_category: string;
   days_elapsed?: number | null;
-  original_promise: string;
-  followup_answer: string;
+  fulfillment_days?: number | null;
+  followup_date?: string | null;
+  original_promise: string | null;
+  followup_answer: string | null;
   status: string;
 }
 
@@ -1338,9 +1355,22 @@ export interface VisualInnocentButLockedUpPrison {
   total_overrun_days?: number;
 }
 
-export interface VisualInnocentButLockedUpAnchor {
+export interface CustodyVerificationFlags {
+  stage_1_acquittal_verified?: boolean;
+  stage_2_continued_detention_verified?: boolean;
+  stage_3_contempt_verified?: boolean;
+  stage_4_release_verified?: boolean;
+  release_verified?: boolean;
+  acquittal_order_date_verified?: boolean;
+  release_date_verified?: boolean;
+  overrun_days_verified?: boolean;
+  compensation_inr_verified?: boolean;
+}
+
+export interface VisualInnocentButLockedUpAnchor extends CustodyVerificationFlags {
   task_id?: string;
   finding_id?: string | null;
+  status?: string | null;
   case_title: string;
   portal_category: InnocentButLockedUpPortalCategory | string;
   court_tier?: InnocentButLockedUpCourtTier | string;
@@ -1367,7 +1397,6 @@ export interface VisualInnocentButLockedUpAnchor {
   contempt_order_date?: string | null;
   contempt_quote?: string | null;
   release_date?: string | null;
-  release_verified?: boolean;
   compensation_inr?: number | null;
   judicial_direction_summary?: string | null;
   source_url?: string | null;
@@ -1377,7 +1406,8 @@ export interface VisualInnocentButLockedUpAnchor {
   secondary_sha256?: string | null;
 }
 
-export interface VisualInnocentButLockedUpLead {
+export interface VisualInnocentButLockedUpLead extends CustodyVerificationFlags {
+  task_id?: string;
   finding_id: string;
   title: string;
   case_key?: string;
@@ -1409,7 +1439,6 @@ export interface VisualInnocentButLockedUpLead {
   contempt_order_date?: string | null;
   contempt_quote?: string | null;
   release_date?: string | null;
-  release_verified?: boolean;
   compensation_inr?: number | null;
   judicial_direction_summary?: string | null;
   is_anchor_case?: boolean;
@@ -1683,7 +1712,7 @@ export interface FindingCorrection {
 
 export interface ReproductionSummary {
   computational_confirm_count: number;
-  editorial_review_count: number;
+  editorial_review_count?: number;
   required_quorum: number;
   quorum_stale?: boolean;
 }

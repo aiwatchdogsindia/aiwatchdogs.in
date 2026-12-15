@@ -17,7 +17,7 @@ COPY web/public/ ./public/
 RUN npm run build
 
 # Stage 2: Build native Rust release binaries (aiwatchdogs-hub & aiwatchdogs) with cached dependencies
-FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS rust-builder
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS rust-builder
 
 WORKDIR /app
 
@@ -60,6 +60,8 @@ RUN mkdir -p \
         -p aiwatchdogs-cli \
     && rm -rf crates/*/src
 
+# Embed W1 scope membership for workers without a runtime project directory.
+COPY projects/gov-in-public-information/host-scopes.json projects/gov-in-public-information/batch-*.csv ./projects/gov-in-public-information/
 COPY crates/ ./crates/
 RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \

@@ -621,9 +621,9 @@ test('VF-M17 & VF-L08 & VF-L15: changelog-recent sync, SVG cleanup, dead compone
     assert.equal(fs.existsSync(path.join(webDir, dead)), false, `Dead component must stay absent: ${dead}`);
   }
 
-  // enlist.txt uses P30/P31 and aligned steps
+  // Contributors leave numbering to maintainers.
   const enlist = readWeb('public/enlist.txt');
-  assert.match(enlist, /P30/);
+  assert.match(enlist, /Do not set `project_code`/);
 });
 
 test('VF-M20 & VF-M22: webmcp rejects HTML fallback cleanly and client.ts forwards AbortSignal across read methods', async () => {

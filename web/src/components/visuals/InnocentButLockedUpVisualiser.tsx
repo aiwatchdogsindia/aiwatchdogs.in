@@ -15,6 +15,7 @@ import type {
 } from '../../types';
 import {
   formatChainStatus,
+  normalizeCustodyEvidence,
   formatCourtTier,
   formatCustodyOverrunMechanism,
   formatInr,
@@ -22,6 +23,7 @@ import {
   formatJurisdictionLabel,
   formatOverrunDays,
   formatPortalCategory,
+  isVerifiedStatus,
   safeExternalUrl,
   safeInternalPath,
 } from '../../utils';
@@ -31,6 +33,7 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  formatIndexDateNote,
   resolveMissionDataUrl,
 } from './shared';
 import {
@@ -135,8 +138,15 @@ export function InnocentButLockedUpVisualiser({
     selectedState === 'all'
       ? prisonsNamed > visiblePrisons.length && visiblePrisons.length > 0
       : filteredPrisons.length > visiblePrisons.length;
-  const topLeads = safeArr<VisualInnocentButLockedUpLead>(p10?.top_leads);
-  const anchorCase = p10?.anchor_case ?? null;
+  const topLeads = useMemo(
+    () => safeArr<VisualInnocentButLockedUpLead>(p10?.top_leads)
+      .map((lead) => normalizeCustodyEvidence({ ...lead })),
+    [p10?.top_leads],
+  );
+  const anchorCase = useMemo(
+    () => p10?.anchor_case ? normalizeCustodyEvidence({ ...p10.anchor_case }) : null,
+    [p10?.anchor_case],
+  );
   const documentsUrl = resolveMissionDataUrl(
     safeInternalPath(p10?.documents_url),
     `/api/missions/${slugPath}/documents.csv`,
@@ -238,6 +248,23 @@ export function InnocentButLockedUpVisualiser({
   const anchorChain = anchorCase
     ? formatChainStatus(anchorCase.chain_status, anchorCase.stages_verified_count)
     : null;
+  const anchorVerifiedStages = anchorStages.filter((step) => step.verified).length;
+  const anchorStatusAllows4Stage =
+    anchorCase?.status == null || isVerifiedStatus(anchorCase.status);
+  const anchorIsFull4Stage =
+    anchorStatusAllows4Stage &&
+    anchorChain?.key === 'full_4_stage_chain' &&
+    anchorVerifiedStages === 4;
+  const anchorChipLabel = anchorIsFull4Stage
+    ? 'Flagship Anchor · 4-Stage Custody Chain'
+    : anchorChain?.key === 'compliant_control'
+      ? 'Flagship Anchor · Timely Release Record'
+      : 'Flagship Anchor · Custody Record';
+  const indexDateNote = formatIndexDateNote(
+    'P10 custody audit index built',
+    p10?.generated_on,
+    p10?.as_of_date,
+  );
   const anchorPrimaryUrl = safeExternalUrl(anchorCase?.source_url);
   const anchorSecondaryUrl = safeExternalUrl(anchorCase?.secondary_url);
   const anchorPortalUrl = safeExternalUrl(anchorCase?.portal_url);
@@ -273,12 +300,15 @@ export function InnocentButLockedUpVisualiser({
         <div className="pv-results-title-wrap">
           <span className="kicker">
             <BarChart3 size={12} aria-hidden="true" />
-            Live results · {workTag.label}
+            Project overview · {workTag.label}
           </span>
           <h2 className="pv-results-title">
             Innocent But Locked Up: Post-Acquittal Custody &amp; Contempt Ledger
           </h2>
           <p className="pv-p6-hook">{hook}</p>
+          <p className="pv-ub-sub">
+            Case totals include tasks awaiting review. Verified findings and leads under review are counted separately.
+          </p>
         </div>
 
         <div className="pv-summary-pills tabular">
@@ -292,12 +322,12 @@ export function InnocentButLockedUpVisualiser({
           ) : null}
           {contemptTasks > 0 ? (
             <span className="tag-mono">
-              {fmtCount(contemptTasks)} contempt {contemptTasks === 1 ? 'record' : 'records'}
+              {fmtCount(contemptTasks)} court action {contemptTasks === 1 ? 'record' : 'records'}
             </span>
           ) : null}
           {verifiedReleaseTasks > 0 ? (
             <span className="tag-mono">
-              {fmtCount(verifiedReleaseTasks)} verified {verifiedReleaseTasks === 1 ? 'release' : 'releases'}
+              {fmtCount(verifiedReleaseTasks)} recorded {verifiedReleaseTasks === 1 ? 'release' : 'releases'}
             </span>
           ) : null}
           {courtsCovered > 0 ? (
@@ -335,7 +365,7 @@ export function InnocentButLockedUpVisualiser({
       <div className="pv-p10-overview">
         <div className="pv-p10-kpi-grid">
           <div className="pv-overview-tile pv-p10-kpi--tasks">
-            <span className="pv-overview-kicker">Audited tasks ({yearRangeLabel})</span>
+            <span className="pv-overview-kicker">Tasks in scope ({yearRangeLabel})</span>
             <span className="pv-overview-num tabular">{fmtCount(totalTasks)}</span>
             <span className="pv-overview-sub tabular">
               {uniqueDocs > 0 ? `${fmtCount(uniqueDocs)} official ${uniqueDocs === 1 ? 'doc' : 'docs'} · ` : ''}
@@ -347,10 +377,10 @@ export function InnocentButLockedUpVisualiser({
           </div>
 
           <div className="pv-overview-tile pv-p10-kpi--chain">
-            <span className="pv-overview-kicker">4-stage chains &amp; contempt</span>
+            <span className="pv-overview-kicker">4-stage chains and court actions</span>
             <span className="pv-overview-num tabular">{fmtCount(full4StageTasks)}</span>
             <span className="pv-overview-sub tabular">
-              {fmtCount(contemptTasks)} contempt filed · {fmtCount(verifiedReleaseTasks)} verified{' '}
+              {fmtCount(contemptTasks)} court {contemptTasks === 1 ? 'action' : 'actions'} · {fmtCount(verifiedReleaseTasks)} recorded{' '}
               {verifiedReleaseTasks === 1 ? 'release' : 'releases'}
               {prisonsNamed > 0
                 ? ` · ${fmtCount(prisonsNamed)} ${prisonsNamed === 1 ? 'prison' : 'prisons'} named`
@@ -359,14 +389,14 @@ export function InnocentButLockedUpVisualiser({
           </div>
 
           <div className="pv-overview-tile pv-p10-kpi--overrun">
-            <span className="pv-overview-kicker">Documented overrun days</span>
+            <span className="pv-overview-kicker">Overrun days in case records</span>
             <span className="pv-overview-num tabular">
-              {totalOverrunDays > 0 ? fmtCount(totalOverrunDays) : 'Documentary'}
+              {totalOverrunDays > 0 ? fmtCount(totalOverrunDays) : '—'}
             </span>
             <span className="pv-overview-sub tabular">
               {medianOverrunDays != null && medianOverrunDays > 0
                 ? `Median ${medianOverrunDays.toLocaleString('en-IN', { maximumFractionDigits: 1 })}d`
-                : 'Verified dates across court orders'}
+                : 'No positive duration recorded'}
               {maxOverrunDays != null && maxOverrunDays > 0
                 ? ` · Max ${fmtCount(maxOverrunDays)}d`
                 : ''}
@@ -391,15 +421,19 @@ export function InnocentButLockedUpVisualiser({
           </div>
         </div>
 
-        {/* Flagship 4-Stage Anchor Case Spotlight */}
+        {/* Flagship Anchor Case Spotlight */}
         {anchorCase ? (
           <article
             className="pv-p10-anchor"
-            aria-label="Flagship 4-stage post-acquittal custody overrun anchor case"
+            aria-label={
+              anchorIsFull4Stage
+                ? 'Flagship 4-stage post-acquittal custody overrun anchor case'
+                : 'Flagship custody audit anchor case'
+            }
           >
             <div className="pv-p6-anchor-head">
               <div className="pv-p6-anchor-meta">
-                <span className="p10-anchor-chip">Flagship Anchor · 4-Stage Custody Chain</span>
+                <span className="p10-anchor-chip">{anchorChipLabel}</span>
                 {anchorTier ? <span className={anchorTier.chipClass}>{anchorTier.shortLabel}</span> : null}
                 {anchorPortal ? (
                   <span className={anchorPortal.chipClass}>{anchorPortal.shortLabel}</span>
@@ -426,7 +460,7 @@ export function InnocentButLockedUpVisualiser({
             {/* 4-Stage Visual Custody Timeline */}
             <ol
               className="p10-timeline"
-              aria-label="4-stage custody overrun timeline from acquittal to release"
+              aria-label="Four-stage custody timeline"
             >
               {anchorStages.map((step) => (
                 <li
@@ -974,14 +1008,8 @@ export function InnocentButLockedUpVisualiser({
               Method <ExternalLink size={11} aria-hidden="true" className="pv-ub-ext" />
             </a>
           </div>
-          {p10?.generated_on ? (
-            <p className="pv-chart-note">
-              P10 custody audit index built {p10.generated_on}
-              {p10.as_of_date && p10.as_of_date !== p10.generated_on
-                ? ` · as of ${p10.as_of_date}`
-                : ''}
-              .
-            </p>
+          {indexDateNote ? (
+            <p className="pv-chart-note">{indexDateNote}</p>
           ) : null}
         </div>
       </div>
@@ -1309,14 +1337,14 @@ export function InnocentButLockedUpVisualiser({
                         </div>
                         <span className="pv-ub-sub tabular">
                           {[
-                            lead.acquittal_order_date ? `Acq ${lead.acquittal_order_date}` : null,
+                            lead.acquittal_order_date ? `Order ${lead.acquittal_order_date}` : null,
                             overrunText && lead.overrun_days != null && lead.overrun_days > 0
                               ? `+${overrunText}`
                               : null,
                             lead.release_date ? `Rel ${lead.release_date}` : null,
                           ]
                             .filter(Boolean)
-                            .join(' · ') || 'Documented in official record'}
+                            .join(' · ') || 'Dates unconfirmed'}
                         </span>
                       </td>
                       <td data-label="Mechanism & outcome">

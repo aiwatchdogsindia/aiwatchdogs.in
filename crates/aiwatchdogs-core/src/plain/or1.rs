@@ -277,7 +277,9 @@ fn page(m: &Map<String, Value>) -> u32 {
 }
 
 fn amount(finding: &Value, m: &Map<String, Value>) -> String {
-    if m.get("amount_disclosed").and_then(Value::as_bool) == Some(false) {
+    if m.get("amount_disclosed")
+        .is_some_and(|v| v.as_bool() != Some(true))
+    {
         return String::new();
     }
     let mut n = num(m.get("amount_inr")).filter(|&v| v > 0.0);
@@ -416,4 +418,58 @@ pub fn render(finding: &Value) -> (String, String) {
         return (String::new(), String::new());
     }
     (headline, brief)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn or1_finding(amount_disclosed: Option<Value>) -> Value {
+        let mut metrics = json!({
+            "report_no": "Report No. 12 of 2024",
+            "page": 42,
+            "matched_signals": ["double payment"],
+            "amount_inr": 1_500_000.0
+        });
+        if let Some(flag) = amount_disclosed {
+            metrics["amount_disclosed"] = flag;
+        }
+        json!({
+            "methodology_code": "OR1",
+            "entity_name": "Union Government (Railways)",
+            "rule_triggered": "OR1-DUPLICATE-BILLING",
+            "monetary_exposure_inr": 1_500_000.0,
+            "anomaly_metrics": metrics
+        })
+    }
+
+    #[test]
+    fn amount_disclosed_must_be_true_when_present_while_preserving_legacy_absent_field() {
+        // Legacy findings without `amount_disclosed` keep rendering their cited amount.
+        let (legacy_hl, legacy_br) = render(&or1_finding(None));
+        assert!(legacy_hl.contains("₹15 lakh"), "{legacy_hl}");
+        assert!(legacy_br.contains("₹15 lakh"), "{legacy_br}");
+
+        // Explicit `true` renders the cited amount.
+        let (true_hl, true_br) = render(&or1_finding(Some(json!(true))));
+        assert!(true_hl.contains("₹15 lakh"), "{true_hl}");
+        assert!(true_br.contains("₹15 lakh"), "{true_br}");
+
+        // Any present non-true value (`false`, `null`, `"false"`, `0`, `"true"`) suppresses amount.
+        for flag in [
+            json!(false),
+            Value::Null,
+            json!("false"),
+            json!(0),
+            json!("true"),
+        ] {
+            let (hl, br) = render(&or1_finding(Some(flag.clone())));
+            assert!(!hl.is_empty() && !br.is_empty(), "{flag}: {hl} / {br}");
+            assert!(
+                !hl.contains("₹") && !br.contains("₹"),
+                "non-true amount_disclosed={flag} must suppress cited amount: {hl} | {br}"
+            );
+        }
+    }
 }

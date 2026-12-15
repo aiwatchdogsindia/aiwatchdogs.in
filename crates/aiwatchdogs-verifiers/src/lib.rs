@@ -9,6 +9,7 @@
 pub mod gigw_matrix;
 pub mod reading_verifier;
 pub mod swarm_verifier;
+mod website_directory;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
