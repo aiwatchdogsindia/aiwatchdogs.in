@@ -27,6 +27,7 @@ use aiwatchdogs_hub::db::{
     dumps_json, is_postgres_required, loads_json, utc_now_iso, validate_postgres_url, Database,
     DbRow, DbValue,
 };
+use aiwatchdogs_hub::desk::{PeerReviewCapacity, REVIEW_LIMIT_NOTICE};
 use aiwatchdogs_hub::quorum::{
     evaluate_pairwise_quorum, extract_participant_handle, is_unsupported_engine_note,
     meets_consensus_threshold, participant_contributor_key, ParticipantIdentity, PeerVoteInput,
@@ -1416,15 +1417,14 @@ async fn run_reconcile_body(
         let was_verified =
             VERIFIED_FINDING_STATUSES.contains(&old_status.as_str()) && !old_quarantined;
 
-        let open_pv_row = conn
-            .query_opt(
-                "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' AND status IN ('queued', 'claimed')",
-                &[DbValue::from(fid.as_str())],
+        let capacity = PeerReviewCapacity::from_row(
+            conn.query_opt(
+                PeerReviewCapacity::QUERY,
+                &[DbValue::from(""), DbValue::from(fid.as_str())],
             )
-            .await?;
-        let open_pv = open_pv_row
-            .map(|r| r.get_i64("c").max(0) as usize)
-            .unwrap_or(0);
+            .await?,
+        );
+        let open_pv = capacity.open;
 
         let (
             new_status,
@@ -1585,6 +1585,15 @@ async fn run_reconcile_body(
             }
         }
 
+        // Preserve settled and legacy-withdrawal decisions. Bound both
+        // preview and apply by the same lifetime limit as the live desk.
+        let review_limit_reached = needed_slots > 0 && capacity.exhausted();
+        needed_slots = needed_slots.min(capacity.remaining);
+        let (new_status, hold_rti_notice) = if review_limit_reached {
+            ("needs_adjudication".to_string(), Some(REVIEW_LIMIT_NOTICE))
+        } else {
+            (new_status, hold_rti_notice)
+        };
         let is_verified =
             VERIFIED_FINDING_STATUSES.contains(&new_status.as_str()) && !new_quarantined;
         let newly_quarantined = !settled && new_quarantined && !old_quarantined;
@@ -1599,6 +1608,7 @@ async fn run_reconcile_body(
             "surviving_disputes": dc,
             "consensus": cons,
             "requeue_slots": needed_slots,
+            "review_limit_reached": review_limit_reached,
         }));
 
         if apply {
@@ -2905,11 +2915,7 @@ mod tests {
         assert_eq!(parent_status, "queued");
     }
 
-    #[tokio::test]
-    async fn f013_reconcile_clamps_required_quorum_to_default_3() {
-        let tmp = tempfile::TempDir::new().expect("tmp");
-        let db_path = tmp.path().join("f013_quorum.db");
-        let db = open_test_sqlite_db(&db_path, false).await;
+    async fn seed_two_confirms_and_unsupported_vote(db: &Database) {
         let now = utc_now_iso();
         {
             let mut tx = db.tx().await.expect("tx");
@@ -2995,7 +3001,55 @@ mod tests {
             .expect("bad vote");
             tx.commit().await.expect("commit");
         }
+    }
 
+    #[tokio::test]
+    async fn review_limit_reconciliation_respects_lifetime_budget_in_preview_and_apply() {
+        for (previous, expected_slots, expected_status) in
+            [(15, 0, "needs_adjudication"), (14, 1, "peer_review")]
+        {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let db = open_test_sqlite_db(&tmp.path().join("limit.db"), false).await;
+            seed_two_confirms_and_unsupported_vote(&db).await;
+            let mut tx = db.tx().await.unwrap();
+            for i in 0..previous {
+                tx.execute(
+                    "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, target_finding_id, status, created_at, updated_at) \
+                     VALUES (?, 'm-f013', 'f013-proj', 'M1', 'peer_verify', 'Review', 'Verify', 'f-q2', 'retired', ?, ?)",
+                    &[DbValue::from(format!("retired-{i}")),DbValue::from(utc_now_iso()),DbValue::from(utc_now_iso())],
+                ).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+            for apply in [false, true] {
+                let report =
+                    reconcile_unsupported_votes(&db, apply, None, Some("f-q2"), Some(false))
+                        .await
+                        .unwrap();
+                let change = &report["finding_transitions"][0];
+                assert_eq!(change["requeue_slots"], expected_slots, "{report}");
+                assert_eq!(change["new_status"], expected_status);
+                assert_eq!(change["review_limit_reached"], expected_slots == 0);
+            }
+            let row = db
+                .read()
+                .await
+                .query_opt(
+                    "SELECT COUNT(*) AS n FROM tasks WHERE target_finding_id = 'f-q2'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get_i64("n"), 15);
+        }
+    }
+
+    #[tokio::test]
+    async fn f013_reconcile_clamps_required_quorum_to_default_3() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("f013_quorum.db");
+        let db = open_test_sqlite_db(&db_path, false).await;
+        seed_two_confirms_and_unsupported_vote(&db).await;
         let report = reconcile_unsupported_votes(&db, true, None, Some("f-q2"), Some(false))
             .await
             .expect("reconcile");

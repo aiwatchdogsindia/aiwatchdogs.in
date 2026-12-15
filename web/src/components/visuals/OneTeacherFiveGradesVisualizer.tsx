@@ -23,7 +23,8 @@ const P5_METHOD_URL =
   'https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/projects/one-teacher-five-grades/METHODOLOGY.md';
 
 function p5SignalLabel(signal: string): string {
-  if (signal === 'severe_concentration_and_overcrowding') return 'Concentration + overcrowding / under-staffing';
+  if (signal === 'severe_concentration_and_overcrowding') return 'High share and overcrowding';
+  if (signal === 'high_concentration_and_understaffing') return 'High share and low primary staffing';
   if (signal === 'high_single_teacher_concentration') return 'High single-teacher share (>=10%)';
   if (signal === 'severe_single_teacher_overcrowding') return 'Overcrowded (>30 pupils/teacher)';
   if (signal === 'gov_primary_understaffed') return 'Gov primary avg <2 teachers';
@@ -61,7 +62,7 @@ export function OneTeacherFiveGradesVisualizer({
   const statesCovered =
     p5?.states_covered != null && Number.isFinite(Number(p5.states_covered))
       ? Math.max(0, Number(p5.states_covered))
-      : topStates.length;
+      : new Set(topStates.map((row) => row.state_name).filter(Boolean)).size;
   const baselineYear =
     base?.academic_year ||
     p5?.academic_years?.[p5.academic_years.length - 1] ||
@@ -70,10 +71,9 @@ export function OneTeacherFiveGradesVisualizer({
   const isFlaggedSubsetBaseline = Boolean(
     base?.is_flagged_subset ||
       base?.scope === 'flagged_states' ||
-      (base?.total_schools == null && leads > 0 && statesCovered > 0 && leads < statesCovered),
+      (base?.scope !== 'all_india' && base?.total_schools == null && leads > 0 && statesCovered > 0 && leads < statesCovered),
   );
-  const allYearsFallbackOnly =
-    years.length > 0 && years.every((y) => y.has_official_all_india_baseline === false);
+  const reviewedCounts = years.some((y) => y.reviewed_state_years != null);
   const baselineScopeLabel = isFlaggedSubsetBaseline
     ? baselineYear
       ? `${baselineYear} flagged states`
@@ -111,16 +111,16 @@ export function OneTeacherFiveGradesVisualizer({
           {statesCovered > 0 ? (
             <span className="tag-mono">{fmtCount(statesCovered)} States &amp; UTs</span>
           ) : null}
-          {base?.single_teacher_schools ? (
+          {base?.single_teacher_schools != null ? (
             <span className="tag-mono">
               {fmtCount(base.single_teacher_schools)} single-teacher schools ({baselineScopeLabel})
             </span>
           ) : null}
-          {base?.single_teacher_enrolments ? (
+          {base?.single_teacher_enrolments != null ? (
             <span className="tag-mono">{fmtCount(base.single_teacher_enrolments)} pupils</span>
           ) : null}
           <span className="tag-mono">
-            {fmtCount(leads)} {leads === 1 ? 'state lead' : 'state leads'}
+            {fmtCount(leads)} {leads === 1 ? 'report' : 'reports'}
           </span>
           {verified > 0 ? (
             <span className={FINDING_TAGS.verified.badgeClass}>
@@ -156,7 +156,7 @@ export function OneTeacherFiveGradesVisualizer({
             <div className="pv-ub-years-wrap">
               <table className="pv-ub-table pv-ub-years">
                 <caption className="pv-ub-caption">
-                  UDISE+ State/UT verification progress and All-India baseline per academic year.
+                  UDISE+ state and territory checks by academic year. Counts cover all India where available.
                   {onFilterTasks ? ' Choose a year to filter tasks.' : ''}
                 </caption>
                 <thead>
@@ -164,10 +164,10 @@ export function OneTeacherFiveGradesVisualizer({
                     <th scope="col">Year</th>
                     <th scope="col">Checked</th>
                     <th scope="col" className="num">
-                      {allYearsFallbackOnly ? 'Flagged-states single-teacher' : 'All-India single-teacher'}
+                      Single-teacher schools
                     </th>
                     <th scope="col" className="num">
-                      Flagged States/UTs
+                      {reviewedCounts ? 'Flagged States/UTs' : 'Reports'}
                     </th>
                   </tr>
                 </thead>
@@ -177,7 +177,20 @@ export function OneTeacherFiveGradesVisualizer({
                     const donePct = calcPct(y.done, total);
                     const claimedPct = calcPct(y.claimed, total);
                     const openPct = Math.max(0, 100 - donePct - claimedPct);
-                    const isYearSubsetOnly = y.has_official_all_india_baseline === false;
+                    const official = y.has_official_all_india_baseline === true;
+                    const subset = y.has_official_all_india_baseline === false;
+                    // Older responses put the subset in the national fields without the baseline flag.
+                    const schools = subset
+                      ? y.flagged_single_teacher_schools ?? y.all_india_single_teacher_schools
+                      : y.all_india_single_teacher_schools;
+                    const pupils = subset
+                      ? y.flagged_single_teacher_enrolments ?? y.all_india_single_teacher_enrolments
+                      : y.all_india_single_teacher_enrolments;
+                    const hasCounts =
+                      schools != null && pupils != null &&
+                      (official ||
+                        safeNum(y.reviewed_state_years) > 0 ||
+                        (y.reviewed_state_years == null && safeNum(schools) > 0));
                     return (
                       <tr key={y.year}>
                         <th scope="row" className="pv-ub-year">
@@ -227,26 +240,35 @@ export function OneTeacherFiveGradesVisualizer({
                         </td>
                         <td
                           className="num pv-ub-years-lines"
-                          data-label={isYearSubsetOnly ? 'Flagged-states single-teacher' : 'All-India single-teacher'}
+                          data-label="Single-teacher schools"
                         >
-                          {safeNum(y.all_india_single_teacher_schools) > 0 ||
-                          safeNum(y.all_india_single_teacher_enrolments) > 0 ? (
+                          {hasCounts ? (
                             <>
                               <span className="pv-ub-cell-val">
-                                {fmtCount(y.all_india_single_teacher_schools)} schools
+                                {fmtCount(schools)} schools
                               </span>
                               <span className="pv-ub-sub">
-                                {fmtCount(y.all_india_single_teacher_enrolments)} students
-                                {isYearSubsetOnly ? ' (flagged states only)' : ''}
+                                {fmtCount(pupils)} students
+                                {official
+                                  ? ' (All-India)'
+                                  : subset
+                                    ? ' (flagged states only)'
+                                    : ''}
                               </span>
                             </>
                           ) : (
                             <span className="pv-ub-cell-val">—</span>
                           )}
                         </td>
-                        <td className="num pv-ub-years-below" data-label="Flagged States/UTs">
-                          <span className="pv-ub-cell-val">{fmtCount(y.leads)} flagged</span>
-                          <span className="pv-ub-sub">{fmtCount(total)} checks</span>
+                        <td className="num pv-ub-years-below" data-label={reviewedCounts ? 'Flagged States/UTs' : 'Reports'}>
+                          {y.reviewed_state_years != null ? (
+                            <>
+                              <span className="pv-ub-cell-val">{fmtCount(y.reviewed_state_years)} flagged</span>
+                              <span className="pv-ub-sub">{fmtCount(y.leads)} {y.leads === 1 ? 'report' : 'reports'}</span>
+                            </>
+                          ) : (
+                            <span className="pv-ub-cell-val">{fmtCount(y.leads)} {y.leads === 1 ? 'report' : 'reports'}</span>
+                          )}
                         </td>
                       </tr>
                     );
@@ -266,15 +288,18 @@ export function OneTeacherFiveGradesVisualizer({
             <h3>How to read this</h3>
           </div>
           <p>
-            Each task downloads the checksummed Ministry of Education UDISE+ national booklet PDF and
-            cross-checks Table 2.2 (single-teacher schools &amp; pupils across all managements) against
-            Government-only Tables 3.3, 4.3, and 5.2 (Primary Classes I–V).
+            Table 2.2 counts single-teacher schools across all managements. Tables 3.3, 4.3 and 5.2
+            give government school, teacher and enrolment counts.
           </p>
           <p>
-            States/UTs are surfaced where single-teacher share is &ge;10%, pupils per single-teacher school
-            exceed 30:1 (RTE Schedule norm), or Government Primary schools average below 2.0 teachers.
+            A state or territory is flagged if at least 100 single-teacher schools make up 10% or
+            more of its schools, or if at least 500 single-teacher schools average over 30 pupils each.
+            A separate check flags fewer than two teachers per school on average across at least 100
+            government primary schools serving grades I–V.
           </p>
-          <p>Three independent agents verify every state observation before it is marked {FINDING_TAGS.verified.label}.</p>
+          {reviewedCounts ? (
+            <p>Reports include pending reviews. The ranking counts each reviewed state or territory once per year.</p>
+          ) : null}
           <div className="pv-ub-links">
             <a className="inline-link" href={documentsUrl}>
               UDISE+ booklets (CSV)
@@ -355,7 +380,8 @@ export function OneTeacherFiveGradesVisualizer({
                         <span className="pv-ub-sub">{fmtCount(st.single_teacher_enrolments)} pupils</span>
                       </td>
                       <td className="num pv-ub-lead-below" data-label="Share (%)">
-                        {st.single_teacher_share_pct != null &&
+                        {(st.total_schools == null || safeNum(st.total_schools) > 0) &&
+                        st.single_teacher_share_pct != null &&
                         Number.isFinite(Number(st.single_teacher_share_pct)) ? (
                           <>
                             <strong>{fmtFixed(st.single_teacher_share_pct, 1)}%</strong>
@@ -368,13 +394,15 @@ export function OneTeacherFiveGradesVisualizer({
                         )}
                       </td>
                       <td className="num tabular" data-label="Students / school">
-                        {st.students_per_single_teacher != null &&
+                        {st.single_teacher_schools > 0 && st.students_per_single_teacher != null &&
                         Number.isFinite(Number(st.students_per_single_teacher))
                           ? fmtFixed(st.students_per_single_teacher, 1)
                           : '—'}
                       </td>
                       <td className="num tabular" data-label="Gov Primary avg teachers">
-                        {st.gov_primary_teachers_per_school != null && Number.isFinite(Number(st.gov_primary_teachers_per_school))
+                        {safeNum(st.gov_primary_schools) > 0 &&
+                        st.gov_primary_teachers_per_school != null &&
+                        Number.isFinite(Number(st.gov_primary_teachers_per_school))
                           ? `${fmtFixed(st.gov_primary_teachers_per_school, 2)}`
                           : '—'}
                       </td>
@@ -391,7 +419,7 @@ export function OneTeacherFiveGradesVisualizer({
           </div>
         ) : (
           <div className="pv-empty-box">
-            Concentrations appear here as agents verify States &amp; UTs across 2023-24 to 2025-26 UDISE+ reports.
+            State and territory results will appear here once the school counts have been reviewed.
           </div>
         )}
       </div>

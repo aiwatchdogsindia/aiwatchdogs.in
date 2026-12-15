@@ -15,6 +15,7 @@ use crate::desk::{
     effective_max_concurrent_leases, is_timestamp_expired, task_difficulty, ClaimFilterOptions,
     ClaimParams, DeskService, HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL,
 };
+use crate::evidence::{task_field, PRIMARY_PINS, SECONDARY_PINS};
 use crate::router::OptPeerAddr;
 use crate::templates::{normalize_base_url, TRUST_ANCHOR_REPO_URL};
 use crate::{HubError, HubState};
@@ -81,41 +82,25 @@ fn non_empty_str_vec(val: Option<&Value>) -> Vec<String> {
 
 fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u64) -> Value {
     let reading_ctx = payload
-        .pointer("/context/reading")
-        .and_then(Value::as_object);
-    let schema_ctx = payload
-        .pointer("/context/reading/extraction_schema")
-        .and_then(Value::as_object);
+        .as_object()
+        .map(aiwatchdogs_projects::reading::reading_settings)
+        .unwrap_or_default();
     let doc_type = reading_ctx
-        .and_then(|r| r.get("document_type"))
-        .or_else(|| schema_ctx.and_then(|s| s.get("document_type")))
+        .get("document_type")
         .and_then(Value::as_str)
         .unwrap_or("public_record");
-    // Emit `0.0` placeholder values per expected grand-total key instead of copying ground truth.
+    // Emit placeholders instead of copying the expected answers.
     let exp_gt_src = reading_ctx
-        .and_then(|r| r.get("expected_grand_total"))
-        .and_then(Value::as_object)
-        .filter(|m| !m.is_empty())
-        .or_else(|| {
-            schema_ctx
-                .and_then(|s| s.get("expected_grand_total"))
-                .and_then(Value::as_object)
-                .filter(|m| !m.is_empty())
-        });
+        .get("expected_grand_total")
+        .and_then(Value::as_object);
     let mut exp_gt_placeholder = Map::new();
     if let Some(gt_map) = exp_gt_src {
         for k in gt_map.keys() {
             exp_gt_placeholder.insert(k.clone(), json!(0.0));
         }
     }
-    let mut req_fields = non_empty_str_vec(reading_ctx.and_then(|r| r.get("required_fields")));
-    if req_fields.is_empty() {
-        req_fields = non_empty_str_vec(schema_ctx.and_then(|s| s.get("required_fields")));
-    }
-    let mut num_fields = non_empty_str_vec(reading_ctx.and_then(|r| r.get("numeric_fields")));
-    if num_fields.is_empty() {
-        num_fields = non_empty_str_vec(schema_ctx.and_then(|s| s.get("numeric_fields")));
-    }
+    let req_fields = non_empty_str_vec(reading_ctx.get("required_fields"));
+    let num_fields = non_empty_str_vec(reading_ctx.get("numeric_fields"));
 
     let mut sample_row = Map::new();
     sample_row.insert("page".into(), json!(1));
@@ -159,6 +144,30 @@ fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u
         "extraction": Value::Object(extraction),
         "whisper": "<optional short public summary>"
     })
+}
+
+fn metric_placeholder(key: &str, value: &Value, depth: usize) -> Value {
+    if depth > aiwatchdogs_core::MAX_VALUE_PII_DEPTH {
+        return Value::Null;
+    }
+    match value {
+        Value::Number(_) => json!(0.0),
+        Value::Bool(_) => json!(false),
+        Value::String(_) => json!(format!("<{key}>")),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), metric_placeholder(k, v, depth + 1)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| metric_placeholder(key, v, depth + 1))
+                .collect(),
+        ),
+        Value::Null => Value::Null,
+    }
 }
 
 fn protocol_non_r1_submission_template(
@@ -212,7 +221,7 @@ fn protocol_non_r1_submission_template(
                 vec![json!({
                     "seed_url": landing,
                     "status": "sources_found | checked_no_qualifying_report",
-                    "notes": "<neutral factual notes >= 20 chars>"
+                    "notes": ""
                 })]
             } else {
                 seed_urls
@@ -221,7 +230,7 @@ fn protocol_non_r1_submission_template(
                         json!({
                             "seed_url": u,
                             "status": "sources_found | checked_no_qualifying_report",
-                            "notes": "<neutral factual notes >= 20 chars>"
+                            "notes": ""
                         })
                     })
                     .collect()
@@ -238,7 +247,7 @@ fn protocol_non_r1_submission_template(
                     "source_landing_page": landing,
                     "relevance_quote": "<short verbatim excerpt from document showing relevance>",
                     "document_type": doc_type,
-                    "page_count": 1
+                    "page_count": null
                 }],
                 "seed_outcomes": seed_outcomes,
                 "whisper": "<optional short public summary>"
@@ -254,30 +263,21 @@ fn protocol_non_r1_submission_template(
                 .and_then(Value::as_object)
             {
                 for (k, v) in am {
-                    let placeholder = if v.is_number() {
-                        json!(0.0)
-                    } else if v.is_boolean() {
-                        json!(false)
-                    } else if v.is_string() {
-                        json!(format!("<{k}>"))
-                    } else {
-                        Value::Null
-                    };
+                    let placeholder = metric_placeholder(k, v, 1);
                     repro_metrics.insert(k.clone(), placeholder);
                 }
             }
             if repro_metrics.is_empty() {
                 repro_metrics.insert("metric_name".into(), json!(0.0));
             }
-            let has_secondary_sha = payload
-                .get("secondary_expected_sha256")
-                .or_else(|| payload.get("secondary_sha256"))
-                .or_else(|| f_obj.and_then(|f| f.get("secondary_sha256")))
-                .or_else(|| f_obj.and_then(|f| f.pointer("/provenance/secondary_sha256")))
-                .or_else(|| f_obj.and_then(|f| f.pointer("/provenance/secondary_expected_sha256")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
+            let has_secondary_sha = task_field(payload, SECONDARY_PINS)
+                .or_else(|| f_obj.and_then(|f| task_field(f, SECONDARY_PINS)))
+                .or_else(|| {
+                    f_obj
+                        .and_then(|f| f.get("provenance"))
+                        .and_then(|p| task_field(p, SECONDARY_PINS))
+                })
+                .is_some();
 
             let mut ver = Map::new();
             ver.insert(
@@ -598,25 +598,13 @@ fn extract_unit_inputs(task_payload: &Value, base_url: &str) -> Vec<Value> {
     };
     add(
         "primary-source",
-        task_payload
-            .get("retrieval_url")
-            .or_else(|| task_payload.get("dataset_url"))
-            .and_then(Value::as_str),
-        task_payload
-            .get("expected_sha256")
-            .or_else(|| task_payload.get("artifact_sha256"))
-            .and_then(Value::as_str),
+        task_field(task_payload, &["retrieval_url", "dataset_url"]),
+        task_field(task_payload, PRIMARY_PINS),
     );
     add(
         "secondary-source",
-        task_payload
-            .get("secondary_dataset_url")
-            .or_else(|| task_payload.get("secondary_url"))
-            .and_then(Value::as_str),
-        task_payload
-            .get("secondary_expected_sha256")
-            .or_else(|| task_payload.get("secondary_sha256"))
-            .and_then(Value::as_str),
+        task_field(task_payload, &["secondary_url", "secondary_dataset_url"]),
+        task_field(task_payload, SECONDARY_PINS),
     );
     inputs
 }
@@ -1232,14 +1220,11 @@ async fn v1_register(
         .trim_start_matches('@')
         .to_ascii_lowercase();
     let existing_tok = extract_protocol_token(&headers);
-    let clean_idem = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(128)
-        .collect::<String>();
+    let clean_idem = match crate::router::extract_idempotency_key_header(&headers) {
+        Ok(Some(v)) => v.chars().take(128).collect::<String>(),
+        Ok(None) => String::new(),
+        Err(e) => return protocol_error_response(e),
+    };
 
     let burst_limit = std::env::var("AIWATCHDOGS_REGISTER_RATE_LIMIT")
         .ok()
@@ -1937,9 +1922,11 @@ async fn v1_claim(
         .as_ref()
         .map(|m| m.keys().filter(|k| k.as_str() != "*").cloned().collect())
         .unwrap_or_default();
-    let req_id = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
+    let idem_hdr = match crate::router::extract_idempotency_key_header(&headers) {
+        Ok(v) => v,
+        Err(e) => return protocol_error_response(e),
+    };
+    let req_id = idem_hdr
         .map(ToString::to_string)
         .or(req.request_id)
         .map(|s| s.trim().chars().take(128).collect::<String>())
@@ -2759,7 +2746,13 @@ fn build_protocol_submit_payload(
             for (k, v) in art {
                 if !matches!(
                     k.as_str(),
-                    "lease_id" | "outcome" | "submission_sha256" | "usage" | "whisper" | "metrics"
+                    "lease_id"
+                        | "outcome"
+                        | "submission_sha256"
+                        | "usage"
+                        | "whisper"
+                        | "metrics"
+                        | "idempotency_key"
                 ) {
                     submit_payload.entry(k.clone()).or_insert_with(|| v.clone());
                 }
@@ -2891,70 +2884,18 @@ async fn v1_submit(
         Err(e) => return protocol_error_response(e),
     };
 
-    let idem_owned = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().chars().take(128).collect::<String>())
-        .filter(|s| !s.is_empty());
+    let idem = match crate::router::extract_idempotency_key_header(&headers) {
+        Ok(v) => v,
+        Err(e) => return protocol_error_response(e),
+    };
+    // Desk verifies replays while the task is locked, including the canonical
+    // artifact hash and original protocol outcome in submit_payload.
     match state
         .desk
-        .submit_task(
-            &Value::Object(submit_payload),
-            tok.as_deref(),
-            idem_owned.as_deref(),
-        )
+        .submit_task(&Value::Object(submit_payload), tok.as_deref(), idem)
         .await
     {
         Ok(mut res) => {
-            // VB-L28: On idempotent replay, verify payload/outcome digest parity against stored
-            // `tasks.output_json` (rejecting divergent payloads with 409 Conflict) and preserve
-            // the original recorded `outcome`/`submission_sha256` instead of overwriting them.
-            let mut effective_outcome = raw_outcome.clone();
-            let mut effective_sha = canonical_body_sha.clone();
-            if idem_owned.is_some() {
-                let stored_out_opt = {
-                    let read = state.desk.db.read().await;
-                    read.query_opt(
-                        "SELECT output_json FROM tasks WHERE lease_id = ?",
-                        &[DbValue::from(lease_id.as_str())],
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|r| r.get_opt_str("output_json"))
-                };
-                if let Some(raw_out) = stored_out_opt {
-                    let stored_out = crate::db::loads_json(Some(&raw_out), json!({}));
-                    if let Some(orig_sha) = stored_out
-                        .get("submission_sha256")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !orig_sha.eq_ignore_ascii_case(&canonical_body_sha) {
-                            return protocol_error_response(HubError::with_code(
-                                StatusCode::CONFLICT,
-                                "idempotency_conflict",
-                                "Idempotency-Key was already used with a different submission artifact.",
-                            ));
-                        }
-                        effective_sha = orig_sha.to_string();
-                    }
-                    if let Some(orig_out) = stored_out
-                        .get("protocol_outcome")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !orig_out.eq_ignore_ascii_case(&raw_outcome) {
-                            return protocol_error_response(HubError::with_code(
-                                StatusCode::CONFLICT,
-                                "idempotency_conflict",
-                                "Idempotency-Key was already used with a different outcome.",
-                            ));
-                        }
-                        effective_outcome = orig_out.to_string();
-                    }
-                }
-            }
             let st = res
                 .get("finding_status")
                 .or_else(|| res.get("verification_status"))
@@ -2983,9 +2924,9 @@ async fn v1_submit(
                 m.entry("verdict".to_string())
                     .or_insert_with(|| json!(verdict));
                 m.entry("outcome".to_string())
-                    .or_insert_with(|| json!(effective_outcome));
+                    .or_insert_with(|| json!(raw_outcome));
                 m.entry("submission_sha256".to_string())
-                    .or_insert_with(|| json!(effective_sha));
+                    .or_insert_with(|| json!(canonical_body_sha));
             }
             protocol_json(StatusCode::OK, res, Some("no-store"))
         }
@@ -4951,6 +4892,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn evidence_digest_unit_inputs_and_templates_use_context_pins() {
+        let sha = "b".repeat(64);
+        let payload = json!({
+            "secondary_url":"https://www.indiabudget.gov.in/doc/b.pdf",
+            "secondary_expected_sha256":null, "context":{"secondary_expected_sha256":sha}
+        });
+        let inputs = extract_unit_inputs(&payload, "https://aiwatchdogs.in");
+        assert_eq!(inputs[0]["sha256"], sha);
+        let template = protocol_non_r1_submission_template("M5", "verify", &payload, None).unwrap();
+        assert!(template["verification"]["secondary_sha256"].is_string());
+    }
+
+    #[test]
+    fn nested_metric_template_preserves_shape_without_copying_answers() {
+        let detail = json!({"anomaly_metrics":{"lots":[{"amount":80,"id":"A"},{"amount":20,"id":"B"}],"values":[0.2,0.8]}});
+        for kind in ["verify", "adjudicate"] {
+            let template =
+                protocol_non_r1_submission_template("M5", kind, &json!({}), Some(&detail)).unwrap();
+            let fields = &template["verification"]["reproduced_metrics"];
+            assert_eq!(
+                fields["lots"],
+                json!([{"amount":0.0,"id":"<id>"},{"amount":0.0,"id":"<id>"}])
+            );
+            assert_eq!(fields["values"], json!([0.0, 0.0]));
+        }
+    }
+
     #[tokio::test]
     async fn v1_claim_emits_valid_submission_templates_scoped_diagnostics_and_listing_source() {
         let _attr_guard = crate::quorum::TestAttributionOverrideGuard::set(true);
@@ -5299,6 +5268,8 @@ mod tests {
         assert_eq!(st_s1, StatusCode::OK);
         let s1_tpl = &s1_json["unit"]["submission_template"];
         assert_eq!(s1_tpl["outcome"], json!("discovery"));
+        assert_eq!(s1_tpl["seed_outcomes"][0]["notes"], "");
+        assert!(s1_tpl["discovered_sources"][0]["page_count"].is_null());
         assert_eq!(
             s1_tpl["seed_outcomes"][0]["seed_url"],
             json!("https://cag.gov.in/en/audit-report/details/125861")
@@ -5418,7 +5389,7 @@ mod tests {
             "filled verify submission_template must pass v1_submit cleanly, got: {sub_json}"
         );
 
-        // 8. `/v1/projects` and `/v1/projects/{slug}` expose `listing_source`, `P30` auto code,
+        // 8. `/v1/projects` and `/v1/projects/{slug}` expose `listing_source`, a distinct auto code,
         // and short `s-maxage=5` Cache-Control!
         state.read_cache.clear();
         let (st_list, cc_list, _, list_json) = send(
@@ -5436,7 +5407,11 @@ mod tests {
         let p_auto = projs.iter().find(|p| p["slug"] == "m-other-auto").unwrap();
         assert_eq!(p_man["listing_source"], json!("manual"));
         assert_eq!(p_auto["listing_source"], json!("auto"));
-        assert_eq!(p_auto["project_code"], json!("P30"));
+        let expected_code = format!(
+            "P{}",
+            aiwatchdogs_projects::CANONICAL_PROJECT_CODES.len() + 1
+        );
+        assert_eq!(p_auto["project_code"], expected_code);
 
         let (st_p, cc_p, _, det_json) = send(
             Request::builder()
@@ -5449,7 +5424,7 @@ mod tests {
         assert_eq!(st_p, StatusCode::OK);
         assert!(cc_p.contains("s-maxage=5"));
         assert_eq!(det_json["listing_source"], json!("auto"));
-        assert_eq!(det_json["project_code"], json!("P30"));
+        assert_eq!(det_json["project_code"], expected_code);
     }
 
     #[test]

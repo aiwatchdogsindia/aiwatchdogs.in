@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
+use aiwatchdogs_core::numbers::is_valid_comma_grouping;
 use aiwatchdogs_core::safety::{scan_forbidden_terms, scrub_pii_in_value_with_tags};
 use aiwatchdogs_projects::SHA256_RE;
 use regex::Regex;
@@ -18,7 +19,7 @@ use crate::VerificationOutcome;
 
 pub const DEFAULT_ABS_TOLERANCE: f64 = 0.05;
 pub const DEFAULT_REL_TOLERANCE: f64 = 0.001;
-pub(crate) const MAX_EXTRACTION_ROWS: usize = 5000;
+pub(crate) use aiwatchdogs_projects::reading::MAX_EXTRACTION_ROWS;
 pub(crate) const MAX_FORBIDDEN_TERM_SCAN_DEPTH: usize = 32;
 pub(crate) const MAX_SANITIZE_DEPTH: usize = 32;
 
@@ -552,19 +553,6 @@ pub(crate) fn round2(val: f64) -> f64 {
         return val.round();
     }
     (val * 100.0).round() / 100.0
-}
-
-pub(crate) fn is_valid_comma_grouping(int_part: &str) -> bool {
-    let groups: Vec<&str> = int_part.split(',').collect();
-    if groups.len() < 2 || groups.iter().any(|g| g.is_empty()) {
-        return false;
-    }
-    let western = (1..=3).contains(&groups[0].len()) && groups[1..].iter().all(|g| g.len() == 3);
-    let indian = groups.len() >= 3
-        && (1..=2).contains(&groups[0].len())
-        && groups[1..groups.len() - 1].iter().all(|g| g.len() == 2)
-        && groups[groups.len() - 1].len() == 3;
-    western || indian
 }
 
 fn is_allowed_currency_prefix(before: &str) -> bool {
@@ -1561,23 +1549,21 @@ pub(crate) fn within_tol(observed: f64, expected: f64, abs_tol: f64, rel_tol: f6
 
 fn scale_token_to_multiplier(tok: &str) -> Option<f64> {
     let raw = tok.trim().trim_end_matches('.');
-    match raw {
-        "अरब" | "अरबों" => return Some(1_000_000_000.0),
-        "करोड़" | "करोड" | "करोड़ों" | "करोडों" => {
-            return Some(10_000_000.0)
-        }
-        "लाख" | "लाखों" => return Some(100_000.0),
-        "हजार" | "हज़ार" | "हजारों" | "हज़ारों" => {
-            return Some(1_000.0)
-        }
-        _ => {}
-    }
-    match raw.to_ascii_lowercase().as_str() {
-        "billion" | "billions" | "bn" => Some(1_000_000_000.0),
-        "crore" | "crores" | "cr" | "crs" => Some(10_000_000.0),
-        "million" | "millions" | "mn" => Some(1_000_000.0),
-        "lakh" | "lakhs" | "lac" | "lacs" => Some(100_000.0),
-        "thousand" | "thousands" => Some(1_000.0),
+    UNIT_SCALE_MULTIPLIERS
+        .iter()
+        .find_map(|&(word, multiplier)| raw.eq_ignore_ascii_case(word).then_some(multiplier))
+}
+
+fn compound_scale(first: &str, second: &str) -> Option<f64> {
+    match (
+        scale_token_to_multiplier(first),
+        is_hundred_token(first),
+        scale_token_to_multiplier(second),
+    ) {
+        (Some(1e5), _, Some(1e7)) => Some(1e12), // lakh crore
+        (Some(1e3), _, Some(1e7)) => Some(1e10), // thousand crore
+        (_, true, Some(1e7)) => Some(1e9),       // hundred crore
+        (_, true, Some(1e5)) => Some(1e7),       // hundred lakh
         _ => None,
     }
 }
@@ -1867,15 +1853,6 @@ pub fn try_unit_to_inr_multiplier(unit: &str) -> Option<f64> {
         .filter(|t| !t.is_empty())
         .collect();
 
-    let exact_scale = |tok: &str| -> Option<f64> {
-        for &(exact, mult) in UNIT_SCALE_MULTIPLIERS {
-            if tok == exact {
-                return Some(mult);
-            }
-        }
-        None
-    };
-
     // Scan tokens left-to-right, combining recognized compound Indian scale pairs and rejecting
     // conflicting or unrecognized multi-scale phrases (`VB-H34`).
     let mut matched_scales: Vec<f64> = Vec::new();
@@ -1883,29 +1860,13 @@ pub fn try_unit_to_inr_multiplier(unit: &str) -> Option<f64> {
     while idx < tokens.len() {
         let tok = tokens[idx];
         if idx + 1 < tokens.len() {
-            let next_tok = tokens[idx + 1];
-            let compound = match (
-                exact_scale(tok),
-                is_hundred_token(tok),
-                exact_scale(next_tok),
-            ) {
-                (Some(100_000.0), _, Some(10_000_000.0)) => {
-                    Some(1_000_000_000_000.0) // lakh crore = 1e12
-                }
-                (Some(1_000.0), _, Some(10_000_000.0)) => {
-                    Some(10_000_000_000.0) // thousand crore = 1e10
-                }
-                (_, true, Some(10_000_000.0)) => Some(1_000_000_000.0), // hundred crore = 1e9
-                (_, true, Some(100_000.0)) => Some(10_000_000.0),       // hundred lakh = 1e7
-                _ => None,
-            };
-            if let Some(cmult) = compound {
+            if let Some(cmult) = compound_scale(tok, tokens[idx + 1]) {
                 matched_scales.push(cmult);
                 idx += 2;
                 continue;
             }
         }
-        if let Some(m) = exact_scale(tok) {
+        if let Some(m) = scale_token_to_multiplier(tok) {
             matched_scales.push(m);
         }
         idx += 1;
@@ -1937,6 +1898,88 @@ pub fn try_unit_to_inr_multiplier(unit: &str) -> Option<f64> {
         return Some(1.0);
     }
     None
+}
+
+fn collapse_parenthesized_plurals(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"(s)") && i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            out.push('s');
+            i += 3;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Parse a dedicated amount-unit cell. A prose header may have other
+/// text, but a unit cell such as "USD millions" or "INR per person"
+/// cannot establish an INR amount. Keep the reading and import scales in sync.
+pub fn try_amount_unit_cell(unit: &str) -> Option<f64> {
+    let unit = unit.trim();
+    if unit.is_empty() || unit.len() > 256 {
+        return None;
+    }
+    let lowered = unit.to_lowercase();
+    let collapsed = collapse_parenthesized_plurals(&lowered);
+    let has_thousand_marker =
+        UNIT_THOUSAND_MARKER_RE.is_match(unit) || UNIT_THOUSAND_MARKER_RE.is_match(&collapsed);
+    let normalized = collapsed.replace('₹', " inr ");
+    let mut currency = false;
+    let mut scales: Vec<(usize, &str, bool)> = Vec::new();
+    for (seg_idx, segment) in normalized.split(['/', ',', ':']).enumerate() {
+        for token in segment.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | '-' | '\u{2013}' | '\u{2014}' | '(' | ')' | '[' | ']'
+                )
+        }) {
+            if matches!(token, "" | "in" | "amount" | "amounts" | "figures" | "में") {
+                continue;
+            }
+            if UNIT_BASE_CURRENCY_MARKERS.contains(&token) {
+                currency = true;
+            } else if scale_token_to_multiplier(token).is_some() || is_hundred_token(token) {
+                if scale_token_to_multiplier(token) == Some(1_000.0)
+                    && scales
+                        .last()
+                        .is_some_and(|&(_, prev, from_zero)| from_zero && prev == "thousand")
+                {
+                    // Equivalent explicit annotation like `(000) Thousands`.
+                    scales.pop();
+                }
+                scales.push((seg_idx, token, false));
+            } else if token.contains("000")
+                && has_thousand_marker
+                && token
+                    .trim_matches(['’', '‘', '′', '\'', '`', '\u{02bc}', 's'])
+                    .eq("000")
+            {
+                if scales
+                    .last()
+                    .is_some_and(|&(_, prev, _)| scale_token_to_multiplier(prev) == Some(1_000.0))
+                {
+                    // Equivalent parenthesized notation like `Thousands (000)` or `Thousands ('000)`.
+                    continue;
+                }
+                scales.push((seg_idx, "thousand", true));
+            } else {
+                return None;
+            }
+        }
+    }
+    match scales.as_slice() {
+        [] => currency.then_some(1.0),
+        [(_, scale, _)] => scale_token_to_multiplier(scale),
+        [(seg1, first, _), (seg2, second, _)] if seg1 == seg2 => compound_scale(first, second),
+        _ => None,
+    }
 }
 
 /// Map an Indian currency unit string (`rupee`/`thousand`/`lakh`/`million`/`crore`/`billion`) to
@@ -2335,7 +2378,7 @@ fn build_outcome(
 fn parse_pos_page(val: Option<&Value>) -> Option<usize> {
     match val {
         Some(Value::Number(n)) => n
-            .as_u64()
+            .as_i64()
             .filter(|&v| v >= 1)
             .and_then(|v| usize::try_from(v).ok()),
         _ => None,
@@ -2386,6 +2429,104 @@ fn is_percent_or_ratio_col(col_key: &str) -> bool {
         || kl.ends_with("_rate")
 }
 
+fn is_benign_empty_alias(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::Array(arr) => arr.is_empty(),
+        _ => false,
+    }
+}
+
+/// Resolve the legacy names for the row list once, without silently
+/// discarding any part of a submission before computing reader agreement.
+pub fn normalize_reading_rows(extraction: &mut Value) -> Result<(), String> {
+    let obj = extraction
+        .as_object_mut()
+        .ok_or("Reading extraction must be a JSON object.")?;
+    if obj
+        .get("no_qualifying_records")
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+    {
+        return Err("'no_qualifying_records' must be a boolean.".into());
+    }
+    for key in ["page", "evidence_page"] {
+        if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+            if parse_pos_page(Some(val)).is_none() {
+                return Err(format!("'{key}' must be a positive integer."));
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    validate_pages_array(obj, None, &mut errors);
+    if let Some(error) = errors.into_iter().next() {
+        return Err(error);
+    }
+    for key in ["records", "sections", "findings"] {
+        if let Some(alias_val) = obj.remove(key) {
+            if obj.contains_key("rows") {
+                if is_benign_empty_alias(&alias_val) {
+                    continue;
+                }
+                if obj.get("rows").is_some_and(Value::is_null) {
+                    obj.insert("rows".into(), alias_val);
+                    continue;
+                }
+                return Err(format!(
+                    "Ambiguous reading extraction: supply 'rows' or '{key}', not both."
+                ));
+            }
+            if !alias_val.is_null() {
+                obj.insert("rows".into(), alias_val);
+            }
+        }
+    }
+    let no_qualifying = obj.get("no_qualifying_records").and_then(Value::as_bool) == Some(true);
+    let Some(raw) = obj.get("rows") else {
+        return Ok(());
+    };
+    if raw.is_null() && no_qualifying {
+        obj.remove("rows");
+        return Ok(());
+    }
+    let rows = raw.as_array().ok_or("'rows' must be an array.")?;
+    if rows.len() > MAX_EXTRACTION_ROWS {
+        return Err(format!(
+            "Submission exceeds maximum {MAX_EXTRACTION_ROWS} rows per document."
+        ));
+    }
+    if !rows.is_empty() && no_qualifying {
+        return Err("no_qualifying_records=true cannot be combined with non-empty 'rows'.".into());
+    }
+    for (idx, row) in rows.iter().enumerate() {
+        if row.as_object().is_none_or(Map::is_empty) {
+            return Err(format!("rows[{idx}] must be a non-empty object."));
+        }
+        if let Some(page_val) = row.get("page").filter(|v| !v.is_null()) {
+            if parse_pos_page(Some(page_val)).is_none() {
+                return Err(format!(
+                    "rows[{idx}].page must be a positive integer (>= 1)."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reading_shape_failure(mut checks: Map<String, Value>, message: String) -> VerificationOutcome {
+    checks.insert("schema_fields".into(), json!("fail"));
+    build_outcome(
+        false,
+        "rejected",
+        checks,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        vec![message],
+        Vec::new(),
+        None,
+        Value::Null,
+    )
+}
+
 /// Return `true` when an R1 extraction explicitly declares that the verified document
 /// contains no rows matching the project's extraction schema (`no_qualifying_records: true`).
 pub fn is_no_qualifying_records_extraction(submission: &Value) -> bool {
@@ -2397,7 +2538,7 @@ pub fn is_no_qualifying_records_extraction(submission: &Value) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn unwrap_extraction_wrapper(submission: &Value) -> Value {
+pub(crate) fn unwrap_extraction_wrapper(submission: &Value) -> &Value {
     if let Some(obj) = submission.as_object() {
         let has_payload_keys = obj.contains_key("rows")
             || obj.contains_key("sections")
@@ -2407,11 +2548,11 @@ pub(crate) fn unwrap_extraction_wrapper(submission: &Value) -> Value {
             || obj.contains_key("no_qualifying_records");
         if !has_payload_keys {
             if let Some(inner) = obj.get("extraction").filter(|v| v.is_object()) {
-                return inner.clone();
+                return inner;
             }
         }
     }
-    submission.clone()
+    submission
 }
 
 /// Deterministically verify an AI-extracted Union Budget SBE table submission.
@@ -2466,7 +2607,10 @@ pub fn verify_budget_extraction(
             );
         }
     };
-    let clean_sub = unwrap_extraction_wrapper(&sanitized);
+    let mut clean_sub = unwrap_extraction_wrapper(&sanitized).clone();
+    if let Err(msg) = normalize_reading_rows(&mut clean_sub) {
+        return reading_shape_failure(checks, msg);
+    }
     verify_budget_extraction_sanitized(&clean_sub, page_texts, context)
 }
 
@@ -3576,7 +3720,10 @@ pub fn verify_document_extraction(
             );
         }
     };
-    let clean_sub = unwrap_extraction_wrapper(&sanitized);
+    let mut clean_sub = unwrap_extraction_wrapper(&sanitized).clone();
+    if let Err(msg) = normalize_reading_rows(&mut clean_sub) {
+        return reading_shape_failure(checks, msg);
+    }
 
     if opts.document_type == "union_budget_sbe" {
         let mut res = verify_budget_extraction_sanitized(&clean_sub, page_texts, context);
@@ -3625,6 +3772,8 @@ pub fn verify_document_extraction(
                 for req in &opts.required_fields {
                     let missing = match row.get(req) {
                         None | Some(Value::Null) => true,
+                        Some(Value::Array(a)) => a.is_empty(),
+                        Some(Value::Object(o)) => o.is_empty(),
                         Some(Value::String(s)) => s.trim().is_empty(),
                         _ => false,
                     };
@@ -4074,16 +4223,6 @@ pub fn verify_document_extraction(
     // grounded on evidence_page (verified against page_texts when text layer exists). Still goes
     // through independent dual-model corroboration on the Hub before clearing the document.
     if is_no_qualifying_sub {
-        if sub_obj
-            .get("rows")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-        {
-            checks.insert("schema_fields".into(), Value::String("fail".into()));
-            errors.push(
-                "no_qualifying_records=true cannot be combined with non-empty 'rows'.".into(),
-            );
-        }
         let expected_gt_nonzero = opts
             .expected_grand_total
             .is_some_and(|m| m.values().filter_map(to_float).any(|v| v.abs() > 1e-6));
@@ -4369,14 +4508,14 @@ pub fn verify_document_extraction(
                 && !printed_gt.contains_key(field)
                 && !expected_gt_keys.contains(field)
         };
-        let mut explicit_null_num_fields = 0usize;
         for rf in &opts.required_fields {
             if is_explicit_null_omitted_numeric(rf) {
-                explicit_null_num_fields += 1;
                 continue;
             }
             let missing = match row.get(rf) {
                 None | Some(Value::Null) => true,
+                Some(Value::Array(a)) => a.is_empty(),
+                Some(Value::Object(o)) => o.is_empty(),
                 Some(Value::String(s)) => s.trim().is_empty(),
                 _ => false,
             };
@@ -4469,7 +4608,11 @@ pub fn verify_document_extraction(
                 }
             }
         }
-        if explicit_null_num_fields > 0 && row_nums.is_empty() {
+        if !num_fields_set.is_empty()
+            && num_fields_set
+                .iter()
+                .all(|key| row.get(*key) == Some(&Value::Null))
+        {
             errors.push(format!(
                 "rows[{idx}] cannot set all numeric fields to null; at least one printed numeric field is required."
             ));
@@ -5081,6 +5224,67 @@ mod tests {
     use serde_json::json;
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn reading_shape_rejects_conflicting_empty_and_invalid_page_claims() {
+        let ctx = json!({"document_type":"public_record","expected_sha256":SHA_A});
+        let good = json!({"document_sha256":SHA_A, "no_qualifying_records":true,
+            "rows":[], "pages_checked":1,"page":1,"evidence_page":1,
+            "evidence_quote":"Roster of workshop attendees",
+            "no_qualifying_reason":"The document lists a training schedule only."});
+        assert!(verify_document_extraction(&good, &BTreeMap::new(), &ctx).accepted);
+        for (field, bad) in [
+            ("records", json!([{"label":"District A"}])),
+            ("rows", json!("empty")),
+            ("page", json!(0)),
+            ("evidence_page", json!("1")),
+        ] {
+            let mut sub = good.clone();
+            sub[field] = bad;
+            assert!(
+                !verify_document_extraction(&sub, &BTreeMap::new(), &ctx).accepted,
+                "{sub}"
+            );
+        }
+    }
+
+    #[test]
+    fn reading_shape_requires_an_actual_declared_number() {
+        let ctx = json!({"document_type":"public_record", "numeric_fields":["count","vacancies"]});
+        let mut sub = json!({"document_sha256":SHA_A,"page":1,"rows":[{
+            "label":"District A", "count":null, "vacancies":null, "extra":123,
+            "verbatim_quote":"District A totals table"
+        }]});
+        assert!(!verify_document_extraction(&sub, &BTreeMap::new(), &ctx).accepted);
+        sub["rows"][0]["count"] = json!(0);
+        assert!(verify_document_extraction(&sub, &BTreeMap::new(), &ctx).accepted);
+    }
+
+    #[test]
+    fn unit_cells_reject_rates_and_conflicting_currencies() {
+        for unit in [
+            "USD in millions",
+            "INR per day",
+            "crore / lakh",
+            "Rs. 50,000",
+            "Rs. million billion",
+            "hundred million",
+            "INR hundred",
+            "Rs. 0.000",
+        ] {
+            assert_eq!(try_amount_unit_cell(unit), None, "{unit}");
+        }
+        for (unit, scale) in [
+            ("Rs. (in 000)", 1e3),
+            ("Rupees", 1.),
+            ("₹ लाख", 1e5),
+            ("Rs in lakh crore", 1e12),
+            ("hundred lakh", 1e7),
+            ("INR bn", 1e9),
+        ] {
+            assert_eq!(try_amount_unit_cell(unit), Some(scale), "{unit}");
+        }
+    }
 
     #[test]
     fn unit_multipliers_cover_all_indian_scales_and_compound_headers() {
@@ -7485,5 +7689,111 @@ mod tests {
             "W3-AWD-M04 direct verify_budget_extraction must accept grounded unit='crore': {:?}",
             res_direct_crore.errors
         );
+    }
+
+    #[test]
+    fn normalize_reading_rows_allows_explicit_null_optional_fields_and_benign_aliases_pr270() {
+        let mut with_nulls = json!({
+            "no_qualifying_records": null,
+            "page": null,
+            "evidence_page": null,
+            "records": null,
+            "sections": [],
+            "findings": null,
+            "rows": [{
+                "page": null,
+                "label": "District A",
+                "count": 12
+            }]
+        });
+        assert!(
+            normalize_reading_rows(&mut with_nulls).is_ok(),
+            "explicit null optional fields and benign empty aliases must be accepted"
+        );
+        assert!(with_nulls.get("records").is_none());
+        assert!(with_nulls.get("sections").is_none());
+
+        // `rows: null` allowed when `no_qualifying_records: true`, still rejected otherwise.
+        let mut neg_null_rows = json!({
+            "no_qualifying_records": true,
+            "rows": null,
+            "page": null,
+            "evidence_page": 2
+        });
+        assert!(normalize_reading_rows(&mut neg_null_rows).is_ok());
+
+        let mut pos_null_rows = json!({
+            "no_qualifying_records": false,
+            "rows": null
+        });
+        assert!(normalize_reading_rows(&mut pos_null_rows).is_err());
+
+        // Non-empty alias alongside `rows` is still rejected as ambiguous.
+        let mut hidden = json!({
+            "rows": [],
+            "records": [{"label": "Hidden"}]
+        });
+        assert!(normalize_reading_rows(&mut hidden).is_err());
+
+        // Non-null invalid values for optional fields are still rejected.
+        let mut bad_page = json!({"rows": [{"label": "A", "page": 0}]});
+        assert!(normalize_reading_rows(&mut bad_page).is_err());
+        let mut bad_flag = json!({"no_qualifying_records": "yes", "rows": []});
+        assert!(normalize_reading_rows(&mut bad_flag).is_err());
+    }
+
+    #[test]
+    fn try_amount_unit_cell_handles_parenthesized_plurals_delimiters_backtick_and_hindi_pr325() {
+        for (unit, expected) in [
+            ("Lakh(s)", 1e5),
+            ("Crore(s)", 1e7),
+            ("Rs. in Lakh(s)", 1e5),
+            ("Rs. in Crore(s)", 1e7),
+            ("Thousands (000)", 1e3),
+            ("Rs. in Thousands (000)", 1e3),
+            ("Rs. in Thousands ('000)", 1e3),
+            ("Rs. `000", 1e3),
+            ("(`000)", 1e3),
+            ("Amount (Rs./Crore)", 1e7),
+            ("Rs. - Lakh", 1e5),
+            ("INR - Crores", 1e7),
+            ("Rs. in Lakh,", 1e5),
+            ("करोड़ में", 1e7),
+            ("लाख में", 1e5),
+            ("₹ लाख में", 1e5),
+            ("हज़ार में", 1e3),
+            ("Rs. in lakh crore", 1e12),
+            ("Amount (Rs./Lakh Crore)", 1e12),
+            ("Rs. in thousand crore", 1e10),
+            ("Rs. in hundred crore", 1e9),
+            ("Rs. in hundred lakh", 1e7),
+        ] {
+            assert_eq!(
+                try_amount_unit_cell(unit),
+                Some(expected),
+                "expected {expected} for unit {unit:?}"
+            );
+        }
+        // Negative controls must still fail closed.
+        for bad in [
+            "USD in millions",
+            "INR per day",
+            "crore / lakh",
+            "Rs. in lakh/crore",
+            "lakh/crore",
+            "thousand/lakh",
+            "thousand/crore",
+            "crore/lakh",
+            "Rs. in hundred/crore",
+            "Rs. 50,000",
+            "Rs. 0.000",
+            "INR (s)",
+        ] {
+            assert_eq!(
+                try_amount_unit_cell(bad),
+                None,
+                "invalid unit must remain None: {bad:?}"
+            );
+        }
     }
 }

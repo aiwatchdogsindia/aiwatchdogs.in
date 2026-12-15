@@ -1,3 +1,4 @@
+import { findingReview, isRtiHeld, rtiHoldKind } from '../lib/findingReview';
 import {
   AlertTriangle,
   Check,
@@ -21,7 +22,7 @@ import { AgentBadge, isKnownAgent, ProviderModelBadge } from './AgentLogos';
 import { VoteButtons } from './VoteButtons';
 import { api } from '../api/client';
 import { useDialogFocus } from '../hooks/useDialogFocus';
-import { getEditorialStatusTag, getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
+import { getEditorialStatusTag, getFindingDisplayTag, getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
 import { Link } from '../router';
 import type { Citation, FindingItem, RtiDraft, VerificationCheckState } from '../types';
 import {
@@ -30,10 +31,13 @@ import {
   downloadTextFile,
   extractAssuranceMetrics,
   extractAuditingGovernmentExamsMetrics,
+  custodyCompensation,
   extractInnocentButLockedUpMetrics,
+  normalizeCustodyEvidence,
   extractOnlyOneBidMetrics,
   extractSovereignLiesMetrics,
   formatAcquittalOrderType,
+  assuranceTiming,
   formatAssuranceStatus,
   formatBytes,
   formatCandidateCountCompact,
@@ -63,8 +67,12 @@ import {
   formatWalkbackMechanism,
   isOfficialGovUrl,
   resolveCitationHref,
+  isVerifiedStatus,
+  publishedSchemeExposure,
   resolveFindingDrawerMetric,
   safeExternalUrl,
+  sanitizeSchemeElapsedDays,
+  sanitizeSchemeExposureBasis,
 } from '../utils';
 import { useToast } from './Toast';
 
@@ -312,8 +320,10 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     }
   };
 
+  const rtiHold = rtiHoldKind(finding, rtiDraft);
+  const isRtiOnEditorialHold = rtiHold !== null;
   const handleGenerateRti = async () => {
-    if (!finding) return;
+    if (!finding || isRtiOnEditorialHold) return;
     const trimmedAuthority = rtiAuthority.trim();
     if (trimmedAuthority.length > 160) {
       toast('Target Public Authority must be 160 characters or fewer.');
@@ -344,6 +354,10 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
         return;
       }
       setRtiDraft(draft);
+      if (isRtiHeld(finding, draft)) {
+        toast('The hub placed this draft on hold.');
+        return;
+      }
       if (!shouldSendOverride && draft.public_authority) {
         const nextDefault = draft.public_authority.slice(0, 160);
         setDefaultRtiAuthority(nextDefault);
@@ -378,15 +392,14 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     }
   };
 
-  const isRtiOnEditorialHold = Boolean(
-    rtiDraft &&
-      (rtiDraft.status === 'editorial_hold' || rtiDraft.editorial_hold || rtiDraft.filing_blocked),
-  );
-
   const handleCopyRti = () => {
     if (!rtiDraft) return;
     if (isRtiOnEditorialHold) {
-      toast('RTI copy is disabled while this draft is under editorial hold.');
+      toast(
+        rtiHold === 'disputed'
+          ? 'RTI copy is disabled while this finding is disputed in peer review.'
+          : 'RTI copy is disabled while this draft is under editorial hold.',
+      );
       return;
     }
     const notice = rtiDraft.editorial_warning?.trim();
@@ -400,7 +413,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const handleDownloadRti = () => {
     if (!rtiDraft || !finding) return;
     if (isRtiOnEditorialHold) {
-      toast('RTI download is disabled while this draft is under editorial hold.');
+      toast(
+        rtiHold === 'disputed'
+          ? 'RTI download is disabled while this finding is disputed in peer review.'
+          : 'RTI download is disabled while this draft is under editorial hold.',
+      );
       return;
     }
     const kind = resolveRtiJurisdictionKind(rtiDraft, finding);
@@ -446,26 +463,18 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     toast('Downloaded RTI draft (.txt)');
   };
 
-  const sm = finding ? getFindingTag(finding.status) : null;
+  const sm = finding ? getFindingDisplayTag(finding) : null;
   const workTag = finding ? getWorkTypeTag(undefined, finding.methodology_code) : null;
-  const confirmCount =
-    finding?.reproduction_summary?.computational_confirm_count ??
-    finding?.confirm_count ??
-    finding?.verifications?.filter((v) => v.verdict === 'confirm' && !v.stale).length ??
-    0;
+  const {
+    confirmCount,
+    required: requiredQuorum,
+    pendingCorrection: isCorrectedPendingQuorum,
+    stale: staleQuorum,
+  } = findingReview(finding);
   const editorialReviewCount =
     finding?.reproduction_summary?.editorial_review_count ??
     finding?.verifications?.filter((v) => formatReviewKindLabel(v.review_kind).isEditorial).length ??
     0;
-  const requiredQuorum =
-    finding?.reproduction_summary?.required_quorum ?? finding?.required_quorum ?? 3;
-  const isCorrectedPendingQuorum = Boolean(
-    finding &&
-      finding.status === 'corrected' &&
-      (Boolean(finding.quorum_stale) ||
-        Boolean(finding.reproduction_summary?.quorum_stale) ||
-        confirmCount < requiredQuorum),
-  );
   const methodMeta = finding ? METHODOLOGY_DESCRIPTIONS[finding.methodology_code] : null;
   const isQuarantined = Boolean(finding?.quarantined || finding?.status === 'quarantined');
   const hasEditorialNotice = Boolean(
@@ -504,6 +513,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const p6Status = p6Record?.recordedStatus
     ? formatAssuranceStatus(p6Record.recordedStatus)
     : null;
+  const p6Timing = assuranceTiming(p6Status?.key, p6Record?.daysElapsed, p6Record?.fulfillmentDays);
   const p7Record =
     finding?.methodology_code === 'P7' && !isQuarantined
       ? extractOnlyOneBidMetrics(finding.anomaly_metrics)
@@ -520,7 +530,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
 
   const p8Record =
     finding?.methodology_code === 'P8' && !isQuarantined
-      ? extractSovereignLiesMetrics(finding.anomaly_metrics)
+      ? extractSovereignLiesMetrics(finding.anomaly_metrics, finding.monetary_exposure_inr)
       : null;
   const p8Mechanism =
     p8Record && (p8Record.walkbackMechanism || p8Record.signalCategory)
@@ -543,11 +553,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     ? formatElapsedPromiseSpan(p8Record.daysFromPromiseToWalkback)
     : null;
   const p8PublishedExposure =
-    finding && finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-      ? finding.monetary_exposure_inr
-      : p8Record?.estimatedExposureInr != null && p8Record.estimatedExposureInr > 0
-        ? p8Record.estimatedExposureInr
-        : null;
+    finding?.methodology_code === 'P8' && !isQuarantined
+      ? publishedSchemeExposure(finding)
+      : null;
+  const p8ExposureBasis =
+    finding?.methodology_code === 'P8' && !isQuarantined
+      ? (p8Record?.exposureBasis ?? sanitizeSchemeExposureBasis(finding, p8PublishedExposure))
+      : null;
   const p8PromiseCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'original_promise' || r === 'promise_document';
@@ -625,12 +637,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     ? formatChainStatus(p10Record.chainStatus, p10Record.stagesVerifiedCount)
     : null;
   const p10OverrunLabel = p10Record ? formatOverrunDays(p10Record.overrunDays) : null;
-  const p10Compensation =
-    p10Record?.compensationInr != null && p10Record.compensationInr > 0
-      ? p10Record.compensationInr
-      : finding && finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-        ? finding.monetary_exposure_inr
-        : null;
+  const p10Compensation = finding && p10Record
+    ? custodyCompensation(finding, p10Record)
+    : null;
   const p10OrderCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'acquittal_and_custody_order' || r === 'acquittal_order_document';
@@ -653,8 +662,26 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const p10ContemptSha = p10ContemptCit?.sha256 || prov?.secondary_sha256 || prov?.observed_sha256 || null;
 
   const drawerMetric = finding ? resolveFindingDrawerMetric(finding) : null;
+  // Retain the diagnostic fields supplied by the engine. Apply the same
+  // evidence checks to existing display keys without adding inferred ones.
+  const custodyMetrics: Record<string, unknown> | null =
+    (p10Record || (finding?.methodology_code === 'P10' && !isQuarantined)) && finding?.anomaly_metrics
+      ? normalizeCustodyEvidence(finding.anomaly_metrics)
+      : null;
+  const schemeMetrics: Record<string, unknown> | null =
+    finding?.methodology_code === 'P8' && !isQuarantined ? {
+      ...finding.anomaly_metrics,
+      estimated_exposure_inr: p8PublishedExposure,
+      exposure_basis: p8ExposureBasis,
+      days_from_promise_to_walkback:
+        p8Record != null
+          ? p8Record.daysFromPromiseToWalkback
+          : sanitizeSchemeElapsedDays(finding.anomaly_metrics),
+    } : null;
   const displayMetricEntries = finding
-    ? Object.entries(finding.anomaly_metrics ?? {}).filter(
+    ? Object.entries(finding.anomaly_metrics ?? {}).map(([key, value]) =>
+        [key, custodyMetrics ? custodyMetrics[key] : schemeMetrics ? schemeMetrics[key] : value] as const,
+      ).filter(
         ([k]) =>
           !(
             (p6Record && (k === 'original_promise' || k === 'followup_answer')) ||
@@ -677,6 +704,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       )
     : [];
 
+  const hasRtiDraftBody = Boolean(
+    rtiDraft && rtiDraft.status !== 'quarantined' && rtiDraft.body_text.trim().length > 0,
+  );
   const rtiJurisdictionKind = resolveRtiJurisdictionKind(rtiDraft, finding);
   const isStateRti = rtiJurisdictionKind === 'state';
   const isUnresolvedRti = rtiJurisdictionKind === 'unresolved';
@@ -982,10 +1012,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {p6Record.promiseDate && (
                               <span className="tag-mono tabular">Promised {p6Record.promiseDate}</span>
                             )}
-                            {p6Record.daysElapsed != null && (
-                              <span className="tag-mono tabular">
-                                {p6Record.daysElapsed.toLocaleString('en-IN')} days elapsed
-                              </span>
+                            {p6Timing && (
+                              <span className="tag-mono tabular">{p6Timing.description}</span>
                             )}
                           </div>
                         </div>
@@ -1021,15 +1049,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           <div className="drawer-p6-step-kicker">02 · Recorded Status</div>
                           <div className="drawer-p6-status-row">
                             {p6Status && <span className={p6Status.chipClass}>{p6Status.label}</span>}
-                            {p6Record.daysElapsed != null && (
-                              <span className="tabular drawer-p6-status-detail">
-                                {p6Record.daysElapsed.toLocaleString('en-IN')} days since assurance
-                              </span>
-                            )}
-                            {p6Record.fulfillmentDays != null && (
-                              <span className="tabular drawer-p6-status-detail">
-                                Fulfilled in {p6Record.fulfillmentDays.toLocaleString('en-IN')} days
-                              </span>
+                            {p6Timing && (
+                              <span className="tabular drawer-p6-status-detail">{p6Timing.description}</span>
                             )}
                           </div>
                           {(p6Record.extensionsCount != null && p6Record.extensionsCount > 0) ||
@@ -1330,7 +1351,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             Sovereign Scheme Dossier · Original Promise vs. Subsequent Revision
                           </div>
                           <div className="drawer-p6-meta">
-                            {p8Record.isSgbAnchor && (
+                            {p8Record.isSgbAnchor && isVerifiedStatus(finding.status) && (
                               <span className="p8-sgb-chip">SGB Flagship Anchor</span>
                             )}
                             {p8Jurisdiction && (
@@ -1437,8 +1458,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               <span className="drawer-p8-delta-val">
                                 {formatInr(p8PublishedExposure)}
                               </span>
-                              {p8Record.exposureBasis && (
-                                <span className="drawer-p8-delta-sub">{p8Record.exposureBasis}</span>
+                              {p8ExposureBasis && (
+                                <span className="drawer-p8-delta-sub">{p8ExposureBasis}</span>
                               )}
                             </div>
                           )}
@@ -1997,7 +2018,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               : 'Acquittal / Release Order'}
                           </span>
                           <span className="drawer-p8-delta-val">
-                            {p10Record.acquittalOrderDate || p10Record.documentDate || 'Recorded'}
+                            {p10Record.acquittalOrderDate || 'Date unconfirmed'}
                           </span>
                           {p10Record.acquittalCaseNumber && (
                             <span className="drawer-p8-delta-sub font-mono">
@@ -2015,9 +2036,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           <span className="drawer-p8-delta-val">
                             {p10OverrunLabel && (p10Record.overrunDays ?? 0) > 0
                               ? `+${p10OverrunLabel}`
-                              : p10Mechanism?.isCleared
-                                ? 'Timely (0 days)'
-                                : p10Record.overrunWindow || 'Documented delay'}
+                              : p10Record.overrunDays === 0
+                                ? '0 days'
+                                : 'Duration unconfirmed'}
                           </span>
                           {p10Record.overrunWindow && (p10Record.overrunDays ?? 0) > 0 && (
                             <span className="drawer-p8-delta-sub">{p10Record.overrunWindow}</span>
@@ -2030,8 +2051,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {p10Record.releaseDate
                               ? p10Record.releaseDate
                               : p10Record.releaseVerified
-                                ? 'Verified Released'
-                                : 'Status Logged'}
+                                ? 'Release verified'
+                                : 'Unconfirmed'}
                           </span>
                           {p10Record.contemptCaseNumber && (
                             <span className="drawer-p8-delta-sub font-mono">
@@ -2066,7 +2087,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             <span className="p10-stage-title">
                               {p10Record.acquittalOrderType
                                 ? formatAcquittalOrderType(p10Record.acquittalOrderType)
-                                : 'Acquitted / Release Order'}
+                                : 'Court order'}
                             </span>
                           </div>
                           {p10Record.acquittalOrderDate && (
@@ -2077,7 +2098,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           <p className="p10-stage-primary">
                             {[p10Record.acquittalCourt, p10Record.acquittalCaseNumber]
                               .filter(Boolean)
-                              .join(' · ') || 'Judicial release or acquittal order verified in official record.'}
+                              .join(' · ') || (p10Record.stage1AcquittalVerified ? 'Court order verified.' : 'Court order unconfirmed.')}
                           </p>
                           {p10Record.acquittalQuote && (
                             <blockquote className="p10-stage-quote">
@@ -2095,7 +2116,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         >
                           <div className="p10-stage-head">
                             <span className="p10-stage-num font-mono" aria-hidden="true">2</span>
-                            <span className="p10-stage-title">Held in Prison</span>
+                            <span className="p10-stage-title">Custody</span>
                           </div>
                           {p10OverrunLabel && (p10Record.overrunDays ?? 0) > 0 && (
                             <span className="p10-stage-badge p10-stage-badge--s2 tabular">
@@ -2106,9 +2127,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {[p10Record.prisonName, p10Record.custodyAuthority]
                               .filter(Boolean)
                               .join(' · ') ||
-                              (p10Mechanism?.isCleared
-                                ? 'Timely release verified without post-acquittal custody overrun.'
-                                : 'Continued custody following judicial release order.')}
+                              (p10Record.stage2ContinuedDetentionVerified
+                                ? 'Continued custody after the court order.'
+                                : 'Continued custody unconfirmed.')}
                           </p>
                           {p10Record.nonReleaseReason && (
                             <p className="p10-stage-sub">
@@ -2126,7 +2147,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         >
                           <div className="p10-stage-head">
                             <span className="p10-stage-num font-mono" aria-hidden="true">3</span>
-                            <span className="p10-stage-title">Contempt Filed</span>
+                            <span className="p10-stage-title">Court action</span>
                           </div>
                           {(p10Record.contemptOrderDate || p10Record.contemptFilingDate) && (
                             <span className="p10-stage-badge p10-stage-badge--s3 tabular">
@@ -2139,9 +2160,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             {[p10Record.contemptCourt, p10Record.contemptCaseNumber]
                               .filter(Boolean)
                               .join(' · ') ||
-                              (p10Mechanism?.isCleared
-                                ? 'No contempt proceedings required (timely release).'
-                                : 'Contempt / habeas corpus compliance action recorded.')}
+                              (p10Record.stage3ContemptVerified
+                                ? 'Court action recorded.'
+                                : 'No separate proceeding confirmed.')}
                           </p>
                           {p10Record.contemptQuote && (
                             <blockquote className="p10-stage-quote">
@@ -2159,7 +2180,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         >
                           <div className="p10-stage-head">
                             <span className="p10-stage-num font-mono" aria-hidden="true">4</span>
-                            <span className="p10-stage-title">Released &amp; Directions</span>
+                            <span className="p10-stage-title">Release and directions</span>
                           </div>
                           {p10Record.releaseDate && (
                             <span className="p10-stage-badge p10-stage-badge--s4 tabular">
@@ -2169,7 +2190,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           <p className="p10-stage-primary">
                             {p10Record.releaseVerified
                               ? 'Release verified in official primary record.'
-                              : 'Release status logged from primary institutional record.'}
+                              : 'Release unconfirmed.'}
                             {p10Compensation != null ? ` Compensation ordered: ${formatInr(p10Compensation)}.` : ''}
                           </p>
                           {p10Record.judicialDirectionSummary && (
@@ -2773,7 +2794,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             </span>
                           </span>
                         ) : (
-                          <span className={confirmCount >= requiredQuorum ? 'badge badge-verified' : 'badge badge-review'}>
+                          <span className={!staleQuorum && confirmCount >= requiredQuorum ? 'badge badge-verified' : 'badge badge-review'}>
                             <ShieldCheck size={12} />
                             <span>
                               Computational: {confirmCount}/{requiredQuorum}
@@ -2900,13 +2921,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       </div>
 
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {rtiDraft?.is_preview && (
+                        {hasRtiDraftBody && rtiDraft?.is_preview && (
                           <span className="badge badge-review">Preview only</span>
                         )}
-                        {rtiDraft?.version != null && (
+                        {hasRtiDraftBody && rtiDraft?.version != null && (
                           <span className="tag-mono">v{rtiDraft.version}</span>
                         )}
-                        {rtiDraft && (
+                        {hasRtiDraftBody && rtiDraft && !isRtiOnEditorialHold && (
                           <span
                             className={`font-mono tabular ${
                               rtiDraft.word_count <= 500 ? 'badge badge-verified' : 'badge badge-disputed'
@@ -2918,7 +2939,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       </div>
                     </div>
 
-                    {(hasEditorialNotice || rtiDraft?.editorial_warning || rtiDraft?.status === 'editorial_hold' || isRtiOnEditorialHold) && (
+                    {(hasEditorialNotice || rtiDraft?.editorial_warning || isRtiOnEditorialHold) && (
                       <div
                         role="alert"
                         style={{
@@ -2932,51 +2953,58 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         }}
                       >
                         <strong>
-                          {rtiDraft?.status === 'editorial_hold' || isRtiOnEditorialHold
+                          {rtiHold === 'editorial'
                             ? 'Editorial Hold:'
-                            : 'Editorial Caution:'}
+                            : rtiHold === 'disputed'
+                              ? 'Peer Dispute Hold:'
+                              : 'Editorial Caution:'}
                         </strong>{' '}
                         {rtiDraft?.editorial_warning ||
-                          (rtiDraft?.status === 'editorial_hold' || isRtiOnEditorialHold
-                            ? 'This RTI draft is currently on editorial hold pending revised verified figures. Copy and download are disabled — do not file until the updated dossier is finalized.'
-                            : 'This dossier carries an active editorial review or correction notice. Read the Correction History above before filing any RTI based on this record.')}
+                          (rtiHold === 'editorial'
+                            ? 'This record is on hold. Draft generation, copy and download are unavailable until the review is resolved.'
+                            : rtiHold === 'disputed'
+                              ? 'This finding is disputed in peer review. Draft generation, copy and download are unavailable until the dispute is resolved.'
+                              : 'This dossier carries an active editorial review or correction notice. Read the Correction History above before filing any RTI based on this record.')}
                       </div>
                     )}
 
-                    <div className="drawer-rti-form">
-                      <input
-                        type="text"
-                        className="input-field drawer-rti-input"
-                        value={rtiAuthority}
-                        onChange={(e) => {
-                          const nextVal = e.target.value;
-                          setRtiAuthority(nextVal);
-                          setRtiAuthorityEdited(nextVal.trim() !== defaultRtiAuthority.trim());
-                        }}
-                        placeholder="Target Public Authority / Ministry (optional personal override)"
-                        aria-label="Target Public Authority"
-                        maxLength={160}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-rti drawer-rti-submit"
-                        onClick={handleGenerateRti}
-                        disabled={rtiLoading}
-                      >
-                        <FileText size={14} />
-                        <span>
-                          {rtiLoading
-                            ? 'Drafting…'
-                            : rtiAuthorityEdited && rtiAuthority.trim() !== defaultRtiAuthority.trim()
-                              ? 'Preview Personal Draft'
-                              : rtiDraft
-                                ? 'Refresh Draft'
-                                : 'Generate RTI Act 2005 Draft'}
-                        </span>
-                      </button>
-                    </div>
+                    {!isRtiOnEditorialHold && (
+                      <div className="drawer-rti-form">
+                        <input
+                          type="text"
+                          className="input-field drawer-rti-input"
+                          value={rtiAuthority}
+                          disabled={rtiLoading}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            setRtiAuthority(nextVal);
+                            setRtiAuthorityEdited(nextVal.trim() !== defaultRtiAuthority.trim());
+                          }}
+                          placeholder="Target Public Authority / Ministry (optional personal override)"
+                          aria-label="Target Public Authority"
+                          maxLength={160}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-rti drawer-rti-submit"
+                          onClick={handleGenerateRti}
+                          disabled={rtiLoading}
+                        >
+                          <FileText size={14} />
+                          <span>
+                            {rtiLoading
+                              ? 'Drafting…'
+                              : rtiAuthorityEdited && rtiAuthority.trim() !== defaultRtiAuthority.trim()
+                                ? 'Preview Personal Draft'
+                                : hasRtiDraftBody
+                                  ? 'Refresh Draft'
+                                  : 'Generate RTI Act 2005 Draft'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
 
-                    {rtiDraft ? (
+                    {hasRtiDraftBody && rtiDraft ? (
                       <>
                         <div
                           style={{
@@ -2999,9 +3027,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               className="btn btn-secondary btn-xs"
                               disabled={isRtiOnEditorialHold}
                               title={
-                                isRtiOnEditorialHold
-                                  ? 'Copy is disabled while this RTI draft is under editorial hold'
-                                  : undefined
+                                rtiHold === 'disputed'
+                                  ? 'Copy is disabled while this finding is disputed in peer review'
+                                  : isRtiOnEditorialHold
+                                    ? 'Copy is disabled while this RTI draft is under editorial hold'
+                                    : undefined
                               }
                               onClick={handleCopyRti}
                             >
@@ -3019,9 +3049,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               className="btn btn-secondary btn-xs"
                               disabled={isRtiOnEditorialHold}
                               title={
-                                isRtiOnEditorialHold
-                                  ? 'Download is disabled while this RTI draft is under editorial hold'
-                                  : undefined
+                                rtiHold === 'disputed'
+                                  ? 'Download is disabled while this finding is disputed in peer review'
+                                  : isRtiOnEditorialHold
+                                    ? 'Download is disabled while this RTI draft is under editorial hold'
+                                    : undefined
                               }
                               onClick={handleDownloadRti}
                             >
@@ -3033,106 +3065,108 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
 
                         <div className="rti-paper">{rtiDraft.body_text}</div>
 
-                        <div
-                          style={{
-                            marginTop: 12,
-                            padding: '12px 14px',
-                            background: 'var(--ep-rti-bg)',
-                            border: '1px solid var(--ep-rti-bd)',
-                            borderRadius: 4,
-                            fontSize: 13,
-                            color: 'var(--ink-2)',
-                          }}
-                        >
-                          <div style={{ fontWeight: 600, color: 'var(--ep-rti-fg)', marginBottom: 4 }}>
-                            Human-in-the-Loop Filing Guide (
-                            {isUnresolvedRti
-                              ? 'Jurisdiction Unresolved — Verify Appropriate PIO'
-                              : isStateRti
-                                ? `${stateRtiLabel} State Jurisdiction`
-                                : 'Central / Union Jurisdiction'}
-                            )
+                        {!isRtiOnEditorialHold && (
+                          <div
+                            style={{
+                              marginTop: 12,
+                              padding: '12px 14px',
+                              background: 'var(--ep-rti-bg)',
+                              border: '1px solid var(--ep-rti-bd)',
+                              borderRadius: 4,
+                              fontSize: 13,
+                              color: 'var(--ink-2)',
+                            }}
+                          >
+                            <div style={{ fontWeight: 600, color: 'var(--ep-rti-fg)', marginBottom: 4 }}>
+                              Human-in-the-Loop Filing Guide (
+                              {isUnresolvedRti
+                                ? 'Jurisdiction Unresolved — Verify Appropriate PIO'
+                                : isStateRti
+                                  ? `${stateRtiLabel} State Jurisdiction`
+                                  : 'Central / Union Jurisdiction'}
+                              )
+                            </div>
+                            {rtiDraft.central_portal_warning && (
+                              <p style={{ margin: '0 0 8px', fontSize: 12.5, color: 'var(--ink-2)', fontWeight: 500 }}>
+                                {rtiDraft.central_portal_warning}
+                              </p>
+                            )}
+                            <ol style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <li>
+                                AI agents never auto-file legal requests. Review every line above and verify
+                                it seeks existing official records under Section 2(f).
+                              </li>
+                              <li>
+                                {isUnresolvedRti ? (
+                                  <>
+                                    <strong>Jurisdiction Unresolved:</strong> Confirm whether the public
+                                    authority is a Central Ministry, State department, or local/municipal
+                                    body before filing. Do <em>not</em> assume{' '}
+                                    <code className="font-mono">rtionline.gov.in</code> applies to local
+                                    or state bodies.{' '}
+                                    {rtiDraft.filing_channel ? (
+                                      <span>{rtiDraft.filing_channel}</span>
+                                    ) : (
+                                      <span>
+                                        File through the relevant State/local RTI portal or by
+                                        Registered/Speed Post to the designated Public Information Officer.
+                                      </span>
+                                    )}
+                                  </>
+                                ) : isStateRti ? (
+                                  <>
+                                    <strong>State Public Authority:</strong> Do <em>not</em> submit State
+                                    authority RTIs on Central <code className="font-mono">rtionline.gov.in</code>{' '}
+                                    (applications for State authorities are returned without refund).{' '}
+                                    {safeRtiPortalUrl ? (
+                                      <>
+                                        File via{' '}
+                                        <a
+                                          href={safeRtiPortalUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          style={{ color: 'var(--ep-rti-fg)', textDecoration: 'underline', fontWeight: 600 }}
+                                        >
+                                          {safeRtiPortalUrl}
+                                        </a>
+                                        .
+                                      </>
+                                    ) : (
+                                      <span>
+                                        {rtiDraft.filing_channel ||
+                                          `File via the official ${stateRtiLabel} State RTI Portal or by Registered/Speed Post to the designated State Public Information Officer (SPIO).`}
+                                      </span>
+                                    )}
+                                  </>
+                                ) : (
+                                  <>
+                                    Open{' '}
+                                    <a
+                                      href={safeRtiPortalUrl || 'https://rtionline.gov.in/'}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      style={{ color: 'var(--ep-rti-fg)', textDecoration: 'underline', fontWeight: 600 }}
+                                    >
+                                      {safeRtiPortalUrl || 'https://rtionline.gov.in/'}
+                                    </a>
+                                    , select the Public Authority, and paste the text (strictly ≤500 words per
+                                    Central RTI Rules 2012 Rule 3).
+                                  </>
+                                )}
+                              </li>
+                              <li>
+                                {rtiDraft.fee_note ||
+                                  (isUnresolvedRti
+                                    ? 'Confirm the fee prescribed under the applicable Central or State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory PIO response deadline is 30 days.'
+                                    : isStateRti
+                                      ? 'Pay the fee prescribed under the respective State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory SPIO response deadline is 30 days.'
+                                      : 'Pay the statutory ₹10 fee (exempt for BPL applicants under Section 7(5)). Statutory CPIO response deadline is 30 days (First Appeal under Section 19(1) if unanswered).')}
+                              </li>
+                            </ol>
                           </div>
-                          {rtiDraft.central_portal_warning && (
-                            <p style={{ margin: '0 0 8px', fontSize: 12.5, color: 'var(--ink-2)', fontWeight: 500 }}>
-                              {rtiDraft.central_portal_warning}
-                            </p>
-                          )}
-                          <ol style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            <li>
-                              AI agents never auto-file legal requests. Review every line above and verify
-                              it seeks existing official records under Section 2(f).
-                            </li>
-                            <li>
-                              {isUnresolvedRti ? (
-                                <>
-                                  <strong>Jurisdiction Unresolved:</strong> Confirm whether the public
-                                  authority is a Central Ministry, State department, or local/municipal
-                                  body before filing. Do <em>not</em> assume{' '}
-                                  <code className="font-mono">rtionline.gov.in</code> applies to local
-                                  or state bodies.{' '}
-                                  {rtiDraft.filing_channel ? (
-                                    <span>{rtiDraft.filing_channel}</span>
-                                  ) : (
-                                    <span>
-                                      File through the relevant State/local RTI portal or by
-                                      Registered/Speed Post to the designated Public Information Officer.
-                                    </span>
-                                  )}
-                                </>
-                              ) : isStateRti ? (
-                                <>
-                                  <strong>State Public Authority:</strong> Do <em>not</em> submit State
-                                  authority RTIs on Central <code className="font-mono">rtionline.gov.in</code>{' '}
-                                  (applications for State authorities are returned without refund).{' '}
-                                  {safeRtiPortalUrl ? (
-                                    <>
-                                      File via{' '}
-                                      <a
-                                        href={safeRtiPortalUrl}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        style={{ color: 'var(--ep-rti-fg)', textDecoration: 'underline', fontWeight: 600 }}
-                                      >
-                                        {safeRtiPortalUrl}
-                                      </a>
-                                      .
-                                    </>
-                                  ) : (
-                                    <span>
-                                      {rtiDraft.filing_channel ||
-                                        `File via the official ${stateRtiLabel} State RTI Portal or by Registered/Speed Post to the designated State Public Information Officer (SPIO).`}
-                                    </span>
-                                  )}
-                                </>
-                              ) : (
-                                <>
-                                  Open{' '}
-                                  <a
-                                    href={safeRtiPortalUrl || 'https://rtionline.gov.in/'}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    style={{ color: 'var(--ep-rti-fg)', textDecoration: 'underline', fontWeight: 600 }}
-                                  >
-                                    {safeRtiPortalUrl || 'https://rtionline.gov.in/'}
-                                  </a>
-                                  , select the Public Authority, and paste the text (strictly ≤500 words per
-                                  Central RTI Rules 2012 Rule 3).
-                                </>
-                              )}
-                            </li>
-                            <li>
-                              {rtiDraft.fee_note ||
-                                (isUnresolvedRti
-                                  ? 'Confirm the fee prescribed under the applicable Central or State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory PIO response deadline is 30 days.'
-                                  : isStateRti
-                                    ? 'Pay the fee prescribed under the respective State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory SPIO response deadline is 30 days.'
-                                    : 'Pay the statutory ₹10 fee (exempt for BPL applicants under Section 7(5)). Statutory CPIO response deadline is 30 days (First Appeal under Section 19(1) if unanswered).')}
-                            </li>
-                          </ol>
-                        </div>
+                        )}
                       </>
-                    ) : (
+                    ) : isRtiOnEditorialHold ? null : (
                       <div
                         style={{
                           display: 'flex',

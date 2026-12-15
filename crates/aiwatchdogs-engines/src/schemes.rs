@@ -10,6 +10,7 @@
 use std::sync::LazyLock;
 
 use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use aiwatchdogs_core::numbers::{to_float_opt_strict as to_float_opt, to_int_opt};
 use aiwatchdogs_core::safety::sanitize_external_neutrality_text;
 use chrono::NaiveDate;
 use regex::Regex;
@@ -126,25 +127,6 @@ fn title_case(s: &str) -> String {
         .join(" ")
 }
 
-fn to_float_opt(val: Option<&Value>) -> Option<f64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
-        Value::String(s) => {
-            let cleaned = s.trim().replace([',', '₹'], "").replace("INR", "");
-            let cleaned = cleaned.trim();
-            let low = cleaned.to_lowercase();
-            if cleaned.is_empty()
-                || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none")
-            {
-                return None;
-            }
-            cleaned.parse::<f64>().ok().filter(|x| x.is_finite())
-        }
-    }
-}
-
 fn to_float(val: Option<&Value>, default: f64) -> f64 {
     to_float_opt(val).unwrap_or(default)
 }
@@ -163,11 +145,7 @@ fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
 }
 
 fn safe_int(val: Option<&Value>, default: i64) -> i64 {
-    let f = to_float(val, default as f64);
-    if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
-        return default;
-    }
-    f.round() as i64
+    to_int_opt(val).unwrap_or(default)
 }
 
 fn to_bool_opt(val: Option<&Value>) -> Option<bool> {

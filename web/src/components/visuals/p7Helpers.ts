@@ -9,8 +9,15 @@ import {
 
 /* ---------- 3G. P7 Only One Bid: single-bidder tenders & repeat-winner procurement patterns (2016–2026) ---------- */
 
-export const P7_METHOD_URL =
-  'https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/projects/only-one-bid/METHODOLOGY.md';
+export function p7ProjectDetails(slug: string) {
+  const round = /^only-one-bid-round-([23])$/.exec(slug)?.[1];
+  const folder = round ? `only-one-bid-round-${round}` : 'only-one-bid';
+  return {
+    title: round ? `Only One Bid, Round ${round}` : 'Only One Bid',
+    methodUrl: `https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/projects/${folder}/METHODOLOGY.md`,
+  };
+}
+
 export const P7_DEFAULT_HOOK =
   'When a public tender draws only one bid — or the same contractor keeps winning — what do the official records show?';
 export const P7_INITIAL_AUTHORITIES = 12;

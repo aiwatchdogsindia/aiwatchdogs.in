@@ -6,12 +6,17 @@ import React from 'react';
 import {
   assertRenderedA11y,
   loadWebModules,
+  mountDom,
   renderHtml,
   webDir,
 } from './helpers/renderHarness.mjs';
 
 const mods = await loadWebModules([
   'src/utils.ts',
+  'src/components/FindingCard.tsx',
+  'src/components/FindingDrawer.tsx',
+  'src/router.tsx',
+  'src/components/Toast.tsx',
   'src/components/visuals/p10Helpers.ts',
   'src/components/visuals/InnocentButLockedUpVisualiser.tsx',
   'src/components/ProjectVisuals.tsx',
@@ -235,6 +240,126 @@ test('extractInnocentButLockedUpMetrics parses full 4-stage anchor payload and r
   assert.equal(extracted.releaseVerified, true);
   assert.deepEqual(extracted.triggeredRules, ['P10-POST-ACQUITTAL-CONTEMPT-OVERRUN']);
   assert.equal(utilsMod.extractInnocentButLockedUpMetrics({ unrelated_key: 42 }), null);
+});
+
+const rejectedEvidence = {
+  overrun_mechanism: 'post_acquittal_contempt_overrun',
+  chain_status: 'full_4_stage_chain',
+  stages_verified_count: 4,
+  stage_1_acquittal_verified: true,
+  stage_2_continued_detention_verified: false,
+  stage_3_contempt_verified: false,
+  stage_4_release_verified: true,
+  release_verified: false,
+  acquittal_order_date: '2024-01-13',
+  acquittal_order_date_verified: false,
+  release_date: '2024-02-13',
+  release_date_verified: false,
+  overrun_days: 31,
+  overrun_days_verified: false,
+  overrun_window: '31 days in custody',
+  compensation_inr: 500000,
+  compensation_inr_verified: false,
+  contempt_case_number: 'WITHDRAWN-DOCKET',
+};
+
+test('P10 respects negative verification and separates remedial outcomes from release', () => {
+  const parsed = utilsMod.extractInnocentButLockedUpMetrics(rejectedEvidence);
+  assert.equal(parsed.stage4ReleaseVerified, true);
+  assert.equal(parsed.releaseVerified, false);
+  assert.equal(parsed.stagesVerifiedCount, 2);
+  assert.equal(parsed.chainStatus, 'institutional_record');
+  for (const key of ['acquittalOrderDate', 'releaseDate', 'compensationInr', 'overrunDays', 'overrunWindow', 'contemptCaseNumber']) {
+    assert.equal(parsed[key], null, key);
+  }
+  const steps = visualsMod.p10BuildFourStageChain(rejectedEvidence);
+  assert.deepEqual(steps.map((step) => step.verified), [true, false, false, true]);
+  assert.equal(steps[3].date, null);
+  assert.equal(steps[1].badge, null);
+  assert.equal(steps[3].badge, null);
+  assert.doesNotMatch(JSON.stringify(steps), /Release verified|31 days|WITHDRAWN-DOCKET|2024-01-13|Contempt Filed/);
+});
+
+test('P10 cards and drawers never restore rejected compensation from stored exposure', () => {
+  for (const metrics of [rejectedEvidence, { overrun_days: 0, compensation_inr: null },
+    { overrun_days: 0, compensation_inr: 0 }, { compensation_inr_verified: false }]) {
+    const finding = { methodology_code: 'P10', monetary_exposure_inr: 500000, anomaly_metrics: metrics };
+    for (const resolve of [utilsMod.resolveFindingCardMetric, utilsMod.resolveFindingDrawerMetric]) {
+      assert.doesNotMatch(resolve(finding).value, /₹|31d|31 days|4\/4 stages/);
+    }
+  }
+  const legacy = { methodology_code: 'P10', monetary_exposure_inr: 500000, anomaly_metrics: {} };
+  assert.equal(utilsMod.resolveFindingCardMetric(legacy).value, utilsMod.formatInr(500000));
+  const onlyAmount = { ...legacy, anomaly_metrics: { compensation_inr: 12000, compensation_inr_verified: true } };
+  assert.equal(utilsMod.resolveFindingDrawerMetric(onlyAmount).value, utilsMod.formatInr(12000));
+});
+
+test('P10 dashboard distinguishes task inventory from published evidence', () => {
+  const row = { ...rejectedEvidence, case_title: 'Case 123', title: 'Lead 123', finding_id: 'f1', status: 'verified' };
+  const html = renderHtml(React.createElement(visualsMod.InnocentButLockedUpVisualiser, {
+    mission: { slug: 'innocent-but-locked-up', methodology_code: 'P10', title: 'Custody', total_tasks: 10, completed_tasks: 1 },
+    visualSummary: { methodology_code: 'P10', innocent_but_locked_up: {
+      total_tasks: 10, verified: 1, leads: 1, anchor_case: row, top_leads: [row],
+    } },
+  }));
+  assert.match(html, /Case 123/);
+  assert.doesNotMatch(html, /Audited tasks|2024-02-13|2024-01-13|WITHDRAWN-DOCKET|31 days|Release verified|Verified dates across court orders/);
+  assertRenderedA11y(html, 'Custody dashboard with unverified details');
+});
+
+const custodyFinding = {
+  id: 'fnd-custody-case',
+  mission_slug: 'innocent-but-locked-up',
+  methodology_code: 'P10',
+  title: 'Case record',
+  headline: 'Court order',
+  summary: 'Review of the order.',
+  entity_name: 'Court',
+  jurisdiction: 'State:Demo',
+  fiscal_year: '2024-25',
+  monetary_exposure_inr: 500000,
+  severity: 'medium',
+  status: 'verified',
+  confirm_count: 3,
+  required_quorum: 3,
+  created_at: '2026-12-01T00:00:00Z',
+  anomaly_metrics: rejectedEvidence,
+};
+
+function wrapCustodyView(component, props) {
+  return React.createElement(mods['src/router.tsx'].RouterProvider, null,
+    React.createElement(mods['src/components/Toast.tsx'].ToastProvider, null,
+      React.createElement(component, props)));
+}
+
+test('P10 card has neutral labels for unconfirmed stages', () => {
+  const html = renderHtml(wrapCustodyView(mods['src/components/FindingCard.tsx'].FindingCard, {
+    finding: custodyFinding, onSelect: () => {},
+  }));
+  assert.match(html, /fc-p10-stages/);
+  assert.doesNotMatch(html, /Held in Prison|4 · Released|Proceeding logged|Compliance recorded|WITHDRAWN-DOCKET|2024-02-13/);
+});
+
+test('P10 drawer suppresses failed checks throughout its dossier', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.url;
+    const payload = url.endsWith('/api/findings/fnd-custody-case') ? custodyFinding : { ok: true };
+    return Response.json(payload);
+  };
+  let mounted;
+  try {
+    mounted = await mountDom(() => wrapCustodyView(mods['src/components/FindingDrawer.tsx'].FindingDrawer, {
+      findingId: custodyFinding.id, onClose: () => {},
+    }));
+    await mounted.act(async () => {});
+    const text = mounted.container.textContent;
+    assert.match(text, /Release Outcome/);
+    assert.doesNotMatch(text, /Compensation Ordered|Contempt Filed|Documented delay|WITHDRAWN-DOCKET|2024-02-13|2024-01-13/);
+  } finally {
+    await mounted?.cleanup();
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('P10 FindingCard and FindingDrawer headline metrics prioritize overrun days & compensation and avoid misleading ₹0', () => {

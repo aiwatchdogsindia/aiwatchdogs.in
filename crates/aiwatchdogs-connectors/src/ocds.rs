@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
+use aiwatchdogs_core::numbers::parse_decimal;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
@@ -97,97 +98,7 @@ pub fn to_float_safe(value: Option<&Value>, default: f64) -> f64 {
     to_float_opt_strict(value).unwrap_or(default)
 }
 
-/// Strictly parse a finite float from a JSON scalar, returning `None` for empty/placeholder/non-finite inputs.
-pub fn to_float_opt_strict(value: Option<&Value>) -> Option<f64> {
-    let val = value?;
-    match val {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => {
-            let parsed = n.as_f64()?;
-            if parsed.is_finite() {
-                Some(parsed)
-            } else {
-                None
-            }
-        }
-        Value::String(s) => {
-            let mut cleaned = s.trim().replace([',', '₹', ' '], "");
-            let upper = cleaned.to_ascii_uppercase();
-            if upper.starts_with("INR") || upper.starts_with("RS.") {
-                cleaned = cleaned[3..].to_string();
-            } else if upper.starts_with("RS") {
-                cleaned = cleaned[2..].to_string();
-            }
-            let upper_after = cleaned.to_ascii_uppercase();
-            if upper_after.ends_with("INR") {
-                let keep = cleaned.len().saturating_sub(3);
-                cleaned.truncate(keep);
-            }
-            let upper_check = cleaned.to_ascii_uppercase();
-            if cleaned.is_empty()
-                || matches!(
-                    upper_check.as_str(),
-                    "--" | "-" | "NA" | "N/A" | "NULL" | "NONE"
-                )
-            {
-                return None;
-            }
-            let parsed = cleaned.parse::<f64>().ok()?;
-            if parsed.is_finite() {
-                Some(parsed)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Parse an optional integer from a JSON scalar (rounding finite float representations).
-pub fn to_int_opt(value: Option<&Value>) -> Option<i64> {
-    let val = value?;
-    match val {
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                return Some(i);
-            }
-            if let Some(u) = n.as_u64() {
-                return i64::try_from(u).ok();
-            }
-            let f = n.as_f64()?;
-            if !f.is_finite() {
-                return None;
-            }
-            let rounded = f.round();
-            // Note: `i64::MAX as f64` rounds up to `2^63` (not representable as i64),
-            // so strict `<` is required to prevent silent saturation to `i64::MAX`.
-            if rounded < (i64::MIN as f64) || rounded >= (i64::MAX as f64) {
-                return None;
-            }
-            Some(rounded as i64)
-        }
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() || matches!(trimmed, "--" | "-" | "NA" | "N/A" | "null" | "None")
-            {
-                return None;
-            }
-            let no_commas = trimmed.replace(',', "");
-            if let Ok(i) = no_commas.parse::<i64>() {
-                return Some(i);
-            }
-            let f = no_commas.parse::<f64>().ok()?;
-            if !f.is_finite() {
-                return None;
-            }
-            let rounded = f.round();
-            if rounded < (i64::MIN as f64) || rounded >= (i64::MAX as f64) {
-                return None;
-            }
-            Some(rounded as i64)
-        }
-    }
-}
+pub use aiwatchdogs_core::numbers::{to_float_opt_strict, to_int_opt};
 
 const IST_OFFSET_SECS: i32 = 5 * 3600 + 30 * 60;
 
@@ -435,7 +346,7 @@ pub fn normalize_currency(raw: Option<&Value>) -> String {
     }
     if matches!(
         text.as_str(),
-        "RS" | "RS." | "RUPEES" | "INDIAN RUPEES" | "₹"
+        "RS" | "RS." | "RUPEE" | "RUPEES" | "INDIAN RUPEE" | "INDIAN RUPEES" | "₹"
     ) {
         return "INR".to_string();
     }
@@ -614,6 +525,129 @@ pub fn is_ocds_flat_row(headers: &HashSet<String>) -> bool {
         >= 2
 }
 
+/// A supplier's allocation belongs to one award. An unmarked share may be a
+/// fraction or a percentage, resolved only after seeing the whole consortium.
+#[derive(Default, Clone, Copy)]
+pub struct SupplierAllocation {
+    pub amount_inr: Option<f64>,
+    pub share: Option<f64>,
+    pub percentage: bool,
+    assumed_inr: bool,
+}
+
+impl SupplierAllocation {
+    /// Read either a nested supplier object or a flat supplier from an award.
+    pub fn from_supplier(supplier: &Map<String, Value>, award_currency: &str) -> Self {
+        Self::from_supplier_with_currency_policy(supplier, award_currency, true)
+    }
+
+    /// Read a nested or flat supplier allocation while respecting whether an
+    /// unspecified currency may be assumed to be INR.
+    pub fn from_supplier_with_currency_policy(
+        supplier: &Map<String, Value>,
+        award_currency: &str,
+        assume_inr: bool,
+    ) -> Self {
+        Self::read(
+            |key| {
+                supplier.get(key).or_else(|| {
+                    let (outer, inner) = key.split_once('/')?;
+                    supplier.get(outer)?.get(inner)
+                })
+            },
+            award_currency,
+            assume_inr,
+        )
+    }
+
+    fn read<'a>(
+        field: impl Fn(&str) -> Option<&'a Value>,
+        award_currency: &str,
+        assume_inr: bool,
+    ) -> Self {
+        let mut amount_inr = [
+            "award_amount_inr",
+            "amount_inr",
+            "value_inr",
+            "share_inr",
+            "share_amount_inr",
+            "supplier_value_inr",
+        ]
+        .into_iter()
+        .find_map(|key| to_float_opt_strict(field(key)).filter(|&v| v >= 0.0));
+        let mut assumed_inr = false;
+        if amount_inr.is_none() {
+            let currency = normalize_currency(
+                field("value/currency")
+                    .filter(|v| !is_empty_value(Some(v)))
+                    .or_else(|| field("currency")),
+            );
+            let currency = if currency.is_empty() {
+                award_currency
+            } else {
+                &currency
+            };
+            if currency == "INR" || (currency.is_empty() && assume_inr) {
+                amount_inr = to_float_opt_strict(field("value/amount")).filter(|&v| v >= 0.0);
+                if amount_inr.is_some() && currency.is_empty() {
+                    assumed_inr = true;
+                }
+            }
+        }
+        let share = ["share_pct", "share_percent", "percentage", "share"]
+            .into_iter()
+            .find_map(|key| {
+                let raw = field(key)?;
+                let (v, percent) = if let Some(s) = raw.as_str() {
+                    let text = s.trim();
+                    (
+                        parse_decimal(text.strip_suffix('%').unwrap_or(text))?,
+                        text.ends_with('%'),
+                    )
+                } else {
+                    (raw.as_f64()?, false)
+                };
+                (0.0..=100.0)
+                    .contains(&v)
+                    .then_some((v, percent || key != "share"))
+            });
+        Self {
+            amount_inr,
+            share: share.map(|(v, _)| v),
+            percentage: share.is_some_and(|(_, pct)| pct),
+            assumed_inr,
+        }
+    }
+
+    fn into_supplier(self, id: &str, name: &str) -> Value {
+        // Whitelist the numerical evidence. Never copy arbitrary supplier metadata.
+        let mut obj = Map::new();
+        obj.insert("id".into(), Value::String(id.into()));
+        obj.insert("name".into(), Value::String(name.into()));
+        if self.amount_inr.is_some() {
+            obj.insert("value_inr".into(), opt_f64_to_value(self.amount_inr));
+        }
+        if self.share.is_some() {
+            let key = if self.percentage {
+                "share_pct"
+            } else {
+                "share"
+            };
+            obj.insert(key.into(), opt_f64_to_value(self.share));
+        }
+        Value::Object(obj)
+    }
+}
+
+fn first_currency<'a>(fields: impl IntoIterator<Item = Option<&'a Value>>) -> String {
+    normalize_currency(
+        fields
+            .into_iter()
+            .flatten()
+            .find(|v| !is_empty_value(Some(v))),
+    )
+}
+
 struct ParsedAward {
     id: String,
     status: String,
@@ -622,7 +656,7 @@ struct ParsedAward {
     value: Option<f64>,
     currency: String,
     value_inr: Option<f64>,
-    suppliers: Vec<(String, String)>, // (id, name)
+    suppliers: Vec<Value>,
 }
 
 impl ParsedAward {
@@ -636,17 +670,7 @@ impl ParsedAward {
         obj.insert("value".into(), opt_f64_to_value(self.value));
         obj.insert("currency".into(), Value::String(self.currency.clone()));
         obj.insert("value_inr".into(), opt_f64_to_value(self.value_inr));
-        let sups: Vec<Value> = self
-            .suppliers
-            .iter()
-            .map(|(sid, sname)| {
-                let mut m = Map::new();
-                m.insert("id".into(), Value::String(sid.clone()));
-                m.insert("name".into(), Value::String(sname.clone()));
-                Value::Object(m)
-            })
-            .collect();
-        obj.insert("suppliers".into(), Value::Array(sups));
+        obj.insert("suppliers".into(), Value::Array(self.suppliers.clone()));
         Value::Object(obj)
     }
 }
@@ -717,7 +741,12 @@ pub fn flatten_ocds_release(
         }
         let aw_id = val_to_str(aw.get("id"));
         let aw_val_obj = unwrap_dict(aw.get("value")).unwrap_or(&empty_map);
-        let aw_cur_raw = normalize_currency(aw_val_obj.get("currency"));
+        let aw_cur_raw = first_currency([
+            aw_val_obj.get("currency"),
+            aw.get("currency"),
+            release.get("award_currency"),
+            release.get("currency"),
+        ]);
         let aw_amt_opt = to_float_opt_strict(aw_val_obj.get("amount"));
         let aw_assumed_inr = aw_cur_raw.is_empty() && aw_amt_opt.is_some() && assume_inr;
         if aw_assumed_inr {
@@ -744,14 +773,22 @@ pub fn flatten_ocds_release(
             val_to_str(aw_cp.get("startDate")).as_str(),
         ]);
 
-        let mut aw_suppliers: Vec<(String, String)> = Vec::new();
+        let mut aw_suppliers = Vec::new();
         for sup in unwrap_list_of_dicts(aw.get("suppliers")) {
             let sname = val_to_str(sup.get("name"));
             let sid = val_to_str(sup.get("id"));
             if sname.is_empty() && sid.is_empty() {
                 continue;
             }
-            aw_suppliers.push((sid.clone(), sname.clone()));
+            let allocation = SupplierAllocation::from_supplier_with_currency_policy(
+                sup,
+                &aw_effective_cur,
+                assume_inr,
+            );
+            if allocation.assumed_inr {
+                currency_assumed_inr = true;
+            }
+            aw_suppliers.push(allocation.into_supplier(&sid, &sname));
             let skey = (sid.to_ascii_lowercase(), sname.to_ascii_lowercase());
             if seen_supplier_keys.insert(skey) {
                 all_supplier_dicts.push((sid.clone(), sname.clone()));
@@ -775,9 +812,7 @@ pub fn flatten_ocds_release(
     }
 
     let first_award_parsed = parsed_awards.first();
-    let first_supplier: Option<&(String, String)> = first_award_parsed
-        .and_then(|a| a.suppliers.first())
-        .or_else(|| all_supplier_dicts.first());
+    let first_supplier: Option<&(String, String)> = all_supplier_dicts.first();
     let total_award_value_inr: Option<f64> = if inr_award_values.is_empty() {
         None
     } else {
@@ -826,14 +861,18 @@ pub fn flatten_ocds_release(
         bid_window_days = to_int_opt(period.get("durationInDays")).filter(|&d| d >= 0);
     }
 
-    let mut bid_count = to_int_opt(tender.get("numberOfTenderers")).filter(|&n| n >= 0);
-    if (bid_count.is_none() || bid_count == Some(0)) && !bids_details.is_empty() {
-        bid_count = Some(bids_details.len() as i64);
-    }
+    let declared_count = to_int_opt(tender.get("numberOfTenderers")).filter(|&n| n >= 0);
+    let details = BidDetailCounts::inspect(bids_details, declared_count);
+    let bid_count = declared_count.or(details.received);
 
     let tender_val_obj = unwrap_dict(tender.get("value")).unwrap_or(&empty_map);
     let tender_amount_opt = to_float_opt_strict(tender_val_obj.get("amount"));
-    let est_cur_raw = normalize_currency(tender_val_obj.get("currency"));
+    let est_cur_raw = first_currency([
+        tender_val_obj.get("currency"),
+        tender.get("currency"),
+        release.get("estimate_currency"),
+        release.get("currency"),
+    ]);
     let est_assumed_inr = est_cur_raw.is_empty() && tender_amount_opt.is_some() && assume_inr;
     if est_assumed_inr {
         currency_assumed_inr = true;
@@ -945,46 +984,9 @@ pub fn flatten_ocds_release(
                 .get("qualifiedTenderers")
                 .filter(|v| !is_empty_value(Some(v)))
         });
-    let mut qualified_bid_count = to_int_opt(raw_explicit_qual).filter(|&n| n >= 0);
-
-    if qualified_bid_count.is_none() && !bids_details.is_empty() {
-        let accounts_for_all = match bid_count {
-            None => true,
-            Some(bc) => (bids_details.len() as i64) >= bc,
-        };
-        if accounts_for_all {
-            let mut all_have_known_status = true;
-            let mut tech_passed: i64 = 0;
-            for b in bids_details {
-                let Some(bmap) = b.as_object() else {
-                    all_have_known_status = false;
-                    break;
-                };
-                let bstatus = first_non_empty([
-                    val_to_str(bmap.get("status")).as_str(),
-                    val_to_str(bmap.get("bidStatus")).as_str(),
-                    val_to_str(bmap.get("tendererStatus")).as_str(),
-                ])
-                .to_ascii_lowercase();
-                if bstatus.is_empty() {
-                    all_have_known_status = false;
-                    break;
-                }
-                if is_disqualified_bid_status(&bstatus) {
-                    continue;
-                }
-                if is_qualified_bid_status(&bstatus) {
-                    tech_passed += 1;
-                    continue;
-                }
-                all_have_known_status = false;
-                break;
-            }
-            if all_have_known_status {
-                qualified_bid_count = Some(tech_passed);
-            }
-        }
-    }
+    let qualified_bid_count = to_int_opt(raw_explicit_qual)
+        .filter(|&n| n >= 0)
+        .or(details.qualified);
 
     let procurement_method_details = val_to_str(tender.get("procurementMethodDetails"));
     let exemption_reason = first_non_empty([
@@ -1116,44 +1118,129 @@ pub fn flatten_ocds_release(
     out
 }
 
-fn is_disqualified_bid_status(bstatus: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "rejected-technical",
-        "rejected_technical",
-        "not admitted",
-        "not-admitted",
-        "not_admitted",
-        "rejected-prequal",
-        "rejected-eligib",
-    ];
-    if PREFIXES.iter().any(|p| bstatus.starts_with(p)) {
-        return true;
-    }
-    matches!(
-        bstatus,
-        "disqualified"
-            | "invalid"
-            | "withdrawn"
-            | "rejected"
-            | "unqualified"
-            | "non-responsive"
-            | "non_responsive"
-    )
+/// Counts inferred from bid details. A declared count is authoritative, including zero.
+#[derive(Default)]
+pub struct BidDetailCounts {
+    pub received: Option<i64>,
+    pub qualified: Option<i64>,
 }
 
-fn is_qualified_bid_status(bstatus: &str) -> bool {
-    const PREFIXES: &[&str] = &[
+impl BidDetailCounts {
+    pub fn inspect(items: &[Value], declared: Option<i64>) -> Self {
+        if items.is_empty() {
+            return Self::default();
+        }
+        let mut seen = HashSet::new();
+        let mut qualified = Some(0_i64);
+        for item in items {
+            let Some(bid) = item.as_object() else {
+                return Self::default();
+            };
+            let id = val_to_str(bid.get("id"));
+            let has_id = !id.is_empty();
+            if has_id && !seen.insert(id) {
+                // A repeat may be an update or belong to a different lot.
+                return Self::default();
+            }
+            let status = [
+                "status",
+                "bidStatus",
+                "tendererStatus",
+                "qualification_status",
+                "evaluation_status",
+            ]
+            .into_iter()
+            .map(|key| val_to_str(bid.get(key)))
+            .find(|v| !v.is_empty())
+            .unwrap_or_default();
+            if !has_id
+                && status.is_empty()
+                && bid
+                    .get("tenderers")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            {
+                return Self::default();
+            }
+            match bid_qualified(&status) {
+                Some(true) => qualified = qualified.map(|count| count + 1),
+                Some(false) => (),
+                None => qualified = None,
+            }
+        }
+        let received = i64::try_from(items.len()).ok();
+        if declared.is_some() && declared != received {
+            return Self::default();
+        }
+        Self {
+            received,
+            qualified,
+        }
+    }
+}
+
+fn bid_qualified(raw: &str) -> Option<bool> {
+    let status: String = raw
+        .to_ascii_lowercase()
+        .split(|c: char| c.is_whitespace() || matches!(c, '_' | '-' | '\u{2013}' | '\u{2014}'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    // A financial-stage rejection has already passed technical evaluation.
+    // Match complete stage names so an unfamiliar status stays unknown.
+    let stage = |name: &str| {
+        status == name
+            || status
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('-'))
+    };
+    if [
         "accepted",
         "rejected-aoc",
-        "rejected_aoc",
         "rejected-finance",
-        "rejected_finance",
         "rejected-financial",
-    ];
-    if PREFIXES.iter().any(|p| bstatus.starts_with(p)) {
-        return true;
+    ]
+    .into_iter()
+    .any(stage)
+        || matches!(
+            status.as_str(),
+            "valid"
+                | "qualified"
+                | "responsive"
+                | "awarded"
+                | "shortlisted"
+                | "technically-qualified"
+                | "eligible"
+        )
+    {
+        return Some(true);
     }
-    matches!(bstatus, "valid" | "qualified" | "responsive")
+    if [
+        "rejected-technical",
+        "not-admitted",
+        "rejected-prequal",
+        "rejected-prequalification",
+        "rejected-pre-qual",
+        "rejected-pre-qualification",
+        "rejected-eligibility",
+    ]
+    .into_iter()
+    .any(stage)
+        || matches!(
+            status.as_str(),
+            "disqualified"
+                | "invalid"
+                | "withdrawn"
+                | "rejected"
+                | "unqualified"
+                | "non-responsive"
+                | "ineligible"
+                | "not-qualified"
+        )
+    {
+        return Some(false);
+    }
+    None
 }
 
 fn extract_bid_opening_date_from_row(row: &Map<String, Value>) -> String {
@@ -1226,15 +1313,12 @@ pub fn normalize_ocds_flat_row(
     let mut currency_assumed_inr = false;
 
     let tender_val_opt = to_float_opt_strict(row.get("tender/value/amount"));
-    let est_cur_raw = normalize_currency(
-        row.get("tender/value/currency")
-            .filter(|v| !is_empty_value(Some(v)))
-            .or_else(|| {
-                row.get("estimate_currency")
-                    .filter(|v| !is_empty_value(Some(v)))
-            })
-            .or_else(|| row.get("currency").filter(|v| !is_empty_value(Some(v)))),
-    );
+    let est_cur_raw = first_currency([
+        row.get("tender/value/currency"),
+        row.get("tender/currency"),
+        row.get("estimate_currency"),
+        row.get("currency"),
+    ]);
     let est_assumed_inr = est_cur_raw.is_empty() && tender_val_opt.is_some() && assume_inr;
     if est_assumed_inr {
         currency_assumed_inr = true;
@@ -1304,15 +1388,12 @@ pub fn normalize_ocds_flat_row(
         }
         let aw_id = val_to_str(row.get(&format!("{prefix}/id")));
         let aw_amt_opt = to_float_opt_strict(row.get(&format!("{prefix}/value/amount")));
-        let aw_cur_raw = normalize_currency(
-            row.get(&format!("{prefix}/value/currency"))
-                .filter(|v| !is_empty_value(Some(v)))
-                .or_else(|| {
-                    row.get("award_currency")
-                        .filter(|v| !is_empty_value(Some(v)))
-                })
-                .or_else(|| row.get("currency").filter(|v| !is_empty_value(Some(v)))),
-        );
+        let aw_cur_raw = first_currency([
+            row.get(&format!("{prefix}/value/currency")),
+            row.get(&format!("{prefix}/currency")),
+            row.get("award_currency"),
+            row.get("currency"),
+        ]);
         let aw_assumed_inr = aw_cur_raw.is_empty() && aw_amt_opt.is_some() && assume_inr;
         if aw_assumed_inr {
             currency_assumed_inr = true;
@@ -1343,7 +1424,7 @@ pub fn normalize_ocds_flat_row(
             .as_str(),
         ]);
 
-        let mut aw_suppliers: Vec<(String, String)> = Vec::new();
+        let mut aw_suppliers = Vec::new();
         if let Some(sindices) = suppliers_by_award.get(&aidx) {
             for &sidx in sindices {
                 let sname = val_to_str(row.get(&format!("{prefix}/suppliers/{sidx}/name")));
@@ -1351,7 +1432,15 @@ pub fn normalize_ocds_flat_row(
                 if sname.is_empty() && sid.is_empty() {
                     continue;
                 }
-                aw_suppliers.push((sid.clone(), sname.clone()));
+                let allocation = SupplierAllocation::read(
+                    |key| row.get(&format!("{prefix}/suppliers/{sidx}/{key}")),
+                    &aw_effective_cur,
+                    assume_inr,
+                );
+                if allocation.assumed_inr {
+                    currency_assumed_inr = true;
+                }
+                aw_suppliers.push(allocation.into_supplier(&sid, &sname));
                 let skey = (sid.to_ascii_lowercase(), sname.to_ascii_lowercase());
                 if seen_supplier_keys.insert(skey) {
                     all_supplier_dicts.push((sid.clone(), sname.clone()));
@@ -1451,9 +1540,7 @@ pub fn normalize_ocds_flat_row(
         cls_desc
     };
 
-    let first_sup = first_award_parsed
-        .and_then(|a| a.suppliers.first())
-        .or_else(|| all_supplier_dicts.first());
+    let first_sup = all_supplier_dicts.first();
     let vendor_name = if award0_inactive {
         first_sup.map(|(_, n)| n.clone()).unwrap_or_default()
     } else {
@@ -1536,21 +1623,14 @@ pub fn normalize_ocds_flat_row(
             val_to_str(row.get("awards/0/rationale")),
         );
     }
-    if is_empty_value(out.get("bid_count"))
-        || to_int_opt(out.get("bid_count")).is_some_and(|n| n < 0)
-    {
+    if to_int_opt(out.get("bid_count")).is_none_or(|n| n < 0) {
         out.insert("bid_count".into(), opt_i64_to_value(bid_count));
     }
-    if is_empty_value(out.get("qualified_bid_count"))
-        || to_int_opt(out.get("qualified_bid_count")).is_some_and(|n| n < 0)
-    {
+    if to_int_opt(out.get("qualified_bid_count")).is_none_or(|n| n < 0) {
         let raw_q = row
             .get("tender/numberOfQualifiedTenderers")
             .filter(|v| !is_empty_value(Some(v)))
-            .or_else(|| {
-                row.get("qualified_bid_count")
-                    .filter(|v| !is_empty_value(Some(v)))
-            });
+            .or_else(|| row.get("tender/qualifiedTenderers"));
         out.insert(
             "qualified_bid_count".into(),
             opt_i64_to_value(to_int_opt(raw_q).filter(|&n| n >= 0)),
@@ -1565,9 +1645,7 @@ pub fn normalize_ocds_flat_row(
     set_if_empty(&mut out, "tender_start_date", start_date.clone());
     set_if_empty(&mut out, "tender_end_date", end_date);
     set_if_empty(&mut out, "bid_opening_date", bid_opening_date.clone());
-    if is_empty_value(out.get("bid_window_days"))
-        || to_int_opt(out.get("bid_window_days")).is_some_and(|n| n < 0)
-    {
+    if to_int_opt(out.get("bid_window_days")).is_none_or(|n| n < 0) {
         out.insert("bid_window_days".into(), opt_i64_to_value(bid_window_days));
     }
     if excluded_inactive_awards > 0 {
@@ -1676,6 +1754,70 @@ mod tests {
         match v {
             Value::Object(m) => m,
             _ => panic!("expected object"),
+        }
+    }
+
+    #[test]
+    fn quantities_exact_counts_across_nested_and_flat_releases() {
+        let rel = as_map(json!({"tender": {
+            "numberOfTenderers": 1.4, "numberOfQualifiedTenderers": "0.6",
+            "tenderPeriod": {"durationInDays": "13.8"}
+        }}));
+        let out = flatten_ocds_release(&rel, &Map::new(), 1);
+        for key in ["bid_count", "qualified_bid_count", "bid_window_days"] {
+            assert_eq!(out[key], Value::Null, "{key}");
+        }
+        let flat = as_map(json!({"bid_count": 1.4, "tender/numberOfTenderers":"2.0",
+            "qualified_bid_count":"1.0000000000000001", "tender/numberOfQualifiedTenderers":0,
+            "bid_window_days":"14.4", "tender/tenderPeriod/durationInDays": "13.8"}));
+        let flat = normalize_ocds_flat_row(&flat, "tenders.csv", 1);
+        assert_eq!(flat["bid_count"], 2);
+        assert_eq!(flat["qualified_bid_count"], 0);
+        assert_eq!(flat["bid_window_days"], Value::Null);
+    }
+
+    #[test]
+    fn bidder_evidence_preserves_zero_and_does_not_count_placeholders() {
+        let release = |count: Value, details: Value| {
+            flatten_ocds_release(
+                &as_map(json!({
+                    "tender":{"id":"T1","numberOfTenderers":count},"bids":{"details":details}
+                })),
+                &Map::new(),
+                1,
+            )
+        };
+        let zero = release(json!(0), json!([{"id":"B1","status":"valid"}]));
+        assert_eq!(zero["bid_count"], 0);
+        assert_eq!(zero["qualified_bid_count"], Value::Null);
+        for details in [json!([null]), json!([{}]), json!([{"id":"B1"},{"id":"B1"}])] {
+            let row = release(Value::Null, details);
+            assert_eq!(row["bid_count"], Value::Null);
+            assert_eq!(row["qualified_bid_count"], Value::Null);
+        }
+        let good = release(
+            Value::Null,
+            json!([{"id":"B1","bidStatus":"valid"},{"id":"B2","status":"rejected"}]),
+        );
+        assert_eq!(good["bid_count"], 2);
+        assert_eq!(good["qualified_bid_count"], 1);
+    }
+
+    #[test]
+    fn bidder_evidence_needs_complete_distinct_details() {
+        for details in [
+            json!([{"id":"B1","status":"valid"},{"id":"B1","status":"invalid"}]),
+            json!([{"id":"B1","status":"valid"},{"id":"B2","status":"invalid"},{"id":"B3","status":"invalid"}]),
+            json!([{"id":"B1","status":"acceptedness"},{"id":"B2","status":"invalid"}]),
+        ] {
+            let row = flatten_ocds_release(
+                &as_map(json!({"tender":{"id":"T1","numberOfTenderers":2},
+                "bids":{"details":details}})),
+                &Map::new(),
+                1,
+            );
+            assert_eq!(row["bid_count"], 2);
+            assert_eq!(row["qualified_bid_count"], Value::Null);
         }
     }
 
@@ -2311,5 +2453,73 @@ mod tests {
                 "longer publication ID must not falsely assume INR: {url}"
             );
         }
+    }
+
+    #[test]
+    fn supplier_value_inr_not_emitted_when_assume_inr_false_and_currency_unspecified_pr273() {
+        let foreign_rel = as_map(json!({
+            "ocid": "ocds-foreign-sup-1",
+            "tender": {"id": "TF-SUP-1"},
+            "awards": [{
+                "id": "AW-1",
+                "status": "active",
+                "value": {"amount": 45000},
+                "suppliers": [
+                    {"id": "S1", "name": "Foreign Co", "value": {"amount": 45000}},
+                    {"id": "S2", "name": "Explicit INR Co", "value": {"amount": 12000, "currency": "INR"}}
+                ]
+            }]
+        }));
+        let foreign_meta = as_map(json!({"source_url": "https://data.example.org/tenders.json"}));
+        let rec = flatten_ocds_release(&foreign_rel, &foreign_meta, 1);
+        assert_eq!(rec.get("award_value_inr"), Some(&Value::Null));
+        let suppliers = rec["awards"][0]["suppliers"].as_array().unwrap();
+        assert_eq!(suppliers[0].get("value_inr"), None);
+        assert_eq!(suppliers[1].get("value_inr"), Some(&json!(12000.0)));
+
+        // Flat row with non-Indian source and unspecified currency must also omit supplier value_inr.
+        let flat_row = as_map(json!({
+            "ocid": "ocds-foreign-sup-flat",
+            "tender/id": "TF-FLAT-1",
+            "awards/0/id": "AW-1",
+            "awards/0/status": "active",
+            "awards/0/suppliers/0/id": "S1",
+            "awards/0/suppliers/0/name": "Foreign Flat Co",
+            "awards/0/suppliers/0/value/amount": "45000"
+        }));
+        let flat_foreign = normalize_ocds_flat_row(&flat_row, "https://example.org/flat.csv", 1);
+        assert_eq!(
+            flat_foreign["awards"][0]["suppliers"][0].get("value_inr"),
+            None
+        );
+        assert_eq!(
+            flat_foreign.get("currency_assumed_inr"),
+            Some(&json!(false))
+        );
+
+        // Indian provenance still assumes INR for supplier value/amount when currency is blank.
+        let flat_indian = normalize_ocds_flat_row(&flat_row, "https://eprocure.gov.in/flat.csv", 1);
+        assert_eq!(
+            flat_indian["awards"][0]["suppliers"][0].get("value_inr"),
+            Some(&json!(45000.0))
+        );
+        assert_eq!(flat_indian.get("currency_assumed_inr"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn bid_qualified_collapses_repeated_whitespace_and_hyphens_pr274() {
+        assert_eq!(bid_qualified("Rejected - Technical"), Some(false));
+        assert_eq!(
+            bid_qualified("Rejected  -  Technical Evaluation"),
+            Some(false)
+        );
+        assert_eq!(bid_qualified("Rejected - Pre-Qualification"), Some(false));
+        assert_eq!(bid_qualified("Rejected - Eligibility"), Some(false));
+        assert_eq!(bid_qualified("Not  Admitted"), Some(false));
+        assert_eq!(bid_qualified("Technically  Qualified"), Some(true));
+        assert_eq!(bid_qualified("Rejected - Financial"), Some(true));
+        assert_eq!(bid_qualified("Rejected__Finance  L2"), Some(true));
+        assert_eq!(bid_qualified("rejected-eligible"), None);
+        assert_eq!(bid_qualified("Rejected - Eligible"), None);
     }
 }

@@ -103,7 +103,9 @@ const DETAIL_READ_CACHE: &str = "public, max-age=15, s-maxage=60, stale-while-re
 const LIVE_SWARM_CACHE: &str = "public, max-age=0, s-maxage=5, stale-while-revalidate=15";
 const EVENTS_READ_CACHE: &str = "public, max-age=0, s-maxage=5, stale-while-revalidate=15";
 const OBSERVATIONS_CACHE: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400";
-const MATRIX_CACHE: &str = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400";
+// Matrix responses include live results. Revalidate against the generation-aware
+// ReadCache when the dashboard requests fresh scores after a batch.
+const MATRIX_CACHE: &str = "public, max-age=0, must-revalidate";
 const HASHED_ASSET_CACHE: &str = "public, max-age=31536000, s-maxage=31536000, immutable";
 const STATIC_FILE_CACHE: &str =
     "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400";
@@ -293,6 +295,28 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn extract_idempotency_key_header(
+    headers: &HeaderMap,
+) -> Result<Option<&str>, HubError> {
+    let mut seen: Option<&str> = None;
+    for raw in headers.get_all("idempotency-key") {
+        let val = raw
+            .to_str()
+            .map_err(|_| HubError::bad_request("Idempotency-Key header must be valid UTF-8."))?
+            .trim();
+        match seen {
+            None => seen = Some(val),
+            Some(prev) if prev == val => {}
+            Some(_) => {
+                return Err(HubError::bad_request(
+                    "Conflicting duplicate Idempotency-Key headers.",
+                ));
+            }
+        }
+    }
+    Ok(seen.filter(|s| !s.is_empty()))
 }
 
 fn extract_agent_token(headers: &HeaderMap) -> Option<&str> {
@@ -2916,7 +2940,7 @@ async fn api_agents_register(
     let client_ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&client_ip);
     let x_agent_token = extract_agent_token(&headers);
-    let idem_hdr = header_str(&headers, "idempotency-key");
+    let idem_hdr = extract_idempotency_key_header(&headers)?;
     if let Some(hdr_iid) = header_str(&headers, "x-agent-instance-id") {
         if let Some(obj) = body.as_object_mut() {
             let has_body_iid = obj
@@ -3327,7 +3351,7 @@ async fn api_desk_next(
         }
     }
 
-    let req_id = header_str(&headers, "idempotency-key")
+    let req_id = extract_idempotency_key_header(&headers)?
         .map(ToString::to_string)
         .or(body.request_id);
 
@@ -3552,15 +3576,19 @@ async fn api_desk_submit(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<Response, HubError> {
     require_current_cli(&headers)?;
     let tok = extract_agent_token(&headers);
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "submit", tok, 240, 600).await?;
-    let idem = header_str(&headers, "idempotency-key")
-        .or_else(|| body.get("idempotency_key").and_then(Value::as_str));
+    // Only the /v1 adapter computes and validates protocol metadata.
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("submission_sha256");
+        fields.remove("protocol_outcome");
+    }
+    let idem = extract_idempotency_key_header(&headers)?;
     let res = state.desk.submit_task(&body, tok, idem).await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
@@ -6371,7 +6399,7 @@ mod tests {
         );
 
         // Finding #19: /api/missions/{slug}/matrix caches W1 matrix in ReadCache
-        let (st_m1, _, _) = oneshot_req(
+        let (st_m1, matrix_headers, _) = oneshot_req(
             &app,
             Request::builder()
                 .uri("/api/missions/w1-matrix-audit-test/matrix")
@@ -6380,6 +6408,10 @@ mod tests {
         )
         .await;
         assert_eq!(st_m1, StatusCode::OK);
+        assert_eq!(
+            matrix_headers["cache-control"],
+            "public, max-age=0, must-revalidate"
+        );
         let sentinel_hit = state
             .read_cache
             .get_or_compute(

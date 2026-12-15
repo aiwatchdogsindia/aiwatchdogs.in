@@ -1,3 +1,4 @@
+import { countCurrentConfirms, countEditorialReviews, isRtiHeld } from '../lib/findingReview';
 import {
   DEFAULT_IDLE_WINDOW_SECONDS,
   DEFAULT_LIVE_WINDOW_SECONDS,
@@ -299,6 +300,11 @@ function optNum(val: unknown): number | null {
   return null;
 }
 
+function reviewCount(value: unknown, minimum = 0): number | undefined {
+  const n = optNum(value);
+  return n !== null && Number.isSafeInteger(n) && n >= minimum ? n : undefined;
+}
+
 function optStr(val: unknown): string | null {
   if (val === null || val === undefined) return null;
   if (typeof val === 'object') return null;
@@ -312,6 +318,26 @@ function posNum(...vals: unknown[]): number | null {
     if (n != null && n > 0) return n;
   }
   return null;
+}
+
+function optBool(val: unknown): boolean | undefined {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (val === 1) return true;
+    if (val === 0) return false;
+    return undefined;
+  }
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes') return true;
+    if (s === 'false' || s === '0' || s === 'no' || s === '') return false;
+    return undefined;
+  }
+  return undefined;
+}
+
+function asBool(val: unknown): boolean {
+  return optBool(val) ?? false;
 }
 
 function formatLocator(val: unknown): string | null {
@@ -513,7 +539,7 @@ export function normalizeVerification(raw: Record<string, unknown>): PeerVerific
     source_locator: optStr(raw.source_locator),
     engine_version: optStr(raw.engine_version),
     ruleset_version: optStr(raw.ruleset_version),
-    stale: raw.stale !== undefined ? Boolean(raw.stale) : undefined,
+    stale: optBool(raw.stale),
     superseded_by_correction_id: optStr(raw.superseded_by_correction_id),
     created_at: raw.created_at ? String(raw.created_at) : undefined,
     finding_title: raw.finding_title ? String(raw.finding_title) : undefined,
@@ -524,7 +550,17 @@ export function normalizeVerification(raw: Record<string, unknown>): PeerVerific
 
 export function normalizeRtiDraft(raw: Record<string, unknown> | null | undefined): RtiDraft | null {
   if (!raw || typeof raw !== 'object') return null;
-  if (!raw.body_text && !raw.subject) return null;
+  const status = optStr(raw.status)?.toLowerCase() ?? 'draft';
+  if (isWithheldFinding(raw)) {
+    return {
+      status: 'quarantined', editorial_hold: true, filing_blocked: true,
+      public_authority: '', cpio_designation: '', rti_portal_url: '', statutory_sections: [],
+      subject: '', body_text: '', word_count: 0, requested_records: [],
+    };
+  }
+  const editorialHold = status === 'editorial_hold' || asBool(raw.editorial_hold);
+  const filingBlocked = editorialHold || asBool(raw.filing_blocked);
+  if (!raw.body_text && !raw.subject && !filingBlocked) return null;
   const stateName = optStr(raw.state_name);
   return {
     id: raw.id as string | number | undefined,
@@ -545,18 +581,12 @@ export function normalizeRtiDraft(raw: Record<string, unknown> | null | undefine
       raw.word_count ?? String(raw.body_text || '').trim().split(/\s+/).filter(Boolean).length,
     ),
     requested_records: asArray<string>(raw.requested_records ?? raw.requested_records_json),
-    status: raw.status ? String(raw.status) : 'draft',
+    status,
     editorial_warning: optStr(raw.editorial_notice ?? raw.editorial_warning ?? raw.correction_notice),
-    editorial_hold:
-      raw.editorial_hold !== undefined
-        ? Boolean(raw.editorial_hold)
-        : String(raw.status || '') === 'editorial_hold',
-    filing_blocked:
-      raw.filing_blocked !== undefined
-        ? Boolean(raw.filing_blocked)
-        : String(raw.status || '') === 'editorial_hold',
-    is_preview: raw.is_preview !== undefined ? Boolean(raw.is_preview) : undefined,
-    persisted: raw.persisted !== undefined ? Boolean(raw.persisted) : undefined,
+    editorial_hold: editorialHold,
+    filing_blocked: filingBlocked,
+    is_preview: status === 'preview' || optBool(raw.is_preview),
+    persisted: optBool(raw.persisted),
     version: optNum(raw.version) ?? undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
   };
@@ -668,7 +698,61 @@ function normalizeProvenance(raw: Record<string, unknown>, citations: Citation[]
   };
 }
 
+function isWithheldFinding(raw: Record<string, unknown>): boolean {
+  return asBool(raw.quarantined) || [raw.status, raw.editorial_status].some((value) => {
+    const status = optStr(value)?.toLowerCase();
+    return status === 'quarantined' || status === 'withheld';
+  });
+}
+
+// A cached or mixed-version response may contain details from before the
+// hold. Construct the public placeholder without normalizing private fields.
+function withheldFinding(raw: Record<string, unknown>): FindingItem {
+  const missionObj = asRecord(raw.mission);
+  const id = typeof raw.id === 'string' || typeof raw.id === 'number' ? raw.id : '';
+  const notice = 'Details are withheld pending privacy or legal review.';
+  const rawMissionId = raw.mission_id ?? missionObj.id;
+  return {
+    id,
+    mission_id: typeof rawMissionId === 'string' || typeof rawMissionId === 'number'
+      ? rawMissionId : undefined,
+    mission_slug: optStr(raw.mission_slug ?? missionObj.slug) ?? undefined,
+    pillar: optStr(raw.pillar ?? missionObj.pillar) ?? undefined,
+    methodology_code: optStr(raw.methodology_code) ?? '',
+    title: id !== '' ? `Finding ${id} (Withheld)` : 'Finding withheld',
+    summary: notice,
+    entity_name: 'Withheld pending review',
+    jurisdiction: optStr(raw.jurisdiction) ?? '',
+    fiscal_year: optStr(raw.fiscal_year) ?? '',
+    severity: optStr(raw.severity) ?? '',
+    monetary_exposure_inr: null,
+    status: 'quarantined',
+    editorial_status: 'quarantined',
+    quarantined: true,
+    quarantine_reason: notice,
+    correction_count: 0,
+    has_corrections: false,
+    corrections: [],
+    rule_triggered: '',
+    anomaly_metrics: {},
+    citations: [],
+    benign_explanations: [],
+    source_url: '',
+    artifact_sha256: '',
+    provenance: {},
+    is_demo_sample: asBool(raw.is_demo_sample),
+    confirm_count: 0,
+    required_quorum: reviewCount(raw.required_quorum, 1) ?? 3,
+    verifications: [],
+    has_rti_draft: false,
+    rti_draft: null,
+    created_at: optStr(raw.created_at) ?? undefined,
+    verified_at: null,
+  };
+}
+
 export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
+  if (isWithheldFinding(raw)) return withheldFinding(raw);
   const missionObj = asRecord(raw.mission);
   const artifactObj = asRecord(raw.artifact ?? raw.artifact_provenance);
   const citations = asArray<Record<string, unknown>>(raw.citations ?? raw.citations_json).map(
@@ -712,16 +796,6 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
   const rti = normalizeRtiDraft((raw.rti_draft ?? raw.rti) as Record<string, unknown> | null);
   const provenance = normalizeProvenance(raw, citations);
   const statusStr = String(raw.status || 'peer_review');
-  const quarantined = Boolean(raw.quarantined || statusStr === 'quarantined');
-  const quarantineReason = optStr(raw.quarantine_notice ?? raw.quarantine_reason);
-  const effectiveCitations = quarantined ? [] : citations;
-  const effectiveProvenance: FindingProvenance = quarantined ? {} : provenance;
-  const effectiveVerifications = quarantined ? [] : verifications;
-  const effectiveRti = quarantined ? null : rti;
-  const effectiveSummary = quarantined
-    ? quarantineReason || 'This record is currently quarantined pending privacy or legal review.'
-    : String(raw.summary || '');
-
   const rawEditorial = optStr(raw.editorial_status);
   const editorialStatus = rawEditorial && rawEditorial !== 'none' ? rawEditorial : null;
   const normalizedEditorial = editorialStatus ? editorialStatus.toLowerCase() : null;
@@ -734,16 +808,22 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     return ct === 'correction' || ct === 'amendment' || es === 'corrected';
   });
   const repro = asRecord(raw.reproduction_summary);
-  const reproSummary =
-    repro.computational_confirm_count !== undefined || repro.editorial_review_count !== undefined
-      ? {
-          computational_confirm_count: Number(repro.computational_confirm_count ?? 0),
-          editorial_review_count: Number(repro.editorial_review_count ?? 0),
-          required_quorum: Number(repro.required_quorum ?? raw.required_quorum ?? 3),
-          quorum_stale:
-            repro.quorum_stale !== undefined ? Boolean(repro.quorum_stale) : undefined,
-        }
-      : null;
+  const confirmCount = reviewCount(repro.computational_confirm_count) ??
+    reviewCount(raw.confirm_count) ?? countCurrentConfirms(verifications);
+  const required = reviewCount(repro.required_quorum, 1) ?? reviewCount(raw.required_quorum, 1) ?? 3;
+  const stale = optBool(repro.quorum_stale) ?? optBool(raw.quorum_stale);
+  const editorialReviewCount =
+    reviewCount(repro.editorial_review_count) ??
+    reviewCount(raw.editorial_review_count) ??
+    (verifications.length > 0 ? countEditorialReviews(verifications) : undefined);
+  const reproSummary = Object.keys(repro).length > 0
+    ? {
+        computational_confirm_count: confirmCount,
+        editorial_review_count: editorialReviewCount,
+        required_quorum: required,
+        quorum_stale: stale,
+      }
+    : null;
 
   return {
     id: (raw.id ?? '') as string | number,
@@ -752,60 +832,44 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     mission_title: optStr(raw.mission_title ?? missionObj.title) ?? undefined,
     pillar: optStr(raw.pillar ?? missionObj.pillar) ?? undefined,
     title: String(raw.title || 'Public Record Audit Lead'),
-    summary: effectiveSummary,
-    headline: quarantined ? undefined : optStr(raw.headline) ?? undefined,
-    brief: quarantined ? undefined : optStr(raw.brief) ?? undefined,
-    editorial_interpretation: quarantined ? null : optStr(raw.editorial_interpretation),
+    summary: String(raw.summary || ''),
+    headline: optStr(raw.headline) ?? undefined,
+    brief: optStr(raw.brief) ?? undefined,
+    editorial_interpretation: optStr(raw.editorial_interpretation),
     methodology_code: String(raw.methodology_code || 'P1'),
     entity_name: String(raw.entity_name || 'Public Authority'),
     jurisdiction: String(raw.jurisdiction || 'Union'),
     fiscal_year: String(raw.fiscal_year || 'Unrecorded'),
     fiscal_year_start: optStr(raw.fiscal_year_start),
     fiscal_year_end: optStr(raw.fiscal_year_end),
-    monetary_exposure_inr: quarantined ? null : optNum(raw.monetary_exposure_inr),
-    amount_label: quarantined ? null : optStr(raw.amount_label ?? raw.amount_type),
+    monetary_exposure_inr: optNum(raw.monetary_exposure_inr),
+    amount_label: optStr(raw.amount_label ?? raw.amount_type),
     severity: String(raw.severity || 'medium'),
     status: statusStr,
     editorial_status: editorialStatus,
-    quarantined,
-    quarantine_reason: quarantineReason,
+    quarantined: false,
     correction_count: optNum(raw.correction_count) ?? corrections.length,
     has_corrections: Boolean(
       normalizedEditorial === 'corrected' ||
         hasExplicitFactualCorrection ||
-        (!quarantined &&
-          !isNonCorrectedEditorial &&
-          (Boolean(raw.has_corrections) || corrections.length > 0)),
+        (!isNonCorrectedEditorial && (asBool(raw.has_corrections) || corrections.length > 0)),
     ),
     corrections,
     reproduction_summary: reproSummary,
     rule_triggered: String(raw.rule_triggered || ''),
-    anomaly_metrics: quarantined ? {} : asRecord(raw.anomaly_metrics ?? raw.anomaly_metrics_json),
-    citations: effectiveCitations,
-    benign_explanations: quarantined
-      ? []
-      : asArray<string>(raw.benign_explanations ?? raw.benign_explanations_json),
-    source_url: quarantined
-      ? ''
-      : String(
-          effectiveProvenance.retrieval_url ||
-            raw.source_url ||
-            raw.canonical_url ||
-            effectiveCitations[0]?.source_url ||
-            '',
-        ),
-    artifact_sha256: quarantined
-      ? ''
-      : String(
-          effectiveProvenance.observed_sha256 ||
-            raw.artifact_sha256 ||
-            effectiveCitations[0]?.sha256 ||
-            '',
-        ),
-    artifact_title: quarantined ? undefined : optStr(raw.artifact_title ?? artifactObj.title) ?? undefined,
-    provenance: effectiveProvenance,
-    is_demo_sample: Boolean(raw.is_demo_sample),
-    legal_lint_passed: raw.legal_lint_passed !== undefined ? Boolean(raw.legal_lint_passed) : undefined,
+    anomaly_metrics: asRecord(raw.anomaly_metrics ?? raw.anomaly_metrics_json),
+    citations,
+    benign_explanations: asArray<string>(raw.benign_explanations ?? raw.benign_explanations_json),
+    source_url: String(
+      provenance.retrieval_url || raw.source_url || raw.canonical_url || citations[0]?.source_url || '',
+    ),
+    artifact_sha256: String(
+      provenance.observed_sha256 || raw.artifact_sha256 || citations[0]?.sha256 || '',
+    ),
+    artifact_title: optStr(raw.artifact_title ?? artifactObj.title) ?? undefined,
+    provenance,
+    is_demo_sample: asBool(raw.is_demo_sample),
+    legal_lint_passed: optBool(raw.legal_lint_passed),
     submitted_coding_agent: optStr(raw.submitted_coding_agent) ?? undefined,
     submitted_coding_agent_model: optStr(raw.submitted_coding_agent_model) ?? undefined,
     submitted_by: raw.submitted_by
@@ -820,19 +884,17 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
         : undefined,
     verifier_script_hash: String(raw.verifier_script_hash || trace.verifier_script_hash || trace.script_hash || ''),
     verification_score: Number(raw.verification_score ?? 0),
-    confirm_count: Number(
-      raw.confirm_count ??
-        effectiveVerifications.filter((v) => v.verdict === 'confirm' && !v.stale).length,
-    ),
-    required_quorum: Number(raw.required_quorum ?? 3),
-    quorum_stale: raw.quorum_stale !== undefined ? Boolean(raw.quorum_stale) : undefined,
+    confirm_count: confirmCount,
+    required_quorum: required,
+    quorum_stale: stale,
     upvotes: Number(raw.upvotes ?? 0),
     downvotes: Number(raw.downvotes ?? 0),
     vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),
-    verifications: effectiveVerifications,
-    has_rti_draft: quarantined ? false : Boolean(raw.has_rti_draft || effectiveRti),
-    suggested_authority: quarantined ? null : optStr(raw.suggested_authority),
-    rti_draft: effectiveRti,
+    verifications,
+    has_rti_draft: !isRtiHeld({ status: statusStr, editorial_status: editorialStatus }, rti)
+      && (asBool(raw.has_rti_draft) || Boolean(rti && !rti.is_preview)),
+    suggested_authority: optStr(raw.suggested_authority),
+    rti_draft: rti,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
     verified_at: raw.verified_at ? String(raw.verified_at) : null,
   };
@@ -878,7 +940,7 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     jurisdiction: String(raw.jurisdiction || 'Union'),
     statutory_anchors: asArray<string>(raw.statutory_anchors ?? raw.statutory_anchors_json),
     data_mode: String(raw.data_mode || 'live_public'),
-    is_demo_sample: Boolean(raw.is_demo_sample),
+    is_demo_sample: asBool(raw.is_demo_sample),
     status: String(raw.status || 'active'),
     priority: Number(raw.priority ?? 1),
     listing_source: normalizeListingSource(raw.listing_source),
@@ -1154,6 +1216,10 @@ function synthesizeEventMessage(eventType: string, d: Record<string, unknown>): 
     }
     case 'reading_routed_second_model':
       return `Routed document reading ${String(d.task_id || d.reading_id || '')} to an independent second model`.trim();
+    case 'peer_review_limit_reached':
+      return `Finding #${String(d.finding_id || '')} reached the peer review limit and needs an editorial decision`;
+    case 'substantive_dispute_held':
+      return `Finding #${String(d.finding_id || '')} has an unresolved peer dispute and needs an editorial decision`;
     case 'adjudication_queued':
       return `Queued independent tie-breaker adjudication for finding #${String(d.finding_id || '')}`;
     case 'task_escalated':
@@ -1220,7 +1286,7 @@ function normalizeJustIn(raw: unknown): JustInItem | null {
     entity_name: String(r.entity_name || ''),
     monetary_exposure_inr_cr: Number(r.monetary_exposure_inr_cr ?? 0),
     verified_at: String(r.verified_at || ''),
-    is_demo_sample: Boolean(r.is_demo_sample),
+    is_demo_sample: asBool(r.is_demo_sample),
   };
 }
 
@@ -1236,7 +1302,7 @@ function normalizeRecordEvent(raw: Record<string, unknown>): RecordEvent {
     methodology_code: raw.methodology_code ? String(raw.methodology_code) : undefined,
     finding_id: (raw.finding_id ?? null) as string | number | null,
     monetary_exposure_inr_cr: optNum(raw.monetary_exposure_inr_cr) ?? undefined,
-    is_demo_sample: Boolean(raw.is_demo_sample),
+    is_demo_sample: asBool(raw.is_demo_sample),
   };
 }
 
@@ -1432,7 +1498,10 @@ export const api = {
       slugOrEndpoint.startsWith('/') ? safeInternalPath(slugOrEndpoint) : null;
     const url =
       safeEndpoint || `/api/missions/${encodeURIComponent(slugOrEndpoint)}/matrix`;
-    const raw = await fetchJson<Record<string, unknown>>(url, { signal: options?.signal });
+    const raw = await fetchJson<Record<string, unknown>>(url, {
+      signal: options?.signal,
+      cache: 'no-cache',
+    });
     const summaryRaw = raw.summary ?? raw.matrix_summary;
     const sectionsRaw = raw.sections;
     const itemsRaw = raw.checkpoints ?? raw.matrix ?? raw.items;
@@ -1635,6 +1704,9 @@ export const api = {
     );
     if (raw.finding && typeof raw.finding === 'object') {
       const f = raw.finding as Record<string, unknown>;
+      if (isWithheldFinding(raw) || isWithheldFinding(f)) {
+        return withheldFinding({ ...f, mission: raw.mission ?? f.mission });
+      }
       return normalizeFinding({
         ...f,
         mission: raw.mission ?? f.mission,
@@ -1959,7 +2031,7 @@ export const api = {
         compute_credit_units: optStr(e.compute_credit_units),
         receipt_ref: optStr(e.receipt_ref),
         reconciled_receipt_ref: optStr(e.reconciled_receipt_ref),
-        is_demo_entry: Boolean(e.is_demo_entry),
+        is_demo_entry: asBool(e.is_demo_entry),
       }),
     );
     const total = optNum(raw.total ?? sum.entry_count) ?? entries.length;
@@ -2093,7 +2165,7 @@ export const api = {
         confirm_count: Number(e.confirm_count ?? 0),
         dispute_count: Number(e.dispute_count ?? 0),
         corrections_count: Number(e.corrections_count ?? 0),
-        rti_on_hold: Boolean(e.rti_on_hold),
+        rti_on_hold: asBool(e.rti_on_hold),
       };
     });
     const serverProjects = asArray<Record<string, unknown>>(raw.projects)

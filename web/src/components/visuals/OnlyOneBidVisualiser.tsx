@@ -30,11 +30,12 @@ import {
   fmtCount,
   calcPct,
   fmtPct,
+  formatIndexDateNote,
   plainFiscalYear,
   resolveMissionDataUrl,
 } from './shared';
 import {
-  P7_METHOD_URL,
+  p7ProjectDetails,
   P7_DEFAULT_HOOK,
   P7_INITIAL_AUTHORITIES,
   P7_INITIAL_WINNERS,
@@ -74,6 +75,7 @@ export function OnlyOneBidVisualiser({
   const [showAllWinners, setShowAllWinners] = useState(false);
 
   const hook = p7?.hook?.trim() || P7_DEFAULT_HOOK;
+  const { title, methodUrl } = p7ProjectDetails(mission.slug);
   const yearRange = p7FormatYearRange(p7?.year_range);
   const totalTasks = p7?.total_tasks ?? mission.total_tasks ?? 0;
   const portalsCovered = p7?.portals_covered ?? 0;
@@ -236,7 +238,7 @@ export function OnlyOneBidVisualiser({
             <BarChart3 size={12} aria-hidden="true" />
             Live results · {workTag.label}
           </span>
-          <h2 className="pv-results-title">Only One Bid ({yearRange})</h2>
+          <h2 className="pv-results-title">{title} ({yearRange})</h2>
           <p className="pv-p6-hook">{hook}</p>
         </div>
 
@@ -763,16 +765,18 @@ export function OnlyOneBidVisualiser({
             <a className="inline-link" href={coverageUrl}>
               Coverage (JSON)
             </a>
-            <a className="inline-link" href={P7_METHOD_URL} target="_blank" rel="noopener noreferrer">
+            <a className="inline-link" href={methodUrl} target="_blank" rel="noopener noreferrer">
               Method <ExternalLink size={11} aria-hidden="true" className="pv-ub-ext" />
             </a>
           </div>
-          {p7?.generated_on ? (
-            <p className="pv-chart-note">
-              Procurement index built {p7.generated_on}
-              {p7.as_of_date && p7.as_of_date !== p7.generated_on ? ` · as of ${p7.as_of_date}` : ''}.
-            </p>
-          ) : null}
+          {(() => {
+            const note = formatIndexDateNote(
+              'Procurement index built',
+              p7?.generated_on,
+              p7?.as_of_date,
+            );
+            return note ? <p className="pv-chart-note">{note}</p> : null;
+          })()}
         </div>
       </div>
 

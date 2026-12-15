@@ -775,7 +775,7 @@ mod tests {
         );
         assert!(!b6.contains("in a statement laid on"), "b6={b6:?}");
         assert!(
-            b6.contains("no follow-up statement is on record"),
+            b6.contains("no linked follow-up reference") && b6.contains("after 50 days"),
             "b6={b6:?}"
         );
 

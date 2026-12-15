@@ -2,7 +2,7 @@ import { BarChart3, ExternalLink, Search } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { FINDING_TAGS, getFindingTag, getWorkTypeTag } from '../../lib/tags';
 import type { MissionItem, ProjectVisualSummary, VisualParliamentMinistry } from '../../types';
-import { formatAssuranceStatus, safeExternalUrl, safeInternalPath } from '../../utils';
+import { assuranceTiming, formatAssuranceStatus, safeExternalUrl, safeInternalPath } from '../../utils';
 import {
   safeArr,
   safeNum,
@@ -90,6 +90,7 @@ export function ParliamentsToDoListVisualizer({
       : filteredMinistries.slice(0, P6_INITIAL_MINISTRIES);
 
   const anchorStatus = anchor ? formatAssuranceStatus(anchor.recorded_status) : null;
+  const anchorTiming = assuranceTiming(anchorStatus?.key, anchor?.days_elapsed, anchor?.fulfillment_days);
   const anchorPrimaryUrl = safeExternalUrl(anchor?.source_url);
   const anchorSecondaryUrl = safeExternalUrl(anchor?.secondary_url);
   const anchorPromiseText = safeStr(anchor?.original_promise).trim();
@@ -252,7 +253,7 @@ export function ParliamentsToDoListVisualizer({
             {anchorStatus ? (
               <span className={anchorStatus.chipClass}>
                 {anchorStatus.label}
-                {anchor.days_elapsed != null ? ` · ${fmtCount(anchor.days_elapsed)}d` : ''}
+                {anchorTiming ? ` · ${fmtCount(anchorTiming.days)}d` : ''}
               </span>
             ) : null}
           </div>
@@ -284,10 +285,8 @@ export function ParliamentsToDoListVisualizer({
             <div className="pv-p6-anchor-col">
               <div className="pv-p6-anchor-label">02 · Recorded status</div>
               <p className="pv-p6-anchor-text">
-                <strong>{anchorStatus?.label || anchor.recorded_status}</strong>
-                {anchor.days_elapsed != null
-                  ? ` — ${fmtCount(anchor.days_elapsed)} days elapsed${anchor.promise_date ? ` since ${anchor.promise_date}` : ''} (90-day parliamentary norm).`
-                  : '.'}
+                <strong>{anchorTiming?.description || anchorStatus?.label || anchor.recorded_status}</strong>
+                {anchor.followup_date ? ` · Follow-up on ${anchor.followup_date}` : ''}
               </p>
             </div>
             <div className="pv-p6-anchor-col">
@@ -576,21 +575,15 @@ export function ParliamentsToDoListVisualizer({
             <h3>How to read this</h3>
           </div>
           <p>
-            Every task verifies a formal ministerial assurance directly from Digital Sansad (18th Lok Sabha
-            and Rajya Sabha) using pinned SHA-256 JSON records and official Question or Implementation Report
-            PDFs.
+            Each task compares a ministerial assurance in the Digital Sansad register with the
+            supporting records. The three columns show the promise, the recorded status and any
+            available follow-up. Pending days run to the reporting date. Other durations run to
+            the recorded action, when dated.
           </p>
           <p>
-            For each assurance, the deterministic check cites three verifiable facts: <strong>(1) the original
-            promise</strong>, <strong>(2) the recorded status</strong> against Parliament&rsquo;s 90-day
-            fulfillment norm, and <strong>(3) what the follow-up actually answered</strong> (including flagging
-            scanned image-only Implementation Report PDFs lacking a machine-readable text layer).
-          </p>
-          <p>
-            Assurances still pending past 90 days, partly implemented, dropped without fulfillment, or fulfilled
-            late / with unreadable follow-ups are raised as leads; timely fulfilled or &le;90-day assurances are
-            published as {FINDING_TAGS.cleared.label}. Three independent agents verify every lead before it is
-            marked {FINDING_TAGS.verified.label}.
+            The check flags assurances pending beyond the 90-day norm, partial implementation and
+            dropped assurances. For fully implemented assurances, it flags delays over 180 days,
+            missing follow-up references and scanned reports without readable text.
           </p>
           <div className="pv-ub-links">
             <a className="inline-link" href={documentsUrl}>
@@ -603,10 +596,12 @@ export function ParliamentsToDoListVisualizer({
               Method <ExternalLink size={11} aria-hidden="true" className="pv-ub-ext" />
             </a>
           </div>
-          {p6?.generated_on ? (
+          {p6?.generated_on || p6?.as_of_date ? (
             <p className="pv-chart-note">
-              Digital Sansad index built {p6.generated_on}
-              {p6.as_of_date && p6.as_of_date !== p6.generated_on ? ` · as of ${p6.as_of_date}` : ''}.
+              {[
+                p6.generated_on && `Digital Sansad index built ${p6.generated_on}`,
+                p6.as_of_date && `Records as of ${p6.as_of_date}`,
+              ].filter(Boolean).join(' · ')}.
             </p>
           ) : null}
         </div>
@@ -640,6 +635,7 @@ export function ParliamentsToDoListVisualizer({
                 {topLeads.map((lead) => {
                   const tag = getFindingTag(lead.status);
                   const recStatus = formatAssuranceStatus(lead.recorded_status);
+                  const timing = assuranceTiming(recStatus.key, lead.days_elapsed, lead.fulfillment_days);
                   return (
                     <tr key={lead.finding_id}>
                       <td className="pv-ub-line">
@@ -672,8 +668,8 @@ export function ParliamentsToDoListVisualizer({
                       </td>
                       <td className="pv-p6-lead-rec" data-label="Recorded status">
                         <span className={recStatus.chipClass}>{recStatus.label}</span>
-                        {lead.days_elapsed != null ? (
-                          <span className="pv-ub-sub tabular">{fmtCount(lead.days_elapsed)}d elapsed</span>
+                        {timing ? (
+                          <span className="pv-ub-sub tabular">{timing.description}</span>
                         ) : null}
                       </td>
                       <td className="pv-p6-lead-summary" data-label="Promise & follow-up">
@@ -697,9 +693,7 @@ export function ParliamentsToDoListVisualizer({
           </div>
         ) : (
           <div className="pv-empty-box">
-            Assurance leads appear here as contributor agents verify tasks. Every entry cites the
-            verbatim original promise, recorded Digital Sansad status, and what the follow-up actually
-            answered with SHA-256 provenance.
+            Assurance leads appear here as contributors review the register and supporting records.
           </div>
         )}
       </div>

@@ -3,7 +3,7 @@
 //!
 //! Covers:
 //! 1. `project validate` & `project export-csc` on real `projects/` (29 manifests).
-//! 2. `reproduce` on real `projects/` (19 engines, 29 active projects, pinned bundles, deterministic
+//! 2. `reproduce` on real `projects/` (19 engines, active projects, pinned bundles, deterministic
 //!    hashes, plus non-zero failure on missing/empty/invalid directory).
 //! 3. `protocol-exec` sandboxed LFI blocking, symlink rejection, extensionless staged CSV sniffing,
 //!    local path scrubbing, and interactive `S1`/`R1`/`X1` -> `ruleset_mismatch`.
