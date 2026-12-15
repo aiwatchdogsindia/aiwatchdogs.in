@@ -135,13 +135,14 @@ Planned maintenance window: **~10 minutes read-only write freeze**, zero lost wr
 export DEPLOY_PROFILE="tunnel"   # "tunnel" (Mode B2, recommended) or "tls" (Mode B1)
 ```
 
-1. **Pull prebuilt GHCR image on VPS & cleanly initialize an empty Schema v44 SQLite DB:**
+1. **Pull prebuilt GHCR image on VPS & cleanly initialize an empty SQLite DB with the same schema version as Neon (v44 or later):**
    ```bash
    cd /opt/aiwatchdogs
    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${DEPLOY_PROFILE}" pull
-   mkdir -p /tmp/awd-migrate && sudo chown 1000:1000 /tmp/awd-migrate && chmod 0700 /tmp/awd-migrate
+   MIGRATION_DIR="$(mktemp -d /var/tmp/awd-migrate.XXXXXXXX)"
+   sudo chown 1000:1000 "$MIGRATION_DIR"
    docker run --rm --user 1000:1000 \
-     -v /tmp/awd-migrate:/data \
+     -v "$MIGRATION_DIR:/data" \
      -e AIWATCHDOGS_ENV=development \
      -e AIWATCHDOGS_DB_PATH=/data/aiwatchdogs.db \
      ghcr.io/aiwatchdogsindia/aiwatchdogs-hub:latest \
@@ -153,19 +154,21 @@ export DEPLOY_PROFILE="tunnel"   # "tunnel" (Mode B2, recommended) or "tls" (Mod
    - *(Tip for the 7-day soak: also disable/pause Vercel's hourly `release-watch` cron schedule in Vercel Dashboard so Vercel does not wake Neon compute every hour while frozen.)*
 3. **Run verified Neon → SQLite migration with strict full-table/full-column SHA-256 parity checks (DSN via env ONLY — never pass credentials on CLI argv):**
    ```bash
+   sudo chown -R "$(id -u):$(id -g)" "$MIGRATION_DIR"
    DATABASE_URL_UNPOOLED="$NEON_DATABASE_URL_UNPOOLED" \
-     python3 ops/migrate-neon-to-sqlite.py --sqlite-out /tmp/awd-migrate/aiwatchdogs.db
+     python3 ops/migrate-neon-to-sqlite.py --sqlite-out "$MIGRATION_DIR/aiwatchdogs.db"
    ```
+   Allow enough space for a full database and its WAL during the single import transaction. If the command fails, stop before the copy. A busy checkpoint means the new data may still be in the WAL. Close other connections, rerun the migration, and wait for successful verification.
 4. **Create Compose-labeled volumes (`up --no-start`), stop any staging `hub`/`litestream`, clear stale WAL/SHM and `.aiwatchdogs.db-litestream` metadata (mandatory whenever replacing the DB or switching `LITESTREAM_R2_PATH` from `staging/aiwatchdogs.db` to `prod/aiwatchdogs.db`), and copy the verified SQLite DB into the `aiwatchdogs_data` volume (UID `1000:1000`, dir `0700`, file `0600`):**
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${DEPLOY_PROFILE}" up --no-start
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${DEPLOY_PROFILE}" stop hub litestream || true
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile "${DEPLOY_PROFILE}" stop hub litestream
    docker run --rm \
-     -v /tmp/awd-migrate:/src:ro \
+     -v "${MIGRATION_DIR:?}:/src:ro" \
      -v aiwatchdogs_aiwatchdogs_data:/dst \
      alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab \
      sh -c 'rm -rf /dst/.aiwatchdogs.db-litestream /dst/aiwatchdogs.db-wal /dst/aiwatchdogs.db-shm && cp /src/aiwatchdogs.db /dst/aiwatchdogs.db && chown 1000:1000 /dst /dst/aiwatchdogs.db && chmod 0700 /dst && chmod 0600 /dst/aiwatchdogs.db'
-   rm -rf /tmp/awd-migrate
+   rm -rf -- "${MIGRATION_DIR:?}"
    ```
 5. **Start the full Option B stack & verify locally before flipping DNS:**
    ```bash
@@ -209,17 +212,21 @@ export DEPLOY_PROFILE="tunnel"   # Match active VPS profile ("tunnel" or "tls")
    echo "Write-freeze probe HTTP status: ${WRITE_CODE}"
    test "${WRITE_CODE}" = "403"
    ```
-2. **Take a clean checkpointed snapshot of the frozen SQLite DB on the host** (or restore the latest snapshot from R2 via `ops/verify-restore.sh`):
+2. **Take a clean checkpointed snapshot of the frozen SQLite DB on the host**. The restore drill removes its temporary copy on exit. Reconcile from the frozen database or a separately restored and verified snapshot.
    ```bash
-   sudo sqlite3 "$(docker volume inspect -f '{{.Mountpoint}}' aiwatchdogs_aiwatchdogs_data)/aiwatchdogs.db" ".backup /tmp/awd-rollback.db"
-   sudo chown "$(id -u):$(id -g)" /tmp/awd-rollback.db && chmod 0600 /tmp/awd-rollback.db
+   ROLLBACK_DIR="$(mktemp -d /var/tmp/awd-rollback.XXXXXXXX)"
+   sudo sqlite3 "$(docker volume inspect -f '{{.Mountpoint}}' aiwatchdogs_aiwatchdogs_data)/aiwatchdogs.db" ".backup $ROLLBACK_DIR/aiwatchdogs.db"
+   sudo chown "$(id -u):$(id -g)" "$ROLLBACK_DIR/aiwatchdogs.db" && chmod 0600 "$ROLLBACK_DIR/aiwatchdogs.db"
    ```
-3. **Preview and apply delta reconciliation back into Neon PostgreSQL** (DSN via env ONLY; reconciles deletions in reverse FK order, handles non-PK UNIQUE constraints safely, streams in bounded RAM, resets `events_id_seq`, and verifies 0 missing PKs before commit):
+3. **Preview and apply delta reconciliation back into Neon PostgreSQL** (DSN via env ONLY; reconciles deletions in reverse FK order, handles non-PK UNIQUE constraints safely, verifies row contents and counts, then resets `events_id_seq` before commit):
    ```bash
    DATABASE_URL_UNPOOLED="$NEON_DATABASE_URL_UNPOOLED" \
-     python3 ops/rollback-sqlite-to-neon.py --sqlite-in /tmp/awd-rollback.db
+     python3 ops/rollback-sqlite-to-neon.py --sqlite-in "$ROLLBACK_DIR/aiwatchdogs.db"
+   # Check the preview first. SQLite is authoritative for deleted whispers and
+   # reversed score awards. A collision in the append-only event log aborts the run.
    DATABASE_URL_UNPOOLED="$NEON_DATABASE_URL_UNPOOLED" \
-     python3 ops/rollback-sqlite-to-neon.py --sqlite-in /tmp/awd-rollback.db --apply
+     python3 ops/rollback-sqlite-to-neon.py --sqlite-in "$ROLLBACK_DIR/aiwatchdogs.db" --apply
+   rm -rf -- "${ROLLBACK_DIR:?}"
    ```
 4. **Revert Cloudflare DNS / Tunnel back to Vercel** (propagates in ~30–60s under proxied Cloudflare DNS).
 5. **Remove `AIWATCHDOGS_READ_ONLY=1` on Vercel** so writes resume on Neon with 100% of post-cutover VPS data intact.

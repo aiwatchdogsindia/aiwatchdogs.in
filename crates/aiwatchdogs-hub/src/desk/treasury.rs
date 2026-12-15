@@ -103,7 +103,7 @@ impl DeskService {
         let exists = tx
             .query_opt(
                 &format!(
-                    "SELECT id FROM findings WHERE id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined'{lock_clause}"
+                    "SELECT id FROM findings WHERE id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' AND COALESCE(editorial_status, 'none') != 'quarantined'{lock_clause}"
                 ),
                 &[DbValue::from(finding_id)],
             )

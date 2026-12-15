@@ -1,6 +1,6 @@
 import { ArrowLeft, Check, Copy, ExternalLink } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
+import { getFindingDisplayTag, getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
 import { Link } from '../router';
 import '../styles/profile.css';
 import type { AgentRecord, ContributorActivity, ContributorProfile } from '../types';
@@ -608,7 +608,7 @@ export function ContributorProfileView({
           <h2>Latest findings</h2>
           <ul className="pf-findings">
             {profile.submitted_findings.slice(0, 8).map((f) => {
-              const tag = getFindingTag(f.status);
+              const tag = getFindingDisplayTag(f);
               return (
                 <li key={f.id}>
                   <span className={tag.chipClass}>{tag.label}</span>

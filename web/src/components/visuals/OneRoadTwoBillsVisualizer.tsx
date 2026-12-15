@@ -6,13 +6,23 @@ import {
   getWorkTypeTag,
 } from '../../lib/tags';
 import type { MissionItem, ProjectVisualSummary } from '../../types';
-import { formatInrCr, safeInternalPath } from '../../utils';
+import { formatInr, safeInternalPath } from '../../utils';
 import { fmtCount, calcPct, fmtPct, plainFiscalYear, resolveMissionDataUrl, safeNum } from './shared';
 
 /* ---------- 3D. OR1 One Road, Two Bills: Union duplicate billing & dual-agency claims ---------- */
 
 const OR1_METHOD_URL =
   'https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/projects/one-road-two-bills/METHODOLOGY.md';
+
+function citedInr(row?: { flagged_inr?: number; flagged_inr_cr: number }) {
+  const value = row?.flagged_inr ?? safeNum(row?.flagged_inr_cr, 0) * 1e7;
+  return Number.isFinite(value) && value >= 0.005 ? value : 0;
+}
+
+function displayAmount(inr: number) {
+  if (inr < 100_000) return '₹' + inr.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  return formatInr(inr);
+}
 
 function signalLabel(signal: string): string {
   if (signal === 'duplicate_payment_or_billing') return 'Duplicate billing / paid twice';
@@ -38,7 +48,11 @@ export function OneRoadTwoBillsVisualizer({
   const years = or1?.years ?? [];
   const topLeads = or1?.top_leads ?? [];
   const leads = or1?.leads ?? 0;
-  const flaggedCr = or1?.flagged_inr_cr ?? 0;
+  const flagged = citedInr(or1);
+  const reportYears = or1?.report_years?.length ? or1.report_years : years.map((y) => y.year);
+  const period = new Intl.ListFormat('en-IN', { type: 'conjunction' }).format(
+    [...new Set(reportYears.filter((y) => /^[0-9]{4}$/.test(y)))].sort(),
+  );
   const verified = or1?.verified ?? mission.verified_findings_count ?? 0;
   const inReview = or1?.peer_review ?? mission.peer_review_count ?? 0;
   const documentsUrl = resolveMissionDataUrl(
@@ -49,10 +63,7 @@ export function OneRoadTwoBillsVisualizer({
     safeInternalPath(or1?.coverage_url),
     `/api/missions/${slugPath}/coverage.json`,
   );
-  const maxYearFlagged = Math.max(
-    1,
-    ...years.map((y) => Math.max(0, safeNum(y.flagged_inr_cr, 0))),
-  );
+  const maxYearFlagged = Math.max(0, ...years.map(citedInr));
   const generatedOnDisplay = or1?.generated_on
     ? String(or1.generated_on).trim().replace(/T.*$/, '')
     : '';
@@ -74,7 +85,7 @@ export function OneRoadTwoBillsVisualizer({
           <span className="tag-mono">{fmtCount(or1?.blocks)} section blocks</span>
           <span className="tag-mono">
             {fmtCount(leads)} {leads === 1 ? 'lead' : 'leads'}
-            {flaggedCr > 0 ? ` · ${formatInrCr(flaggedCr)} cited` : ''}
+            {flagged > 0 ? ` · ${displayAmount(flagged)} cited` : ''}
           </span>
           {verified > 0 ? (
             <span className={FINDING_TAGS.verified.badgeClass}>
@@ -128,6 +139,7 @@ export function OneRoadTwoBillsVisualizer({
                 <tbody>
                   {years.map((y) => {
                     const total = Math.max(0, safeNum(y.tasks, 0));
+                    const cited = citedInr(y);
                     const donePct = calcPct(y.done, total);
                     const claimedPct = calcPct(y.claimed, total);
                     const openPct = Math.max(0, 100 - donePct - claimedPct);
@@ -184,17 +196,17 @@ export function OneRoadTwoBillsVisualizer({
                         </td>
                         <td className="num pv-ub-years-below" data-label="Cited amount">
                           <span className="pv-ub-cell-val">
-                            {y.flagged_inr_cr > 0 ? formatInrCr(y.flagged_inr_cr) : '—'}
+                            {cited > 0 ? displayAmount(cited) : '—'}
                           </span>
                           <span className="pv-ub-sub">
                             {fmtCount(y.leads)} {y.leads === 1 ? 'lead' : 'leads'}
                           </span>
-                          {y.flagged_inr_cr > 0 ? (
+                          {cited > 0 ? (
                             <span className="pv-ub-mini-track" aria-hidden="true">
                               <span
                                 className="pv-ub-mini-fill"
                                 style={{
-                                  width: `${Math.max(3, (y.flagged_inr_cr / maxYearFlagged) * 100)}%`,
+                                  width: `${(cited / maxYearFlagged) * 100}%`,
                                 }}
                               />
                             </span>
@@ -218,9 +230,10 @@ export function OneRoadTwoBillsVisualizer({
             <h3>How to read this</h3>
           </div>
           <p>
-            Each check inspects non-overlapping paragraph blocks from checksummed official CAG Union
-            Government Audit Report PDFs from the past two years. It looks for documented irregularities
-            where a finished work or bill was paid twice, billed twice, or claimed by two agencies.
+            Each check covers a separate section of a CAG Union Government audit report
+            {period ? ' from ' + period : ''}. It looks for work or bills paid twice or claimed by two agencies.
+            When a report summary repeats an amount from the detailed section, both citations remain visible
+            and the total counts the amount once.
           </p>
           <p>
             Legitimate cost-sharing and co-funding (such as 60:40 or 50:50 Centre–State shares, matching
@@ -249,7 +262,7 @@ export function OneRoadTwoBillsVisualizer({
         <div className="pv-chart-subhead">
           <h3>Duplicate billing &amp; dual-claim findings reported so far</h3>
           {topLeads.length > 0 ? (
-            <span className="pv-chart-note">₹ crore cited in the CAG audit text</span>
+            <span className="pv-chart-note">Amount cited in the CAG audit text</span>
           ) : null}
         </div>
         {topLeads.length > 0 ? (
@@ -275,6 +288,7 @@ export function OneRoadTwoBillsVisualizer({
               </thead>
               <tbody>
                 {topLeads.map((lead) => {
+                  const amount = citedInr(lead);
                   const tag = getFindingTag(lead.status);
                   return (
                     <tr key={lead.finding_id}>
@@ -303,7 +317,7 @@ export function OneRoadTwoBillsVisualizer({
                       <td data-label="Signal">{signalLabel(lead.signal_category)}</td>
                       <td className="num pv-ub-lead-below" data-label="Cited amount">
                         <strong>
-                          {lead.flagged_inr_cr > 0 ? formatInrCr(lead.flagged_inr_cr) : 'Not quantified'}
+                          {amount > 0 ? displayAmount(amount) : 'Not quantified'}
                         </strong>
                       </td>
                       <td className="pv-ub-lead-status">

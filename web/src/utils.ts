@@ -251,6 +251,10 @@ export const SLUG_PROJECT_CODES: Record<string, string> = {
   'chennai-metro-phase-2-porur-connectivity': 'P27',
   'just-released': 'P28',
   'ap-liquor-procurement': 'P29',
+  'only-one-bid-round-2': 'P30',
+  'only-one-bid-round-3': 'P31',
+  'greater-hyderabad-municipal-ulb-coverage': 'P32',
+  'constituency-size-before-delimitation': 'P33',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {
@@ -280,7 +284,7 @@ export function projectCodeFor(
   const explicit = (mission?.project_code || '').trim().toUpperCase();
   if (explicit) return explicit;
   const slug = (mission?.slug || '').trim().toLowerCase();
-  if (slug && SLUG_PROJECT_CODES[slug]) return SLUG_PROJECT_CODES[slug];
+  if (slug && Object.hasOwn(SLUG_PROJECT_CODES, slug)) return SLUG_PROJECT_CODES[slug];
   const method = (mission?.methodology_code || '').trim().toUpperCase();
   if (method && METHODOLOGY_PROJECT_CODES[method]) return METHODOLOGY_PROJECT_CODES[method];
   return method || 'PRJ';
@@ -880,20 +884,25 @@ export interface AssuranceStatusMeta {
 }
 
 export function formatAssuranceStatus(raw?: string | null): AssuranceStatusMeta {
-  const s = (raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
-  if (s === 'pending' || s === 'overdue_pending') {
+  const clean = typeof raw === 'string' ? raw.trim() : '';
+  const s = clean.toLowerCase().replace(/[\s_-]+/g, '_');
+  if (['p', 'pending', 'overdue_pending', 'overdue_pending_assurance',
+       'not_fulfilled', 'not_implemented', 'unfulfilled', 'unimplemented',
+       'in_progress', 'under_consideration'].includes(s)) {
     return { key: 'pending', label: 'Pending', chipClass: 'p6-status p6-status--pending' };
   }
-  if (s === 'fully_implemented' || s === 'fimp' || s === 'fulfilled' || s === 'implemented') {
+  if (['fully_implemented', 'fimp', 'fulfilled', 'implemented', 'fully_fulfilled',
+       'delayed_or_unreadable_followup'].includes(s)) {
     return { key: 'fulfilled', label: 'Fully implemented', chipClass: 'p6-status p6-status--fulfilled' };
   }
-  if (s === 'partly_implemented' || s === 'partially_implemented' || s === 'partly_fulfilled') {
+  if (['partly_implemented', 'partially_implemented', 'partly_fulfilled', 'partially_fulfilled',
+       'partial', 'pimp', 'partly_implemented_(pending)', 'partly_implemented_assurance'].includes(s)) {
     return { key: 'partly', label: 'Partly implemented', chipClass: 'p6-status p6-status--partly' };
   }
-  if (s === 'dropped') {
+  if (['dropped', 'drp', 'drop', 'dropped_without_fulfillment', 'dropped_(pending_confirmation)',
+       'withdrawn', 'lapsed'].includes(s)) {
     return { key: 'dropped', label: 'Dropped', chipClass: 'p6-status p6-status--dropped' };
   }
-  const clean = (raw || '').trim();
   return {
     key: 'other',
     label: clean ? clean.replace(/_/g, ' ') : 'Unrecorded',
@@ -988,6 +997,36 @@ function metricBool(m: Record<string, unknown>, ...keys: string[]): boolean {
   return false;
 }
 
+export function assuranceCount(value: unknown): number | null {
+  const count = typeof value === 'string' && /^\d+(?:\.0+)?$/.test(value.trim()) ? Number(value) : value;
+  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+// The register cutoff is a measure of age, never a substitute for an action date.
+export function assuranceTiming(
+  key: AssuranceStatusKey | undefined,
+  elapsed?: number | null,
+  followup?: number | null,
+): { days: number; description: string } | null {
+  if (!key || key === 'other') return null;
+  const days = assuranceCount(key === 'pending' ? elapsed : followup);
+  if (days == null) return null;
+  const prefix = {
+    pending: 'Pending for',
+    fulfilled: 'Fulfilled in',
+    partly: 'Partial follow-up after',
+    dropped: 'Dropped after',
+  }[key];
+  return { days, description: `${prefix} ${days.toLocaleString('en-IN')} ${days === 1 ? 'day' : 'days'}` };
+}
+
+function assuranceHeadline(record: ParsedAssuranceMetrics | null): string | null {
+  if (!record?.recordedStatus) return null;
+  const status = formatAssuranceStatus(record.recordedStatus);
+  const timing = assuranceTiming(status.key, record.daysElapsed, record.fulfillmentDays);
+  return timing ? `${status.label} · ${timing.days.toLocaleString('en-IN')}d` : status.label;
+}
+
 export function extractAssuranceMetrics(
   metrics?: Record<string, unknown> | null,
 ): ParsedAssuranceMetrics | null {
@@ -1007,9 +1046,9 @@ export function extractAssuranceMetrics(
     originalPromise,
     followupAnswer,
     followupDate: metricStr(metrics, 'followup_date'),
-    daysElapsed: metricNum(metrics, 'days_elapsed'),
-    fulfillmentDays: metricNum(metrics, 'fulfillment_days'),
-    extensionsCount: metricNum(metrics, 'extensions_count', 'ext_no'),
+    daysElapsed: assuranceCount(metrics.days_elapsed),
+    fulfillmentDays: assuranceCount(metrics.fulfillment_days),
+    extensionsCount: assuranceCount(metrics.extensions_count ?? metrics.ext_no),
     extensionUpto: metricStr(metrics, 'extension_upto', 'ext_upto'),
     impRecordNo: metricStr(metrics, 'imp_record_no', 'impRecordNo'),
     member: metricStr(metrics, 'member'),
@@ -1628,6 +1667,44 @@ export function formatElapsedPromiseSpan(days?: number | null): string | null {
   return `${rounded.toLocaleString('en-IN')} ${rounded === 1 ? 'day' : 'days'}`;
 }
 
+function positiveSchemeAmount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1e16;
+}
+
+/** Mirror the hub's P8 rejection markers. Older reports can omit the assessment. */
+export function publishedSchemeExposure(finding: FindingMetricSource): number | null {
+  const metrics = finding.anomaly_metrics;
+  const checked = metrics?.estimated_exposure_inr_verified;
+  const estimate = metrics?.estimated_exposure_inr;
+  if (
+    finding.quarantined || finding.status === 'quarantined' ||
+    (checked !== undefined && checked !== true) ||
+    metrics?.unverified_estimated_exposure_claimed != null ||
+    (estimate !== undefined && !positiveSchemeAmount(estimate))
+  ) return null;
+
+  // An explicit zero is a withdrawal. Legacy responses may omit the field.
+  const amount = finding.monetary_exposure_inr ?? estimate;
+  return positiveSchemeAmount(amount) ? amount : null;
+}
+
+export function sanitizeSchemeElapsedDays(metrics?: Record<string, unknown> | null): number | null {
+  if (!metrics || typeof metrics !== 'object') return null;
+  const elapsed = metricNum(metrics, 'days_from_promise_to_walkback');
+  return elapsed != null && Number.isSafeInteger(elapsed) && elapsed >= 0 ? elapsed : null;
+}
+
+export function sanitizeSchemeExposureBasis(
+  finding: FindingMetricSource,
+  publishedExposure?: number | null,
+): string | null {
+  const exposure = publishedExposure !== undefined ? publishedExposure : publishedSchemeExposure(finding);
+  if (exposure == null || !finding.anomaly_metrics || typeof finding.anomaly_metrics !== 'object') {
+    return null;
+  }
+  return metricStr(finding.anomaly_metrics, 'exposure_basis');
+}
+
 export interface ParsedSovereignLiesMetrics {
   caseKey: string | null;
   schemeName: string | null;
@@ -1692,6 +1769,7 @@ const P8_MECHANISM_SET = new Set([
 
 export function extractSovereignLiesMetrics(
   metrics?: Record<string, unknown> | null,
+  findingExposureInr?: number | null,
 ): ParsedSovereignLiesMetrics | null {
   if (!metrics || typeof metrics !== 'object') return null;
 
@@ -1720,6 +1798,12 @@ export function extractSovereignLiesMetrics(
     return null;
   }
 
+  const exposure = publishedSchemeExposure({
+    methodology_code: 'P8',
+    monetary_exposure_inr: findingExposureInr,
+    anomaly_metrics: metrics,
+  });
+
   return {
     caseKey: metricStr(metrics, 'case_key'),
     schemeName,
@@ -1746,7 +1830,7 @@ export function extractSovereignLiesMetrics(
     walkbackExcerpt: metricStr(metrics, 'walkback_excerpt'),
     walkbackLocator: metricStr(metrics, 'walkback_locator'),
     walkbackTokensMatched: metricStrList(metrics, 'walkback_tokens_matched'),
-    daysFromPromiseToWalkback: metricNum(metrics, 'days_from_promise_to_walkback'),
+    daysFromPromiseToWalkback: sanitizeSchemeElapsedDays(metrics),
     walkbackMechanism,
     retroactiveImpact,
     signalCategory,
@@ -1756,8 +1840,8 @@ export function extractSovereignLiesMetrics(
     revisedMetric,
     metricUnit: metricStr(metrics, 'metric_unit'),
     affectedGroup: metricStr(metrics, 'affected_group'),
-    estimatedExposureInr: metricNum(metrics, 'estimated_exposure_inr'),
-    exposureBasis: metricStr(metrics, 'exposure_basis'),
+    estimatedExposureInr: exposure,
+    exposureBasis: exposure != null ? metricStr(metrics, 'exposure_basis') : null,
     statutoryAnchor: metricStr(metrics, 'statutory_anchor'),
     secondaryRole: metricStr(metrics, 'secondary_role'),
     isSgbAnchor: metricBool(metrics, 'is_sgb_anchor'),
@@ -2586,20 +2670,98 @@ const P10_MECHANISM_SET = new Set([
   'p10_institutional_compliance_gap',
 ]);
 
+// The dashboard and the finding API can both carry older, sparse assessments.
+// Explicit verification results take priority over inferred stages and totals.
+export function normalizeCustodyEvidence<T extends Record<string, unknown>>(raw: T) {
+  const accepted = (key: string) => raw[key] === undefined || metricBool(raw, key);
+  const stage = (key: string, fallback: boolean) =>
+    raw[key] === undefined ? fallback : metricBool(raw, key);
+  const chain = metricStr(raw, 'chain_status');
+  const count = metricNum(raw, 'stages_verified_count');
+  const compliant =
+    formatCustodyOverrunMechanism(metricStr(raw, 'overrun_mechanism', 'signal_category')).isCleared ||
+    chain?.toLowerCase() === 'compliant_control';
+  const stageKeys = [
+    'stage_1_acquittal_verified',
+    'stage_2_continued_detention_verified',
+    'stage_3_contempt_verified',
+    'stage_4_release_verified',
+  ];
+  const assessed = stageKeys.some((key) => raw[key] !== undefined);
+  const legacyFull = !assessed && !compliant && (chain === 'full_4_stage_chain' || count === 4);
+  const orderDate = accepted('acquittal_order_date_verified')
+    ? metricStr(raw, 'acquittal_order_date')
+    : null;
+  const days = metricNum(raw, 'overrun_days');
+  const duration = accepted('overrun_days_verified') && days != null &&
+    Number.isSafeInteger(days) && days >= 0 && days <= 36_500 ? days : null;
+  const amount = metricNum(raw, 'compensation_inr');
+  const compensation = accepted('compensation_inr_verified') && amount != null &&
+    amount >= 0 && amount <= 1e14 ? amount : null;
+  const releaseDate = accepted('release_date_verified') ? metricStr(raw, 'release_date') : null;
+  // Mirror hub CustodyEvidence::read: when only one of stage_4_release_verified
+  // or release_verified is present on a legacy record, use it as an alias for the other.
+  const rawStage4 = raw[stageKeys[3]] === undefined ? undefined : metricBool(raw, stageKeys[3]);
+  const rawRelease = raw.release_verified === undefined ? undefined : metricBool(raw, 'release_verified');
+  const release = rawRelease !== undefined
+    ? rawRelease
+    : rawStage4 !== undefined
+      ? rawStage4
+      : Boolean(releaseDate);
+  const s1 = stage(stageKeys[0], legacyFull || Boolean(orderDate || raw.acquittal_case_number || raw.acquittal_quote));
+  const s2 = stage(stageKeys[1], legacyFull || (!compliant && Boolean((duration ?? 0) > 0 || raw.non_release_reason)));
+  const s3 = stage(stageKeys[2], legacyFull || Boolean(
+    raw.contempt_case_number || raw.contempt_court || raw.contempt_filing_date ||
+    raw.contempt_order_date || raw.contempt_quote,
+  ));
+  const s4 = rawStage4 !== undefined
+    ? rawStage4
+    : rawRelease !== undefined
+      ? rawRelease
+      : legacyFull || release;
+  const computed = [s1, s2, s3, s4].filter(Boolean).length;
+  const derivedChain = computed === 4 ? 'full_4_stage_chain'
+    : computed === 3 ? 'partial_3_stage' : 'institutional_record';
+
+  return {
+    ...raw,
+    stages_verified_count: assessed ? computed : count ?? (computed || null),
+    chain_status: assessed && !compliant ? derivedChain : chain ?? undefined,
+    stage_1_acquittal_verified: s1,
+    stage_2_continued_detention_verified: s2,
+    stage_3_contempt_verified: s3,
+    stage_4_release_verified: s4,
+    acquittal_order_date: s1 ? orderDate : null,
+    acquittal_quote: s1 ? metricStr(raw, 'acquittal_quote') : null,
+    non_release_reason: s2 ? metricStr(raw, 'non_release_reason') : null,
+    overrun_days: s2 || duration === 0 ? duration : null,
+    overrun_window: s2 && duration != null ? metricStr(raw, 'overrun_window') : null,
+    contempt_case_number: s3 ? metricStr(raw, 'contempt_case_number') : null,
+    contempt_court: s3 ? metricStr(raw, 'contempt_court') : null,
+    contempt_filing_date: s3 ? metricStr(raw, 'contempt_filing_date') : null,
+    contempt_order_date: s3 ? metricStr(raw, 'contempt_order_date') : null,
+    contempt_quote: s3 ? metricStr(raw, 'contempt_quote') : null,
+    release_verified: release,
+    release_date: release ? releaseDate : null,
+    compensation_inr: compensation,
+  };
+}
+
 export function extractInnocentButLockedUpMetrics(
   metrics?: Record<string, unknown> | null,
 ): ParsedInnocentButLockedUpMetrics | null {
   if (!metrics || typeof metrics !== 'object') return null;
 
+  const evidence = normalizeCustodyEvidence(metrics);
   const overrunMechanism = metricStr(metrics, 'overrun_mechanism');
   const portalCategory = metricStr(metrics, 'portal_category');
   const acquittalCourt = metricStr(metrics, 'acquittal_court');
   const acquittalCaseNumber = metricStr(metrics, 'acquittal_case_number');
-  const contemptCaseNumber = metricStr(metrics, 'contempt_case_number');
+  const contemptCaseNumber = evidence.contempt_case_number;
   const prisonName = metricStr(metrics, 'prison_name');
-  const chainStatus = metricStr(metrics, 'chain_status');
+  const chainStatus = evidence.chain_status ?? null;
   const signalCategory = metricStr(metrics, 'signal_category');
-  const overrunDays = metricNum(metrics, 'overrun_days');
+  const overrunDays = evidence.overrun_days;
 
   const normSignal = (signalCategory || '').toLowerCase().replace(/[\s-]+/g, '_');
   const hasP10Signal = Boolean(normSignal && P10_MECHANISM_SET.has(normSignal));
@@ -2618,40 +2780,6 @@ export function extractInnocentButLockedUpMetrics(
     return null;
   }
 
-  const isCompliant =
-    formatCustodyOverrunMechanism(overrunMechanism || signalCategory).isCleared ||
-    (chainStatus || '').trim().toLowerCase() === 'compliant_control';
-  const acquittalOrderDate = metricStr(metrics, 'acquittal_order_date');
-  const acquittalQuote = metricStr(metrics, 'acquittal_quote');
-  const nonReleaseReason = metricStr(metrics, 'non_release_reason');
-  const contemptCourt = metricStr(metrics, 'contempt_court');
-  const contemptFilingDate = metricStr(metrics, 'contempt_filing_date');
-  const contemptOrderDate = metricStr(metrics, 'contempt_order_date');
-  const contemptQuote = metricStr(metrics, 'contempt_quote');
-  const releaseDate = metricStr(metrics, 'release_date');
-
-  const stage1 =
-    metrics.stage_1_acquittal_verified !== undefined
-      ? metricBool(metrics, 'stage_1_acquittal_verified')
-      : Boolean(acquittalOrderDate || acquittalCaseNumber || acquittalQuote);
-  const stage2 =
-    metrics.stage_2_continued_detention_verified !== undefined
-      ? metricBool(metrics, 'stage_2_continued_detention_verified')
-      : isCompliant && (overrunDays == null || overrunDays === 0)
-        ? false
-        : Boolean((overrunDays != null && overrunDays > 0) || (nonReleaseReason && !isCompliant));
-  const stage3 =
-    metrics.stage_3_contempt_verified !== undefined
-      ? metricBool(metrics, 'stage_3_contempt_verified')
-      : Boolean(contemptCaseNumber || contemptCourt || contemptFilingDate || contemptOrderDate || contemptQuote);
-  const releaseVerified = metricBool(metrics, 'release_verified');
-  const stage4 =
-    metrics.stage_4_release_verified !== undefined
-      ? metricBool(metrics, 'stage_4_release_verified')
-      : Boolean(releaseVerified || releaseDate);
-  const computedStages = [stage1, stage2, stage3, stage4].filter(Boolean).length;
-  const rawStagesCount = metricNum(metrics, 'stages_verified_count');
-
   return {
     caseKey: metricStr(metrics, 'case_key'),
     caseTitle: metricStr(metrics, 'case_title'),
@@ -2666,30 +2794,30 @@ export function extractInnocentButLockedUpMetrics(
     signalCategory,
     verdict: metricStr(metrics, 'verdict'),
     triggeredRules: metricStrList(metrics, 'triggered_rules'),
-    stagesVerifiedCount: rawStagesCount ?? (computedStages > 0 ? computedStages : null),
+    stagesVerifiedCount: evidence.stages_verified_count,
     chainStatus,
-    stage1AcquittalVerified: stage1,
-    acquittalOrderDate,
+    stage1AcquittalVerified: evidence.stage_1_acquittal_verified,
+    acquittalOrderDate: evidence.acquittal_order_date,
     acquittalCourt,
     acquittalCaseNumber,
     acquittalOrderType: metricStr(metrics, 'acquittal_order_type'),
-    acquittalQuote,
-    stage2ContinuedDetentionVerified: stage2,
+    acquittalQuote: evidence.acquittal_quote,
+    stage2ContinuedDetentionVerified: evidence.stage_2_continued_detention_verified,
     prisonName,
     custodyAuthority: metricStr(metrics, 'custody_authority'),
-    nonReleaseReason,
+    nonReleaseReason: evidence.non_release_reason,
     overrunDays,
-    overrunWindow: metricStr(metrics, 'overrun_window'),
-    stage3ContemptVerified: stage3,
+    overrunWindow: evidence.overrun_window,
+    stage3ContemptVerified: evidence.stage_3_contempt_verified,
     contemptCaseNumber,
-    contemptCourt,
-    contemptFilingDate,
-    contemptOrderDate,
-    contemptQuote,
-    stage4ReleaseVerified: stage4,
-    releaseDate,
-    releaseVerified: releaseVerified || stage4,
-    compensationInr: metricNum(metrics, 'compensation_inr'),
+    contemptCourt: evidence.contempt_court,
+    contemptFilingDate: evidence.contempt_filing_date,
+    contemptOrderDate: evidence.contempt_order_date,
+    contemptQuote: evidence.contempt_quote,
+    stage4ReleaseVerified: evidence.stage_4_release_verified,
+    releaseDate: evidence.release_date,
+    releaseVerified: evidence.release_verified,
+    compensationInr: evidence.compensation_inr,
     judicialDirectionSummary: metricStr(metrics, 'judicial_direction_summary'),
     custodyOrderExcerpt: metricStr(metrics, 'custody_order_excerpt'),
     custodyOrderLocator: metricStr(metrics, 'custody_order_locator'),
@@ -2724,6 +2852,18 @@ type FindingMetricSource = {
   status?: string;
 };
 
+export function custodyCompensation(
+  finding: FindingMetricSource,
+  record: ParsedInnocentButLockedUpMetrics | null,
+): number | null {
+  const metrics = finding.anomaly_metrics;
+  // Legacy exposure is an alias only for reports without a compensation assessment.
+  const amount = metrics?.compensation_inr !== undefined || metrics?.compensation_inr_verified !== undefined
+    ? record ? record.compensationInr : normalizeCustodyEvidence(metrics).compensation_inr
+    : finding.monetary_exposure_inr;
+  return amount != null && amount > 0 && amount <= 1e14 ? amount : null;
+}
+
 /**
  * Resolve the headline metric shown in FindingDrawer's metadata strip.
  * For P6 findings, recorded assurance status takes precedence over `monetary_exposure_inr`
@@ -2743,19 +2883,9 @@ export function resolveFindingDrawerMetric(
     finding.methodology_code === 'P6' && !isQuarantined
       ? extractAssuranceMetrics(finding.anomaly_metrics)
       : null;
-  const p6Status = p6Record?.recordedStatus
-    ? formatAssuranceStatus(p6Record.recordedStatus)
-    : null;
-
-  if (p6Status) {
-    return {
-      label: 'Recorded Status',
-      value: `${p6Status.label}${
-        p6Record?.daysElapsed != null
-          ? ` · ${p6Record.daysElapsed.toLocaleString('en-IN')}d`
-          : ''
-      }`,
-    };
+  const p6Headline = assuranceHeadline(p6Record);
+  if (p6Headline) {
+    return { label: 'Recorded Status', value: p6Headline };
   }
 
   if (finding.methodology_code === 'P7' && !isQuarantined) {
@@ -2778,14 +2908,9 @@ export function resolveFindingDrawerMetric(
   }
 
   if (finding.methodology_code === 'P8' && !isQuarantined) {
-    const p8Record = extractSovereignLiesMetrics(finding.anomaly_metrics);
-    const publishedVal =
-      finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-        ? finding.monetary_exposure_inr
-        : p8Record?.estimatedExposureInr != null && p8Record.estimatedExposureInr > 0
-          ? p8Record.estimatedExposureInr
-          : null;
-    if (publishedVal != null && publishedVal > 0) {
+    const p8Record = extractSovereignLiesMetrics(finding.anomaly_metrics, finding.monetary_exposure_inr);
+    const publishedVal = publishedSchemeExposure(finding);
+    if (publishedVal != null) {
       return {
         label: 'Published Scheme Exposure',
         value: formatInr(publishedVal),
@@ -2831,12 +2956,7 @@ export function resolveFindingDrawerMetric(
 
   if (finding.methodology_code === 'P10' && !isQuarantined) {
     const p10Record = extractInnocentButLockedUpMetrics(finding.anomaly_metrics);
-    const compVal =
-      p10Record?.compensationInr != null && p10Record.compensationInr > 0
-        ? p10Record.compensationInr
-        : finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-          ? finding.monetary_exposure_inr
-          : null;
+    const compVal = custodyCompensation(finding, p10Record);
     if (p10Record?.overrunDays != null && p10Record.overrunDays > 0) {
       const daysLabel = `+${p10Record.overrunDays.toLocaleString('en-IN')} ${
         p10Record.overrunDays === 1 ? 'day' : 'days'
@@ -2874,7 +2994,12 @@ export function resolveFindingDrawerMetric(
     };
   }
 
+  const or1AmountSuppressed =
+    finding.methodology_code === 'OR1' &&
+    finding.anomaly_metrics?.amount_disclosed !== undefined &&
+    finding.anomaly_metrics.amount_disclosed !== true;
   const hasPositiveMonetary =
+    !or1AmountSuppressed &&
     finding.monetary_exposure_inr != null &&
     Number.isFinite(finding.monetary_exposure_inr) &&
     finding.monetary_exposure_inr > 0;
@@ -2911,14 +3036,7 @@ export function resolveFindingCardMetric(
     finding.methodology_code === 'P6'
       ? extractAssuranceMetrics(finding.anomaly_metrics)
       : null;
-  const p6RightLabel = p6Record?.recordedStatus
-    ? `${formatAssuranceStatus(p6Record.recordedStatus).label}${
-        p6Record.daysElapsed != null
-          ? ` · ${p6Record.daysElapsed.toLocaleString('en-IN')}d`
-          : ''
-      }`
-    : null;
-
+  const p6RightLabel = assuranceHeadline(p6Record);
   if (p6RightLabel) {
     return { value: p6RightLabel, prominent: true };
   }
@@ -2940,14 +3058,9 @@ export function resolveFindingCardMetric(
   }
 
   if (finding.methodology_code === 'P8') {
-    const p8Record = extractSovereignLiesMetrics(finding.anomaly_metrics);
-    const publishedVal =
-      finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-        ? finding.monetary_exposure_inr
-        : p8Record?.estimatedExposureInr != null && p8Record.estimatedExposureInr > 0
-          ? p8Record.estimatedExposureInr
-          : null;
-    if (publishedVal != null && publishedVal > 0) {
+    const p8Record = extractSovereignLiesMetrics(finding.anomaly_metrics, finding.monetary_exposure_inr);
+    const publishedVal = publishedSchemeExposure(finding);
+    if (publishedVal != null) {
       return { value: formatInr(publishedVal), prominent: true };
     }
     if (p8Record?.promisedMetric && p8Record?.revisedMetric) {
@@ -2990,12 +3103,7 @@ export function resolveFindingCardMetric(
 
   if (finding.methodology_code === 'P10') {
     const p10Record = extractInnocentButLockedUpMetrics(finding.anomaly_metrics);
-    const compVal =
-      p10Record?.compensationInr != null && p10Record.compensationInr > 0
-        ? p10Record.compensationInr
-        : finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
-          ? finding.monetary_exposure_inr
-          : null;
+    const compVal = custodyCompensation(finding, p10Record);
     if (p10Record?.overrunDays != null && p10Record.overrunDays > 0) {
       const base = `+${p10Record.overrunDays.toLocaleString('en-IN')}d overrun`;
       return {
@@ -3023,7 +3131,12 @@ export function resolveFindingCardMetric(
     return { value: 'Custody audit lead', prominent: false };
   }
 
+  const or1AmountSuppressed =
+    finding.methodology_code === 'OR1' &&
+    finding.anomaly_metrics?.amount_disclosed !== undefined &&
+    finding.anomaly_metrics.amount_disclosed !== true;
   if (
+    !or1AmountSuppressed &&
     finding.monetary_exposure_inr != null &&
     Number.isFinite(finding.monetary_exposure_inr) &&
     finding.monetary_exposure_inr > 0

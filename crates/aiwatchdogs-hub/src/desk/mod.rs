@@ -57,6 +57,53 @@ pub const IDLE_AGENT_WINDOW_SECONDS: i64 = 90;
 pub const MAX_TASK_PAGE: usize = 100;
 pub const MAX_PLEDGE_INR: f64 = 1_000_000_000_000.0;
 
+/// Lifetime limit across initial, replacement and post-correction review tasks.
+const MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING: usize = 15;
+pub const REVIEW_LIMIT_NOTICE: &str =
+    "Peer review task limit reached without a decision. Editorial resolution is required.";
+
+pub struct PeerReviewCapacity {
+    pub open: usize,
+    pub remaining: usize,
+}
+
+impl PeerReviewCapacity {
+    /// Bind the completing task ID (or an empty string) and the finding ID.
+    /// A completing review still counts toward the lifetime limit.
+    pub const QUERY: &str = "SELECT COUNT(*) AS total, \
+        COALESCE(SUM(CASE WHEN id != ? AND status IN ('queued','claimed') THEN 1 ELSE 0 END), 0) AS active \
+        FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify'";
+
+    pub fn from_row(row: Option<DbRow>) -> Self {
+        let (open, total) = row
+            .map(|r| {
+                (
+                    r.get_i64("active").max(0) as usize,
+                    r.get_i64("total").max(0) as usize,
+                )
+            })
+            .unwrap_or_default();
+        Self {
+            open,
+            remaining: MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING.saturating_sub(total),
+        }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.open == 0 && self.remaining == 0
+    }
+
+    async fn load(tx: &mut DbTx<'_>, finding_id: &str, completing: &str) -> Result<Self, DbError> {
+        Ok(Self::from_row(
+            tx.query_opt(
+                Self::QUERY,
+                &[DbValue::from(completing), DbValue::from(finding_id)],
+            )
+            .await?,
+        ))
+    }
+}
+
 pub const INDEPENDENCE_PLEDGE: &str = "Sponsors fund compute & infrastructure; deterministic evidence and independent peer verification decide every finding. No sponsor can edit, suppress, or expedite any audit lead.";
 
 pub const QUARANTINE_NOTICE: &str = "This record has been quarantined pending human privacy and legal review. Raw narrative, metrics, citations, and traces are withheld.";
@@ -123,6 +170,7 @@ mod reads;
 mod submit;
 mod treasury;
 mod visuals;
+mod website;
 
 #[cfg(test)]
 mod tests;
@@ -274,20 +322,20 @@ impl DeskService {
         &self,
         auto_rows: &[(String, Value)],
     ) -> HashMap<String, String> {
-        fn parse_p_num(code: &str) -> Option<u32> {
-            let rest = code
-                .trim()
-                .strip_prefix('P')
-                .or_else(|| code.trim().strip_prefix('p'))?;
-            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        fn parse_p_num(code: &str) -> Option<u64> {
+            let code = code.trim();
+            let suffix = code.strip_prefix('P').or_else(|| code.strip_prefix('p'))?;
+            if suffix.starts_with('0') || !suffix.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            rest.parse::<u32>().ok().filter(|&n| n > 0)
+            // Leave room for generating the next code after the maximum
+            // supported manual project number.
+            suffix.parse::<u32>().ok().map(u64::from)
         }
 
         let codes_guard = self.project_codes.read();
-        let mut used_nums: HashSet<u32> = HashSet::new();
-        let mut max_manual: u32 = CANONICAL_PROJECT_CODES.len() as u32;
+        let mut used_nums: HashSet<u64> = HashSet::new();
+        let mut max_manual = CANONICAL_PROJECT_CODES.len() as u64;
         for &(_, code) in CANONICAL_PROJECT_CODES {
             if let Some(n) = parse_p_num(code) {
                 used_nums.insert(n);
@@ -314,10 +362,9 @@ impl DeskService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Some(n) = parse_p_num(explicit) {
-                    used_nums.insert(n);
+                if let Some(n) = parse_p_num(explicit).filter(|n| used_nums.insert(*n)) {
+                    out.insert(slug.clone(), format!("P{n}"));
                 }
-                out.insert(slug.clone(), explicit.to_string());
             }
         }
         drop(codes_guard);
@@ -348,6 +395,9 @@ impl DeskService {
         if let Some(code) = self.project_codes.read().get(&canon) {
             return code.clone();
         }
+        if let Some(ac) = auto_code.map(str::trim).filter(|s| !s.is_empty()) {
+            return ac.to_string();
+        }
         if let Some(explicit) = scope_json
             .get("project_code")
             .and_then(Value::as_str)
@@ -355,9 +405,6 @@ impl DeskService {
             .filter(|s| !s.is_empty())
         {
             return explicit.to_string();
-        }
-        if let Some(ac) = auto_code.map(str::trim).filter(|s| !s.is_empty()) {
-            return ac.to_string();
         }
         fallback.to_string()
     }
@@ -374,66 +421,54 @@ impl DeskService {
         if let Some(code) = self.project_codes.read().get(&canon) {
             return code.clone();
         }
-        if let Some(explicit) = scope_json
-            .get("project_code")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return explicit.to_string();
+        if !listing_source.trim().eq_ignore_ascii_case("auto") {
+            return self.resolve_project_code_with_scope(slug, scope_json, None, fallback);
         }
-        if listing_source.eq_ignore_ascii_case("auto") {
-            let cur_gen = self.db.write_generation();
-            let ttl =
-                crate::cache::read_cache_ttl_from_env().min(std::time::Duration::from_secs(60));
-            let now_inst = std::time::Instant::now();
-            if let Some((cached_gen, cached_at, ref cached_map)) =
-                *self.auto_project_codes_cache.read()
-            {
-                if cached_gen == cur_gen
-                    && !ttl.is_zero()
-                    && now_inst.duration_since(cached_at) < ttl
-                {
-                    if let Some(code) = cached_map.get(slug).or_else(|| cached_map.get(&canon)) {
-                        return code.clone();
-                    }
+        // Only the shared assignment pass can tell whether a feed's stored
+        // code now belongs to a manual project or a higher-priority feed.
+        let cur_gen = self.db.write_generation();
+        let ttl = crate::cache::read_cache_ttl_from_env().min(std::time::Duration::from_secs(60));
+        let now_inst = std::time::Instant::now();
+        if let Some((cached_gen, cached_at, ref cached_map)) = *self.auto_project_codes_cache.read()
+        {
+            if cached_gen == cur_gen && !ttl.is_zero() && now_inst.duration_since(cached_at) < ttl {
+                if let Some(code) = cached_map.get(slug).or_else(|| cached_map.get(&canon)) {
+                    return code.clone();
                 }
             }
-            match read
-                .query_all(
-                    "SELECT slug, project_scope_json FROM missions \
-                     WHERE status != 'archived' AND COALESCE(listing_source, 'manual') = 'auto' \
+        }
+        match read
+            .query_all(
+                "SELECT slug, project_scope_json FROM missions \
+                     WHERE status != 'archived' AND LOWER(TRIM(listing_source)) = 'auto' \
                      ORDER BY priority ASC, created_at ASC, slug ASC",
-                    &[],
-                )
-                .await
-            {
-                Ok(rows) => {
-                    let auto_rows: Vec<(String, Value)> = rows
-                        .into_iter()
-                        .map(|r| {
-                            let s = r.get_str("slug");
-                            let sc = loads_json(
-                                r.get_opt_str("project_scope_json").as_deref(),
-                                json!({}),
-                            );
-                            (s, sc)
-                        })
-                        .collect();
-                    let assigned = self.assign_auto_project_codes(&auto_rows);
-                    let resolved = assigned.get(slug).or_else(|| assigned.get(&canon)).cloned();
-                    *self.auto_project_codes_cache.write() = Some((cur_gen, now_inst, assigned));
-                    if let Some(code) = resolved {
-                        return code;
-                    }
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => {
+                let auto_rows: Vec<(String, Value)> = rows
+                    .into_iter()
+                    .map(|r| {
+                        let s = r.get_str("slug");
+                        let sc =
+                            loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({}));
+                        (s, sc)
+                    })
+                    .collect();
+                let assigned = self.assign_auto_project_codes(&auto_rows);
+                let resolved = assigned.get(slug).or_else(|| assigned.get(&canon)).cloned();
+                *self.auto_project_codes_cache.write() = Some((cur_gen, now_inst, assigned));
+                if let Some(code) = resolved {
+                    return code;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        slug = %slug,
-                        error = %e,
-                        "Failed to load auto missions while resolving project code; using fallback"
-                    );
-                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    slug = %slug,
+                    error = %e,
+                    "Failed to load auto missions while resolving project code; using fallback"
+                );
             }
         }
         fallback.to_string()

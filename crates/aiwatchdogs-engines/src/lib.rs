@@ -62,6 +62,6 @@ pub use aiwatchdogs_verifiers::{
 pub use gov_pages::{observe_html_pages, observe_site};
 pub use registry::{
     build_canonical_fingerprint_context, get_engine_script_hash, is_supported_methodology,
-    list_engines, run_engine, EngineInfo,
+    list_engines, parse_reporting_date, run_engine, task_reporting_dates, EngineInfo,
 };
 pub use reproduce_suite::{run_reproduce_suite, ReproduceReport};

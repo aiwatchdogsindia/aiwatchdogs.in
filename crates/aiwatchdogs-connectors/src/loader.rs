@@ -1065,7 +1065,7 @@ fn inspect_archive_member_for_pii(
         if !scrub_records(&recs).1.is_empty() {
             return (true, true);
         }
-    } else if low.ends_with(".csv") {
+    } else if low.ends_with(".csv") || low.ends_with(".tsv") {
         let Ok((recs, _)) = parse_csv_bytes_with_opts(inner, member_name, max_parse_rows, false)
         else {
             return (false, false);
@@ -1794,6 +1794,7 @@ fn inspect_raw_payload_for_pii(
                         || low.ends_with(".rels")
                         || low.ends_with(".txt")
                         || low.ends_with(".csv")
+                        || low.ends_with(".tsv")
                         || low.ends_with(".json")
                     {
                         let (has_pii, ok) = scan_text_bytes_for_pii(
@@ -2222,7 +2223,7 @@ fn parse_archive_member_bytes(
         let (r, p, f) =
             parse_jsonl_bytes_with_opts(inner, source_ref, max_parse_rows, assume_currency_inr)?;
         (r, p, None, f)
-    } else if lower_m.ends_with(".csv") {
+    } else if lower_m.ends_with(".csv") || lower_m.ends_with(".tsv") {
         let (r, p) =
             parse_csv_bytes_with_opts(inner, source_ref, max_parse_rows, assume_currency_inr)?;
         (r, p, None, "csv".to_string())
@@ -2364,6 +2365,7 @@ fn parse_tar_bytes_with_budget_mode(
             &[".json"],
             &[".jsonl", ".ndjson"],
             &[".csv"],
+            &[".tsv"],
             &[".html", ".htm"],
             &[".txt"],
         ];
@@ -2541,11 +2543,12 @@ fn parse_zip_bytes(
         });
     }
 
-    // Priority order matching Python: .json -> .jsonl/.ndjson -> .csv -> .pdf -> .html/.htm -> .txt
+    // Priority order matching Python: .json -> .jsonl/.ndjson -> .csv/.tsv -> .pdf -> .html/.htm -> .txt
     const PRIORITY_GROUPS: &[&[&str]] = &[
         &[".json"],
         &[".jsonl", ".ndjson"],
         &[".csv"],
+        &[".tsv"],
         &[".pdf"],
         &[".html", ".htm"],
         &[".txt"],
@@ -6744,6 +6747,68 @@ mod tests {
         assert_eq!(ds.records.len(), 1);
         assert_eq!(ds.records[0].get("department"), Some(&json!("finance")));
         evict_pinned_mem_cache(url, None);
+    }
+
+    #[test]
+    fn delimited_tar_auto_selects_tsv() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let data = b"dept\tquantity\nhealth\t20\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "funds.tsv", &data[..])
+            .unwrap();
+        let raw = tar.into_inner().unwrap();
+        let parsed = load_dataset_from_bytes(
+            &raw,
+            "data.tar",
+            "application/x-tar",
+            &LoadDatasetOptions {
+                use_cache: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.records[0]["quantity"], "20");
+        assert_eq!(
+            parsed.source_locator.as_deref(),
+            Some("tar_member=funds.tsv")
+        );
+    }
+
+    #[test]
+    fn delimited_zip_auto_selects_tsv_over_readme() {
+        use zip::write::SimpleFileOptions;
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        archive
+            .start_file("README.txt", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"metadata").unwrap();
+        archive
+            .start_file("awards.tsv", SimpleFileOptions::default())
+            .unwrap();
+        archive
+            .write_all(b"Buyer\tAmount\nHealth\t1,23,456\n")
+            .unwrap();
+        let raw = archive.finish().unwrap().into_inner();
+        let data = load_dataset_from_bytes(
+            &raw,
+            "data.zip",
+            "application/zip",
+            &LoadDatasetOptions {
+                use_cache: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(data.records.len(), 1);
+        assert_eq!(data.records[0]["Amount"], "1,23,456");
+        assert_eq!(
+            data.source_locator.as_deref(),
+            Some("zip_member=awards.tsv")
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import type {
+  CustodyVerificationFlags,
   VisualInnocentButLockedUpCourt,
   VisualInnocentButLockedUpCourtTierCounts,
   VisualInnocentButLockedUpLead,
@@ -10,6 +11,7 @@ import type {
 } from '../../types';
 import {
   formatAcquittalOrderType,
+  normalizeCustodyEvidence,
   formatChainStatus,
   formatCourtTier,
   formatCustodyOverrunMechanism,
@@ -593,14 +595,10 @@ export function p10FilterLeads(
   });
 }
 
-export function p10BuildFourStageChain(rec: {
+export function p10BuildFourStageChain(raw: CustodyVerificationFlags & {
   overrun_mechanism?: string | null;
   chain_status?: string | null;
   stages_verified_count?: number | null;
-  stage_1_acquittal_verified?: boolean;
-  stage_2_continued_detention_verified?: boolean;
-  stage_3_contempt_verified?: boolean;
-  stage_4_release_verified?: boolean;
   acquittal_order_date?: string | null;
   acquittal_court?: string | null;
   acquittal_case_number?: string | null;
@@ -617,53 +615,18 @@ export function p10BuildFourStageChain(rec: {
   contempt_order_date?: string | null;
   contempt_quote?: string | null;
   release_date?: string | null;
-  release_verified?: boolean;
   compensation_inr?: number | null;
   judicial_direction_summary?: string | null;
 }): P10StageStep[] {
-  const isCompliant =
-    formatCustodyOverrunMechanism(rec.overrun_mechanism).isCleared ||
-    (rec.chain_status || '').trim().toLowerCase() === 'compliant_control';
-  const isFull4Stage =
-    !isCompliant &&
-    ((rec.chain_status || '').trim().toLowerCase() === 'full_4_stage_chain' ||
-      (rec.stages_verified_count != null && rec.stages_verified_count >= 4));
-
-  const s1Verified =
-    typeof rec.stage_1_acquittal_verified === 'boolean'
-      ? rec.stage_1_acquittal_verified
-      : isFull4Stage ||
-        Boolean(rec.acquittal_order_date || rec.acquittal_case_number || rec.acquittal_quote);
-  const s2Verified =
-    typeof rec.stage_2_continued_detention_verified === 'boolean'
-      ? rec.stage_2_continued_detention_verified
-      : isCompliant && (rec.overrun_days == null || rec.overrun_days === 0)
-        ? false
-        : isFull4Stage || Boolean(rec.overrun_days != null && rec.overrun_days > 0);
-  const s3Verified =
-    typeof rec.stage_3_contempt_verified === 'boolean'
-      ? rec.stage_3_contempt_verified
-      : isFull4Stage ||
-        Boolean(
-          rec.contempt_case_number ||
-            rec.contempt_court ||
-            rec.contempt_filing_date ||
-            rec.contempt_order_date ||
-            rec.contempt_quote,
-        );
-  const s4Verified =
-    typeof rec.stage_4_release_verified === 'boolean'
-      ? rec.stage_4_release_verified
-      : isFull4Stage || Boolean(rec.release_verified || rec.release_date);
-
-  const overrunDays =
-    rec.overrun_days != null && Number.isFinite(Number(rec.overrun_days))
-      ? Number(rec.overrun_days)
-      : null;
-  const compInr =
-    rec.compensation_inr != null && Number.isFinite(Number(rec.compensation_inr))
-      ? Number(rec.compensation_inr)
-      : null;
+  const rec = normalizeCustodyEvidence({ ...raw });
+  const {
+    stage_1_acquittal_verified: s1Verified,
+    stage_2_continued_detention_verified: s2Verified,
+    stage_3_contempt_verified: s3Verified,
+    stage_4_release_verified: s4Verified,
+    overrun_days: overrunDays,
+    compensation_inr: compInr,
+  } = rec;
 
   const overrunBadge =
     overrunDays != null && overrunDays > 0
@@ -682,12 +645,12 @@ export function p10BuildFourStageChain(rec: {
       kicker: 'Stage 1',
       title: rec.acquittal_order_type
         ? formatAcquittalOrderType(rec.acquittal_order_type)
-        : 'Acquitted / Release Ordered',
+        : 'Court order',
       verified: s1Verified,
       date: rec.acquittal_order_date || null,
       primary:
         [rec.acquittal_court, rec.acquittal_case_number].filter(Boolean).join(' · ') ||
-        'Judicial acquittal or release order verified in primary record',
+        (s1Verified ? 'Court order verified' : 'Court order unconfirmed'),
       secondary: null,
       badge: rec.acquittal_order_date ? rec.acquittal_order_date : null,
       quote: rec.acquittal_quote || null,
@@ -695,12 +658,12 @@ export function p10BuildFourStageChain(rec: {
     {
       stage: 2,
       kicker: 'Stage 2',
-      title: 'Held in Prison',
+      title: 'Custody',
       verified: s2Verified,
       date: rec.overrun_window || null,
       primary:
         [rec.prison_name, rec.custody_authority].filter(Boolean).join(' · ') ||
-        'Continued custody after judicial release order',
+        (s2Verified ? 'Continued custody after the order' : 'Continued custody unconfirmed'),
       secondary: rec.non_release_reason || null,
       badge: overrunBadge,
       quote: null,
@@ -708,12 +671,12 @@ export function p10BuildFourStageChain(rec: {
     {
       stage: 3,
       kicker: 'Stage 3',
-      title: 'Contempt Filed',
+      title: 'Court action',
       verified: s3Verified,
       date: rec.contempt_order_date || rec.contempt_filing_date || null,
       primary:
         [rec.contempt_court, rec.contempt_case_number].filter(Boolean).join(' · ') ||
-        (s3Verified ? 'Contempt / habeas corpus proceedings initiated' : 'No separate contempt docket recorded'),
+        (s3Verified ? 'Action recorded' : 'No separate contempt docket recorded'),
       secondary:
         rec.contempt_filing_date && rec.contempt_order_date
           ? `Filed ${rec.contempt_filing_date} · Order ${rec.contempt_order_date}`
@@ -728,14 +691,14 @@ export function p10BuildFourStageChain(rec: {
     {
       stage: 4,
       kicker: 'Stage 4',
-      title: 'Released & Directions',
+      title: 'Release and directions',
       verified: s4Verified,
       date: rec.release_date || null,
-      primary: s4Verified
+      primary: rec.release_verified
         ? rec.release_date
           ? `Release verified (${rec.release_date})`
           : 'Release verified in official record'
-        : 'Release status pending documentary confirmation',
+        : 'Release unconfirmed',
       secondary: rec.judicial_direction_summary || null,
       badge: compBadge,
       quote: null,

@@ -1,4 +1,85 @@
 use super::*;
+use aiwatchdogs_core::metrics::metric_leaves;
+use aiwatchdogs_core::numbers::{parse_decimal, within_tolerance, METRIC_TOLERANCE};
+
+/// Preserve a legacy stored exposure when the engine did not send any
+/// verification fields. Explicit rejections or withdrawals take precedence
+/// over stale amounts on public finding cards and dashboards.
+pub(super) fn public_exposure_inr(method: &str, stored: f64, metrics: &Value) -> f64 {
+    if method.trim().eq_ignore_ascii_case("OR1")
+        && metrics
+            .get("amount_disclosed")
+            .is_some_and(|v| v.as_bool() != Some(true))
+    {
+        return 0.0;
+    }
+    if method.trim().eq_ignore_ascii_case("P8") {
+        let failed = metrics
+            .get("estimated_exposure_inr_verified")
+            .is_some_and(|flag| flag.as_bool() != Some(true));
+        let withdrawn = metrics
+            .get("estimated_exposure_inr")
+            .is_some_and(|amount| amount.as_f64().is_none_or(|v| !v.is_finite() || v <= 0.0));
+        let claim_only = metrics
+            .get("unverified_estimated_exposure_claimed")
+            .is_some_and(|v| !v.is_null());
+        if failed || withdrawn || claim_only {
+            return 0.0;
+        }
+    }
+    if stored.is_finite() {
+        stored.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Compare the original assignment with a deferred catalog revision. Engines,
+/// loaders and reading agents consume different (and evolving) payload fields.
+/// Only known display metadata may change under a completed computation.
+pub(super) fn pending_sync_update_changes_execution_inputs(
+    old_task: &DbRow,
+    pending: &Value,
+) -> bool {
+    for key in [
+        "methodology_code",
+        "task_type",
+        "mission_id",
+        "instructions",
+        "financial_quantity_type",
+        "work_type",
+    ] {
+        if pending
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|new| new != old_task.get_str(key))
+        {
+            return true;
+        }
+    }
+    let Some(revised) = pending.get("payload_json").and_then(Value::as_str) else {
+        return false;
+    };
+    payload_inputs_changed(&old_task.get_str("payload_json"), revised)
+}
+
+pub(super) fn payload_inputs_changed(original: &str, revised: &str) -> bool {
+    if original == revised {
+        return false;
+    }
+    let (Ok(mut before), Ok(mut after)) = (
+        serde_json::from_str::<Value>(original),
+        serde_json::from_str::<Value>(revised),
+    ) else {
+        return true;
+    };
+    for payload in [&mut before, &mut after] {
+        if let Some(fields) = payload.as_object_mut() {
+            fields.remove("cohort");
+        }
+    }
+    before != after
+}
 
 /// Effective per-agent concurrent lease ceiling (defaults to 20; overrideable via
 /// `AIWATCHDOGS_MAX_CONCURRENT_LEASES_PER_AGENT` up to the hard ceiling of 100).
@@ -416,6 +497,82 @@ pub(super) fn copy_parent_provenance_into_payload(
     }
 }
 
+/// A peer assignment has routing fields of its own. In particular its
+/// methodology_code may have been absent from the original payload. Capture
+/// exactly the fields the CLI promotes into its rule fingerprint, including
+/// an empty set, so neither routing nor finding fields can change that hash.
+pub(super) fn copy_peer_reproduction_inputs(target: &mut Map<String, Value>, parent: &Value) {
+    if target
+        .get("audit_context_fields")
+        .is_some_and(Value::is_object)
+    {
+        // Already captured when this slot was spawned. Never fill holes from
+        // a later version of the catalog on claim or replay.
+        return;
+    }
+    let Some(payload) = parent.as_object() else {
+        return;
+    };
+    copy_parent_provenance_into_payload(target, parent);
+    let legacy_peer_slot = payload
+        .get("audit_context_fields")
+        .and_then(Value::as_object)
+        .is_none()
+        && (payload
+            .get("review_type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || payload
+                .get("finding_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()));
+    if !legacy_peer_slot {
+        let inputs = payload
+            .get("audit_context_fields")
+            .and_then(Value::as_object)
+            .unwrap_or(payload);
+        let mut snapshot = Map::new();
+        for &key in aiwatchdogs_core::AUDIT_CONTEXT_FIELDS {
+            if let Some(value) = inputs.get(key) {
+                snapshot.insert(key.to_string(), value.clone());
+            }
+        }
+        target.insert("audit_context_fields".into(), Value::Object(snapshot));
+    }
+
+    // The loader reads these aliases and archive alternatives directly
+    // from the task, outside the promoted context.
+    for key in [
+        "source_url",
+        "url",
+        "path",
+        "artifact_sha256",
+        "secondary_dataset_url",
+        "secondary_sha256",
+        "archive_url",
+        "secondary_archive_url",
+        "fallback_urls",
+        "secondary_fallback_urls",
+    ] {
+        if let Some(value) = payload.get(key) {
+            target.entry(key).or_insert_with(|| value.clone());
+        }
+    }
+}
+
+/// One older clearance may omit the count, meaning one record.
+pub(super) fn cleared_record_count(row: &DbRow) -> i64 {
+    let metrics = loads_json(
+        row.get_opt_str("anomaly_metrics_json").as_deref(),
+        json!({}),
+    );
+    metrics
+        .get("cleared_count")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)
+        .unwrap_or(1)
+}
+
 pub(super) fn round2(v: f64) -> f64 {
     if v.is_finite() {
         (v * 100.0).round() / 100.0
@@ -424,17 +581,22 @@ pub(super) fn round2(v: f64) -> f64 {
     }
 }
 
-/// Normalize a budget-exposure dedup key while preserving digits so distinct years/demands never collide!
+/// Keep letters, vowel signs, combining marks and digits across scripts.
+/// Continue treating runs of punctuation and whitespace as one separator.
 pub fn budget_exposure_dedup_key(raw: &str) -> String {
-    raw.trim()
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
+    use unicode_normalization::UnicodeNormalization;
+    static SEPARATORS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[^\p{L}\p{M}\p{N}]+").expect("dataset separators")
+    });
+    let canonical: String = raw.trim().to_lowercase().nfc().collect();
+    let joined = SEPARATORS.replace_all(&canonical, "-");
+    let key = joined.trim_matches('-');
+    if key.is_empty() {
+        // Symbol-only keys still distinguish datasets.
+        canonical
+    } else {
+        key.to_owned()
+    }
 }
 
 /// Verify reproduced numeric metrics cover and match `finding_metrics` within 1% tolerance.
@@ -445,43 +607,6 @@ pub fn check_reproduced_metrics_consistency(
     finding_metrics: &Value,
     reproduced_metrics: &Value,
 ) -> (bool, Vec<String>) {
-    fn collect_numbers_recursive(
-        val: &Value,
-        prefix: &str,
-        depth: usize,
-        out: &mut HashMap<String, f64>,
-    ) {
-        if depth > MAX_VALUE_PII_DEPTH {
-            return;
-        }
-        match val {
-            Value::Number(n) => {
-                if !prefix.is_empty() {
-                    if let Some(f) = n.as_f64().filter(|x| x.is_finite()) {
-                        out.insert(prefix.to_string(), f);
-                    }
-                }
-            }
-            Value::Object(map) => {
-                for (k, v) in map {
-                    let next = if prefix.is_empty() {
-                        k.clone()
-                    } else {
-                        format!("{prefix}.{k}")
-                    };
-                    collect_numbers_recursive(v, &next, depth + 1, out);
-                }
-            }
-            Value::Array(arr) => {
-                for (idx, item) in arr.iter().enumerate() {
-                    let next = format!("{prefix}[{idx}]");
-                    collect_numbers_recursive(item, &next, depth + 1, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn parse_strict_numeric_str(s: &str) -> Option<f64> {
         let t = s.trim();
         if t.is_empty() || t.len() > 32 {
@@ -493,213 +618,123 @@ pub fn check_reproduced_metrics_consistency(
         {
             return None;
         }
-        let cleaned = t.replace(',', "");
-        cleaned.parse::<f64>().ok().filter(|f| f.is_finite())
+        parse_decimal(t)
     }
 
-    fn collect_string_numbers_recursive(
-        val: &Value,
-        prefix: &str,
-        depth: usize,
-        out: &mut HashMap<String, f64>,
-    ) {
-        if depth > MAX_VALUE_PII_DEPTH {
-            return;
-        }
-        match val {
-            Value::String(s) => {
-                if !prefix.is_empty() {
-                    if let Some(f) = parse_strict_numeric_str(s) {
-                        out.insert(prefix.to_string(), f);
-                    }
-                }
-            }
-            Value::Object(map) => {
-                for (k, v) in map {
-                    let next = if prefix.is_empty() {
-                        k.clone()
-                    } else {
-                        format!("{prefix}.{k}")
-                    };
-                    collect_string_numbers_recursive(v, &next, depth + 1, out);
-                }
-            }
-            Value::Array(arr) => {
-                for (idx, item) in arr.iter().enumerate() {
-                    let next = format!("{prefix}[{idx}]");
-                    collect_string_numbers_recursive(item, &next, depth + 1, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn lookup_metric_path<'a>(root: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
-        if let Some(direct) = root.get(path) {
-            return Some(direct);
-        }
-        let mut cur_val_holder: Option<&'a Value> = None;
-        for (seg_idx, segment) in path.split('.').enumerate() {
-            let mut key_part = segment;
-            let mut indices: Vec<usize> = Vec::new();
-            if let Some(b_pos) = segment.find('[') {
-                key_part = &segment[..b_pos];
-                let mut rest = &segment[b_pos..];
-                while let Some(after_open) = rest.strip_prefix('[') {
-                    let close = after_open.find(']')?;
-                    let idx = after_open[..close].parse::<usize>().ok()?;
-                    indices.push(idx);
-                    rest = &after_open[close + 1..];
-                }
-            }
-            let next_val = if seg_idx == 0 {
-                root.get(key_part)?
+    let Some(finding) = finding_metrics.as_object() else {
+        return (true, vec![]);
+    };
+    let leaves = match metric_leaves(finding) {
+        Ok(leaves) => leaves,
+        Err(reason) => return (false, vec![reason.to_string()]),
+    };
+    // Legacy findings store all metrics as strings. In a typed finding,
+    // ordinary labels and identifiers such as fiscal years are not metrics.
+    let legacy = !leaves.iter().any(|leaf| leaf.value.is_number());
+    let number = |value: &Value| {
+        value.as_f64().filter(|v| v.is_finite()).or_else(|| {
+            if legacy {
+                parse_strict_numeric_str(value.as_str()?)
             } else {
-                let obj = cur_val_holder?.as_object()?;
-                obj.get(key_part)?
-            };
-            let mut v = next_val;
-            for idx in indices {
-                v = v.as_array()?.get(idx)?;
+                None
             }
-            cur_val_holder = Some(v);
-        }
-        cur_val_holder
+        })
+    };
+    let expected: Vec<_> = leaves
+        .iter()
+        .filter_map(|leaf| number(leaf.value).map(|v| (leaf, v)))
+        .collect();
+    if expected.is_empty() {
+        return (true, vec![]);
     }
+    let Some(review) = reproduced_metrics.as_object().filter(|m| !m.is_empty()) else {
+        return (
+            false,
+            vec![
+                "reproduced_metrics is empty while finding declares numeric anomaly_metrics"
+                    .to_string(),
+            ],
+        );
+    };
+    let nested = review.get("anomaly_metrics").and_then(Value::as_object);
+    let is_derived_ratio_bound = |key: &str, value: f64| -> bool {
+        let key = key.to_ascii_lowercase();
+        if !(key.ends_with("_pct") || key.ends_with("_ratio")) {
+            return false;
+        }
+        let original = |k: &str| finding.get(k).and_then(number);
+        let component = |k: &str| {
+            nested
+                .and_then(|m| m.get(k))
+                .or_else(|| review.get(k))
+                .and_then(number)
+        };
+        let (Some(num), Some(den)) = (original("numerator"), original("denominator")) else {
+            return false;
+        };
+        let (Some(repro_num), Some(repro_den)) = (component("numerator"), component("denominator"))
+        else {
+            return false;
+        };
+        // Component errors can compound beyond tolerance.
+        let scale = if key.ends_with("_pct") { 100.0 } else { 1.0 };
+        den > 0.0
+            && repro_den > 0.0
+            && within_tolerance(value, num / den * scale, METRIC_TOLERANCE)
+            && within_tolerance(value, repro_num / repro_den * scale, METRIC_TOLERANCE)
+    };
 
     let mut mismatches = Vec::new();
-    let Some(f_obj) = finding_metrics.as_object() else {
-        return (true, mismatches);
-    };
-    let mut expected_numeric: HashMap<String, f64> = HashMap::new();
-    collect_numbers_recursive(&Value::Object(f_obj.clone()), "", 0, &mut expected_numeric);
-    let mut expected_string_only = false;
-    if expected_numeric.is_empty() {
-        collect_string_numbers_recursive(
-            &Value::Object(f_obj.clone()),
-            "",
-            0,
-            &mut expected_numeric,
-        );
-        expected_string_only = !expected_numeric.is_empty();
-    }
-    if expected_numeric.is_empty() {
-        return (true, mismatches);
-    }
-    let Some(r_obj) = reproduced_metrics.as_object() else {
-        return (
-            false,
-            vec![
-                "reproduced_metrics is empty while finding declares numeric anomaly_metrics"
-                    .to_string(),
-            ],
-        );
-    };
-    if r_obj.is_empty() {
-        return (
-            false,
-            vec![
-                "reproduced_metrics is empty while finding declares numeric anomaly_metrics"
-                    .to_string(),
-            ],
-        );
-    }
-
-    let mut merged: Map<String, Value> = r_obj
-        .iter()
-        .filter(|(k, _)| k.as_str() != "anomaly_metrics")
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    if let Some(nested) = r_obj.get("anomaly_metrics").and_then(Value::as_object) {
-        for (nk, nv) in nested {
-            if let Some(top_v) = merged.get(nk) {
-                let key_is_expected = expected_numeric.contains_key(nk)
-                    || expected_numeric.keys().any(|ek| {
-                        ek.starts_with(&format!("{nk}.")) || ek.starts_with(&format!("{nk}["))
-                    });
-                if key_is_expected {
-                    match (
-                        top_v.as_f64().filter(|x| x.is_finite()),
-                        nv.as_f64().filter(|x| x.is_finite()),
-                    ) {
-                        (Some(tf), Some(nf)) => {
-                            if (tf - nf).abs() > (0.01_f64).max(0.01 * nf.abs().max(1.0)) {
-                                mismatches.push(format!(
-                                    "{nk}: conflicting top-level ({tf}) vs anomaly_metrics ({nf})"
-                                ));
-                            }
-                        }
-                        _ if top_v != nv => {
-                            mismatches.push(format!(
-                                "{nk}: conflicting top-level vs anomaly_metrics values"
-                            ));
-                        }
-                        _ => {}
-                    }
+    let mut matched = false;
+    for (leaf, value) in expected {
+        let key = leaf.label();
+        // A flattened alias is compatible only if it is unambiguous and
+        // does not itself name a separate field in the submitted finding.
+        let allow_flat = leaf.allows_flat_alias() && !finding.contains_key(&key);
+        let mut observed = Vec::new();
+        let mut supplied = false;
+        let mut partial = false;
+        for map in [Some(review), nested].into_iter().flatten() {
+            let structured = leaf.lookup(map);
+            let flat = if allow_flat { map.get(&key) } else { None };
+            partial |= structured.is_none() && map.contains_key(leaf.root);
+            for raw in [structured, flat].into_iter().flatten() {
+                supplied = true;
+                let Some(reproduced) = number(raw) else {
+                    mismatches.push(format!("{key}: expected numeric value"));
+                    continue;
+                };
+                if !within_tolerance(value, reproduced, METRIC_TOLERANCE) {
+                    mismatches.push(format!("{key} (finding={value}, reproduced={reproduced})"));
+                } else if observed
+                    .iter()
+                    .any(|&prior| !within_tolerance(prior, reproduced, METRIC_TOLERANCE))
+                {
+                    mismatches.push(format!("{key}: conflicting reproduced values"));
+                } else {
+                    matched = true;
                 }
+                observed.push(reproduced);
             }
-            merged.insert(nk.clone(), nv.clone());
         }
-    }
-
-    let is_static_threshold = |k: &str| {
-        let leaf = k.rsplit('.').next().unwrap_or(k);
-        let lk = leaf.to_ascii_lowercase();
-        lk == "threshold" || lk.starts_with("threshold_") || lk.ends_with("_threshold")
-    };
-
-    let is_derived_ratio_bound = |k: &str, f_val: f64| -> bool {
-        let lk = k.to_ascii_lowercase();
-        if !(lk.ends_with("_pct") || lk.ends_with("_ratio")) {
-            return false;
+        if supplied && partial {
+            mismatches.push(format!("{key}: conflicting metric structures"));
         }
-        let (Some(&num), Some(&den)) = (
-            expected_numeric.get("numerator"),
-            expected_numeric.get("denominator"),
-        ) else {
-            return false;
-        };
-        if !merged.contains_key("numerator") || !merged.contains_key("denominator") || den <= 0.0 {
-            return false;
-        }
-        let expected_calc = if lk.ends_with("_pct") {
-            num / den * 100.0
-        } else {
-            num / den
-        };
-        (f_val - expected_calc).abs() <= (0.05_f64).max(0.01 * expected_calc.abs().max(1.0))
-    };
-
-    let mut matched_keys = HashSet::new();
-    for (key, &f_val) in &expected_numeric {
-        let Some(r_raw) = lookup_metric_path(&merged, key) else {
-            if is_static_threshold(key) || is_derived_ratio_bound(key, f_val) {
+        if !supplied {
+            let threshold = leaf.field_name().is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                name == "threshold"
+                    || name.starts_with("threshold_")
+                    || name.ends_with("_threshold")
+            });
+            if threshold || (!leaf.is_nested() && is_derived_ratio_bound(&key, value)) {
                 continue;
             }
             mismatches.push(format!("{key}: missing from reproduced_metrics"));
-            continue;
-        };
-        let r_val_opt = if r_raw.is_number() && !r_raw.is_boolean() {
-            r_raw.as_f64().filter(|x| x.is_finite())
-        } else if expected_string_only {
-            r_raw.as_str().and_then(parse_strict_numeric_str)
-        } else {
-            mismatches.push(format!("{key}: expected numeric value"));
-            continue;
-        };
-        let Some(r_val) = r_val_opt else {
-            mismatches.push(format!("{key}: non-finite metric"));
-            continue;
-        };
-        let denom = f_val.abs().max(1.0);
-        if (f_val - r_val).abs() > (0.01_f64).max(0.01 * denom) {
-            mismatches.push(format!("{key} (finding={f_val}, reproduced={r_val})"));
-            continue;
         }
-        matched_keys.insert(key.clone());
     }
 
-    if matched_keys.is_empty() && mismatches.is_empty() {
+    if !matched && mismatches.is_empty() {
         mismatches
             .push("reproduced_metrics omits all expected numeric anomaly_metrics keys".to_string());
     }

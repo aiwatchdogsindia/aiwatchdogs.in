@@ -1,8 +1,74 @@
 use super::*;
 
+/// Completed work may be relabelled, but the bytes, selection and project
+/// behind an existing result must remain available for review. Slug renames
+/// keep their mission ID. A new assignment needs a new ID.
+fn changes_completed_assignment(
+    current: &DbRow,
+    mission_id: &str,
+    method: &str,
+    task_type: &str,
+    payload: &str,
+) -> bool {
+    if current.get_str("mission_id") != mission_id
+        || current.get_str("methodology_code") != method
+        || current.get_str("task_type") != task_type
+    {
+        return true;
+    }
+    let original = current.get_str("payload_json");
+    if original == payload {
+        return false;
+    }
+    let (Ok(mut old), Ok(mut new)) = (
+        serde_json::from_str::<Value>(&original),
+        serde_json::from_str::<Value>(payload),
+    ) else {
+        return true;
+    };
+    // Allow withdrawing a P9 delay without replacing completed evidence.
+    // A different non-null duration, a new date or a changed source is still
+    // a revision and must pass the normal completed-assignment guard.
+    let withdrawn_delay = method == "P9"
+        && new
+            .pointer("/context/auditing_government_exams/delay_days")
+            .is_some_and(Value::is_null);
+    // Preserve the explicit exam dashboard correction contract (including
+    // a withdrawn count) on both legacy flat and nested P9 manifests.
+    let clear_exam_metadata = |obj: &mut Map<String, Value>| {
+        for key in [
+            "affected_candidates_count",
+            "affected_candidates_basis",
+            "cohort_dedup_key",
+        ] {
+            obj.remove(key);
+        }
+    };
+    for value in [&mut old, &mut new] {
+        if let Some(obj) = value.as_object_mut() {
+            for key in ["cohort", "description", "known_caveats"] {
+                obj.remove(key);
+            }
+            clear_exam_metadata(obj);
+        }
+        if let Some(spec) = value
+            .pointer_mut("/context/auditing_government_exams")
+            .and_then(Value::as_object_mut)
+        {
+            clear_exam_metadata(spec);
+            if withdrawn_delay {
+                spec.remove("delay_days");
+            }
+        }
+    }
+    // Includes UB1 stage/line identity, primary and secondary pins, page
+    // ranges, filters and selectors from all other methodologies.
+    old != new
+}
+
 impl DeskService {
     // -----------------------------------------------------------------------
-    // Project Catalog Sync (All 29 Active Manifests)
+    // Project Catalog Sync
     // -----------------------------------------------------------------------
 
     /// Load and sync project manifests from `projects_dir` transactionally, preserving completed
@@ -38,9 +104,89 @@ impl DeskService {
         headers.len()
     }
 
-    pub async fn sync_projects_from_dir(&self, projects_dir: &Path) -> Result<Value, HubError> {
-        const PROJECTS_SYNC_STATE_KEY: &str = "rust_project_files_v2";
+    /// Source slugs are `{project}-{source_id}`. Prefixes alone are ambiguous:
+    /// archiving "portal" must not remove the sources of "portal-src-district".
+    async fn prune_project_sources(
+        tx: &mut DbTx<'_>,
+        slug: &str,
+        keep: &[String],
+    ) -> Result<(), DbError> {
+        let keep: HashSet<_> = keep.iter().map(String::as_str).collect();
+        let stale: Vec<_> = tx
+            .query_all(
+                "SELECT id FROM public_sources WHERE slug = ? || '-' || id AND id LIKE 'src-%'",
+                &[DbValue::from(slug)],
+            )
+            .await?
+            .into_iter()
+            .map(|r| r.get_str("id"))
+            .filter(|id| !keep.contains(id.as_str()))
+            .map(DbValue::from)
+            .collect();
+        for chunk in stale.chunks(200) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            tx.execute(
+                &format!(
+                    "UPDATE evidence_artifacts SET source_id = NULL WHERE source_id IN ({ph})"
+                ),
+                chunk,
+            )
+            .await?;
+            tx.execute(
+                &format!("DELETE FROM public_sources WHERE id IN ({ph})"),
+                chunk,
+            )
+            .await?;
+        }
+        Ok(())
+    }
 
+    /// A failure is evidence about the inputs that were tried. Keep it on
+    /// metadata changes and on tasks held for review. Never clear the separate
+    /// exclusion list, which encodes participant independence.
+    pub(super) async fn apply_idle_definition_on_tx(
+        tx: &mut DbTx<'_>,
+        tid: &str,
+        revision: &Value,
+        inputs_changed: bool,
+        now: &str,
+    ) -> Result<u64, DbError> {
+        let reset = if inputs_changed {
+            "permanent_fail_handles_json = CASE WHEN status = 'quarantined' THEN permanent_fail_handles_json ELSE '[]' END, \
+             handle_cooldowns_json = CASE WHEN status = 'quarantined' THEN handle_cooldowns_json ELSE '{}' END, \
+             attempt_count = CASE WHEN status = 'quarantined' THEN attempt_count ELSE 0 END, \
+             retry_count = CASE WHEN status = 'quarantined' THEN retry_count ELSE 0 END, \
+             progress_pct = CASE WHEN status = 'quarantined' THEN progress_pct ELSE 0 END, \
+             last_release_note = CASE WHEN status = 'quarantined' THEN last_release_note ELSE '' END, \
+             available_at = CASE WHEN status = 'quarantined' THEN available_at ELSE NULL END,"
+        } else {
+            ""
+        };
+        let text = |key: &str| DbValue::from(revision.get(key).and_then(Value::as_str));
+        tx.execute(
+            &format!(
+                "UPDATE tasks SET {reset} \
+                 mission_id = COALESCE(?, mission_id), mission_slug = COALESCE(?, mission_slug), \
+                 title = COALESCE(?, title), instructions = COALESCE(?, instructions), \
+                 payload_json = COALESCE(?, payload_json), methodology_code = COALESCE(?, methodology_code), \
+                 task_type = COALESCE(?, task_type), dataset_key = COALESCE(?, dataset_key), \
+                 financial_quantity_type = COALESCE(?, financial_quantity_type), work_type = COALESCE(?, work_type), \
+                 estimated_tokens = ?, estimate_basis = COALESCE(?, estimate_basis), \
+                 status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
+                 pending_sync_json = NULL, updated_at = ? \
+                 WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')"
+            ),
+            &[
+                text("mission_id"), text("mission_slug"), text("title"), text("instructions"),
+                text("payload_json"), text("methodology_code"), text("task_type"), text("dataset_key"),
+                text("financial_quantity_type"), text("work_type"),
+                DbValue::from(revision.get("estimated_tokens").and_then(Value::as_i64)),
+                text("estimate_basis"), DbValue::from(now), DbValue::from(tid),
+            ],
+        ).await
+    }
+
+    pub async fn sync_projects_from_dir(&self, projects_dir: &Path) -> Result<Value, HubError> {
         if !projects_dir.is_dir() {
             let msg = format!(
                 "Projects directory missing or not a directory: {}",
@@ -60,12 +206,9 @@ impl DeskService {
                 return Err(HubError::internal(err));
             }
         };
-        // VB-M59: Safe UTF-8 slice via `.get(..7)` so corrupted non-ASCII `_catalog_index.json` never panics.
-        let fp_prefix = fp_hex
-            .get(..7)
-            .or_else(|| fp_hex.is_ascii().then_some(fp_hex.as_str()))
-            .unwrap_or("");
-        let fp_int = i64::from_str_radix(fp_prefix, 16).unwrap_or(0);
+        // The version column is a 32-bit integer on PostgreSQL. Keep the
+        // complete digest in the text key instead of truncating it to 28 bits.
+        let sync_key = format!("rust-project-files-v3:{fp_hex}");
 
         // Fast-path: in read-only mode OR when Neon/SQLite already synced the exact same
         // on-disk manifest fingerprint, hydrate only lightweight headers (~18 MB RSS, ~50ms).
@@ -73,37 +216,34 @@ impl DeskService {
             true
         } else {
             let conn = self.db.read().await;
-            let state_row = conn
+            let state_matches = conn
                 .query_opt(
                     "SELECT version FROM seed_state WHERE key = ?",
-                    &[DbValue::from(PROJECTS_SYNC_STATE_KEY)],
+                    &[DbValue::from(sync_key.as_str())],
                 )
-                .await
-                .ok()
-                .flatten();
-            let state_matches = state_row.as_ref().map(|r| r.get_i64("version")) == Some(fp_int);
-            if state_matches {
-                let mission_cnt = conn
-                    .query_opt(
-                        "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
+                .await?
+                .is_some();
+            if !state_matches || headers.is_empty() {
+                false
+            } else {
+                let missions: HashMap<_, _> = conn
+                    .query_all(
+                        "SELECT slug, status FROM missions WHERE is_community_project = 1 \
+                     AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
                         &[],
                     )
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|r| r.get_i64("c"))
-                    .unwrap_or(0);
-                // Also ensure public_sources is populated (D-59) before skipping full sync!
-                let source_cnt = conn
-                    .query_opt("SELECT COUNT(*) AS c FROM public_sources", &[])
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|r| r.get_i64("c"))
-                    .unwrap_or(0);
-                mission_cnt > 0 && source_cnt > 0
-            } else {
-                false
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.get_str("slug"), row.get_str("status")))
+                    .collect();
+                missions.len() == headers.len()
+                    && headers
+                        .iter()
+                        .all(|h| missions.get(&h.slug) == Some(&h.status))
+                    && conn
+                        .query_opt("SELECT 1 AS present FROM public_sources LIMIT 1", &[])
+                        .await?
+                        .is_some()
             }
         };
 
@@ -338,46 +478,18 @@ impl DeskService {
                 work_type: String,
                 payload_str: String,
             },
-            UpdateClaimed {
+            UpdateDefinition {
                 tid: String,
-                actual_mid: String,
-                slug: String,
-                method: String,
-                task_type: String,
-                title: String,
-                instructions: String,
-                payload_str: String,
-                completed_payload_str: String,
-                dataset_key: String,
-                fq_type: String,
-                work_type: String,
-                est_tokens: Option<i64>,
-                est_basis: String,
-            },
-            ClearClaimedPendingSync {
-                tid: String,
-            },
-            UpdateIdle {
-                tid: String,
-                actual_mid: String,
-                slug: String,
-                method: String,
-                task_type: String,
-                title: String,
-                instructions: String,
-                payload_str: String,
-                completed_payload_str: String,
-                dataset_key: String,
-                fq_type: String,
-                work_type: String,
-                est_tokens: Option<i64>,
-                est_basis: String,
+                pending: Value,
+                inputs_changed: bool,
+                recheck: bool,
             },
         }
 
         let mut synced_mission_ids: HashSet<String> = HashSet::new();
         let mut touched_mission_ids: HashSet<String> = HashSet::new();
         let mut total_tasks_upserted = 0usize;
+        let mut skipped_completed = Vec::new();
         let mut deferred_missions: Vec<DeferredMissionMeta> =
             Vec::with_capacity(loaded.valid.len());
         let mut renamed_missions: Vec<(String, String)> = Vec::new();
@@ -815,18 +927,17 @@ impl DeskService {
                     let ex_status = ex.get_str("status");
                     let ex_mid = ex.get_str("mission_id");
                     let ex_payload_str = ex.get_str("payload_json");
-                    let sync_completed_payload = if t_method.eq_ignore_ascii_case("UB1") {
-                        let ex_pj = loads_json(Some(&ex_payload_str), json!({}));
-                        ub_line_keys(&ex_pj) == ub_line_keys(&t_payload)
-                    } else {
-                        true
-                    };
-                    let completed_payload_str = if sync_completed_payload {
-                        payload_str.clone()
-                    } else {
-                        ex_payload_str.clone()
-                    };
                     if ex_status == "completed" {
+                        if changes_completed_assignment(
+                            ex,
+                            &actual_mid,
+                            t_method,
+                            t_type,
+                            &payload_str,
+                        ) {
+                            skipped_completed.push(full_tid);
+                            continue;
+                        }
                         // VB2-AWD-C02: Sync updated manifest metadata & payload definition onto
                         // already-completed manifest tasks while preserving execution/completion state.
                         let completed_meta_changed = ex_mid != actual_mid
@@ -835,7 +946,7 @@ impl DeskService {
                             || ex.get_str("dataset_key") != dataset_key
                             || ex.get_str("financial_quantity_type") != fq_type
                             || ex.get_str("work_type") != work_type
-                            || ex_payload_str != completed_payload_str;
+                            || ex_payload_str != payload_str;
                         if completed_meta_changed {
                             planned_task_ops.push(PlannedTaskOp::UpdateCompleted {
                                 tid: full_tid,
@@ -845,59 +956,12 @@ impl DeskService {
                                 dataset_key: dataset_key.to_string(),
                                 fq_type: fq_type.to_string(),
                                 work_type: work_type.to_string(),
-                                payload_str: completed_payload_str,
-                            });
-                        }
-                    } else if ex_status == "claimed" {
-                        let full_unchanged = ex_mid == actual_mid
-                            && ex.get_str("methodology_code") == t_method
-                            && ex.get_str("task_type") == t_type
-                            && ex.get_str("title") == t_title
-                            && ex.get_str("instructions") == t_instr
-                            && ex.get_str("dataset_key") == dataset_key
-                            && ex.get_str("financial_quantity_type") == fq_type
-                            && ex.get_str("work_type") == work_type
-                            && ex.get_opt_i64("estimated_tokens") == est_tokens
-                            && ex.get_str("estimate_basis") == est_basis
-                            && ex_payload_str == payload_str;
-                        if !full_unchanged {
-                            planned_task_ops.push(PlannedTaskOp::UpdateClaimed {
-                                tid: full_tid,
-                                actual_mid: actual_mid.clone(),
-                                slug: slug.clone(),
-                                method: t_method.to_string(),
-                                task_type: t_type.to_string(),
-                                title: t_title.to_string(),
-                                instructions: t_instr.to_string(),
                                 payload_str,
-                                completed_payload_str,
-                                dataset_key: dataset_key.to_string(),
-                                fq_type: fq_type.to_string(),
-                                work_type: work_type.to_string(),
-                                est_tokens,
-                                est_basis: est_basis.to_string(),
                             });
-                        } else if ex
-                            .get_opt_str("pending_sync_json")
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                        {
-                            planned_task_ops
-                                .push(PlannedTaskOp::ClearClaimedPendingSync { tid: full_tid });
                         }
                     } else {
-                        let next_status = if ex_status == "retired" {
-                            "queued"
-                        } else {
-                            ex_status.as_str()
-                        };
-                        let has_pending_sync = ex
-                            .get_opt_str("pending_sync_json")
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty());
-                        let unchanged = ex_mid == actual_mid
-                            && ex_status == next_status
-                            && !has_pending_sync
+                        let full_unchanged = ex_mid == actual_mid
+                            && ex.get_str("mission_slug") == slug
                             && ex.get_str("methodology_code") == t_method
                             && ex.get_str("task_type") == t_type
                             && ex.get_str("title") == t_title
@@ -908,22 +972,32 @@ impl DeskService {
                             && ex.get_opt_i64("estimated_tokens") == est_tokens
                             && ex.get_str("estimate_basis") == est_basis
                             && ex_payload_str == payload_str;
-                        if !unchanged {
-                            planned_task_ops.push(PlannedTaskOp::UpdateIdle {
+                        let has_pending = ex
+                            .get_opt_str("pending_sync_json")
+                            .is_some_and(|raw| !raw.trim().is_empty());
+                        if !full_unchanged || ex_status == "retired" || has_pending {
+                            let pending = json!({
+                                "action": "update",
+                                "mission_id": actual_mid,
+                                "mission_slug": slug,
+                                "title": t_title,
+                                "instructions": t_instr,
+                                "payload_json": payload_str,
+                                "methodology_code": t_method,
+                                "task_type": t_type,
+                                "dataset_key": dataset_key,
+                                "financial_quantity_type": fq_type,
+                                "work_type": work_type,
+                                "estimated_tokens": est_tokens,
+                                "estimate_basis": est_basis,
+                            });
+                            let inputs_changed =
+                                pending_sync_update_changes_execution_inputs(ex, &pending);
+                            planned_task_ops.push(PlannedTaskOp::UpdateDefinition {
                                 tid: full_tid,
-                                actual_mid: actual_mid.clone(),
-                                slug: slug.clone(),
-                                method: t_method.to_string(),
-                                task_type: t_type.to_string(),
-                                title: t_title.to_string(),
-                                instructions: t_instr.to_string(),
-                                payload_str,
-                                completed_payload_str,
-                                dataset_key: dataset_key.to_string(),
-                                fq_type: fq_type.to_string(),
-                                work_type: work_type.to_string(),
-                                est_tokens,
-                                est_basis: est_basis.to_string(),
+                                pending,
+                                inputs_changed,
+                                recheck: has_pending || ex_status == "claimed",
                             });
                         }
                     }
@@ -1061,9 +1135,7 @@ impl DeskService {
         fn planned_op_tid(op: &PlannedTaskOp) -> &str {
             match op {
                 PlannedTaskOp::UpdateCompleted { tid, .. }
-                | PlannedTaskOp::UpdateClaimed { tid, .. }
-                | PlannedTaskOp::ClearClaimedPendingSync { tid }
-                | PlannedTaskOp::UpdateIdle { tid, .. } => tid.as_str(),
+                | PlannedTaskOp::UpdateDefinition { tid, .. } => tid.as_str(),
             }
         }
         planned_task_ops.sort_by(|a, b| planned_op_tid(a).cmp(planned_op_tid(b)));
@@ -1098,217 +1170,97 @@ impl DeskService {
                     )
                     .await?;
                 }
-                PlannedTaskOp::UpdateClaimed {
+                PlannedTaskOp::UpdateDefinition {
                     tid,
-                    actual_mid,
-                    slug,
-                    method,
-                    task_type,
-                    title,
-                    instructions,
-                    payload_str,
-                    completed_payload_str,
-                    dataset_key,
-                    fq_type,
-                    work_type,
-                    est_tokens,
-                    est_basis,
+                    pending,
+                    inputs_changed,
+                    recheck,
                 } => {
-                    // D-78 + W3-AWD-H05: Record the full revised definition in pending_sync_json
-                    // so release/expiry/revoke/submit reconciles cleanly without dropping updates.
-                    let pending_sync = json!({
-                        "action": "update",
-                        "title": title,
-                        "instructions": instructions,
-                        "payload_json": payload_str,
-                        "methodology_code": method,
-                        "task_type": task_type,
-                        "dataset_key": dataset_key,
-                        "financial_quantity_type": fq_type,
-                        "work_type": work_type,
-                        "estimated_tokens": est_tokens,
-                        "estimate_basis": est_basis,
-                    });
-                    let updated_claimed = tx
-                        .execute(
-                            "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, instructions = ?, \
-                             estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, \
-                             pending_sync_json = ?, updated_at = ? \
-                             WHERE id = ? AND status = 'claimed'",
-                            &[
-                                DbValue::from(actual_mid.as_str()),
-                                DbValue::from(slug.as_str()),
-                                DbValue::from(title.as_str()),
-                                DbValue::from(instructions.as_str()),
-                                DbValue::from(est_tokens),
-                                DbValue::from(est_basis.as_str()),
-                                DbValue::from(dumps_json(&pending_sync)),
-                                DbValue::from(now.as_str()),
-                                DbValue::from(tid.as_str()),
-                            ],
+                    // Most edits are to idle tasks. Keep that path to one write.
+                    if !recheck {
+                        let updated = Self::apply_idle_definition_on_tx(
+                            &mut tx,
+                            &tid,
+                            &pending,
+                            inputs_changed,
+                            &now,
                         )
                         .await?;
-                    if updated_claimed == 0 {
-                        let updated_idle = tx
-                            .execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?, \
-                                 task_type = ?, title = ?, instructions = ?, payload_json = ?, \
-                                 status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
-                                 dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
-                                 estimated_tokens = ?, estimate_basis = ?, pending_sync_json = NULL, updated_at = ? \
-                                 WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')",
-                                &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(method.as_str()),
-                                    DbValue::from(task_type.as_str()),
-                                    DbValue::from(title.as_str()),
-                                    DbValue::from(instructions.as_str()),
-                                    DbValue::from(payload_str.as_str()),
-                                    DbValue::from(dataset_key.as_str()),
-                                    DbValue::from(fq_type.as_str()),
-                                    DbValue::from(work_type.as_str()),
-                                    DbValue::from(est_tokens),
-                                    DbValue::from(est_basis.as_str()),
-                                    DbValue::from(now.as_str()),
-                                    DbValue::from(tid.as_str()),
-                                ],
-                            )
-                            .await?;
-                        if updated_idle == 0 {
-                            // Task concurrently completed: sync safe completed-task metadata too!
+                        if updated > 0 {
+                            continue;
+                        }
+                    }
+                    // A lease can end and apply an older pending revision between
+                    // planning and writing. Re-read under the task lock before
+                    // deciding which inputs failed and which revision to keep.
+                    let lock = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+                    let Some(current) = tx.query_opt(
+                        &format!("SELECT status, mission_id, mission_slug, methodology_code, task_type, \
+                                  title, instructions, dataset_key, financial_quantity_type, work_type, \
+                                  estimated_tokens, estimate_basis, payload_json FROM tasks WHERE id = ?{lock}"),
+                        &[DbValue::from(tid.as_str())],
+                    ).await? else { continue };
+                    let changed = pending_sync_update_changes_execution_inputs(&current, &pending);
+                    match current.get_str("status").as_str() {
+                        "claimed" => {
+                            // A reverted manifest must cancel its superseded pending change.
+                            let same = !changed
+                                && ["title", "dataset_key", "estimate_basis", "payload_json"]
+                                    .iter()
+                                    .all(|&key| pending[key] == current.get_str(key))
+                                && pending["estimated_tokens"].as_i64()
+                                    == current.get_opt_i64("estimated_tokens");
+                            let deferred = (!same).then(|| dumps_json(&pending));
                             tx.execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, \
-                                 dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
-                                 payload_json = ?, pending_sync_json = NULL, updated_at = ? \
-                                 WHERE id = ? AND status = 'completed'",
+                                "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
+                                 WHERE id = ? AND status = 'claimed'",
                                 &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(title.as_str()),
-                                    DbValue::from(dataset_key.as_str()),
-                                    DbValue::from(fq_type.as_str()),
-                                    DbValue::from(work_type.as_str()),
-                                    DbValue::from(completed_payload_str.as_str()),
+                                    DbValue::from(deferred.as_deref()),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(tid.as_str()),
                                 ],
                             )
                             .await?;
                         }
-                    }
-                }
-                PlannedTaskOp::ClearClaimedPendingSync { tid } => {
-                    let cleared_claimed = tx
-                        .execute(
-                            "UPDATE tasks SET pending_sync_json = NULL, updated_at = ? \
-                             WHERE id = ? AND status = 'claimed'",
-                            &[DbValue::from(now.as_str()), DbValue::from(tid.as_str())],
-                        )
-                        .await?;
-                    if cleared_claimed == 0 {
-                        tx.execute(
-                            "UPDATE tasks SET \
-                             status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
-                             pending_sync_json = NULL, updated_at = ? \
-                             WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')",
-                            &[DbValue::from(now.as_str()), DbValue::from(tid.as_str())],
-                        )
-                        .await?;
-                    }
-                }
-                PlannedTaskOp::UpdateIdle {
-                    tid,
-                    actual_mid,
-                    slug,
-                    method,
-                    task_type,
-                    title,
-                    instructions,
-                    payload_str,
-                    completed_payload_str,
-                    dataset_key,
-                    fq_type,
-                    work_type,
-                    est_tokens,
-                    est_basis,
-                } => {
-                    let updated_idle = tx
-                        .execute(
-                            "UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?, \
-                             task_type = ?, title = ?, instructions = ?, payload_json = ?, \
-                             status = CASE WHEN status = 'retired' THEN 'queued' ELSE status END, \
-                             dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
-                             estimated_tokens = ?, estimate_basis = ?, pending_sync_json = NULL, updated_at = ? \
-                             WHERE id = ? AND status IN ('queued', 'retired', 'quarantined')",
-                            &[
-                                DbValue::from(actual_mid.as_str()),
-                                DbValue::from(slug.as_str()),
-                                DbValue::from(method.as_str()),
-                                DbValue::from(task_type.as_str()),
-                                DbValue::from(title.as_str()),
-                                DbValue::from(instructions.as_str()),
-                                DbValue::from(payload_str.as_str()),
-                                DbValue::from(dataset_key.as_str()),
-                                DbValue::from(fq_type.as_str()),
-                                DbValue::from(work_type.as_str()),
-                                DbValue::from(est_tokens),
-                                DbValue::from(est_basis.as_str()),
-                                DbValue::from(now.as_str()),
-                                DbValue::from(tid.as_str()),
-                            ],
-                        )
-                        .await?;
-                    if updated_idle == 0 {
-                        let pending_sync = json!({
-                            "action": "update",
-                            "title": title,
-                            "instructions": instructions,
-                            "payload_json": payload_str,
-                            "methodology_code": method,
-                            "task_type": task_type,
-                            "dataset_key": dataset_key,
-                            "financial_quantity_type": fq_type,
-                            "work_type": work_type,
-                            "estimated_tokens": est_tokens,
-                            "estimate_basis": est_basis,
-                        });
-                        let deferred = tx
-                            .execute(
-                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, instructions = ?, \
-                                 estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, \
-                                 pending_sync_json = ?, updated_at = ? \
-                                 WHERE id = ? AND status = 'claimed'",
-                                &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(title.as_str()),
-                                    DbValue::from(instructions.as_str()),
-                                    DbValue::from(est_tokens),
-                                    DbValue::from(est_basis.as_str()),
-                                    DbValue::from(dumps_json(&pending_sync)),
-                                    DbValue::from(now.as_str()),
-                                    DbValue::from(tid.as_str()),
-                                ],
-                            )
-                            .await?;
-                        if deferred == 0 {
+                        "completed" => {
+                            // This lease finished during sync. Use the locked
+                            // row, which may have applied a prior revision.
+                            let field = |key: &str| pending[key].as_str().unwrap_or_default();
+                            if changes_completed_assignment(
+                                &current,
+                                field("mission_id"),
+                                field("methodology_code"),
+                                field("task_type"),
+                                field("payload_json"),
+                            ) {
+                                skipped_completed.push(tid);
+                                total_tasks_upserted -= 1;
+                                continue;
+                            }
+                            let text =
+                                |key: &str| DbValue::from(pending.get(key).and_then(Value::as_str));
                             tx.execute(
                                 "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, \
                                  dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
                                  payload_json = ?, pending_sync_json = NULL, updated_at = ? \
                                  WHERE id = ? AND status = 'completed'",
                                 &[
-                                    DbValue::from(actual_mid.as_str()),
-                                    DbValue::from(slug.as_str()),
-                                    DbValue::from(title.as_str()),
-                                    DbValue::from(dataset_key.as_str()),
-                                    DbValue::from(fq_type.as_str()),
-                                    DbValue::from(work_type.as_str()),
-                                    DbValue::from(completed_payload_str.as_str()),
+                                    text("mission_id"),
+                                    text("mission_slug"),
+                                    text("title"),
+                                    text("dataset_key"),
+                                    text("financial_quantity_type"),
+                                    text("work_type"),
+                                    text("payload_json"),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(tid.as_str()),
                                 ],
+                            )
+                            .await?;
+                        }
+                        _ => {
+                            Self::apply_idle_definition_on_tx(
+                                &mut tx, &tid, &pending, changed, &now,
                             )
                             .await?;
                         }
@@ -1495,18 +1447,7 @@ impl DeskService {
                             &[DbValue::from(mu.slug.as_str()), DbValue::from(stale_slug)],
                         )
                         .await?;
-                        let old_src_prefix = format!("{}-src-%", escape_like(stale_slug));
-                        tx.execute(
-                            "UPDATE evidence_artifacts SET source_id = NULL \
-                             WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\')",
-                            &[DbValue::from(old_src_prefix.as_str())],
-                        )
-                        .await?;
-                        tx.execute(
-                            "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
-                            &[DbValue::from(old_src_prefix.as_str())],
-                        )
-                        .await?;
+                        Self::prune_project_sources(&mut tx, stale_slug, &[]).await?;
                     }
                 }
             }
@@ -1580,41 +1521,7 @@ impl DeskService {
                     .await?;
                 }
             }
-            let src_slug_prefix = format!("{}-src-%", escape_like(&mu.slug));
-            if kept_src_ids.is_empty() {
-                tx.execute(
-                    "UPDATE evidence_artifacts SET source_id = NULL \
-                     WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\')",
-                    &[DbValue::from(src_slug_prefix.as_str())],
-                )
-                .await?;
-                tx.execute(
-                    "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
-                    &[DbValue::from(src_slug_prefix.as_str())],
-                )
-                .await?;
-            } else {
-                let ph = vec!["?"; kept_src_ids.len()].join(", ");
-                let mut del_params = vec![DbValue::from(src_slug_prefix.as_str())];
-                for kid in &kept_src_ids {
-                    del_params.push(DbValue::from(kid.as_str()));
-                }
-                tx.execute(
-                    &format!(
-                        "UPDATE evidence_artifacts SET source_id = NULL \
-                         WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\' AND id NOT IN ({ph}))"
-                    ),
-                    &del_params,
-                )
-                .await?;
-                tx.execute(
-                    &format!(
-                        "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\' AND id NOT IN ({ph})"
-                    ),
-                    &del_params,
-                )
-                .await?;
-            }
+            Self::prune_project_sources(&mut tx, &mu.slug, &kept_src_ids).await?;
         }
 
         // VB-M30 + VB2-AWD-C02 + W3-AWD-H06: Refresh ALL mission counters (tasks, verified findings,
@@ -1648,29 +1555,32 @@ impl DeskService {
                 .await?;
                 // VB-I09 + VB-M28: Prune orphaned public_sources for archived missions FK-safely.
                 if !mslug.is_empty() {
-                    let arch_prefix = format!("{}-src-%", escape_like(&mslug));
-                    tx.execute(
-                        "UPDATE evidence_artifacts SET source_id = NULL \
-                         WHERE source_id IN (SELECT id FROM public_sources WHERE slug LIKE ? ESCAPE '\\')",
-                        &[DbValue::from(arch_prefix.as_str())],
-                    )
-                    .await?;
-                    tx.execute(
-                        "DELETE FROM public_sources WHERE slug LIKE ? ESCAPE '\\'",
-                        &[DbValue::from(arch_prefix.as_str())],
-                    )
-                    .await?;
+                    Self::prune_project_sources(&mut tx, &mslug, &[]).await?;
                 }
             }
         }
 
+        // A task payload can change without advancing MAX(updated_at).
+        // Advance only on the write path, including a partially valid import.
+        // A generation also protects against a concurrent old cache writeback.
+        tx.execute(
+            "INSERT INTO seed_state (key, version, updated_at) VALUES ('visual-catalog-revision', 1, ?) \
+             ON CONFLICT (key) DO UPDATE SET version = seed_state.version + 1, updated_at = excluded.updated_at",
+            &[DbValue::from(now.as_str())],
+        )
+        .await?;
+
+        // A partial sync can change some tasks, so the old catalog no longer
+        // describes the database even when the next deploy restores its files.
+        tx.execute(
+            "DELETE FROM seed_state WHERE key = 'rust_project_files_v2' OR key LIKE 'rust-project-files-v3:%'",
+            &[],
+        ).await?;
         if loaded.invalid.is_empty() && late_completed_retirements.is_empty() {
             tx.execute(
-                "INSERT INTO seed_state (key, version, updated_at) VALUES (?, ?, ?) \
-                 ON CONFLICT (key) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at",
+                "INSERT INTO seed_state (key, version, updated_at) VALUES (?, 3, ?)",
                 &[
-                    DbValue::from(PROJECTS_SYNC_STATE_KEY),
-                    DbValue::Int(fp_int),
+                    DbValue::from(sync_key.as_str()),
                     DbValue::from(now.as_str()),
                 ],
             )
@@ -1715,18 +1625,8 @@ impl DeskService {
             for mid in &late_mids {
                 Self::refresh_mission_counters_on_tx(&mut tx2, mid).await?;
             }
-            if loaded.invalid.is_empty() {
-                tx2.execute(
-                    "INSERT INTO seed_state (key, version, updated_at) VALUES (?, ?, ?) \
-                     ON CONFLICT (key) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at",
-                    &[
-                        DbValue::from(PROJECTS_SYNC_STATE_KEY),
-                        DbValue::Int(fp_int),
-                        DbValue::from(now.as_str()),
-                    ],
-                )
-                .await?;
-            }
+            // This follow-up no longer holds the catalog advisory lock. Leave
+            // the marker absent until the next complete, single-transaction sync.
             tx2.commit().await?;
         }
         // VB-M30: Swap in-memory slug aliases and project codes ONLY AFTER DB transaction commits!
@@ -1745,10 +1645,18 @@ impl DeskService {
                 None
             };
         }
+        if !skipped_completed.is_empty() {
+            tracing::warn!(
+                count = skipped_completed.len(),
+                example_task_ids = ?&skipped_completed[..skipped_completed.len().min(10)],
+                "Kept original completed assignments. Use distinct task IDs for new work."
+            );
+        }
         Ok(json!({
             "synced": loaded.valid.len(),
             "invalid": loaded.invalid.len(),
             "tasks_upserted": total_tasks_upserted,
+            "completed_revisions_skipped": skipped_completed.len(),
         }))
     }
 
@@ -1971,6 +1879,7 @@ impl DeskService {
                      WHERE f.mission_id = ? \
                        AND f.status IN {VERIFIED_FINDING_STATUSES_SQL} \
                        AND COALESCE(f.quarantined, 0) = 0 \
+                       AND COALESCE(f.is_demo_sample, 0) = 0 \
                        AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
                        AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
                            SELECT tq.id FROM tasks tq WHERE tq.status IN ('retired', 'quarantined') \
@@ -1987,6 +1896,7 @@ impl DeskService {
                  WHERE f.mission_id = ? \
                    AND f.status = 'cleared' \
                    AND COALESCE(f.quarantined, 0) = 0 \
+                   AND COALESCE(f.is_demo_sample, 0) = 0 \
                    AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
                    AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
                        SELECT tq.id FROM tasks tq WHERE tq.status IN ('retired', 'quarantined') \
@@ -1997,14 +1907,8 @@ impl DeskService {
         let cleared_findings_c = cleared_rows.len() as i64;
         let cleared_c: i64 = cleared_rows
             .iter()
-            .map(|r| {
-                let m = loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
-                m.get("cleared_count")
-                    .and_then(Value::as_i64)
-                    .filter(|&c| c > 0)
-                    .unwrap_or(1)
-            })
-            .sum();
+            .map(cleared_record_count)
+            .fold(0i64, i64::saturating_add);
         tx.execute(
             "UPDATE missions SET total_tasks = ?, completed_tasks = ?, verified_findings_count = ?, \
              cleared_count = ?, cleared_findings_count = ?, monetary_audited_inr = ? \
