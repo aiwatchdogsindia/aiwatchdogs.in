@@ -34,19 +34,24 @@
       "url": "https://nhai.gov.in/"
     },
     {
-      "name": "NHAI under-construction status listing",
+      "name": "NHAI under-construction MIS, October 2026 edition, PDF p. 30, row 346",
       "publisher": "National Highways Authority of India",
       "url": "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf"
     },
     {
-      "name": "MoSPI April 2026 Flash Report",
-      "publisher": "Ministry of Statistics and Programme Implementation",
-      "url": "https://mospi.gov.in/uploads/publications_reports/publications_reports1779688125413_332125c5-1fb9-4d23-87ca-dd89fc14cd15_Flash_Report_April_2026.pdf"
-    },
-    {
-      "name": "Standing Committee of the National Board for Wild Life minutes",
+      "name": "88th NBWL Standing Committee minutes, PDF p. 47, item 88.5.17, proposal WL/JH/ROAD/530647/2025",
       "publisher": "Ministry of Environment, Forest and Climate Change",
       "url": "https://parivesh.nic.in/publicdocument/NBWL_MOM_DOCUMENT/MOM_WL_MoM_NBWL_134048_2026_MOM_NBWL_CATEGORY_NEW.pdf"
+    },
+    {
+      "name": "MoSPI October 2026 Flash Report, PDF p. 114, row 1140, project 618736",
+      "publisher": "Ministry of Statistics and Programme Implementation",
+      "url": "https://www.mospi.gov.in/uploads/publications_reports/publications_reports1795599340535_d31dd174-d306-4bed-af38-0f3cfb1750aa_FlashReport_October_2026_%281%29_.pdf"
+    },
+    {
+      "name": "MoSPI September 2026 Flash Report, PDF p. 117, row 1129, project 618736",
+      "publisher": "Ministry of Statistics and Programme Implementation",
+      "url": "https://mospi.gov.in/uploads/publications_reports/publications_reports1793778425642_dda4219a-a1f6-4a89-b739-d5732fef465c_Final_FlashReport_September_2026_%281%29.pdf"
     }
   ],
   "tasks": [
@@ -55,7 +60,7 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Find the NHAI EPC award and published corridor length",
-      "instructions": "Start with the NHAI under-construction listing, row 346. Match the exact corridor and look for the published EPC award and length. Fingerprint direct official public files using `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256.",
+      "instructions": "Start with the NHAI under-construction October 2026 listing, PDF p. 30, row 346. Match the exact corridor and look for the published EPC award and length. Fingerprint direct official public files using `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256.",
       "dataset_key": "es-nh33-elevated-discover-sources",
       "financial_quantity_type": "awarded_contract_values",
       "estimated_tokens": 200000,
@@ -103,7 +108,7 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Find dated NHAI milestones for the elevated corridor",
-      "instructions": "Match the exact Kalimandir–Dimna Chowk–Baliguma corridor in NHAI records. Look for dated contractual, revised and actual milestones. Fingerprint direct official public files using `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256.",
+      "instructions": "Match the exact Kalimandir–Dimna Chowk–Baliguma corridor in NHAI records. Look for dated contractual, revised and actual milestones. Fingerprint direct official public files using `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use PDF p. 30, row 346 of the October 2026 NHAI MIS as a locator, not as evidence of any later development.",
       "dataset_key": "es-nh33-elevated-milestones",
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 200000,
@@ -148,14 +153,14 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Find original and revised MoSPI project costs and physical progress",
-      "instructions": "Start with project 618736 in the April 2026 MoSPI report. Look for later official rows for the same ID and preserve each reporting date. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "instructions": "Start with MoSPI's October 2026 Flash Report (PDF p. 114, row 1140, project 618736); use the September 2026 report (PDF p. 117, row 1129) as a dated comparison. Match the named corridor and project identifier on each report. Keep the report month on every row. Fingerprint each retrieved public PDF with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit the URL and SHA-256. If a report no longer matches its edition or record, record a source gap; do not substitute a different project.",
       "dataset_key": "es-nh33-elevated-project-cost",
       "financial_quantity_type": "scheme_outlay_and_expenditure",
       "estimated_tokens": 200000,
       "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
       "payload": {
         "official_publisher": "Ministry of Statistics and Programme Implementation",
-        "source_landing_page": "https://mospi.gov.in/uploads/publications_reports/publications_reports1779688125413_332125c5-1fb9-4d23-87ca-dd89fc14cd15_Flash_Report_April_2026.pdf",
+        "source_landing_page": "https://www.mospi.gov.in/uploads/publications_reports/publications_reports1795599340535_d31dd174-d306-4bed-af38-0f3cfb1750aa_FlashReport_October_2026_%281%29_.pdf",
         "context": {
           "discovery": {
             "audit_question": "What original cost, revised cost and physical progress does MoSPI report for project 618736?",
@@ -166,7 +171,8 @@
             ],
             "max_sources": 3,
             "seed_urls": [
-              "https://mospi.gov.in/uploads/publications_reports/publications_reports1779688125413_332125c5-1fb9-4d23-87ca-dd89fc14cd15_Flash_Report_April_2026.pdf"
+              "https://www.mospi.gov.in/uploads/publications_reports/publications_reports1795599340535_d31dd174-d306-4bed-af38-0f3cfb1750aa_FlashReport_October_2026_%281%29_.pdf",
+              "https://mospi.gov.in/uploads/publications_reports/publications_reports1793778425642_dda4219a-a1f6-4a89-b739-d5732fef465c_Final_FlashReport_September_2026_%281%29.pdf"
             ],
             "extraction_schema": {
               "document_type": "mospi_corridor_cost_progress",
@@ -203,7 +209,7 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Find Dalma wildlife decisions and mitigation conditions",
-      "instructions": "Start with Standing Committee item 88.5.17 and follow later official decisions for the same proposal ID. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "instructions": "Start with Standing Committee item 88.5.17 on PDF p. 47 and its continuation and follow later official decisions for the same proposal ID. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
       "dataset_key": "es-nh33-elevated-wildlife",
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 200000,
@@ -225,7 +231,7 @@
             ],
             "extraction_schema": {
               "document_type": "nbwl_corridor_wildlife_decisions",
-              "extraction_goal": "Extract proposal WL/JH/ROAD/530647/2025 and dated committee decisions, appraisal requests or explicit wildlife mitigation conditions. Keep proposed, deferred, approved and verified status distinct. Quote the printed decision or condition; do not infer clearance or compliance.",
+              "extraction_goal": "Extract proposal WL/JH/ROAD/530647/2025 and dated committee decisions, appraisal requests or explicit wildlife mitigation conditions. Keep proposed, deferred, approved and verified status distinct. Quote the printed decision or condition; do not infer clearance or compliance. That item is a locator, not evidence of clearance by itself. Read its continuation before recording a decision. Preserve the source-specific chainage rather than assuming that its endpoint is identical to the NHAI MIS.",
               "required_fields": [
                 "label",
                 "entity_name",
@@ -254,7 +260,7 @@
       "title": "Cross-check dated corridor costs and milestones; verify the Dalma decision trail separately",
       "type": "cross_check",
       "estimated_tokens": 180000,
-      "estimate_basis": "Match NHAI and MoSPI records to the same corridor and trace PARIVESH decisions by wildlife proposal ID"
+      "estimate_basis": "Verify the named corridor and published identifiers against the dated source records, preserve their separate monetary scopes, and distinguish the PARIVESH proposal from any later decision"
     }
   ]
 }
