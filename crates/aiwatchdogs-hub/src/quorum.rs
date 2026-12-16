@@ -16,25 +16,13 @@ pub const DEFAULT_REQUIRED_QUORUM: usize = 3;
 pub const TASK_PROGRESS_WEIGHT: f64 = 70.0;
 pub const REVIEW_PROGRESS_WEIGHT: f64 = 30.0;
 
-pub const CANONICAL_CHECKS: &[&str] = &[
-    "bytes_digest",
-    "deterministic_reproduction",
-    "metric_tolerance",
-    "neutrality_privacy",
-];
+pub use aiwatchdogs_core::metrics::{CANONICAL_CHECKS, KNOWN_DISPUTE_VERDICTS};
 
 pub const LEGACY_CHECK_TO_CANONICAL: &[(&str, &str)] = &[
     ("provenance_ok", "bytes_digest"),
     ("math_reproduced", "deterministic_reproduction"),
     ("rule_valid", "metric_tolerance"),
     ("legal_pii_ok", "neutrality_privacy"),
-];
-
-pub const KNOWN_DISPUTE_VERDICTS: &[&str] = &[
-    "dispute",
-    "reject_false_positive",
-    "needs_review",
-    "flag_pii_or_legal",
 ];
 
 pub const IN_REVIEW_FINDING_STATUSES: &[&str] = &["peer_review", "raw_lead", "needs_adjudication"];

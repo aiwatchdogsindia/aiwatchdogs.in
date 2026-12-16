@@ -1,5 +1,6 @@
 use super::*;
 use crate::evidence::Digests;
+use aiwatchdogs_core::metrics::{normalize_clearance_metrics, reported_audited_inr};
 
 #[derive(Default)]
 pub(super) struct ReadingPipelineAdvance {
@@ -22,31 +23,6 @@ struct X1SpawnSpec<'a> {
     financial_quantity_type: &'a str,
     source_release_task_id: Option<&'a str>,
     now: &'a str,
-}
-
-/// Scan workload is a task metric. A task can emit many leads with overlapping
-/// exposures, or carry no financial information at all.
-fn reported_audited_inr(metrics: &Value, payload: &Value) -> Result<Option<f64>, HubError> {
-    const MAX_AUDITED_INR: f64 = 1e14;
-    let mut canonical = None;
-    for raw in [metrics, payload]
-        .into_iter()
-        .filter_map(|src| src.get("monetary_audited_inr"))
-        .filter(|v| !v.is_null())
-    {
-        let amount = raw.as_f64()
-            .filter(|n| (0.0..=MAX_AUDITED_INR).contains(n))
-            .ok_or_else(|| HubError::unprocessable(format!(
-                "metrics.monetary_audited_inr must be a finite number within [0, {MAX_AUDITED_INR:.0}]."
-            )))?;
-        if canonical.is_some_and(|prior| prior != amount) {
-            return Err(HubError::unprocessable(
-                "Conflicting values for monetary_audited_inr and metrics.monetary_audited_inr.",
-            ));
-        }
-        canonical = Some(amount);
-    }
-    Ok(canonical)
 }
 
 fn is_sample(src: &Value) -> bool {
@@ -78,130 +54,6 @@ async fn record_audit_totals(
     )
     .await?;
     Ok(())
-}
-
-/// Legacy clients send totals at the top level, newer clients in metrics.
-/// Validate both representations and persist the same values used to
-/// increment counters. Catalog refreshes rebuild counts from these metrics.
-fn normalize_clearance_metrics(
-    metrics: &mut Value,
-    payload: &Value,
-) -> Result<(i64, f64), HubError> {
-    // VB-M24: Bound unverified clearance totals per task.
-    const MAX_CLEARED_COUNT: i64 = 100_000;
-    let audited = reported_audited_inr(metrics, payload)?;
-    let fields = metrics
-        .as_object_mut()
-        .ok_or_else(|| HubError::unprocessable("A clearance requires an object for metrics."))?;
-    if let Some(amount) = audited {
-        fields.insert("monetary_audited_inr".into(), json!(amount));
-    }
-    for key in [
-        "records_scanned",
-        "records_checked",
-        "unevaluable_count",
-        "cleared_count",
-    ] {
-        let mut canonical = None;
-        for raw in [fields.get(key), payload.get(key)]
-            .into_iter()
-            .flatten()
-            .filter(|v| !v.is_null())
-        {
-            let normalized = match key {
-                "cleared_count" => {
-                    let count = raw.as_i64()
-                        .filter(|v| (1..=MAX_CLEARED_COUNT).contains(v))
-                        .ok_or_else(|| HubError::unprocessable(format!(
-                            "metrics.cleared_count must be a positive integer within [1, {MAX_CLEARED_COUNT}]."
-                        )))?;
-                    json!(count)
-                }
-                "unevaluable_count" => {
-                    if aiwatchdogs_core::numbers::to_int_opt(Some(raw)) != Some(0) {
-                        return Err(HubError::unprocessable(
-                            "metrics.unevaluable_count must be 0 for a clearance. Release unevaluable records as unevaluable_source.",
-                        ));
-                    }
-                    json!(0)
-                }
-                _ => {
-                    let count = aiwatchdogs_core::numbers::to_int_opt(Some(raw))
-                        .filter(|n| *n > 0)
-                        .ok_or_else(|| HubError::unprocessable(format!(
-                            "metrics.{key} must be a positive integer. Release empty records as content_not_found or unevaluable_source."
-                        )))?;
-                    json!(count)
-                }
-            };
-            if canonical.as_ref().is_some_and(|prior| prior != &normalized) {
-                return Err(HubError::unprocessable(format!(
-                    "Conflicting values for {key} and metrics.{key}."
-                )));
-            }
-            canonical = Some(normalized);
-        }
-        if let Some(value) = canonical {
-            fields.insert(key.to_owned(), value);
-        }
-    }
-    Ok((
-        fields
-            .get("cleared_count")
-            .and_then(Value::as_i64)
-            .unwrap_or(1),
-        audited.unwrap_or(0.0),
-    ))
-}
-
-/// Deduplicate equivalent `evidence_path_key` entries inside `pages` for legacy pre-#345
-/// W1 CLI workers (e.g. `/` + `/en` or `/Contact` + `/contact/`), while keeping invalid/foreign
-/// URLs, >3-entry lists, and missing-homepage payloads intact so `validate_website_report`
-/// still rejects them.
-fn deduplicate_w1_observation_pages(obs: &mut Value) {
-    fn dedup_row(row: &mut Map<String, Value>) {
-        let Some(domain) = row
-            .get("domain")
-            .and_then(Value::as_str)
-            .map(gigw_matrix::normalize_website_domain)
-            .filter(|s| !s.is_empty())
-        else {
-            return;
-        };
-        let Some(pages) = row.get_mut("pages").and_then(Value::as_array_mut) else {
-            return;
-        };
-        if pages.len() <= 1 || pages.len() > 3 {
-            return;
-        }
-        let mut seen = HashSet::new();
-        pages.retain(|item| {
-            let Some(raw) = item.as_str() else {
-                return true;
-            };
-            if gigw_matrix::public_evidence_url(raw, &domain).as_deref() != Ok(raw) {
-                return true;
-            }
-            let Some(key) = gigw_matrix::evidence_path_key(raw) else {
-                return true;
-            };
-            seen.insert(key)
-        });
-    }
-
-    if let Some(arr) = obs.as_array_mut() {
-        for item in arr.iter_mut().filter_map(Value::as_object_mut) {
-            dedup_row(item);
-        }
-    } else if let Some(obj) = obs.as_object_mut() {
-        if let Some(arr) = obj.get_mut("observations").and_then(Value::as_array_mut) {
-            for item in arr.iter_mut().filter_map(Value::as_object_mut) {
-                dedup_row(item);
-            }
-        } else {
-            dedup_row(obj);
-        }
-    }
 }
 
 fn settlement_key(header: Option<&str>, payload: &Value) -> Result<Option<String>, HubError> {
@@ -316,7 +168,7 @@ fn attach_protocol_idempotency_meta(stored_output: &mut Value, payload: &Value) 
 
 /// Validate a caller-supplied `usage` JSON object via `UsageReport::validate()`, accepting both
 /// flat/layered `UsageReport` objects and top-level `{"agent": {...}, "engine": {...}}` maps (VB-M24).
-fn parse_and_validate_submit_usage(raw: &Value) -> Result<Option<Value>, HubError> {
+fn parse_and_validate_submit_usage(raw: &Value) -> Result<Option<UsageReport>, HubError> {
     if raw.is_null() {
         return Ok(None);
     }
@@ -351,150 +203,60 @@ fn parse_and_validate_submit_usage(raw: &Value) -> Result<Option<Value>, HubErro
     let report: UsageReport = serde_json::from_value(Value::Object(normalized))
         .map_err(|e| HubError::unprocessable(format!("usage object invalid: {e}")))?;
     report.validate().map_err(HubError::unprocessable)?;
-    Ok(Some(report.to_layered_value()))
+    Ok(Some(report))
 }
 
 /// Load & verify a static W1 batch CSV from `projects_dir` on a blocking thread BEFORE acquiring
 /// any database write transaction lock (VB-L18).
-fn load_w1_expected_domains_from_disk(
+fn load_w1_expected_domains(
     projects_dir: &Path,
     mission_slug: &str,
-    task_payload: &Value,
-) -> Result<HashSet<String>, HubError> {
-    let retrieval_url = task_payload
-        .get("retrieval_url")
-        .or_else(|| task_payload.get("dataset_url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            HubError::internal(
-                "W1 task payload has neither explicit expected_domains nor a pinned batch CSV retrieval_url; refusing to approve unchecked coverage.",
-            )
-        })?;
-    let file_name = retrieval_url
-        .split('?')
+    payload: &Value,
+) -> Result<HashSet<String>, String> {
+    let assignment = gigw_matrix::WebsiteAssignment::from_payload(payload)?;
+    let Some(reference) = crate::evidence::task_field(payload, &["retrieval_url", "dataset_url"])
+    else {
+        return assignment.without_batch();
+    };
+    let filename = reference
+        .split(['?', '#'])
         .next()
-        .unwrap_or(retrieval_url)
+        .unwrap_or_default()
         .rsplit('/')
         .next()
-        .unwrap_or("")
+        .unwrap_or_default()
         .trim();
-    let safe_name = !file_name.is_empty()
-        && file_name.ends_with(".csv")
-        && !file_name.contains("..")
-        && !file_name.contains('/')
-        && !file_name.contains('\\');
-    if !safe_name {
-        return Err(HubError::internal(format!(
-            "W1 batch retrieval_url does not reference a valid .csv filename ('{file_name}'); refusing fail-open approval."
-        )));
-    }
-    let candidate = projects_dir.join(mission_slug).join(file_name);
-    let base_canon = projects_dir.canonicalize().map_err(|e| {
-        HubError::internal(format!(
-            "Unable to resolve hub projects_dir for W1 coverage verification: {e}"
-        ))
-    })?;
-    let file_canon = candidate.canonicalize().map_err(|e| {
-        HubError::internal(format!(
-            "Assigned W1 batch CSV '{mission_slug}/{file_name}' is unavailable on hub ({e}); refusing fail-open approval."
-        ))
-    })?;
-    if !file_canon.starts_with(&base_canon) || !file_canon.is_file() {
-        return Err(HubError::internal(format!(
-            "Assigned W1 batch CSV '{mission_slug}/{file_name}' failed containment/file check on hub."
-        )));
-    }
-    let raw_bytes = std::fs::read(&file_canon).map_err(|e| {
-        HubError::internal(format!(
-            "Failed reading assigned W1 batch CSV '{mission_slug}/{file_name}': {e}"
-        ))
-    })?;
-    if let Some(exp_sha) = task_payload
-        .get("expected_sha256")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        let got_sha = compute_sha256(&raw_bytes);
-        if got_sha != exp_sha {
-            return Err(HubError::internal(format!(
-                "Assigned batch CSV '{file_name}' checksum mismatch on hub."
-            )));
-        }
-    }
-    gigw_matrix::website_batch_domains(&raw_bytes).map_err(|err| {
-        HubError::internal(format!(
-            "Invalid W1 batch CSV '{mission_slug}/{file_name}': {err}"
-        ))
-    })
+    let bytes = aiwatchdogs_projects::catalog::read_website_batch_file(
+        projects_dir,
+        mission_slug,
+        filename,
+    )?;
+    assignment.check_batch(&bytes, None)
 }
 
-/// Load & verify a pinned R1 `page_texts_path` JSON from `projects_dir` on a blocking thread
-/// BEFORE acquiring any database write transaction lock (VB-L18).
-fn load_r1_page_texts_from_disk(
-    projects_dir: &Path,
-    reading_ctx: &Value,
-    rel_path: &str,
-) -> Result<BTreeMap<usize, String>, HubError> {
-    if rel_path.contains("..") || Path::new(rel_path).is_absolute() {
-        return Err(HubError::internal(format!(
-            "Invalid pinned reading page_texts_path '{rel_path}' on hub."
-        )));
-    }
-    let candidate = projects_dir.join(rel_path);
-    let base_canon = projects_dir.canonicalize().map_err(|e| {
-        HubError::internal(format!(
-            "Unable to resolve hub projects_dir for pinned page_texts '{rel_path}': {e}"
-        ))
-    })?;
-    let file_canon = candidate.canonicalize().map_err(|e| {
-        HubError::internal(format!(
-            "Pinned reading page_texts file '{rel_path}' is unavailable on hub ({e}); refusing structural-only approval."
-        ))
-    })?;
-    if !file_canon.starts_with(&base_canon) || !file_canon.is_file() {
-        return Err(HubError::internal(format!(
-            "Pinned reading page_texts file '{rel_path}' failed containment/file check on hub."
-        )));
-    }
-    let raw_bytes = std::fs::read(&file_canon).map_err(|e| {
-        HubError::internal(format!(
-            "Failed reading pinned reading page_texts file '{rel_path}': {e}"
-        ))
-    })?;
-    if let Some(exp_pt_sha) = reading_ctx
-        .get("page_texts_sha256")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        if compute_sha256(&raw_bytes) != exp_pt_sha {
-            return Err(HubError::internal(format!(
-                "Pinned reading page_texts file '{rel_path}' checksum mismatch on hub."
-            )));
+/// Read evidence outside the write lock. Use it only if the locked
+/// assignment still has the same identity and inputs.
+struct PreloadedEvidence<T> {
+    task_id: String,
+    mission_slug: String,
+    payload: Value,
+    value: Result<T, String>,
+}
+
+impl<T> PreloadedEvidence<T> {
+    fn for_task(&self, task_id: &str, mission_slug: &str, payload: &Value) -> Result<&T, HubError> {
+        if self.task_id != task_id
+            || self.mission_slug != mission_slug
+            || super::helpers::payload_values_inputs_changed(&self.payload, payload)
+        {
+            return Err(HubError::conflict(
+                "The assignment changed while loading evidence. Retry the submission.",
+            ));
         }
+        self.value
+            .as_ref()
+            .map_err(|e| HubError::internal(e.clone()))
     }
-    let doc_json = serde_json::from_slice::<Value>(&raw_bytes).map_err(|e| {
-        HubError::internal(format!(
-            "Pinned reading page_texts file '{rel_path}' contains malformed JSON: {e}"
-        ))
-    })?;
-    let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
-    if let Some(pages_obj) = doc_json.get("pages").and_then(Value::as_object) {
-        for (k, v) in pages_obj {
-            if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
-                page_texts.insert(pno, txt.to_string());
-            }
-        }
-    }
-    if page_texts.is_empty() {
-        return Err(HubError::internal(format!(
-            "Pinned reading page_texts file '{rel_path}' has an empty pages map; refusing structural-only approval."
-        )));
-    }
-    Ok(page_texts)
 }
 
 fn is_task_seeded_url(candidate: &str, parent_task_payload: &Value) -> bool {
@@ -1079,7 +841,7 @@ impl DeskService {
             .to_ascii_lowercase();
         let clean_whisper = validate_whisper_text(payload.get("whisper").and_then(Value::as_str))?;
         // VB-M24: Validate incoming usage via UsageReport::validate() before opening write tx.
-        let validated_incoming_usage: Option<Value> = match payload.get("usage") {
+        let validated_incoming_usage = match payload.get("usage") {
             Some(raw_u) => parse_and_validate_submit_usage(raw_u)?,
             None => None,
         };
@@ -1090,13 +852,13 @@ impl DeskService {
 
         // VB-L18: Preload static W1 batch CSV or R1 page_texts JSON via `spawn_blocking` BEFORE
         // opening any DB write transaction so synchronous filesystem I/O never blocks DB locks.
-        let mut preloaded_w1_expected: Option<Result<HashSet<String>, HubError>> = None;
-        let mut preloaded_r1_pages: Option<Result<BTreeMap<usize, String>, HubError>> = None;
+        let mut preloaded_w1_expected = None;
+        let mut preloaded_r1_pages = None;
         if matches!(outcome.as_str(), "observations" | "reading_extraction") {
             let preload_row = {
                 let read = self.db.read().await;
                 read.query_opt(
-                    "SELECT claimed_by_agent_id, status, mission_slug, methodology_code, task_type, payload_json \
+                    "SELECT id, claimed_by_agent_id, status, mission_slug, methodology_code, task_type, payload_json \
                      FROM tasks WHERE lease_id = ? LIMIT 1",
                     &[DbValue::from(lease_id)],
                 )
@@ -1110,65 +872,53 @@ impl DeskService {
                     let p_payload =
                         loads_json(prow.get_opt_str("payload_json").as_deref(), json!({}));
                     if outcome == "observations" && p_ttype != "peer_verify" && p_method == "W1" {
-                        let has_inline_domains =
-                            ["expected_domains", "domains", "hosts"].iter().any(|k| {
-                                p_payload
-                                    .get(*k)
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|arr| {
-                                        arr.iter()
-                                            .filter_map(Value::as_str)
-                                            .any(|s| !s.trim().is_empty())
-                                    })
-                            });
-                        if !has_inline_domains {
-                            let pdir = self.projects_dir.clone();
-                            let p_slug = prow.get_str("mission_slug");
-                            let p_pl = p_payload.clone();
-                            let loaded = tokio::task::spawn_blocking(move || {
-                                let _ = gigw_matrix::is_non_union_domain("");
-                                load_w1_expected_domains_from_disk(&pdir, &p_slug, &p_pl)
-                            })
-                            .await
-                            .map_err(|e| {
-                                HubError::internal(format!(
-                                    "W1 CSV loader task panicked/cancelled: {e}"
-                                ))
-                            })?;
-                            preloaded_w1_expected = Some(loaded);
-                        } else {
-                            let _ = tokio::task::spawn_blocking(|| {
-                                let _ = gigw_matrix::is_non_union_domain("");
-                            })
-                            .await;
-                        }
+                        let pdir = self.projects_dir.clone();
+                        let task_id = prow.get_str("id");
+                        let mission_slug = prow.get_str("mission_slug");
+                        let loaded = tokio::task::spawn_blocking(move || {
+                            // Warm the directory snapshot before acquiring the write lock.
+                            let _ = gigw_matrix::is_non_union_domain("");
+                            let value = load_w1_expected_domains(&pdir, &mission_slug, &p_payload);
+                            PreloadedEvidence {
+                                task_id,
+                                mission_slug,
+                                payload: p_payload,
+                                value,
+                            }
+                        })
+                        .await
+                        .map_err(|_| HubError::internal("W1 batch loader unavailable"))?;
+                        preloaded_w1_expected = Some(loaded);
                     } else if outcome == "reading_extraction"
                         && p_ttype != "peer_verify"
                         && p_method == "R1"
+                        && p_payload
+                            .pointer("/context/reading/page_texts_path")
+                            .is_some_and(|v| !v.is_null())
                     {
-                        let r_ctx = p_payload
-                            .pointer("/context/reading")
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        if let Some(rel_path) = r_ctx
-                            .get("page_texts_path")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                        {
-                            let pdir = self.projects_dir.clone();
-                            let loaded = tokio::task::spawn_blocking(move || {
-                                load_r1_page_texts_from_disk(&pdir, &r_ctx, &rel_path)
-                            })
-                            .await
-                            .map_err(|e| {
-                                HubError::internal(format!(
-                                    "R1 page_texts loader task panicked/cancelled: {e}"
-                                ))
-                            })?;
-                            preloaded_r1_pages = Some(loaded);
-                        }
+                        let pdir = self.projects_dir.clone();
+                        let task_id = prow.get_str("id");
+                        let mission_slug = prow.get_str("mission_slug");
+                        let loaded = tokio::task::spawn_blocking(move || {
+                            let pages = aiwatchdogs_projects::reading::load_pinned_reading_bundle(
+                                &pdir, &task_id, &p_payload,
+                            );
+                            PreloadedEvidence {
+                                task_id,
+                                mission_slug,
+                                payload: p_payload,
+                                value: pages.map_err(|e| {
+                                    format!("Failed loading pinned reading page_texts: {e}")
+                                }),
+                            }
+                        })
+                        .await
+                        .map_err(|e| {
+                            HubError::internal(format!(
+                                "R1 page_texts loader task panicked/cancelled: {e}"
+                            ))
+                        })?;
+                        preloaded_r1_pages = Some(loaded);
                     }
                 }
             }
@@ -1696,7 +1446,7 @@ impl DeskService {
         let existing_task_usage = loads_json(task.get_opt_str("usage_json").as_deref(), json!({}));
         let merged_usage_opt = validated_incoming_usage
             .as_ref()
-            .map(|inc| merge_usage_layers(&existing_task_usage, inc));
+            .map(|inc| inc.merge_into(&existing_task_usage));
         let usage_json_str = merged_usage_opt
             .as_ref()
             .map(dumps_json)
@@ -1808,7 +1558,8 @@ impl DeskService {
                 let audited = if method_up == "X1" {
                     None
                 } else {
-                    reported_audited_inr(&payload["metrics"], payload)?
+                    reported_audited_inr(&payload["metrics"], payload)
+                        .map_err(HubError::unprocessable)?
                 };
                 let demo_scan = is_sample(&parent_task_payload)
                     || is_sample(payload)
@@ -2219,8 +1970,8 @@ impl DeskService {
                         metrics = x1_outcome.sanitized.clone();
                     }
                 }
-                let (cleared_cnt, audited_inr) =
-                    normalize_clearance_metrics(&mut metrics, payload)?;
+                let (cleared_cnt, audited_inr) = normalize_clearance_metrics(&mut metrics, payload)
+                    .map_err(HubError::unprocessable)?;
 
                 // Persist a public cleared finding record so readers can inspect clearance evidence (D-23).
                 let cleared_fid = format!("fnd-clr-{}", rand_hex(6));
@@ -2442,18 +2193,20 @@ impl DeskService {
                     .cloned()
                     .unwrap_or_else(|| json!([]));
                 validate_submission_neutrality_and_pii(&obs, "observations")?;
-                deduplicate_w1_observation_pages(&mut obs);
-                if let Err(err) = gigw_matrix::validate_website_report(&obs) {
-                    return Err(HubError::unprocessable(format!(
-                        "Website observation report invalid: {err}"
-                    )));
-                }
-                self.validate_w1_assignment_coverage(
-                    &parent_task_payload,
-                    &mslug,
-                    &obs,
-                    preloaded_w1_expected.as_ref(),
-                )?;
+                let submitted =
+                    gigw_matrix::validate_website_submission(&mut obs).map_err(|err| {
+                        HubError::unprocessable(format!(
+                            "Website observation report invalid: {err}"
+                        ))
+                    })?;
+                let assigned = preloaded_w1_expected
+                    .as_ref()
+                    .ok_or_else(|| {
+                        HubError::conflict("Website assignment changed. Retry the submission.")
+                    })?
+                    .for_task(&tid, &mslug, &parent_task_payload)?;
+                gigw_matrix::verify_website_coverage(&submitted, assigned)
+                    .map_err(HubError::unprocessable)?;
                 // WV-07 + VB-M24: Normalize object/wrapper-shaped observations onto canonical JSON array
                 // and persist ONLY whitelisted validated fields in stored_output.
                 let normalized_obs = gigw_matrix::public_website_observations(&obs);
@@ -2508,7 +2261,10 @@ impl DeskService {
                     &parent_task_payload,
                     &ext,
                     payload,
-                    preloaded_r1_pages.as_ref(),
+                    preloaded_r1_pages
+                        .as_ref()
+                        .map(|cached| cached.for_task(&tid, &mslug, &parent_task_payload))
+                        .transpose()?,
                 )?;
                 // VB-C01 + VB-M24: Persist ONLY verifier-sanitized extraction & whitelisted keys.
                 stored_output = json!({
@@ -3716,102 +3472,6 @@ impl DeskService {
         Ok(response)
     }
 
-    /// Compare submitted W1 website observations against the task's assigned host batch CSV
-    /// (or explicit assigned hosts list) so partial audits cannot claim full credit (C2, VB-L18).
-    pub(super) fn validate_w1_assignment_coverage(
-        &self,
-        task_payload: &Value,
-        mission_slug: &str,
-        obs: &Value,
-        preloaded_expected: Option<&Result<HashSet<String>, HubError>>,
-    ) -> Result<(), HubError> {
-        let rows: Vec<&Map<String, Value>> = match obs {
-            Value::Array(arr) => arr.iter().filter_map(Value::as_object).collect(),
-            Value::Object(map) => {
-                if let Some(Value::Array(arr)) = map.get("observations") {
-                    arr.iter().filter_map(Value::as_object).collect()
-                } else {
-                    vec![map]
-                }
-            }
-            _ => Vec::new(),
-        };
-        if rows.is_empty() {
-            return Err(HubError::unprocessable(
-                "Website observation submission must contain at least one host observation.",
-            ));
-        }
-
-        let submitted_domains: HashSet<String> = rows
-            .iter()
-            .filter_map(|r| r.get("domain").and_then(Value::as_str))
-            .map(gigw_matrix::normalize_website_domain)
-            .filter(|d| !d.is_empty())
-            .collect();
-
-        // 1. Resolve assigned domains from explicit payload list or preloaded batch CSV under projects_dir.
-        let mut expected_domains: HashSet<String> = HashSet::new();
-        for key in ["expected_domains", "domains", "hosts"] {
-            if let Some(arr) = task_payload.get(key).and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(d) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        expected_domains.insert(gigw_matrix::normalize_website_domain(d));
-                    }
-                }
-            }
-        }
-        // C-M4 + VB-L18: Fail closed if expected_domains could not be resolved; use preloaded CSV
-        // when available so zero sync filesystem I/O occurs inside DB write transactions.
-        if expected_domains.is_empty() {
-            expected_domains = match preloaded_expected {
-                Some(Ok(set)) => set.clone(),
-                Some(Err(err)) => return Err(HubError::new(err.status, err.message.clone())),
-                None => load_w1_expected_domains_from_disk(
-                    &self.projects_dir,
-                    mission_slug,
-                    task_payload,
-                )?,
-            };
-        }
-
-        let mut missing: Vec<&str> = expected_domains
-            .difference(&submitted_domains)
-            .map(String::as_str)
-            .collect();
-        let mut unexpected: Vec<&str> = submitted_domains
-            .difference(&expected_domains)
-            .map(String::as_str)
-            .collect();
-        missing.sort_unstable();
-        unexpected.sort_unstable();
-        if !missing.is_empty() || !unexpected.is_empty() {
-            let mut parts = Vec::new();
-            if !missing.is_empty() {
-                let preview: Vec<&str> = missing.iter().copied().take(5).collect();
-                parts.push(format!(
-                    "missing {} assigned host(s) (e.g. {})",
-                    missing.len(),
-                    preview.join(", ")
-                ));
-            }
-            if !unexpected.is_empty() {
-                let preview: Vec<&str> = unexpected.iter().copied().take(5).collect();
-                parts.push(format!(
-                    "{} unexpected host(s) not in batch (e.g. {})",
-                    unexpected.len(),
-                    preview.join(", ")
-                ));
-            }
-            return Err(HubError::unprocessable(format!(
-                "Incomplete website batch submission ({}/{} assigned hosts): {}.",
-                submitted_domains.intersection(&expected_domains).count(),
-                expected_domains.len(),
-                parts.join("; ")
-            )));
-        }
-        Ok(())
-    }
-
     /// Verify R1 document-reading extraction is non-empty, matches the task's pinned source
     /// SHA-256, and passes deterministic `reading_verifier::verify_document_extraction` when
     /// pinned page texts are available on disk (C2, VB-C01, VB-L18).
@@ -3821,7 +3481,7 @@ impl DeskService {
         task_payload: &Value,
         ext: &Value,
         submit_payload: &Value,
-        preloaded_pages: Option<&Result<BTreeMap<usize, String>, HubError>>,
+        preloaded_pages: Option<&BTreeMap<usize, String>>,
     ) -> Result<(&'static str, Value), HubError> {
         let mut canonical = ext.clone();
         reading_verifier::normalize_reading_rows(&mut canonical)
@@ -3878,45 +3538,41 @@ impl DeskService {
                 .unwrap_or_default(),
         );
 
-        // D-22 + VB-L18: If the task pins a checked-in page_texts_path JSON under projects_dir, FAIL CLOSED
-        // on any path, I/O, checksum, JSON parse, or empty-pages error; use preloaded pages when available.
-        if let Some(raw_rel_path) = reading_ctx.get("page_texts_path").and_then(Value::as_str) {
-            let rel_path = raw_rel_path.trim();
-            if !rel_path.is_empty() {
-                let page_texts = match preloaded_pages {
-                    Some(Ok(map)) => map.clone(),
-                    Some(Err(err)) => return Err(HubError::new(err.status, err.message.clone())),
-                    None => {
-                        load_r1_page_texts_from_disk(&self.projects_dir, &reading_ctx, rel_path)?
-                    }
-                };
-                let outcome =
-                    reading_verifier::verify_document_extraction(ext, &page_texts, &reading_ctx);
-                if !outcome.accepted {
-                    return Err(HubError::unprocessable(format!(
-                        "Reading extraction failed deterministic verification: {}",
-                        outcome.errors.join("; ")
-                    )));
-                }
-                let sanitized_ext = if outcome.sanitized.is_object() {
-                    outcome.sanitized
-                } else {
-                    return Err(HubError::unprocessable(
-                        "Reading extraction verifier returned non-object sanitized payload.",
-                    ));
-                };
-                // EC-03: Award full "verified" credit ONLY when deterministic text-layer grounding
-                // passed (`verification_mode == "deterministic_verified"`), never on scan-only fallbacks.
-                let det_mode = outcome
-                    .meta
-                    .get("verification_mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if det_mode == "deterministic_verified" {
-                    return Ok(("verified", sanitized_ext));
-                }
-                return Ok(("requires_second_model", sanitized_ext));
+        // D-22 + VB-L18: never fall back to structural credit on a missing
+        // pin, or open a file synchronously under the submission lock.
+        if aiwatchdogs_projects::reading::pinned_page_texts_path(&reading_ctx)
+            .map_err(HubError::internal)?
+            .is_some()
+        {
+            let page_texts = preloaded_pages.ok_or_else(|| {
+                HubError::internal("Pinned reading page_texts were not preloaded.")
+            })?;
+            let outcome =
+                reading_verifier::verify_document_extraction(ext, page_texts, &reading_ctx);
+            if !outcome.accepted {
+                return Err(HubError::unprocessable(format!(
+                    "Reading extraction failed deterministic verification: {}",
+                    outcome.errors.join("; ")
+                )));
             }
+            let sanitized_ext = if outcome.sanitized.is_object() {
+                outcome.sanitized
+            } else {
+                return Err(HubError::unprocessable(
+                    "Reading extraction verifier returned non-object sanitized payload.",
+                ));
+            };
+            // EC-03: Award full "verified" credit ONLY when deterministic text-layer grounding
+            // passed (`verification_mode == "deterministic_verified"`), never on scan-only fallbacks.
+            let det_mode = outcome
+                .meta
+                .get("verification_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if det_mode == "deterministic_verified" {
+                return Ok(("verified", sanitized_ext));
+            }
+            return Ok(("requires_second_model", sanitized_ext));
         }
 
         // Never upgrade a structural result to verified credit. When a
@@ -4809,5 +4465,39 @@ impl DeskService {
             disagreement_summary: Some(summary),
             ..Default::default()
         })
+    }
+}
+
+#[test]
+fn preloaded_pages_belong_to_one_unchanged_task() {
+    let payload = json!({"expected_sha256":"document","cohort":"initial"});
+    let cached = PreloadedEvidence {
+        mission_slug: "project".into(),
+        task_id: "original".into(),
+        payload: payload.clone(),
+        value: Ok(BTreeMap::from([(1, "page".to_string())])),
+    };
+    assert_eq!(
+        cached.for_task("original", "project", &payload).unwrap()[&1],
+        "page"
+    );
+    // Metadata-only cohort changes applied inside the write tx must not trigger a 409 deadlock.
+    let cohort_only = json!({"expected_sha256":"document","cohort":"updated"});
+    assert_eq!(
+        cached
+            .for_task("original", "project", &cohort_only)
+            .unwrap()[&1],
+        "page"
+    );
+    assert!(cached.for_task("original", "other", &payload).is_err());
+    for (id, current) in [
+        ("different", payload),
+        (
+            "original",
+            json!({"expected_sha256":"changed","cohort":"initial"}),
+        ),
+    ] {
+        let error = cached.for_task(id, "project", &current).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
     }
 }

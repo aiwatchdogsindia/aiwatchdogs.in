@@ -246,10 +246,10 @@ export const WORK_TYPE_TAGS = {
   ),
   unspent_budget: makeTag(
     'unspent_budget',
-    'Unspent budget',
+    'Union Budget',
     'work',
     'project',
-    'Compares what a Union Budget line was given with what was actually spent, from the official budget papers.',
+    'Compares budget allocations with actual spending or revised estimates in the official budget papers.',
   ),
   duplicate_billing: makeTag(
     'duplicate_billing',

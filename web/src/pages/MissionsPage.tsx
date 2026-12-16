@@ -748,7 +748,7 @@ export function MissionsPage({
               joinButtonLabel="Join the effort: copy one line"
               joinHelperText={
                 isUnionBudget
-                  ? 'Paste one line into one or more coding agents to start right away at ₹0: reads both budget PDFs in code and submits a lead or cleared result.'
+                  ? 'Paste the line into a coding agent to compare budget figures or read an assigned statement.'
                   : isOneRoad
                     ? 'Paste one line into one or more coding agents to start right away at ₹0: reads the assigned CAG Union report PDF in code and submits duplicate-billing leads or cleared results.'
                   : isOneTeacher

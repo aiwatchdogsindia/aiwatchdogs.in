@@ -2,7 +2,7 @@
   "slug": "east-singhbhum-nh33-elevated-corridor",
   "priority": 3,
   "title": "East Singhbhum NH-33 Elevated Corridor (Kalimandir-Baliguma) Cost & Milestones",
-  "summary": "Audits sanctioned EPC contract costs, revised estimates, physical milestone progress, and Dalma Wildlife Sanctuary edge mitigation compliances for the 10.021 km Kalimandir-Dimna Chowk-Baliguma elevated corridor on NH-33 (New NH-18) in East Singhbhum, Jharkhand, using published NHAI, MoRTH, and CAG records.",
+  "summary": "Audits the EPC award, project-level original and revised costs, physical progress, dated milestones, and recorded wildlife decisions for the Kalimandir–Dimna Chowk–Baliguma elevated corridor using NHAI, MoSPI and MoEFCC/PARIVESH records.",
   "posted_by": {
     "name": "Abhishek",
     "handle": "gietabhi10",
@@ -12,16 +12,16 @@
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "East Singhbhum, Jharkhand",
-  "authority": "National Highways Authority of India (NHAI) and Ministry of Road Transport and Highways (MoRTH)",
+  "authority": "National Highways Authority of India (NHAI), Ministry of Statistics and Programme Implementation (MoSPI), and Ministry of Environment, Forest and Climate Change (MoEFCC/PARIVESH)",
   "statutory_anchors": [
     "National Highways Act, 1956",
     "General Financial Rules, 2017 (Capital Works & Cost Escalation Norms)",
     "Wildlife (Protection) Act, 1972 (NBWL Standing Committee Conditions)"
   ],
   "scope": [
-    "Reconciliation of sanctioned EPC cost against revised cost estimates and variation orders on the NH-33 (NH-18) Jamshedpur elevated corridor",
-    "Tracking physical completion milestones, extension-of-time approvals, and wildlife underpass/mitigation conditions near Dalma Wildlife Sanctuary",
-    "Cross-checking published MoRTH, NHAI, and CAG infrastructure audit figures for the Jamshedpur-Ranchi corridor"
+    "Trace the NHAI EPC award separately from original and revised project costs reported by MoSPI",
+    "Track dated NHAI milestones and MoSPI physical progress without treating targets as actual completion",
+    "Trace published MoEFCC/PARIVESH decisions and mitigation conditions for the Dalma proposal without inferring clearance or compliance"
   ],
   "out_of_scope": [
     "Anything about private individuals",
@@ -30,18 +30,8 @@
   "sources": [
     {
       "name": "National Highways Authority of India (NHAI) Official Portal",
-      "publisher": "National Highways Authority of India, MoRTH",
+      "publisher": "National Highways Authority of India",
       "url": "https://nhai.gov.in/"
-    },
-    {
-      "name": "East Singhbhum District Official Portal",
-      "publisher": "District Administration, East Singhbhum",
-      "url": "https://jamshedpur.nic.in/"
-    },
-    {
-      "name": "CAG of India — Highway & Infrastructure Audit Reports",
-      "publisher": "Comptroller and Auditor General of India",
-      "url": "https://cag.gov.in/en/audit-report?keywords=highway"
     },
     {
       "name": "NHAI under-construction status listing",
@@ -64,10 +54,10 @@
       "id": "es-nh33-elevated-discover-sources",
       "type": "find_sources",
       "methodology_code": "S1",
-      "title": "Find NHAI award, corridor length and construction milestones",
-      "instructions": "Start with the NHAI under-construction listing, row 346. Match the exact elevated corridor; look for official updates on milestones, extensions and variation orders. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "title": "Find the NHAI EPC award and published corridor length",
+      "instructions": "Start with the NHAI under-construction listing, row 346. Match the exact corridor and look for the published EPC award and length. Fingerprint direct official public files using `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256.",
       "dataset_key": "es-nh33-elevated-discover-sources",
-      "financial_quantity_type": "not_applicable",
+      "financial_quantity_type": "awarded_contract_values",
       "estimated_tokens": 200000,
       "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
       "payload": {
@@ -75,7 +65,7 @@
         "source_landing_page": "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf",
         "context": {
           "discovery": {
-            "audit_question": "What EPC award, length and dates does NHAI publish for Kalimandir–Dimna–Baliguma?",
+            "audit_question": "What EPC award value did NHAI publish for the elevated corridor?",
             "preferred_formats": [
               "pdf",
               "csv",
@@ -88,20 +78,64 @@
             ],
             "extraction_schema": {
               "document_type": "nhai_corridor_epc_award",
-              "extraction_goal": "Record NHAI's EPC award and chainages, route identifier, verified corridor length and dated contract milestones. Preserve whether a date is appointed, planned, revised or actual. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero.",
+              "extraction_goal": "Preserve the printed EPC award value and unit alongside the normalized INR figure. Record published corridor length, chainages and route label when available, but do not require a length or milestone date on an otherwise valid award record. Do not use total project outlay as the award.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "corridor_id",
-                "award_amount_inr",
-                "length_km",
-                "milestone_type",
-                "milestone_date"
+                "award_amount_printed",
+                "award_amount_unit",
+                "award_amount_inr"
               ],
               "numeric_fields": [
-                "award_amount_inr",
-                "length_km"
+                "award_amount_printed",
+                "award_amount_inr"
               ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "es-nh33-elevated-milestones",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find dated NHAI milestones for the elevated corridor",
+      "instructions": "Match the exact Kalimandir–Dimna Chowk–Baliguma corridor in NHAI records. Look for dated contractual, revised and actual milestones. Fingerprint direct official public files using `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256.",
+      "dataset_key": "es-nh33-elevated-milestones",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "National Highways Authority of India",
+        "source_landing_page": "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf",
+        "context": {
+          "discovery": {
+            "audit_question": "Which dates does NHAI document for each milestone, and are they planned, revised or actual?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf",
+              "https://nhai.gov.in/"
+            ],
+            "extraction_schema": {
+              "document_type": "nhai_corridor_milestone",
+              "extraction_goal": "Record one dated milestone per row. Clearly distinguish appointed, scheduled, revised and documented actual dates. Do not require a cost, chainage or length for this task, and never infer completion from a plan.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "corridor_id",
+                "milestone_type",
+                "date_basis",
+                "milestone_date"
+              ],
+              "numeric_fields": [],
               "min_rows": 1,
               "spawn_cross_check": true
             }
@@ -116,7 +150,7 @@
       "title": "Find original and revised MoSPI project costs and physical progress",
       "instructions": "Start with project 618736 in the April 2026 MoSPI report. Look for later official rows for the same ID and preserve each reporting date. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
       "dataset_key": "es-nh33-elevated-project-cost",
-      "financial_quantity_type": "not_applicable",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
       "estimated_tokens": 200000,
       "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
       "payload": {
@@ -136,7 +170,7 @@
             ],
             "extraction_schema": {
               "document_type": "mospi_corridor_cost_progress",
-              "extraction_goal": "Extract project ID 618736 with the publication date, original and revised project costs, and physical progress as reported. Capture cumulative expenditure and target completion date when printed. Keep project budget distinct from EPC award. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero.",
+              "extraction_goal": "Extract project ID 618736 with the publication date, original and revised project costs, and physical progress as reported. Capture cumulative expenditure and target completion date when printed. Keep project budget distinct from EPC award. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero. Keep the printed original and revised cost values and their units in separate fields. If a common unit is printed in the table header, record it for each value.",
               "required_fields": [
                 "label",
                 "entity_name",
@@ -144,12 +178,18 @@
                 "as_of_date",
                 "original_project_cost_inr",
                 "revised_project_cost_inr",
-                "physical_progress_pct"
+                "physical_progress_pct",
+                "original_project_cost_printed",
+                "original_project_cost_unit",
+                "revised_project_cost_printed",
+                "revised_project_cost_unit"
               ],
               "numeric_fields": [
                 "original_project_cost_inr",
                 "revised_project_cost_inr",
-                "physical_progress_pct"
+                "physical_progress_pct",
+                "original_project_cost_printed",
+                "revised_project_cost_printed"
               ],
               "min_rows": 1,
               "spawn_cross_check": true
