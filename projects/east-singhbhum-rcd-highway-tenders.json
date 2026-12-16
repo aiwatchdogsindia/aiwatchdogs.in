@@ -49,29 +49,138 @@
       "id": "es-rcd-discover-sources",
       "type": "find_sources",
       "methodology_code": "S1",
-      "title": "Locate official RCD and East Singhbhum highway tender records",
-      "instructions": "Search the Jharkhand Road Construction Department, Jharkhand eProcurement, and East Singhbhum Tenders portals for published PDF/CSV highway and bridge NITs/awards in East Singhbhum, fingerprint each file with `aiwatchdogs fetch-source`, and submit verified URLs + SHA-256 digests.",
-      "dataset_key": "east-singhbhum-rcd-highway-tenders-discovery-1",
+      "title": "Find highway and bridge tender notices with official estimates",
+      "instructions": "Find East Singhbhum RCD/district tender notices that print the tender ID and estimated cost. Capture the issuing office as printed. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "dataset_key": "es-rcd-discover-sources",
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across state RCD and district tender portals",
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
       "payload": {
-        "official_publisher": "Road Construction Department, Government of Jharkhand",
+        "official_publisher": "Road Construction Department, Government of Jharkhand / District Administration, East Singhbhum (as printed)",
         "source_landing_page": "https://rcd.jharkhand.gov.in/",
         "context": {
           "discovery": {
-            "audit_question": "What are the tender estimates, bid counts, awarded values, and completion timelines for RCD highway and bridge works in East Singhbhum?",
+            "audit_question": "What estimated costs were published for eligible highway and bridge tenders?",
             "preferred_formats": [
               "pdf",
               "csv",
               "json"
             ],
-            "max_sources": 4,
+            "max_sources": 3,
             "seed_urls": [
               "https://rcd.jharkhand.gov.in/",
               "https://jharkhandtenders.gov.in/nicgep/app",
               "https://jamshedpur.nic.in/notice_category/tenders/"
-            ]
+            ],
+            "extraction_schema": {
+              "document_type": "es_rcd_tender_estimates",
+              "extraction_goal": "Extract each eligible work and tender or NIT identifier with its published estimate. Record issuing division and notice date where printed. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "tender_id",
+                "estimated_cost_inr"
+              ],
+              "numeric_fields": [
+                "estimated_cost_inr"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "es-rcd-award-competition",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find award and bid comparison records for highway and bridge tenders",
+      "instructions": "Locate public comparative bid summaries and award records that identify the tender, reported bid count, award value and organizational awardee. Use only sources that publish these fields. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "dataset_key": "es-rcd-award-competition",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "Road Construction Department, Government of Jharkhand / District Administration, East Singhbhum (as printed)",
+        "source_landing_page": "https://jharkhandtenders.gov.in/nicgep/app",
+        "context": {
+          "discovery": {
+            "audit_question": "Which tenders were awarded, for how much, and how many bids were reported?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://jharkhandtenders.gov.in/nicgep/app",
+              "https://rcd.jharkhand.gov.in/",
+              "https://jamshedpur.nic.in/notice_category/tenders/"
+            ],
+            "extraction_schema": {
+              "document_type": "es_rcd_tender_awards",
+              "extraction_goal": "Extract the number of bids and its published definition (received or qualifying), award value, and published awardee organization. Match using the exact tender identifier; preserve award date and work-order identifier when printed. Use organizational awardees only; do not extract private individuals. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "tender_id",
+                "bid_count",
+                "awarded_value_inr",
+                "awardee_organization"
+              ],
+              "numeric_fields": [
+                "bid_count",
+                "awarded_value_inr"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "es-rcd-contract-timelines",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find official highway contract extension and completion records",
+      "instructions": "Find dated work orders, extension orders and completion records tied to East Singhbhum RCD/district works. Require a traceable contract or work-order ID. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "dataset_key": "es-rcd-contract-timelines",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "Road Construction Department, Government of Jharkhand / District Administration, East Singhbhum (as printed)",
+        "source_landing_page": "https://rcd.jharkhand.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which highway or bridge contracts have published extensions or completion records?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://rcd.jharkhand.gov.in/",
+              "https://jamshedpur.nic.in/notice_category/tenders/",
+              "https://jharkhandtenders.gov.in/nicgep/app"
+            ],
+            "extraction_schema": {
+              "document_type": "es_rcd_contract_timeline",
+              "extraction_goal": "Extract dated contractual completion deadlines, approved extensions, and recorded completions as separate events. Keep the work-order or contract identifier and milestone date as printed. Capture linked tender IDs and revised deadlines when published. Never treat a scheduled date or extension as actual completion.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "work_order_id",
+                "milestone_type",
+                "milestone_date"
+              ],
+              "numeric_fields": [],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
           }
         }
       }
@@ -79,16 +188,22 @@
   ],
   "planned_tasks": [
     {
-      "title": "Dual-model R1 extraction of East Singhbhum road and bridge tender award rows",
+      "title": "Extract tender estimates, award values, bid counts and organization-level award history",
       "type": "extract_data",
       "estimated_tokens": 120000,
-      "estimate_basis": "Stage 2 dual-reading extraction of tender notices and award summaries"
+      "estimate_basis": "Dual readings of official tender notices and award records"
     },
     {
-      "title": "Cross-check tender awards against CVC competition benchmarks and PWD estimate variance",
+      "title": "Verify estimate variance, documented single bids and repeat awards by organization",
       "type": "cross_check",
       "estimated_tokens": 180000,
-      "estimate_basis": "Stage 3 X1 verification of extracted tender award records"
+      "estimate_basis": "Match unique tender IDs; deduplicate amendments and mark unmatched records"
+    },
+    {
+      "title": "Cross-check published extensions and actual completion against contractual deadlines",
+      "type": "cross_check",
+      "estimated_tokens": 120000,
+      "estimate_basis": "Join dated records by work-order or contract ID; report evidence gaps"
     }
   ]
 }
