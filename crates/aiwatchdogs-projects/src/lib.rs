@@ -129,6 +129,37 @@ mod tests {
     }
 
     #[test]
+    fn website_batches_share_the_cli_file_limit_and_do_not_follow_links() {
+        use crate::catalog::read_website_batch_file;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("web");
+        std::fs::create_dir(&path).unwrap();
+        let batch = path.join("batch.csv");
+        std::fs::write(&batch, "alpha.gov.in").unwrap();
+        let read = |slug: &str, name: &str| read_website_batch_file(tmp.path(), slug, name);
+        assert_eq!(read("web", "batch.csv").unwrap(), b"alpha.gov.in");
+        for (slug, name) in [
+            ("web", "../batch.csv"),
+            ("web/../web", "batch.csv"),
+            ("web", "batch.json"),
+        ] {
+            assert!(read(slug, name).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&batch, path.join("other.csv")).unwrap();
+            std::os::unix::fs::symlink(&path, tmp.path().join("linked")).unwrap();
+            assert!(read("web", "other.csv").is_err());
+            assert!(read("linked", "batch.csv").is_err());
+        }
+        std::fs::File::create(batch)
+            .unwrap()
+            .set_len(8 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(read("web", "batch.csv").is_err());
+    }
+
+    #[test]
     fn validates_all_real_checked_in_project_manifests() {
         let pdir = repo_projects_dir();
         assert!(

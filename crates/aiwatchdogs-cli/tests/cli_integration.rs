@@ -1984,6 +1984,111 @@ fn valid_w1_observation(domain: &str) -> Value {
 }
 
 #[test]
+fn protocol_exec_checks_worker_ids_before_writing_results() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("unit.json");
+    for (worker_unit, worker_lease, declared_lease, success) in [
+        ("unit-1", "lease-1", "lease-1", true),
+        ("unit-1", "lease-1", "  ", true),
+        ("wrong", "lease-1", "lease-1", false),
+        ("unit-1", "wrong", "lease-1", false),
+    ] {
+        let result = tmp.path().join(format!(
+            "{worker_unit}-{worker_lease}-{}.json",
+            declared_lease.len()
+        ));
+        let doc = json!({"lease":{"lease_id":declared_lease,"unit_id":"unit-1"},
+            "unit":{"id":"unit-1","program":"R1","kind":"extract"}});
+        fs::write(&path, doc.to_string()).unwrap();
+        let output = Command::new(cli_bin())
+            .arg("protocol-exec")
+            .env("CSC_UNIT_PATH", &path)
+            .env("CSC_OUTPUT_PATH", &result)
+            .env("CSC_UNIT_ID", worker_unit)
+            .env("CSC_LEASE_ID", worker_lease)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+        assert_eq!(result.exists(), success);
+        if success {
+            let release: Value = serde_json::from_slice(&fs::read(&result).unwrap()).unwrap();
+            assert_eq!(release["release_reason"], "ruleset_mismatch");
+        }
+    }
+}
+
+#[test]
+fn verify_submission_reads_a_claimed_w1_unit_and_checks_its_assignment() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("unit.json");
+    let artifact = tmp.path().join("artifact.json");
+    let project = tmp.path().join("projects/website-check");
+    fs::create_dir_all(&project).unwrap();
+    let csv = b"domain\nministry.gov.in\n";
+    fs::write(project.join("assignment.csv"), csv).unwrap();
+    let unit = json!({"id":"w1-1","program":"W1","project":"website-check",
+        "payload":{"methodology_code":"","retrieval_url":"https://example.org/assignment.csv","expected_sha256":compute_sha256(csv)}
+    });
+    let check = |claim: &Value, report: Value| {
+        fs::write(&file, claim.to_string()).unwrap();
+        fs::write(&artifact, report.to_string()).unwrap();
+        Command::new(cli_bin())
+            .args(["verify-submission", "--unit-path"])
+            .arg(&file)
+            .arg("--artifact-path")
+            .arg(&artifact)
+            .arg("--base-dir")
+            .arg(tmp.path())
+            .env_remove("CSC_OUTCOME")
+            .env_remove("CSC_PROJECT_SLUG")
+            .env_remove("CSC_SUBMISSION_PATH")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    // A project-only unit without a stage must still run the website verifier.
+    for slug in ["gov-pages", "gov-in-public-information"] {
+        let unit = json!({"id":"w1-1","project":slug,"payload":{"domains":["ministry.gov.in"]}});
+        assert!(!check(&unit, json!({})));
+        assert!(check(&unit, valid_w1_observation("ministry.gov.in")));
+    }
+    // Matching observations cannot override a different assigned project.
+    let mut inline = unit.clone();
+    inline["payload"] = json!({"hosts":["ministry.gov.in"]});
+    assert!(check(&inline, valid_w1_observation("ministry.gov.in")));
+    let wrong_project = Command::new(cli_bin())
+        .args(["verify-submission", "--unit-path"])
+        .arg(&file)
+        .arg("--artifact-path")
+        .arg(&artifact)
+        .env("CSC_PROJECT_SLUG", "another-project")
+        .env_remove("CSC_OUTCOME")
+        .env_remove("CSC_SUBMISSION_PATH")
+        .output()
+        .unwrap();
+    assert!(!wrong_project.status.success(), "{wrong_project:?}");
+    assert!(String::from_utf8_lossy(&wrong_project.stdout).contains("project"));
+    let claim = json!({"unit":unit,"lease":{"unit_id":"w1-1"}});
+    for envelope in [&unit, &claim] {
+        assert!(!check(envelope, json!({})));
+        assert!(!check(
+            envelope,
+            json!([valid_w1_observation("other.gov.in")])
+        ));
+        assert!(check(
+            envelope,
+            json!([valid_w1_observation("ministry.gov.in")])
+        ));
+        assert!(check(envelope, valid_w1_observation("ministry.gov.in")));
+    }
+    assert!(!check(
+        &json!({"unit":unit,"lease":{"unit_id":"other"}}),
+        json!([valid_w1_observation("ministry.gov.in")])
+    ));
+}
+
+#[test]
 fn m6_f016_verify_submission_and_protocol_exec_fallback_w1() {
     let tmp = TempDir::new().expect("tmpdir");
     let base_dir = tmp.path().join("base");

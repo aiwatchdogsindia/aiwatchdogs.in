@@ -5661,7 +5661,7 @@ impl AgentRunner {
         }
 
         let mut secondary_matched: Option<bool> = None;
-        if secondary_url.is_some() {
+        if secondary_url.is_some() || !expected_secondary_sha.is_empty() {
             if !expected_secondary_sha.is_empty() {
                 let mut ok = !observed_secondary.is_empty()
                     && observed_secondary == expected_secondary_sha.to_ascii_lowercase();
