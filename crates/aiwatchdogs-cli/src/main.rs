@@ -44,7 +44,7 @@ use aiwatchdogs_cli::providers::{
 };
 use aiwatchdogs_cli::reading::{
     build_coding_agent_reading_bundle_with_meta, build_coding_agent_swarm_bundle_with_meta,
-    extract_records_to_reading_pages, render_pdf_pages_to_pngs_with_options_cancelable_async,
+    prepare_reading_pages, render_pdf_pages_to_pngs_with_options_cancelable_async,
     resolve_writable_bundle_target, safe_child_path, sanitize_task_id_filename_component,
     write_bundle_safely, ReadingPagesOutput, MAX_SCAN_RENDER_PAGES,
 };
@@ -53,12 +53,14 @@ use aiwatchdogs_cli::runner::{
     build_task_context_for_methodology, enforce_secondary_document_gating, extract_as_of_date,
     extract_expected_secondary_sha256, extract_expected_sha256, extract_observed_secondary_sha256,
     extract_secondary_url, extract_target_ref, finding_closed_for_peer_verify, is_http_url,
-    sanitize_error_body_for_display, AgentRunner, AgentRunnerOptions, HubClient, HubError,
-    RunSummary, TaskExecError, FORBIDDEN_CONTEXT_KEYS,
+    peer_target_id, sanitize_error_body_for_display, AgentRunner, AgentRunnerOptions, HubClient,
+    HubError, RunSummary, TaskExecError, FORBIDDEN_CONTEXT_KEYS,
 };
 use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
 
-use aiwatchdogs_connectors::formats::{extract_pdf_pages_with_fallback, parse_pdf_bytes};
+use aiwatchdogs_connectors::formats::{
+    extract_pdf_pages_with_fallback, PdfPage, DEFAULT_MAX_PDF_PAGES,
+};
 use aiwatchdogs_connectors::http::{fetch_url, fetch_url_with_validator, FetchOptions};
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
@@ -66,6 +68,7 @@ use aiwatchdogs_core::coding_agents::{
     detect_coding_agent, detect_coding_agent_model_for, normalize_coding_agent,
     normalize_coding_agent_model,
 };
+use aiwatchdogs_core::metrics::{normalize_clearance_metrics, reported_audited_inr};
 use aiwatchdogs_core::rti::{format_inr, generate_rti_draft};
 use aiwatchdogs_core::safety::{
     compute_sha256, contains_pii_in_value, scan_forbidden_terms, scrub_pii,
@@ -1012,7 +1015,7 @@ fn run_summary_exit_code(summary: &RunSummary, targeted_task_id: Option<&str>) -
     }
     let targeted = targeted_task_id.map(str::trim).filter(|s| !s.is_empty());
     if let Some(tid) = targeted {
-        if summary.tasks_completed == 0 {
+        if summary.tasks_completed == 0 || !summary.completed_task_ids.iter().any(|id| id == tid) {
             eprintln!(
                 "ERROR: Targeted task '{tid}' did not complete (stopped_reason={}, errors={}, aborted_410={}).",
                 summary.stopped_reason, summary.errors, summary.aborted_410
@@ -1035,7 +1038,7 @@ fn run_summary_exit_code(summary: &RunSummary, targeted_task_id: Option<&str>) -
             | "provider_config_error"
     );
     let zero_completed_with_errors = summary.tasks_completed == 0
-        && summary.errors > 0
+        && (summary.errors > 0 || summary.aborted_410 > 0)
         && summary.stopped_reason != "budget_exhausted";
     if is_fatal_stop || zero_completed_with_errors {
         eprintln!(
@@ -3268,7 +3271,23 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
             );
         }
     }
-    let eff_outcome = arg_outcome.or(sub_outcome).unwrap_or_default();
+    let artifact_outcome = artifact_val
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let declared = arg_outcome.or(sub_outcome);
+    if let (Some(outer), Some(inner)) = (declared.as_deref(), artifact_outcome.as_deref()) {
+        // Other outcomes have protocol aliases. A clearance is always explicit.
+        if (outer == "cleared") != (inner == "cleared") {
+            return emit_verifier_verdict(
+                "rejected",
+                "Artifact and submission disagree on clearance.",
+                1,
+            );
+        }
+    }
+    let eff_outcome = declared.or(artifact_outcome).unwrap_or_default();
 
     let method = unit_val
         .as_ref()
@@ -3381,20 +3400,24 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
     }
 
     if eff_outcome == "cleared" {
-        let records_scanned_val = artifact_val
-            .get("records_scanned")
-            .or_else(|| artifact_val.pointer("/metrics/records_scanned"))
-            .or_else(|| {
-                submission_val
-                    .as_ref()
-                    .and_then(|s| s.pointer("/metrics/records_scanned"))
-            });
-        if records_scanned_val.is_some_and(json_value_is_zero_number) {
-            return emit_verifier_verdict(
-                "rejected",
-                "Refusing 'cleared' submission with records_scanned == 0.",
-                1,
-            );
+        // Merge only validated counters. Every supplied copy must agree,
+        // whether it appears in the artifact or the submission envelope.
+        let mut canonical = json!({});
+        for record in std::iter::once(&artifact_val).chain(submission_val.as_ref()) {
+            for source in
+                std::iter::once(record).chain(record.get("metrics").filter(|v| !v.is_null()))
+            {
+                if !source.is_object() {
+                    return emit_verifier_verdict(
+                        "rejected",
+                        "Clearance data and metrics must be objects.",
+                        1,
+                    );
+                }
+                if let Err(err) = normalize_clearance_metrics(&mut canonical, source) {
+                    return emit_verifier_verdict("rejected", &err, 1);
+                }
+            }
         }
     }
 
@@ -3520,6 +3543,9 @@ async fn cmd_heartbeat(args: HeartbeatArgs) -> ExitCode {
     let runner = match AgentRunner::new(
         cfg,
         AgentRunnerOptions {
+            // A one-shot heartbeat can extend a manual or another process's
+            // lease. Its own PID must never become the recovery owner.
+            record_lease_note: false,
             config_path,
             instance_id: explicit_iid.clone(),
             allow_insecure_http: args.allow_insecure_http,
@@ -3896,12 +3922,6 @@ async fn load_pdf_bytes_for_scan_render(
     .map_err(|e| format!("Scan render PDF validation task failed: {e}"))?
 }
 
-fn json_value_is_zero_number(v: &Value) -> bool {
-    v.as_u64() == Some(0)
-        || v.as_i64() == Some(0)
-        || v.as_f64().is_some_and(|f| f.is_finite() && f == 0.0)
-}
-
 async fn run_cancellable<T, F: std::future::Future<Output = T>>(
     fut: F,
     cancel_rx: &watch::Receiver<bool>,
@@ -4057,31 +4077,14 @@ fn select_pages_to_render_scans_with_mode(
     ((1..=MAX_SCAN_RENDER_PAGES).collect(), true)
 }
 
-fn extract_reading_page_hints(
-    payload: &Map<String, Value>,
-) -> (Option<Vec<usize>>, Option<Vec<usize>>) {
-    let reading_ctx = payload
-        .get("context")
-        .and_then(|c| c.get("reading"))
-        .and_then(Value::as_object);
-    let extract_pages_vec = |k: &str| -> Option<Vec<usize>> {
-        reading_ctx
-            .and_then(|rc| rc.get(k))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
-                    .collect()
-            })
-    };
-    (
-        extract_pages_vec("table_pages"),
-        extract_pages_vec("target_pages"),
-    )
-}
-
 async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     cmd_read_claim_with_cancel(args, spawn_signal_cancel()).await
+}
+
+fn is_peer_review(task: &Value) -> bool {
+    task.get("task_type")
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.trim().eq_ignore_ascii_case("peer_verify"))
 }
 
 async fn cmd_read_claim_with_cancel(
@@ -4110,6 +4113,9 @@ async fn cmd_read_claim_with_cancel(
     );
     cfg.coding_agent = eff_ca;
     cfg.coding_agent_model = eff_cm;
+    // This one-shot command only emits primary reading bundles. A peer review
+    // can use the same methodology but requires a verification submission.
+    cfg.mode = "investigate".to_string();
 
     let eff_instance_id = resolve_instance_id_with_sticky_warning(
         "read-claim",
@@ -4207,6 +4213,20 @@ async fn cmd_read_claim_with_cancel(
         .cloned()
         .unwrap_or_default();
 
+    if is_peer_review(&task) {
+        release_claimed_lease_and_disconnect(
+            &runner,
+            &lease_id,
+            "released",
+            Some("read-claim requires a primary R1 task"),
+        )
+        .await;
+        eprintln!(
+            "ERROR: Hub returned a peer review to read-claim. Use swarm-claim to review findings."
+        );
+        return ExitCode::from(1);
+    }
+
     let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) else {
         let released = release_claimed_lease_and_disconnect(
             &runner,
@@ -4262,14 +4282,7 @@ async fn cmd_read_claim_with_cancel(
         }
     };
 
-    let (table_pages, target_pages) = extract_reading_page_hints(&payload);
-    let reading_pages: ReadingPagesOutput = match extract_records_to_reading_pages(
-        &dataset.records,
-        table_pages.as_deref(),
-        target_pages.as_deref(),
-        200,
-        25,
-    ) {
+    let (selection, reading_pages) = match prepare_reading_pages(&payload, &dataset.records) {
         Ok(out) => out,
         Err(msg) => {
             let _ = release_claimed_lease_and_disconnect(
@@ -4283,6 +4296,7 @@ async fn cmd_read_claim_with_cancel(
             return ExitCode::from(1);
         }
     };
+    let (table_pages, target_pages) = selection.hints();
     let page_texts = reading_pages.pages.clone();
 
     // CL-01: Sanitize untrusted remote task.id strictly to ^[A-Za-z0-9_-]{1,128}$ before building
@@ -4354,11 +4368,8 @@ async fn cmd_read_claim_with_cancel(
                     return ExitCode::from(1);
                 }
             };
-            let (pages, is_fallback_probe) = select_pages_to_render_scans_with_mode(
-                &page_texts,
-                table_pages.as_deref(),
-                target_pages.as_deref(),
-            );
+            let (pages, is_fallback_probe) =
+                select_pages_to_render_scans_with_mode(&page_texts, table_pages, target_pages);
             let Some(render_res) = run_scan_render_cancellable(
                 pdf_bytes,
                 pages,
@@ -4568,6 +4579,12 @@ async fn cmd_read_submit(args: ReadSubmitArgs) -> ExitCode {
     }
 }
 
+/// Match the task loader's page limit, while retaining the CLI text budget
+/// for quote verification and discovery previews.
+fn read_cli_pdf(bytes: &[u8], source: &str) -> Result<Vec<PdfPage>, ConnectorError> {
+    extract_pdf_pages_with_fallback(bytes, source, DEFAULT_MAX_PDF_PAGES, 2_000_000, Some(true))
+}
+
 fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
     let submission_map = match read_bounded_json_object(
         &args.submission_file,
@@ -4587,11 +4604,19 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         .unwrap_or_else(|| Value::Object(submission_map));
 
     let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
-    let mut exp_sha: Option<String> = args
+    let mut exp_sha = args
         .expected_sha256
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+        .map(|s| s.trim().to_ascii_lowercase());
+    if exp_sha
+        .as_ref()
+        .is_some_and(|pin| !aiwatchdogs_projects::SHA256_RE.is_match(pin))
+    {
+        eprintln!("ERROR: --sha256 must contain 64 hexadecimal characters.");
+        return ExitCode::from(2);
+    }
+    let mut require_text = false;
+    let mut ctx = Map::new();
     let mut doc_type = "union_budget_sbe".to_string();
     let mut exp_gt: Option<Value> = None;
     let mut req_fields: Option<Value> = None;
@@ -4611,22 +4636,61 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        if exp_sha.is_none() {
-            if let Some(s) = bdata.get("document_sha256").and_then(Value::as_str) {
-                let norm = s.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    exp_sha = Some(norm);
+        if let Some(raw) = bdata.get("document_sha256").filter(|v| !v.is_null()) {
+            let pin = raw.as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            if !aiwatchdogs_projects::SHA256_RE.is_match(&pin) {
+                eprintln!("ERROR: Invalid document_sha256 in reading bundle.");
+                return ExitCode::from(2);
+            }
+            if exp_sha.as_ref().is_some_and(|sha| sha != &pin) {
+                eprintln!("ERROR: SHA-256 mismatch between --sha256 and the reading bundle.");
+                return ExitCode::from(1);
+            }
+            exp_sha = Some(pin);
+        }
+        // A supplied PDF replaces the text layer after its digest is checked.
+        if args.pdf.is_none() {
+            if let Some(raw_pages) = bdata.get("page_texts") {
+                let Some(pages) = raw_pages.as_object() else {
+                    eprintln!("ERROR: Reading bundle page_texts must be an object.");
+                    return ExitCode::from(2);
+                };
+                for (key, value) in pages {
+                    let (Some(pno), Some(text)) = (
+                        key.parse::<usize>()
+                            .ok()
+                            .filter(|&n| n > 0 && n.to_string() == *key),
+                        value.as_str(),
+                    ) else {
+                        eprintln!(
+                            "ERROR: Expected a positive page number and string in page_texts."
+                        );
+                        return ExitCode::from(2);
+                    };
+                    if page_texts.insert(pno, text.to_string()).is_some() {
+                        eprintln!("ERROR: Duplicate page number {pno} in reading bundle.");
+                        return ExitCode::from(2);
+                    }
                 }
             }
         }
-        if let Some(raw_pages) = bdata.get("page_texts").and_then(Value::as_object) {
-            for (k, v) in raw_pages {
-                if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
-                    page_texts.insert(pno, txt.to_string());
+        if let Some(raw_ctx) = bdata.get("reading_context") {
+            let Some(rctx) = raw_ctx.as_object() else {
+                eprintln!("ERROR: Reading bundle reading_context must be an object.");
+                return ExitCode::from(2);
+            };
+            if let Some(value) = rctx.get("require_text_verification") {
+                let Some(flag) = value.as_bool() else {
+                    eprintln!("ERROR: require_text_verification must be a boolean.");
+                    return ExitCode::from(2);
+                };
+                require_text = flag;
+            }
+            for key in ["eci_state", "table_pages", "target_pages", "page_count"] {
+                if let Some(value) = rctx.get(key) {
+                    ctx.insert(key.into(), value.clone());
                 }
             }
-        }
-        if let Some(rctx) = bdata.get("reading_context").and_then(Value::as_object) {
             if let Some(dt) = rctx.get("document_type").and_then(Value::as_str) {
                 if !dt.trim().is_empty() {
                     doc_type = dt.trim().to_string();
@@ -4646,13 +4710,6 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                 if nf.is_array() {
                     num_fields = Some(nf.clone());
                 }
-            }
-            if let Some(pc) = rctx
-                .get("page_count")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-            {
-                max_page = Some(pc);
             }
             if let Some(mr) = rctx
                 .get("min_rows")
@@ -4690,7 +4747,7 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         }
 
         let pdf_label = pdf_path.to_string_lossy();
-        match extract_pdf_pages_with_fallback(&raw_bytes, &pdf_label, 250, 2_000_000, Some(true)) {
+        match read_cli_pdf(&raw_bytes, &pdf_label) {
             Ok(pages) => {
                 if pages.is_empty() {
                     eprintln!(
@@ -4728,7 +4785,6 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         None
     };
 
-    let mut ctx = Map::new();
     ctx.insert("document_type".to_string(), json!(doc_type));
     if let Some(sha) = exp_sha {
         ctx.insert("expected_sha256".to_string(), json!(sha));
@@ -4743,6 +4799,7 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
         ctx.insert("numeric_fields".to_string(), nf);
     }
     ctx.insert("min_rows".to_string(), json!(min_rows));
+    ctx.insert("require_text_verification".to_string(), json!(require_text));
     if let Some(mp) = max_page {
         ctx.insert("max_page".to_string(), json!(mp));
     }
@@ -4848,13 +4905,12 @@ fn fetched_source_summary(bytes: &[u8], final_url: &str, content_type: &str) -> 
     let mut sample_quote = None;
     if ctype == "application/pdf" || looks_like_pdf_bytes(bytes) {
         ctype = "application/pdf".to_string();
-        if let Ok((records, _, _)) = parse_pdf_bytes(bytes, final_url, 250, 2_000_000, Some(true)) {
-            page_count = (!records.is_empty()).then_some(records.len());
-            sample_quote = records
+        if let Ok(pages) = read_cli_pdf(bytes, final_url) {
+            page_count = (!pages.is_empty()).then_some(pages.len());
+            sample_quote = pages
                 .iter()
                 .take(3)
-                .filter_map(|rec| rec.get("raw_text").and_then(Value::as_str))
-                .find_map(discovery_excerpt);
+                .find_map(|page| discovery_excerpt(&page.raw_text));
         }
     } else {
         let prefix = &bytes[..bytes.len().min(32_768)];
@@ -5238,7 +5294,8 @@ async fn cmd_swarm_claim_with_cancel(
         let mut skip_err: Option<(String, String, bool)> = None;
         let mut cancelled_post_claim = false;
 
-        if method == "R1" {
+        let peer_review = is_peer_review(&task);
+        if method == "R1" && !peer_review {
             if let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) {
                 let expected_sha = extract_expected_sha256(&payload, None);
                 let expected_sec_sha = extract_expected_secondary_sha256(&payload, None);
@@ -5261,15 +5318,9 @@ async fn cmd_swarm_claim_with_cancel(
                     }
                     Some(Ok(ds)) => {
                         doc_sha = Some(ds.sha256.clone());
-                        let (table_pages, target_pages) = extract_reading_page_hints(&payload);
-                        match extract_records_to_reading_pages(
-                            &ds.records,
-                            table_pages.as_deref(),
-                            target_pages.as_deref(),
-                            200,
-                            25,
-                        ) {
-                            Ok(pages_out) => {
+                        match prepare_reading_pages(&payload, &ds.records) {
+                            Ok((selection, pages_out)) => {
+                                let (table_pages, target_pages) = selection.hints();
                                 if args.render_scans && ds.format.eq_ignore_ascii_case("pdf") {
                                     match run_cancellable(
                                         load_pdf_bytes_for_scan_render(
@@ -5306,8 +5357,8 @@ async fn cmd_swarm_claim_with_cancel(
                                                         let (pnums, is_fallback_probe) =
                                                             select_pages_to_render_scans_with_mode(
                                                                 &pages_out.pages,
-                                                                table_pages.as_deref(),
-                                                                target_pages.as_deref(),
+                                                                table_pages,
+                                                                target_pages,
                                                             );
                                                         match run_scan_render_cancellable(
                                                             pdf_bytes,
@@ -5467,7 +5518,7 @@ async fn cmd_swarm_claim_with_cancel(
         }
 
         // D-20: Unwrap verified_readings and finding_detail from lease / task.payload, and fetch
-        // full finding detail from Hub if an X1 peer_verify lease lacks enriched detail.
+        // full finding detail from Hub if a peer_verify lease lacks enriched detail.
         let verified_readings: Vec<Value> = lease
             .get("verified_readings")
             .or_else(|| payload.get("verified_readings"))
@@ -5475,28 +5526,28 @@ async fn cmd_swarm_claim_with_cancel(
             .cloned()
             .unwrap_or_default();
 
-        let task_type_low = task
-            .get("task_type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
         let mut finding_detail: Option<Value> = lease
             .get("finding_detail")
             .filter(|v| v.is_object())
             .cloned()
             .or_else(|| payload.get("finding").filter(|v| v.is_object()).cloned());
 
-        // VB-M88: Never emit a broken X1 peer_verify bundle with `finding_detail: null` or
+        // VB-M88: Never emit a broken peer_verify bundle with `finding_detail: null` or
         // waste contributor tokens on a missing/closed/quarantined finding or Hub fetch error.
-        let mut x1_skip_err: Option<(String, String, bool)> = None;
-        if method == "X1" && task_type_low == "peer_verify" {
-            if let Some(closed_reason) = finding_detail
+        let mut peer_skip_err: Option<(String, String, bool)> = None;
+        if peer_review {
+            let target = task
+                .as_object()
+                .ok_or("Missing review assignment")
+                .and_then(|task| peer_target_id(task, finding_detail.as_ref()));
+            if let Err(msg) = &target {
+                peer_skip_err = Some(("execution_error".to_string(), msg.to_string(), false));
+            } else if let Some(closed_reason) = finding_detail
                 .as_ref()
                 .and_then(Value::as_object)
                 .and_then(finding_closed_for_peer_verify)
             {
-                x1_skip_err = Some((
+                peer_skip_err = Some((
                     "released".to_string(),
                     format!(
                         "Target finding is already {closed_reason}; skipping peer verification."
@@ -5505,72 +5556,56 @@ async fn cmd_swarm_claim_with_cancel(
                 ));
             } else {
                 let needs_fetch = finding_detail.as_ref().is_none_or(|v| {
-                    v.get("verifications").is_none()
+                    v.get("id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id.trim().is_empty())
+                        || v.get("verifications").is_none()
                         || v.get("title").and_then(Value::as_str).is_none()
                 });
-                if needs_fetch {
-                    if let Some(fid) = task
-                        .get("target_finding_id")
-                        .or_else(|| payload.get("finding_id"))
-                        .or_else(|| finding_detail.as_ref().and_then(|f| f.get("id")))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        match run_cancellable(runner.fetch_finding(fid), &cancel_rx).await {
-                            None => {
-                                cancelled_post_claim = true;
-                            }
-                            Some(Ok(Some(fetched))) => {
-                                if let Some(closed_reason) =
-                                    finding_closed_for_peer_verify(&fetched)
-                                {
-                                    x1_skip_err = Some((
+                if let Some(fid) = target.as_deref().ok().filter(|_| needs_fetch) {
+                    match run_cancellable(runner.fetch_finding(fid), &cancel_rx).await {
+                        None => {
+                            cancelled_post_claim = true;
+                        }
+                        Some(Ok(Some(fetched))) => {
+                            if let Some(closed_reason) = finding_closed_for_peer_verify(&fetched) {
+                                peer_skip_err = Some((
                                         "released".to_string(),
                                         format!(
                                             "Target finding {fid} is already {closed_reason}; skipping peer verification."
                                         ),
                                         false,
                                     ));
-                                } else {
-                                    finding_detail = Some(Value::Object(fetched));
-                                }
+                            } else {
+                                finding_detail = Some(Value::Object(fetched));
                             }
-                            Some(Ok(None)) => {
-                                x1_skip_err = Some((
+                        }
+                        Some(Ok(None)) => {
+                            peer_skip_err = Some((
                                     "released".to_string(),
                                     format!(
                                         "Target finding {fid} is missing or closed on Hub; skipping peer verification."
                                     ),
                                     false,
                                 ));
-                            }
-                            Some(Err(err)) => {
-                                let is_auth_err = matches!(
-                                    err,
-                                    HubError::HttpStatus {
-                                        status: 401 | 403,
-                                        ..
-                                    }
-                                );
-                                let (reason, safe_note) =
-                                    AgentRunner::release_reason_for_task_error(
-                                        &TaskExecError::Hub(err),
-                                    );
-                                x1_skip_err = Some((
-                                    reason.to_string(),
-                                    format!("Failed fetching target finding {fid}: {safe_note}"),
-                                    is_auth_err,
-                                ));
-                            }
                         }
-                    } else if finding_detail.is_none() {
-                        x1_skip_err = Some((
-                            "execution_error".to_string(),
-                            "X1 peer_verify task missing target_finding_id and finding payload."
-                                .to_string(),
-                            false,
-                        ));
+                        Some(Err(err)) => {
+                            let is_auth_err = matches!(
+                                err,
+                                HubError::HttpStatus {
+                                    status: 401 | 403,
+                                    ..
+                                }
+                            );
+                            let (reason, safe_note) = AgentRunner::release_reason_for_task_error(
+                                &TaskExecError::Hub(err),
+                            );
+                            peer_skip_err = Some((
+                                reason.to_string(),
+                                format!("Failed fetching target finding {fid}: {safe_note}"),
+                                is_auth_err,
+                            ));
+                        }
                     }
                 }
             }
@@ -5586,7 +5621,7 @@ async fn cmd_swarm_claim_with_cancel(
             };
         }
 
-        if let Some((reason, note, is_local_error)) = x1_skip_err {
+        if let Some((reason, note, is_local_error)) = peer_skip_err {
             cleanup_rendered_pngs(&rendered_pngs);
             let released = runner
                 .release(&lease_id, &reason, Some(&note), None, 1, 1)
@@ -5594,7 +5629,7 @@ async fn cmd_swarm_claim_with_cancel(
                 .is_some();
             if !released {
                 eprintln!(
-                    "ERROR: Failed releasing lease {lease_id} after X1 peer_verify error ({reason}: {note}); disconnecting with release_leases=true and stopping."
+                    "ERROR: Failed releasing lease {lease_id} after peer_verify error ({reason}: {note}); disconnecting with release_leases=true and stopping."
                 );
                 break ClaimLoopExit::Disconnect {
                     code: ExitCode::from(1),
@@ -5602,7 +5637,7 @@ async fn cmd_swarm_claim_with_cancel(
                 };
             }
             if is_local_error || args.task_id.is_some() {
-                eprintln!("ERROR: X1 peer_verify task '{raw_task_id}' aborted ({reason}): {note}");
+                eprintln!("ERROR: peer_verify task '{raw_task_id}' aborted ({reason}): {note}");
                 break ClaimLoopExit::Disconnect {
                     code: ExitCode::from(1),
                     release_leases: false,
@@ -5723,7 +5758,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         MAX_PROTOCOL_UNIT_BYTES,
         "swarm payload JSON",
     ) {
-        Ok(o) => o,
+        Ok(o) => Value::Object(o),
         Err(e) => {
             eprintln!("ERROR: {e}");
             return ExitCode::from(2);
@@ -5821,7 +5856,11 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
     let mut discovered_sources = None;
     let mut seed_outcomes = None;
     let mut verification = None;
-    let mut metrics = raw_obj.get("metrics").filter(|v| v.is_object()).cloned();
+    let mut metrics = raw_obj.get("metrics").filter(|v| !v.is_null()).cloned();
+    if metrics.as_ref().is_some_and(|v| !v.is_object()) {
+        eprintln!("ERROR: Submission metrics must be an object.");
+        return ExitCode::from(2);
+    }
 
     match outcome.as_str() {
         "source_discovery" => {
@@ -5841,7 +5880,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
                     .get("extraction")
                     .and_then(Value::as_object)
                     .map(|m| Value::Object(m.clone()))
-                    .unwrap_or_else(|| Value::Object(raw_obj.clone())),
+                    .unwrap_or_else(|| raw_obj.clone()),
             );
         }
         "observations" => {
@@ -5862,13 +5901,23 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
             observations = Some(obs);
         }
         "finding" => {
+            match reported_audited_inr(&raw_obj["metrics"], &raw_obj) {
+                Ok(Some(amount)) => {
+                    metrics.get_or_insert_with(|| json!({}))["monetary_audited_inr"] = json!(amount)
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("ERROR: {err}");
+                    return ExitCode::from(2);
+                }
+            }
             finding = raw_obj
                 .get("finding")
                 .filter(|v| v.is_object())
                 .cloned()
                 .or_else(|| {
                     if looks_like_flat_finding {
-                        Some(Value::Object(raw_obj.clone()))
+                        Some(raw_obj.clone())
                     } else {
                         None
                     }
@@ -5880,18 +5929,12 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
                 .get("verification")
                 .filter(|v| v.is_object())
                 .cloned()
-                .or_else(|| Some(Value::Object(raw_obj.clone())));
+                .or_else(|| Some(raw_obj.clone()));
         }
         "cleared" => {
-            if metrics.is_none() {
-                metrics = Some(Value::Object(raw_obj.clone()));
-            }
-            if metrics
-                .as_ref()
-                .and_then(|m| m.get("records_scanned"))
-                .is_some_and(json_value_is_zero_number)
-            {
-                eprintln!("ERROR: Refusing 'cleared' submission with records_scanned == 0.");
+            let report = metrics.get_or_insert_with(|| raw_obj.clone());
+            if let Err(err) = normalize_clearance_metrics(report, &raw_obj) {
+                eprintln!("ERROR: {err}");
                 return ExitCode::from(2);
             }
         }
@@ -5899,6 +5942,12 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
             eprintln!("ERROR: Unsupported swarm outcome '{other}'.");
             return ExitCode::from(2);
         }
+    }
+
+    // AgentRunner submits only the metrics object for task-level totals.
+    // Preserve a true sample flag even if the nested flag says otherwise.
+    if matches!(outcome.as_str(), "cleared" | "finding") && raw_obj["is_demo_sample"] == true {
+        metrics.get_or_insert_with(|| json!({}))["is_demo_sample"] = json!(true);
     }
 
     match runner
@@ -6029,6 +6078,10 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
 
     let apportioned = apportion_usage_batches(&totals, &batch_sizes);
     let mut responses = Vec::new();
+    let mut confirmed = 0;
+    let mut legacy = 0;
+    let mut failed = false;
+    let mut batches_sent = 0;
 
     for (chunk, batch_metrics) in chunks.into_iter().zip(apportioned) {
         let mut usage_obj = Map::new();
@@ -6057,14 +6110,24 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
             "task_ids": chunk,
             "usage": Value::Object(usage_obj),
         });
-        match hub_client
-            .post_json("/api/desk/usage", true, &[], &body)
-            .await
-        {
-            Ok(r) => responses.push(r),
+        batches_sent += 1;
+        match hub_client.report_usage_batch(&body).await {
+            Ok((response, count)) => {
+                responses.push(response);
+                if let Some(updated) = count {
+                    confirmed += updated;
+                    if updated != chunk.len() {
+                        failed = true;
+                        eprintln!("ERROR: Hub updated {updated} of {} tasks in usage batch {batches_sent}.", chunk.len());
+                    }
+                } else {
+                    legacy += chunk.len();
+                }
+            }
             Err(e) => {
-                eprintln!("ERROR: Failed reporting usage batch: {e}");
-                return ExitCode::from(1);
+                eprintln!("ERROR: Failed reporting usage batch {batches_sent}: {e}");
+                failed = true;
+                break;
             }
         }
     }
@@ -6072,13 +6135,20 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "batches_sent": responses.len(),
-            "task_ids_reported": task_ids.len(),
+            "batches_sent": batches_sent,
+            "task_ids_requested": task_ids.len(),
+            "task_ids_reported": (legacy == 0).then_some(confirmed),
+            "task_ids_confirmed": confirmed,
+            "task_ids_without_counts": legacy,
             "responses": responses,
         }))
         .unwrap_or_else(|_| "{}".to_string())
     );
-    ExitCode::SUCCESS
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 async fn cmd_reconcile_votes(args: ReconcileVotesArgs) -> ExitCode {
@@ -6475,6 +6545,42 @@ mod tests {
         };
         assert!(flag_hub.read_only);
         assert!(Cli::try_parse_from(["aiwatchdogs", "hub", "--read-only=maybe"]).is_err());
+    }
+
+    #[test]
+    fn empty_queue_after_a_lost_lease_is_not_a_clean_empty_run() {
+        let mut summary = RunSummary::new(
+            "alice",
+            "https://aiwatchdogs.in",
+            "https://aiwatchdogs.in/u/alice",
+        );
+        summary.stopped_reason = "queue_empty".to_owned();
+        assert_eq!(run_summary_exit_code(&summary, None), ExitCode::SUCCESS);
+        summary.tasks_claimed = 1;
+        summary.aborted_410 = 1;
+        assert_eq!(run_summary_exit_code(&summary, None), ExitCode::FAILURE);
+        summary.tasks_claimed += 1;
+        summary.tasks_completed = 1;
+        assert_eq!(run_summary_exit_code(&summary, None), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn targeted_claim_exit_code_requires_the_requested_completion() {
+        let mut summary = RunSummary::new(
+            "alice",
+            "https://aiwatchdogs.in",
+            "https://aiwatchdogs.in/u/alice",
+        );
+        summary.tasks_completed = 1;
+        summary.completed_task_ids.push("different".to_owned());
+        assert_eq!(
+            run_summary_exit_code(&summary, Some("specific")),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_summary_exit_code(&summary, Some(" different ")),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]
@@ -6991,6 +7097,72 @@ mod tests {
     }
 
     #[test]
+    fn clearance_checks_every_declared_counter_before_accepting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let art = tmp.path().join("artifact.json");
+        let sub = tmp.path().join("submission.json");
+        let verify = |artifact: Value, submission: Value, outcome: Option<&str>| {
+            fs::write(&art, artifact.to_string()).unwrap();
+            fs::write(&sub, submission.to_string()).unwrap();
+            cmd_verify_submission(VerifySubmissionArgs {
+                artifact_path: Some(art.clone()),
+                submission_path: Some(sub.clone()),
+                unit_path: None,
+                outcome: outcome.map(str::to_owned),
+                project_slug: None,
+                base_dir: None,
+            })
+        };
+        for bad in [
+            json!({"outcome":"cleared","records_scanned":0}),
+            json!({"outcome":"cleared","records_scanned":2,"metrics":{"records_scanned":1}}),
+            json!({"outcome":"cleared","records_scanned":null,"metrics":{"records_scanned":"0"}}),
+            json!({"outcome":"cleared","records_checked":0.5}),
+            json!({"outcome":"cleared","metrics":{"unevaluable_count":1}}),
+            json!({"outcome":"cleared","metrics":false}),
+            json!({"outcome":"cleared","monetary_audited_inr":-1}),
+            json!({"outcome":"cleared","cleared_count":100001}),
+        ] {
+            assert_eq!(
+                verify(bad.clone(), json!({}), None),
+                ExitCode::from(1),
+                "{bad}"
+            );
+            assert_eq!(verify(bad, json!({}), Some("cleared")), ExitCode::from(1));
+        }
+        let artifact =
+            json!({"outcome":"cleared","records_scanned":2,"metrics":{"records_scanned":null}});
+        assert_eq!(
+            verify(
+                artifact.clone(),
+                json!({"metrics":{"records_scanned":3}}),
+                Some("cleared")
+            ),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            verify(
+                artifact.clone(),
+                json!({"records_scanned":0}),
+                Some("cleared")
+            ),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            verify(
+                artifact.clone(),
+                json!({"metrics":{"records_scanned":"2"}}),
+                None
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            verify(artifact, json!({}), Some("finding")),
+            ExitCode::from(1)
+        );
+    }
+
+    #[test]
     fn audit18_verify_submission_rejects_nested_zero_records_scanned() {
         let tmp = tempfile::TempDir::new().expect("tmp");
 
@@ -7314,6 +7486,48 @@ mod tests {
         }));
         assert_eq!(c3, ExitCode::SUCCESS);
 
+        // A nested object must not hide a contradictory flat count.
+        let check = |body: Value| {
+            let file = tmp.path().join("clearance.json");
+            fs::write(&file, body.to_string()).unwrap();
+            rt.block_on(cmd_swarm_submit(SwarmSubmitArgs {
+                lease_id: "lse-null-4".to_string(),
+                payload_file: file,
+                outcome: None,
+                whisper: None,
+                handle: Some("null_tester".to_string()),
+                hub: Some(format!("http://{addr}")),
+                allow_insecure_http: true,
+            }))
+        };
+        for bad in [
+            json!({"outcome":"cleared","metrics":{"records_scanned":2},"records_scanned":1}),
+            json!({"outcome":"cleared","metrics":{},"unevaluable_count":1}),
+            json!({"outcome":"cleared","metrics":[]}),
+        ] {
+            assert_eq!(check(bad), ExitCode::from(2));
+        }
+        assert_eq!(
+            check(
+                json!({"outcome":"cleared","metrics":{"records_scanned":null,"memo":"test"},
+            "records_scanned":"7","cleared_count":3,"monetary_audited_inr":12.5})
+            ),
+            ExitCode::SUCCESS
+        );
+
+        for artifact in [
+            json!({"outcome":"finding","finding":{"title":"Example"},"metrics":{"is_demo_sample":false},
+            "monetary_audited_inr":10.25,"is_demo_sample":true}),
+            json!({"outcome":"cleared","metrics":{"is_demo_sample":false},"is_demo_sample":true}),
+        ] {
+            assert_eq!(check(artifact), ExitCode::SUCCESS);
+        }
+        assert_eq!(
+            check(json!({"outcome":"finding","finding":{"title":"Conflict"},
+            "metrics":{"monetary_audited_inr":5},"monetary_audited_inr":6})),
+            ExitCode::from(2)
+        );
+
         match prev_cfg_env {
             Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
             None => std::env::remove_var(ENV_CONFIG_PATH),
@@ -7321,10 +7535,15 @@ mod tests {
         srv.abort();
 
         let subs = submitted.lock();
+        assert_eq!(subs.len(), 5);
         assert_eq!(
-            subs.len(),
-            2,
-            "only finding and verification should have been submitted"
+            subs[3]["metrics"],
+            json!({"is_demo_sample":true,"monetary_audited_inr":10.25})
+        );
+        assert_eq!(subs[4]["metrics"]["is_demo_sample"], true);
+        assert_eq!(
+            subs[2]["metrics"],
+            json!({"memo":"test","records_scanned":7,"cleared_count":3,"monetary_audited_inr":12.5})
         );
         assert!(subs[0]["finding"].is_object());
         assert_eq!(subs[0]["finding"]["title"], "Neutral observation title");
@@ -8276,6 +8495,12 @@ mod tests {
                     (
                         StatusCode::OK,
                         axum::Json(json!({
+                            "finding_detail":match s.mode.load(Ordering::SeqCst) {
+                                4=>json!({"id":"other","title":"Wrong inline finding","verifications":[]}),
+                                5=>json!({"id":"f-m88","title":"Held finding","verifications":[],
+                                    "editorial_status":"under_review"}),
+                                _=>Value::Null,
+                            },
                             "lease_id": "lse-x1-m88",
                             "lease_expires_at": "2099-01-01T00:00:00Z",
                             "task": {
@@ -8293,7 +8518,7 @@ mod tests {
                 }),
             )
             .route(
-                "/api/findings/f-m88",
+                "/api/findings/{id}",
                 get(|State(s): State<X1MockState>| async move {
                     match s.mode.load(Ordering::SeqCst) {
                         0 => (
@@ -8306,6 +8531,7 @@ mod tests {
                             axum::Json(json!({"detail": "db error"})),
                         )
                             .into_response(),
+                        3 => axum::Json(json!({"id":"other","title":"Wrong fetched finding","verifications":[]})).into_response(),
                         _ => (
                             StatusCode::OK,
                             axum::Json(json!({
@@ -8358,8 +8584,8 @@ mod tests {
         let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
         std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
 
-        // VB-M88: All 3 failure modes (404 missing, 500 error, quarantined) must release lease and write NO bundle!
-        for mode in [0usize, 1, 2] {
+        // Missing, failed, quarantined, wrong target (inline or fetched), or held.
+        for mode in 0usize..=5 {
             st.mode.store(mode, Ordering::SeqCst);
             st.releases.lock().clear();
             let out_path = tmp.path().join(format!("x1-bundle-{mode}.json"));
@@ -8387,6 +8613,12 @@ mod tests {
                 },
                 rx,
             ));
+            if mode == 1 {
+                assert_eq!(st.releases.lock()[0]["reason"], "network_error");
+            }
+            if mode == 2 {
+                assert!(st.releases.lock()[0].to_string().contains("quarantined"));
+            }
             assert_eq!(code, ExitCode::from(1), "mode={mode} must exit 1");
             assert!(
                 !out_path.exists(),

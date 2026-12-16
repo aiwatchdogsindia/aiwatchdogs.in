@@ -250,6 +250,27 @@ pub const EDITORIAL_HOLD_STATUSES: &[&str] = &[
     "quarantined",
 ];
 
+/// Finding and editorial states that stop an assigned review. Keep both the
+/// CLI and submission validation aligned with the claim filters.
+pub const PEER_VERIFY_BLOCKED_FINDING_STATUSES: &[&str] = &[
+    "quarantined",
+    "retracted",
+    "retracted_false_positive",
+    "under_review",
+    "under_editorial_review",
+    "editorial_review",
+    "disputed",
+    "cleared",
+    "resolved_explained",
+];
+
+pub const PEER_VERIFY_BLOCKED_EDITORIAL_STATUSES: &[&str] = &[
+    "under_review",
+    "retracted",
+    "quarantined",
+    "editorially_verified",
+];
+
 /// Finding lifecycle statuses surfaced in the public graveyard / accountability log.
 pub const GRAVEYARD_STATUSES: &[&str] = &[
     "retracted_false_positive",

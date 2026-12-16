@@ -2812,6 +2812,13 @@ async fn reading_shape_structural_submissions_honor_project_fields_and_page_boun
         ext["rows"][0][key] = bad;
         assert!(validate(&ext).is_err(), "accepted {ext}");
     }
+    let mut scoped_task = task.clone();
+    scoped_task["context"]["reading"]["target_pages"] = json!([1]);
+    let off_page = json!({"document_sha256":TEST_SHA,"page":1,"rows":[row]});
+    let err = desk
+        .validate_r1_extraction_completeness(&scoped_task, &off_page, &json!({}), None)
+        .unwrap_err();
+    assert!(err.message.contains("assigned pages"), "{}", err.message);
     let legacy = json!({"artifact_sha256":TEST_SHA,"records":[row]});
     let (mode, clean) = validate(&legacy).unwrap();
     assert_eq!(mode, "structural_only");
@@ -5665,6 +5672,12 @@ async fn wave3_hd08_hd09_hd10_hd13_io06_vw05_vw06_vw07_editorial_counters_and_re
         f_det["anomaly_metrics"]["revised_cut_pct"],
         json!(25.0),
         "IO-06: revised_cut_pct must recompute even when revised_cut is supplied"
+    );
+
+    assert_eq!(
+        f_det["monetary_exposure_inr"],
+        json!(2_500_000_000.0),
+        "the corrected 250 crore cut must replace the original 400 crore"
     );
 
     // HD-08 + HD-13: Quarantine -> Restore -> Re-Quarantine with the SAME reason MUST NOT be dropped

@@ -500,159 +500,25 @@ impl DeskService {
             row.get_opt_str("anomaly_metrics_json").as_deref(),
             json!({}),
         );
-        let merged_metrics_opt: Option<Value> = clean_updated_metrics.as_ref().map(|upd| {
-            let mut merged = existing_metrics.as_object().cloned().unwrap_or_default();
-            let is_ub1 = row.get_str("methodology_code").eq_ignore_ascii_case("UB1")
-                || merged.contains_key("budget_estimate")
-                || merged.contains_key("line_key");
-            let mut updated_ub1_figures = false;
-            let mut updated_ub1_cut_inputs = false;
-            let mut updated_ub1_unspent_inputs = false;
-            if let Some(upd_obj) = upd.as_object() {
-                for (k, v) in upd_obj {
-                    if is_ub1 {
-                        let canonical_key = match k.as_str() {
-                            "budget_estimate_crore" => Some("budget_estimate"),
-                            "revised_estimate_crore" => Some("revised_estimate"),
-                            "actual_crore" => Some("actual"),
-                            "unspent_crore" => Some("unspent"),
-                            _ => None,
-                        };
-                        let resolved_k = canonical_key.unwrap_or(k.as_str());
-                        if matches!(
-                            resolved_k,
-                            "budget_estimate"
-                                | "revised_estimate"
-                                | "actual"
-                                | "unspent"
-                                | "unspent_pct"
-                        ) {
-                            updated_ub1_figures = true;
-                        }
-                        if matches!(resolved_k, "budget_estimate" | "revised_estimate") {
-                            updated_ub1_cut_inputs = true;
-                        }
-                        if matches!(resolved_k, "budget_estimate" | "actual") {
-                            updated_ub1_unspent_inputs = true;
-                        }
-                        // VB-M32: Prune superseded `*_crore` alias when canonical key is updated.
-                        match resolved_k {
-                            "budget_estimate" => {
-                                merged.remove("budget_estimate_crore");
-                            }
-                            "revised_estimate" => {
-                                merged.remove("revised_estimate_crore");
-                            }
-                            "actual" => {
-                                merged.remove("actual_crore");
-                            }
-                            "unspent" => {
-                                merged.remove("unspent_crore");
-                            }
-                            _ => {}
-                        }
-                        merged.insert(resolved_k.to_string(), v.clone());
-                        continue;
-                    }
-                    merged.insert(k.clone(), v.clone());
-                }
-                // F006 + IO-06 + VB-M32: Recompute or prune stale UB1 derived keys (`revised_cut`,
-                // `revised_cut_pct`, `unspent`, `unspent_pct`, `rows_added`) when revised headline
-                // figures replace prior ones.
-                if is_ub1 && updated_ub1_figures {
-                    if !upd_obj.contains_key("rows_added") {
-                        merged.remove("rows_added");
-                    }
-                    if updated_ub1_cut_inputs {
-                        let be = merged.get("budget_estimate").and_then(Value::as_f64);
-                        let re = merged.get("revised_estimate").and_then(Value::as_f64);
-                        match (be, re) {
-                            (Some(b), Some(r)) if b.is_finite() && r.is_finite() => {
-                                let cut = if upd_obj.contains_key("revised_cut") {
-                                    merged
-                                        .get("revised_cut")
-                                        .and_then(Value::as_f64)
-                                        .filter(|v| v.is_finite())
-                                        .unwrap_or_else(|| ((b - r) * 100.0).round() / 100.0)
-                                } else {
-                                    let c = ((b - r) * 100.0).round() / 100.0;
-                                    merged.insert("revised_cut".into(), json!(c));
-                                    c
-                                };
-                                if !upd_obj.contains_key("revised_cut_pct") {
-                                    if b > 0.0 {
-                                        let cut_pct = (((cut / b) * 100.0) * 100.0).round() / 100.0;
-                                        merged.insert("revised_cut_pct".into(), json!(cut_pct));
-                                    } else {
-                                        merged.remove("revised_cut_pct");
-                                    }
-                                }
-                            }
-                            _ => {
-                                if !upd_obj.contains_key("revised_cut") {
-                                    merged.remove("revised_cut");
-                                }
-                                if !upd_obj.contains_key("revised_cut_pct") {
-                                    merged.remove("revised_cut_pct");
-                                }
-                            }
-                        }
-                    }
-                    let explicitly_set_unspent =
-                        upd_obj.contains_key("unspent") || upd_obj.contains_key("unspent_crore");
-                    if updated_ub1_unspent_inputs {
-                        let be = merged.get("budget_estimate").and_then(Value::as_f64);
-                        let act = merged.get("actual").and_then(Value::as_f64);
-                        match (be, act) {
-                            (Some(b), Some(a)) if b.is_finite() && a.is_finite() => {
-                                let unsp = if explicitly_set_unspent {
-                                    merged
-                                        .get("unspent")
-                                        .and_then(Value::as_f64)
-                                        .filter(|v| v.is_finite())
-                                        .unwrap_or_else(|| ((b - a) * 100.0).round() / 100.0)
-                                } else {
-                                    let u = ((b - a) * 100.0).round() / 100.0;
-                                    merged.insert("unspent".into(), json!(u));
-                                    merged.remove("unspent_crore");
-                                    u
-                                };
-                                if !upd_obj.contains_key("unspent_pct") {
-                                    if b > 0.0 {
-                                        let pct = (((unsp / b) * 100.0) * 100.0).round() / 100.0;
-                                        merged.insert("unspent_pct".into(), json!(pct));
-                                    } else {
-                                        merged.remove("unspent_pct");
-                                    }
-                                }
-                            }
-                            _ => {
-                                if !explicitly_set_unspent {
-                                    merged.remove("unspent");
-                                    merged.remove("unspent_crore");
-                                }
-                                if !upd_obj.contains_key("unspent_pct") {
-                                    merged.remove("unspent_pct");
-                                }
-                            }
-                        }
-                    } else if explicitly_set_unspent && !upd_obj.contains_key("unspent_pct") {
-                        let be = merged.get("budget_estimate").and_then(Value::as_f64);
-                        let unsp = merged.get("unspent").and_then(Value::as_f64);
-                        match (be, unsp) {
-                            (Some(b), Some(u)) if b.is_finite() && u.is_finite() && b > 0.0 => {
-                                let pct = (((u / b) * 100.0) * 100.0).round() / 100.0;
-                                merged.insert("unspent_pct".into(), json!(pct));
-                            }
-                            _ => {
-                                merged.remove("unspent_pct");
-                            }
-                        }
-                    }
-                }
+        let (merged_metrics_opt, derived_exposure) = match &clean_updated_metrics {
+            Some(patch) if row.get_str("methodology_code").eq_ignore_ascii_case("UB1") => {
+                let (updated, amount) = union_budget::merge_correction(
+                    &existing_metrics,
+                    patch,
+                    &row.get_str("rule_triggered"),
+                );
+                (Some(updated), amount)
             }
-            Value::Object(merged)
-        });
+            Some(patch) => {
+                let mut merged = existing_metrics.as_object().cloned().unwrap_or_default();
+                if let Some(fields) = patch.as_object() {
+                    merged.extend(fields.clone());
+                }
+                (Some(Value::Object(merged)), None)
+            }
+            None => (None, None),
+        };
+        let effective_exposure = clean_updated_exposure.or(derived_exposure);
 
         let is_quar = if new_st == "quarantined" || new_ed == "quarantined" {
             true
@@ -724,7 +590,7 @@ impl DeskService {
             && merged_metrics_opt
                 .as_ref()
                 .is_none_or(|m| *m == existing_metrics)
-            && clean_updated_exposure
+            && effective_exposure
                 .is_none_or(|e| (e - row.get_f64("monetary_exposure_inr")).abs() < 1e-6);
 
         if state_already_matches {
@@ -898,7 +764,7 @@ impl DeskService {
             .map(dumps_json)
             .unwrap_or_else(|| row.get_str("anomaly_metrics_json"));
         let new_exposure_val =
-            clean_updated_exposure.unwrap_or_else(|| row.get_f64("monetary_exposure_inr"));
+            effective_exposure.unwrap_or_else(|| row.get_f64("monetary_exposure_inr"));
 
         tx.execute(
             &format!(

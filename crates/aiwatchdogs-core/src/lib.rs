@@ -73,6 +73,8 @@ const SOURCE_FINGERPRINT_ENTRIES: &[(&str, &str)] = &[
     ),
     ("models.rs", include_str!("models.rs")),
     ("numbers.rs", include_str!("numbers.rs")),
+    ("parliament.rs", include_str!("parliament.rs")),
+    ("road_exposure.rs", include_str!("road_exposure.rs")),
     ("reporting.rs", include_str!("reporting.rs")),
     ("safety.rs", include_str!("safety.rs")),
     ("plain/mod.rs", include_str!("plain/mod.rs")),
@@ -90,7 +92,7 @@ const SOURCE_FINGERPRINT_ENTRIES: &[(&str, &str)] = &[
 
 /// Deterministic SHA-256 fingerprint covering shared core domain models, scalar/date parsers,
 /// legal/PII safety guardrails, and plain-language renderers (`models.rs`, `numbers.rs`,
-/// `reporting.rs`, `safety.rs`, `plain/*.rs`). Excludes hub/review-only modules (`metrics.rs`).
+/// `parliament.rs`, `road_exposure.rs`, `reporting.rs`, `safety.rs`, `plain/*.rs`). Excludes hub/review-only modules (`metrics.rs`).
 pub fn source_fingerprint() -> &'static str {
     static FP: OnceLock<String> = OnceLock::new();
     FP.get_or_init(|| {
@@ -129,6 +131,13 @@ mod tests {
             !paths.contains(&"metrics.rs"),
             "review-only metrics.rs must not churn engine source_fingerprint"
         );
+
+        for dependency in ["parliament.rs", "road_exposure.rs"] {
+            assert!(
+                paths.contains(&dependency),
+                "missing engine dependency {dependency}"
+            );
+        }
 
         let mut without_reporting = Sha256::new();
         for &(path, src) in SOURCE_FINGERPRINT_ENTRIES {
