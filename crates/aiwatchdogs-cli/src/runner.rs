@@ -61,7 +61,7 @@ use crate::providers::{
     parse_retry_after_header_with_cap, sanitize_fallback_reason_code, try_resolve_provider_config,
     BudgetTracker, ProviderInfo,
 };
-use crate::reading::{extract_records_to_reading_pages, run_llm_budget_extraction, ReadingError};
+use crate::reading::{automatic_reading_pages, run_llm_budget_extraction, ReadingError};
 
 pub const CLI_USER_AGENT: &str = concat!("AIWatchdogs-India-AgentCLI/", env!("CARGO_PKG_VERSION"));
 pub const MAX_HUB_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
@@ -441,6 +441,62 @@ impl RunSummary {
     }
 }
 
+/// The current hub returns IDs. Older versions may just return a count,
+/// a list of created objects, or an acknowledgement without a count.
+fn confirmed_finding_count(result: &Value) -> usize {
+    let response = &result["response"];
+    if let Some(ids) = response.get("finding_ids").and_then(Value::as_array) {
+        return ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect::<BTreeSet<_>>()
+            .len();
+    }
+    if let (Some(count), false) = parse_nonneg_int_strict(response.get("findings_created")) {
+        return usize::try_from(count).unwrap_or(usize::MAX);
+    }
+    response
+        .get("findings")
+        .and_then(Value::as_array)
+        .or_else(|| result.get("findings").and_then(Value::as_array))
+        .map_or(1, Vec::len)
+}
+
+#[derive(Default)]
+struct FailureStreaks {
+    source: usize,
+    gone: usize,
+    unsupported: usize,
+    failed: usize,
+}
+
+impl FailureStreaks {
+    fn record(&mut self, status: &str, reason: &str) {
+        fn count(previous: usize, matches: bool) -> usize {
+            if matches {
+                previous.saturating_add(1)
+            } else {
+                0
+            }
+        }
+        let unsupported = status == "released" && reason == "unsupported_task_type";
+        self.source = count(
+            self.source,
+            status == "error" && SOURCE_FAILURE_REASONS.contains(&reason),
+        );
+        self.gone = count(self.gone, status == "aborted_410");
+        self.unsupported = count(self.unsupported, unsupported);
+        // Mixed failures must still hit the general retry limit, even when
+        // every consecutive run of a specific failure is short.
+        self.failed = count(
+            self.failed,
+            matches!(status, "error" | "aborted_410") || unsupported,
+        );
+    }
+}
+
 /// Return the sorted list of methodology codes this CLI build can execute.
 pub fn supported_methodology_codes(
     include_website: bool,
@@ -492,44 +548,75 @@ pub fn finding_version_mismatch(
     finding_version_mismatch_with_context(finding, methodology_code, None)
 }
 
-/// Check only explicit `ruleset_version` / `engine_version` mismatch before dataset/context loading.
+// The API can repeat these bindings in the finding, provenance and agent
+// trace. All nonblank values must agree before a worker can vote.
+struct FindingVersions<'a> {
+    engine: &'a str,
+    ruleset: &'a str,
+    script_hash: &'a str,
+}
+
+impl<'a> FindingVersions<'a> {
+    fn read(finding: &'a Map<String, Value>) -> Result<Self, String> {
+        let sources = [
+            Some(finding),
+            finding.get("provenance").and_then(Value::as_object),
+            finding.get("agent_trace").and_then(Value::as_object),
+        ];
+        let read = |keys: &[&str]| -> Result<&'a str, String> {
+            let mut result = "";
+            for source in sources.iter().flatten() {
+                for &key in keys {
+                    let Some(value) = source.get(key).filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    let Some(text) = value.as_str().map(str::trim) else {
+                        return Err(format!("invalid {key} binding"));
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if !result.is_empty() && !text.eq_ignore_ascii_case(result) {
+                        return Err(format!("conflicting {} bindings", keys[0]));
+                    }
+                    result = text;
+                }
+            }
+            Ok(result)
+        };
+        Ok(Self {
+            engine: read(&["engine_version"])?,
+            ruleset: read(&["ruleset_version"])?,
+            script_hash: read(&["script_hash", "verifier_script_hash"])?,
+        })
+    }
+
+    fn mismatch(&self, local_ruleset: &str) -> Option<String> {
+        if !self.ruleset.is_empty() && !self.ruleset.eq_ignore_ascii_case(local_ruleset) {
+            return Some(format!(
+                "a different ruleset (this CLI runs '{local_ruleset}')"
+            ));
+        }
+        if !self.engine.is_empty() && !self.engine.eq_ignore_ascii_case(ENGINE_VERSION) {
+            return Some(format!(
+                "a different engine (this CLI runs '{ENGINE_VERSION}')"
+            ));
+        }
+        None
+    }
+}
+
+/// Compare supplied versions before dataset loading. The local hash also
+/// needs the reconstructed task context, so compare that later.
 fn finding_engine_or_ruleset_mismatch(
     finding: &Map<String, Value>,
     methodology_code: &str,
 ) -> Option<String> {
     let local_ruleset = local_ruleset_version(methodology_code)?;
-    let trace = finding.get("agent_trace").and_then(Value::as_object);
-    let found_ruleset = finding
-        .get("ruleset_version")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            trace
-                .and_then(|t| t.get("ruleset_version"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("")
-        .trim();
-    if !found_ruleset.is_empty() && !found_ruleset.eq_ignore_ascii_case(&local_ruleset) {
-        return Some(format!(
-            "ruleset '{found_ruleset}' (this CLI runs '{local_ruleset}')"
-        ));
+    match FindingVersions::read(finding) {
+        Ok(bindings) => bindings.mismatch(&local_ruleset),
+        Err(reason) => Some(reason),
     }
-    let found_engine = finding
-        .get("engine_version")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            trace
-                .and_then(|t| t.get("engine_version"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("")
-        .trim();
-    if !found_engine.is_empty() && !found_engine.eq_ignore_ascii_case(ENGINE_VERSION) {
-        return Some(format!(
-            "engine '{found_engine}' (this CLI runs '{ENGINE_VERSION}')"
-        ));
-    }
-    None
 }
 
 /// Describe an explicit engine/ruleset/script_hash conflict between a finding and this CLI build
@@ -539,52 +626,26 @@ pub fn finding_version_mismatch_with_context(
     methodology_code: &str,
     task_context: Option<&Map<String, Value>>,
 ) -> Option<String> {
-    local_ruleset_version(methodology_code)?;
-    if let Some(conflict) = finding_engine_or_ruleset_mismatch(finding, methodology_code) {
+    let local_ruleset = local_ruleset_version(methodology_code)?;
+    let bindings = match FindingVersions::read(finding) {
+        Ok(bindings) => bindings,
+        Err(reason) => return Some(reason),
+    };
+    if let Some(conflict) = bindings.mismatch(&local_ruleset) {
         return Some(conflict);
     }
-    let trace = finding.get("agent_trace").and_then(Value::as_object);
-    let found_script_hash = finding
-        .get("script_hash")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            finding
-                .get("verifier_script_hash")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            trace
-                .and_then(|t| t.get("script_hash"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            trace
-                .and_then(|t| t.get("verifier_script_hash"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("");
-    if !found_script_hash.is_empty() {
+    if !bindings.script_hash.is_empty() {
         let empty_ctx = Map::new();
         let ctx_ref = task_context.unwrap_or(&empty_ctx);
         let norm_code = methodology_code.trim().to_ascii_uppercase();
-        if let Ok(local_script_hash) = get_engine_script_hash(&norm_code, ctx_ref) {
-            if !local_script_hash.is_empty()
-                && !found_script_hash.eq_ignore_ascii_case(&local_script_hash)
-            {
-                let found_short: String = found_script_hash.chars().take(12).collect();
-                let local_short: String = local_script_hash.chars().take(12).collect();
-                return Some(format!(
-                    "script_hash '{found_short}' (this CLI runs '{local_short}')"
-                ));
-            }
+        let Ok(local_hash) = get_engine_script_hash(&norm_code, ctx_ref) else {
+            return Some("an unverifiable script_hash for the supplied task context".into());
+        };
+        if !bindings.script_hash.eq_ignore_ascii_case(&local_hash) {
+            let local_short: String = local_hash.chars().take(12).collect();
+            return Some(format!(
+                "a different script_hash (this CLI runs '{local_short}')"
+            ));
         }
     }
     None
@@ -839,6 +900,11 @@ pub fn pid_is_alive(pid: u32, expected_start_time: Option<u64>, expires_at: Opti
         let _ = expected_start_time;
         !is_expired_iso(expires_at)
     }
+}
+
+fn lease_note_matches(note: &Map<String, Value>, hub: &str, handle: &str) -> bool {
+    note.get("hub").and_then(Value::as_str) == Some(hub)
+        && note.get("handle").and_then(Value::as_str) == Some(handle)
 }
 
 fn lease_owner_is_alive(note: &Map<String, Value>) -> bool {
@@ -2010,27 +2076,21 @@ fn match_reproduced_lead_strict<'a>(
     let (sub_fy, sub_fy_start, sub_fy_end) = extract_fiscal_window_from_map(submitted);
     let sub_ids = extract_record_ids_from_map(submitted);
 
-    let trace = submitted.get("agent_trace").and_then(Value::as_object);
-    let sub_engine_ver = norm_exact(
-        submitted
-            .get("engine_version")
-            .filter(|v| !v.is_null())
-            .or_else(|| trace.and_then(|t| t.get("engine_version"))),
-    );
-    let sub_ruleset_ver = norm_exact(
-        submitted
-            .get("ruleset_version")
-            .filter(|v| !v.is_null())
-            .or_else(|| trace.and_then(|t| t.get("ruleset_version"))),
-    );
-    let sub_script_hash = norm_exact(
-        submitted
-            .get("verifier_script_hash")
-            .filter(|v| !v.is_null())
-            .or_else(|| submitted.get("script_hash").filter(|v| !v.is_null()))
-            .or_else(|| trace.and_then(|t| t.get("verifier_script_hash")))
-            .or_else(|| trace.and_then(|t| t.get("script_hash"))),
-    );
+    let bindings = match FindingVersions::read(submitted) {
+        Ok(versions) => versions,
+        Err(conflict) => {
+            return MatchResult {
+                matched_lead: None,
+                deterministic_reproduction: CHECK_UNRECORDED,
+                metric_tolerance: CHECK_UNRECORDED,
+                reasons: vec![format!("Finding has {conflict}.")],
+                reproduced_summary: Map::new(),
+            }
+        }
+    };
+    let sub_engine_ver = norm_str_exact(bindings.engine);
+    let sub_ruleset_ver = norm_str_exact(bindings.ruleset);
+    let sub_script_hash = norm_str_exact(bindings.script_hash);
 
     if reproduced_leads.is_empty() {
         return MatchResult {
@@ -2211,13 +2271,17 @@ fn match_reproduced_lead_strict<'a>(
     }
 
     if version_state == CHECK_PASS {
+        let missing_counterpart = (!sub_engine_ver.is_empty() && actual_engine_ver.is_empty())
+            || (!sub_ruleset_ver.is_empty() && cand_ruleset.is_empty())
+            || (!sub_script_hash.is_empty() && actual_script_hash.is_empty());
         let has_version_binding = (!sub_engine_ver.is_empty()
             && (!sub_ruleset_ver.is_empty() || cand_ruleset.is_empty()))
             || !sub_script_hash.is_empty();
-        if !has_version_binding {
+        if missing_counterpart || !has_version_binding {
             version_state = CHECK_UNRECORDED;
             reasons.push(
-                "Submitted finding omits engine_version/ruleset_version binding.".to_string(),
+                "The finding and reproduction lack a comparable version or script binding."
+                    .to_string(),
             );
         }
     }
@@ -2438,6 +2502,36 @@ impl HubResponse {
         } else {
             Err(unconfirmed())
         }
+    }
+
+    fn usage_ack(&self, requested: usize) -> Result<(Value, Option<usize>), HubError> {
+        let invalid = || HubError::InvalidResponse("Hub did not confirm the usage update.".into());
+        if self.status != 200 {
+            return Err(invalid());
+        }
+        let response = self.json_value()?;
+        let status = response.get("status");
+        if status.is_some_and(|v| v != "ok") {
+            return Err(invalid());
+        }
+        if status.is_some()
+            && response.get("updated").is_none()
+            && response.get("split_across").is_none()
+        {
+            return Ok((response, None));
+        }
+        let updated = response
+            .get("updated")
+            .and_then(Value::as_u64)
+            .filter(|&count| count <= requested as u64)
+            .ok_or_else(invalid)?;
+        if response
+            .get("split_across")
+            .is_some_and(|split| split.as_u64() != Some(updated))
+        {
+            return Err(invalid());
+        }
+        Ok((response, Some(updated as usize)))
     }
 
     pub fn text_lossy(&self) -> String {
@@ -2910,6 +3004,34 @@ impl HubClient {
         resp.json_value()
     }
 
+    /// Current hubs acknowledge the actual number of tasks they matched.
+    /// Legacy status-only acknowledgements cannot confirm an updated count.
+    pub async fn report_usage_batch(
+        &self,
+        body: &Value,
+    ) -> Result<(Value, Option<usize>), HubError> {
+        let path = "/api/desk/usage";
+        let requested = body
+            .get("task_ids")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let resp = self
+            .send(
+                Method::POST,
+                path,
+                true,
+                &[],
+                Some(body),
+                HubSendOptions {
+                    what: path,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.ensure_success(path, &resp)?;
+        resp.usage_ack(requested)
+    }
+
     pub async fn post_json(
         &self,
         path: &str,
@@ -3340,12 +3462,24 @@ impl AgentRunner {
             return;
         };
 
+        let can_replace = |path: &Path| {
+            Self::read_lease_note(path).is_none_or(|existing| {
+                if !lease_note_matches(&existing, hub_origin, handle) {
+                    return false;
+                }
+                if existing.get("manual").and_then(Value::as_bool) == Some(true) {
+                    return is_expired_iso(existing.get("expires_at").and_then(Value::as_str));
+                }
+                existing.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+                    || !lease_owner_is_alive(&existing)
+            })
+        };
         if let Some(path) = per_lease_path {
             if let Some(parent) = path.parent() {
                 let is_sym = fs::symlink_metadata(parent)
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false);
-                if !is_sym && ensure_private_dir(parent, true).is_ok() {
+                if !is_sym && ensure_private_dir(parent, true).is_ok() && can_replace(path) {
                     let _ = atomic_write_text_0600(path, &payload);
                 }
             }
@@ -3355,17 +3489,8 @@ impl AgentRunner {
             let is_sym = fs::symlink_metadata(legacy)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
-            if !is_sym {
-                let owned_by_live_sibling = Self::read_lease_note(legacy)
-                    .map(|existing| {
-                        let owner_pid = existing.get("pid").and_then(Value::as_u64);
-                        owner_pid.map(|p| p != u64::from(pid)).unwrap_or(false)
-                            && lease_owner_is_alive(&existing)
-                    })
-                    .unwrap_or(false);
-                if !owned_by_live_sibling {
-                    let _ = atomic_write_text_0600(legacy, &payload);
-                }
+            if !is_sym && can_replace(legacy) {
+                let _ = atomic_write_text_0600(legacy, &payload);
             }
         }
     }
@@ -3409,7 +3534,7 @@ impl AgentRunner {
         .await;
     }
 
-    fn unlink_note_if_safe(path: &Path, lease_id: Option<&str>) {
+    fn unlink_note_if_safe(path: &Path, lease_id: Option<&str>, hub_origin: &str, handle: &str) {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
@@ -3417,6 +3542,9 @@ impl AgentRunner {
             return;
         }
         if let Some(note) = Self::read_lease_note(path) {
+            if !lease_note_matches(&note, hub_origin, handle) {
+                return;
+            }
             if let Some(owner_pid) = note.get("pid").and_then(Value::as_u64) {
                 if owner_pid != u64::from(std::process::id()) && lease_owner_is_alive(&note) {
                     return;
@@ -3452,7 +3580,7 @@ impl AgentRunner {
                 if let (Some(lid), Some(direct)) =
                     (lease_id.as_deref(), direct_per_lease.as_deref())
                 {
-                    Self::unlink_note_if_safe(direct, Some(lid));
+                    Self::unlink_note_if_safe(direct, Some(lid), &hub_origin, &handle);
                 }
                 let prefix = format!("{}.", Self::safe_lease_slug(&handle, 40));
                 if let Ok(entries) = fs::read_dir(&leases_dir) {
@@ -3464,35 +3592,29 @@ impl AgentRunner {
                         if !name.ends_with(".lease") || !name.starts_with(&prefix) {
                             continue;
                         }
-                        let note = Self::read_lease_note(&entry);
                         if let Some(lid) = lease_id.as_deref() {
-                            if note
+                            if Self::read_lease_note(&entry)
                                 .as_ref()
                                 .and_then(|n| n.get("lease_id"))
                                 .and_then(Value::as_str)
                                 .map(str::trim)
-                                == Some(lid)
+                                != Some(lid)
                             {
-                                Self::unlink_note_if_safe(&entry, Some(lid));
+                                continue;
                             }
-                        } else if note.is_none()
-                            || note
-                                .as_ref()
-                                .map(|n| {
-                                    n.get("hub").and_then(Value::as_str).unwrap_or("") == hub_origin
-                                        && n.get("handle").and_then(Value::as_str).unwrap_or("")
-                                            == handle
-                                })
-                                .unwrap_or(false)
-                        {
-                            Self::unlink_note_if_safe(&entry, None);
                         }
+                        Self::unlink_note_if_safe(
+                            &entry,
+                            lease_id.as_deref(),
+                            &hub_origin,
+                            &handle,
+                        );
                     }
                 }
             }
         }
         if let Some(legacy) = legacy_path {
-            Self::unlink_note_if_safe(&legacy, lease_id.as_deref());
+            Self::unlink_note_if_safe(&legacy, lease_id.as_deref(), &hub_origin, &handle);
         }
     }
 
@@ -3586,72 +3708,50 @@ impl AgentRunner {
 
             let safe_handle_prefix = format!("{}.", Self::safe_lease_slug(&handle, 40));
             let mut active_siblings: Vec<Value> = Vec::new();
-            let mut to_recover: Vec<(PathBuf, String, Option<String>)> = Vec::new();
-
+            let mut protected = HashSet::new();
+            let mut to_recover: BTreeMap<String, Vec<(PathBuf, bool)>> = BTreeMap::new();
             for (path, is_legacy) in candidates {
-                let note = Self::read_lease_note(&path);
-                if let Some(ref n) = note {
-                    if n.get("manual").and_then(Value::as_bool) == Some(true) {
-                        let exp = n.get("expires_at").and_then(Value::as_str);
-                        if is_expired_iso(exp) {
-                            Self::unlink_note_if_safe(&path, None);
-                        }
-                        continue;
+                let Some(note) = Self::read_lease_note(&path) else {
+                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if is_legacy || name.starts_with(&safe_handle_prefix) {
+                        Self::unlink_note_if_safe(&path, None, &hub_origin, &handle);
                     }
-                    if let Some(owner_pid) = n.get("pid").and_then(Value::as_u64) {
-                        if owner_pid != u64::from(std::process::id()) && lease_owner_is_alive(n) {
-                            let same_handle = n.get("hub").and_then(Value::as_str).unwrap_or("")
-                                == hub_origin
-                                && n.get("handle").and_then(Value::as_str).unwrap_or("") == handle;
-                            if is_legacy || same_handle {
-                                active_siblings.push(json!({
-                                    "pid": owner_pid,
-                                    "lease_id": n.get("lease_id").cloned().unwrap_or(Value::Null),
-                                }));
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                let lease_id = note
-                    .as_ref()
-                    .and_then(|n| n.get("lease_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let same_identity = note
-                    .as_ref()
-                    .map(|n| {
-                        n.get("hub").and_then(Value::as_str).unwrap_or("") == hub_origin
-                            && n.get("handle").and_then(Value::as_str).unwrap_or("") == handle
-                    })
-                    .unwrap_or(false);
-
-                if !is_legacy {
-                    if note.is_some() && !same_identity {
-                        continue;
-                    }
-                    if lease_id.is_empty() || lease_id.len() > 128 {
-                        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        if note.is_some() || fname.starts_with(&safe_handle_prefix) {
-                            Self::unlink_note_if_safe(&path, None);
-                        }
-                        continue;
-                    }
-                } else if lease_id.is_empty() || lease_id.len() > 128 || !same_identity {
-                    Self::unlink_note_if_safe(&path, None);
+                    continue;
+                };
+                if !lease_note_matches(&note, &hub_origin, &handle) {
                     continue;
                 }
-
-                let expires_at = note
-                    .as_ref()
-                    .and_then(|n| n.get("expires_at"))
+                let id = note
+                    .get("lease_id")
                     .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                to_recover.push((path, lease_id, expires_at));
+                    .unwrap_or("")
+                    .trim();
+                if id.is_empty() || id.len() > 128 {
+                    Self::unlink_note_if_safe(&path, None, &hub_origin, &handle);
+                    continue;
+                }
+                if note.get("manual").and_then(Value::as_bool) == Some(true) {
+                    if is_expired_iso(note.get("expires_at").and_then(Value::as_str)) {
+                        Self::unlink_note_if_safe(&path, Some(id), &hub_origin, &handle);
+                    } else {
+                        protected.insert(id.to_owned());
+                    }
+                    continue;
+                }
+                if lease_owner_is_alive(&note) {
+                    protected.insert(id.to_owned());
+                    active_siblings.push(json!({"pid":note["pid"],"lease_id":id}));
+                    continue;
+                }
+                let expired = is_expired_iso(note.get("expires_at").and_then(Value::as_str));
+                to_recover
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push((path, expired));
             }
+            // The legacy file and per-process directory may disagree. Decide
+            // only after checking every copy, regardless of scan order.
+            to_recover.retain(|id, _| !protected.contains(id));
             (active_siblings, to_recover)
         })
         .await;
@@ -3667,22 +3767,11 @@ impl AgentRunner {
         }
 
         let mut recovered_any = false;
-        let mut seen_lease_ids: HashSet<String> = HashSet::new();
-
-        for (path, lease_id, expires_at) in to_recover {
-            if seen_lease_ids.contains(&lease_id) {
-                if !self.unreleased_leases.lock().iter().any(|x| x == &lease_id) {
-                    let lid_c = lease_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        Self::unlink_note_if_safe(&path, Some(&lid_c));
-                    })
-                    .await;
-                }
+        for (lease_id, paths) in to_recover {
+            if self.active_lease_id.lock().as_deref() == Some(&lease_id) {
                 continue;
             }
-            seen_lease_ids.insert(lease_id.clone());
-
-            match self
+            let released = self
                 .release_with_hub_error(
                     &lease_id,
                     "interrupted",
@@ -3691,38 +3780,35 @@ impl AgentRunner {
                     2,
                     MAX_TRANSPORT_RETRIES,
                 )
-                .await
-            {
+                .await;
+            match released {
                 Ok(rel_val) => {
-                    let lid_c = lease_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        Self::unlink_note_if_safe(&path, Some(&lid_c));
-                    })
-                    .await;
                     if rel_val.get("status").and_then(Value::as_str) != Some("gone") {
                         self.emit("lease_recovered", &json!({"lease_id": lease_id}));
                     }
                     recovered_any = true;
                 }
+                // An older duplicate may predate a renewal. Only prune when
+                // every matching copy has expired. Never discard on HTTP 404.
                 Err(HubError::HttpStatus {
                     status: 403 | 422, ..
-                }) if is_expired_iso(expires_at.as_deref()) => {
-                    // Permanent 403/422 on an already-expired non-manual recovery note:
-                    // Hub can no longer hold this lease active, so prune the stale note
-                    // instead of permanently bricking `aiwatchdogs run`.
+                }) if paths.iter().all(|(_, expired)| *expired) => {
                     self.clear_active_lease(Some(&lease_id));
                     self.forget_unreleased(&lease_id);
-                    let lid_c = lease_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        Self::unlink_note_if_safe(&path, Some(&lid_c));
-                    })
-                    .await;
-                    self.clear_lease_note_async(Some(&lease_id)).await;
                 }
                 Err(_) => {
                     self.emit("lease_recover_failed", &json!({"lease_id": lease_id}));
+                    continue;
                 }
             }
+            let hub = self.config.normalized_hub_origin();
+            let handle = self.config.handle.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for (path, _) in paths {
+                    Self::unlink_note_if_safe(&path, Some(&lease_id), &hub, &handle);
+                }
+            })
+            .await;
         }
         recovered_any
     }
@@ -4077,7 +4163,8 @@ impl AgentRunner {
         if let Some(pm) = preferred_mission.map(str::trim).filter(|s| !s.is_empty()) {
             body.insert("preferred_mission".to_string(), json!(pm));
         }
-        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let target = task_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(tid) = target {
             body.insert("task_id".to_string(), json!(tid));
         }
 
@@ -4163,12 +4250,48 @@ impl AgentRunner {
             ));
         }
         let lease = resp.json_value()?;
-        if let Some(lid) = lease.get("lease_id").and_then(Value::as_str) {
-            if !lid.trim().is_empty() {
-                self.set_active_lease(Some(lid.to_string()));
-                let exp = lease.get("lease_expires_at").and_then(Value::as_str);
-                self.note_lease_async(lid, exp).await;
-            }
+        let valid_id =
+            |id: &&str| !id.is_empty() && *id == id.trim() && !id.contains(char::is_control);
+        let lid = lease
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .filter(valid_id)
+            .ok_or_else(|| {
+                HubError::InvalidResponse("Hub returned a claim without a valid lease ID.".into())
+            })?;
+        self.set_active_lease(Some(lid.to_string()));
+        let expiry = lease.get("lease_expires_at");
+        self.note_lease_async(lid, expiry.and_then(Value::as_str))
+            .await;
+
+        // A lease can already exist on the hub even when the response is
+        // unusable. Release only that lease and retain recovery on failure.
+        let returned = lease
+            .pointer("/task/id")
+            .and_then(Value::as_str)
+            .filter(valid_id);
+        let rejection = if !matches!(resp.status, 200 | 201) {
+            Some("Hub did not confirm the task claim.")
+        } else if returned.is_none() {
+            Some("Hub returned a claim without a valid task ID.")
+        } else if target.is_some() && target != returned {
+            Some("Hub returned a different task from the requested task ID.")
+        } else if expiry
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| is_expired_iso(v.as_str()))
+        {
+            Some("Hub returned an expired or invalid lease expiry.")
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            let release = self
+                .release_detailed(lid, "execution_error", Some(reason), None, 0, 0)
+                .await;
+            return Err(HubError::InvalidResponse(match release {
+                Ok(_) => reason.to_string(),
+                Err(_) => format!("{reason} Release unconfirmed for lease {lid}."),
+            }));
         }
         self.emit("task_claimed", &lease);
         Ok(Some(lease))
@@ -4627,13 +4750,15 @@ impl AgentRunner {
                         // files off the Tokio worker thread on HTTP 410.
                         let p1 = per_lease_note_path.clone();
                         let p2 = legacy_note_path.clone();
+                        let hub = hub_origin.clone();
+                        let handle = handle_name.clone();
                         let lid_c = lease_id_owned.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             if let Some(ref p) = p1 {
-                                Self::unlink_note_if_safe(p, Some(&lid_c));
+                                Self::unlink_note_if_safe(p, Some(&lid_c), &hub, &handle);
                             }
                             if let Some(ref p) = p2 {
-                                Self::unlink_note_if_safe(p, Some(&lid_c));
+                                Self::unlink_note_if_safe(p, Some(&lid_c), &hub, &handle);
                             }
                         })
                         .await;
@@ -5137,10 +5262,13 @@ impl AgentRunner {
         }
         self.hub.ensure_success(&path, &resp)?;
         let data = resp.json_value()?;
-        if let Some(inner) = data.get("finding").and_then(Value::as_object) {
-            return Ok(Some(inner.clone()));
+        let finding = data.get("finding").unwrap_or(&data);
+        if finding.get("id").and_then(Value::as_str).map(str::trim) != Some(cleaned) {
+            return Err(HubError::InvalidResponse(
+                "Hub finding detail does not match the requested finding ID".to_string(),
+            ));
         }
-        Ok(data.as_object().cloned())
+        Ok(finding.as_object().cloned())
     }
 
     fn map_connector_error(err: ConnectorError) -> TaskExecError {
@@ -5533,7 +5661,7 @@ impl AgentRunner {
         }
 
         let mut secondary_matched: Option<bool> = None;
-        if secondary_url.is_some() {
+        if secondary_url.is_some() || !expected_secondary_sha.is_empty() {
             if !expected_secondary_sha.is_empty() {
                 let mut ok = !observed_secondary.is_empty()
                     && observed_secondary == expected_secondary_sha.to_ascii_lowercase();
@@ -5857,31 +5985,8 @@ impl AgentRunner {
                         .to_string(),
                 ));
             }
-            let reading_ctx = payload
-                .get("context")
-                .and_then(|c| c.get("reading"))
-                .and_then(Value::as_object);
-            let extract_usize_vec = |key: &str| -> Option<Vec<usize>> {
-                reading_ctx
-                    .and_then(|rc| rc.get(key))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
-                            .collect()
-                    })
-            };
-            let table_pages = extract_usize_vec("table_pages");
-            let target_pages = extract_usize_vec("target_pages");
-            let reading_pages = extract_records_to_reading_pages(
-                &dataset.records,
-                table_pages.as_deref(),
-                target_pages.as_deref(),
-                200,
-                25,
-            )
-            .map_err(TaskExecError::ReadingVerificationFailed)?;
-            let page_texts = reading_pages.pages;
+            let page_texts = automatic_reading_pages(&payload, &dataset.records)
+                .map_err(TaskExecError::ReadingVerificationFailed)?;
             if page_texts.is_empty() {
                 return Err(TaskExecError::ReadingVerificationFailed(
                     "No readable PDF pages or structured records were extracted for R1 document reading."
@@ -6664,6 +6769,7 @@ impl AgentRunner {
         &mut self,
         lease_id: &str,
         task: &Map<String, Value>,
+        detail: Option<&Value>,
         keepalive: &mut KeepaliveGuard,
         cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<Value, TaskExecError> {
@@ -6677,30 +6783,14 @@ impl AgentRunner {
             .cloned()
             .unwrap_or_default();
 
-        let mut finding_id = task
-            .get("target_finding_id")
-            .and_then(Value::as_str)
-            .or_else(|| payload.get("finding_id").and_then(Value::as_str))
-            .or_else(|| {
-                payload
-                    .get("finding")
-                    .and_then(|f| f.get("id"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let finding_id = peer_target_id(task, detail)
+            .map_err(|msg| TaskExecError::Execution(msg.to_string()))?;
 
         if !self
             .heartbeat_for_task(
                 lease_id,
                 Some(&format!(
-                    "Starting independent peer verification for finding {}",
-                    if finding_id.is_empty() {
-                        task_id.as_str().unwrap_or("task")
-                    } else {
-                        &finding_id
-                    }
+                    "Starting independent peer verification for finding {finding_id}"
                 )),
                 Some(20),
                 None,
@@ -6713,32 +6803,29 @@ impl AgentRunner {
             );
         }
 
-        let mut finding = if let Some(f) = payload.get("finding").and_then(Value::as_object) {
+        let legacy = task.get("payload").filter(|v| {
+            v.get("title").is_some() && v.get("summary").is_some() && v.get("finding").is_none()
+        });
+        let inline = [detail, payload.get("finding"), legacy]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .find(|f| {
+                f.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.trim() == finding_id)
+            });
+        let mut finding = if let Some(f) = inline {
             f.clone()
-        } else if payload.get("title").and_then(Value::as_str).is_some()
-            && payload.get("summary").and_then(Value::as_str).is_some()
-        {
-            payload.clone()
-        } else if !finding_id.is_empty() {
-            match Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id)).await?? {
-                Some(f) => f,
-                None => {
-                    return Err(TaskExecError::Execution(format!(
-                        "peer_verify task missing finding payload for finding_id='{finding_id}'"
-                    )));
-                }
-            }
         } else {
-            return Err(TaskExecError::Execution(
-                "peer_verify task missing finding payload".to_string(),
-            ));
+            Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id))
+                .await??
+                .ok_or_else(|| {
+                    TaskExecError::Execution(format!(
+                        "peer_verify task missing finding payload for finding_id='{finding_id}'"
+                    ))
+                })?
         };
-
-        if finding_id.is_empty() {
-            if let Some(fid) = finding.get("id").and_then(Value::as_str) {
-                finding_id = fid.trim().to_string();
-            }
-        }
 
         // Finding #32: Short-circuit cleanly if the target finding is already quarantined/retracted
         // instead of downloading datasets, running engines, and hitting HTTP 409 on submit.
@@ -6821,10 +6908,15 @@ impl AgentRunner {
                 .is_empty()
             || !finding.contains_key("editorial_interpretation");
 
-        if !finding_id.is_empty() && needs_enrichment {
-            if let Ok(Some(fetched)) =
-                Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id)).await?
-            {
+        if needs_enrichment {
+            let response =
+                Self::run_cancellable(cancel_rx, self.fetch_finding(&finding_id)).await?;
+            // Older hubs may not support enrichment, but never mix two
+            // different findings or ignore an explicit identity mismatch.
+            if let Err(err @ HubError::InvalidResponse(_)) = response {
+                return Err(TaskExecError::Hub(err));
+            }
+            if let Ok(Some(fetched)) = response {
                 if let Some(closed_reason) = finding_closed_for_peer_verify(&fetched) {
                     keepalive.stop().await;
                     let released = self
@@ -7159,12 +7251,7 @@ impl AgentRunner {
             if let Some(conflict) = finding_engine_or_ruleset_mismatch(&finding, &methodology_code)
             {
                 return Err(TaskExecError::RulesetMismatch(format!(
-                    "Finding {} was produced under {conflict}; releasing without a vote.",
-                    if finding_id.is_empty() {
-                        "?"
-                    } else {
-                        &finding_id
-                    }
+                    "Finding {finding_id} was produced under {conflict}; releasing without a vote."
                 )));
             }
         }
@@ -7199,12 +7286,7 @@ impl AgentRunner {
                 Some(&engine_context),
             ) {
                 return Err(TaskExecError::RulesetMismatch(format!(
-                    "Finding {} was produced under {conflict}; releasing without a vote.",
-                    if finding_id.is_empty() {
-                        "?"
-                    } else {
-                        &finding_id
-                    }
+                    "Finding {finding_id} was produced under {conflict}; releasing without a vote."
                 )));
             }
         }
@@ -7648,8 +7730,14 @@ impl AgentRunner {
         let mut keepalive = self.start_keepalive(&lease_id);
 
         let exec_res: Result<Value, TaskExecError> = if task_type == "peer_verify" {
-            self.run_peer_verify(&lease_id, &task, &mut keepalive, cancel_rx.as_ref())
-                .await
+            self.run_peer_verify(
+                &lease_id,
+                &task,
+                lease.get("finding_detail"),
+                &mut keepalive,
+                cancel_rx.as_ref(),
+            )
+            .await
         } else if task_type == "anomaly_scan" || task_type == "ingest_parse" {
             self.run_anomaly_scan(&lease_id, &task, &mut keepalive, cancel_rx.as_ref())
                 .await
@@ -7834,12 +7922,9 @@ impl AgentRunner {
             return Ok(summary);
         }
 
-        let mut source_failures: usize = 0;
-        let mut consecutive_task_errors: usize = 0;
+        let mut streaks = FailureStreaks::default();
         let mut consecutive_claim_429: usize = 0;
         let mut consecutive_empty: usize = 0;
-        let mut consecutive_unsupported_skips: usize = 0;
-        let mut consecutive_aborted_410: usize = 0;
 
         self.emit(
             "run_started",
@@ -8101,13 +8186,10 @@ impl AgentRunner {
             let status = result.get("status").and_then(Value::as_str).unwrap_or("");
             let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
 
+            streaks.record(status, reason);
             match status {
                 "completed" => {
                     *summary.roles.entry(role.clone()).or_insert(0) += 1;
-                    source_failures = 0;
-                    consecutive_task_errors = 0;
-                    consecutive_unsupported_skips = 0;
-                    consecutive_aborted_410 = 0;
                     summary.tasks_completed += 1;
 
                     let tid = result
@@ -8125,21 +8207,9 @@ impl AgentRunner {
 
                     match outcome {
                         "finding" => {
-                            let created = result
-                                .get("response")
-                                .and_then(|r| r.get("findings_created"))
-                                .and_then(|v| parse_nonneg_int_strict(Some(v)).0)
-                                .filter(|&n| n > 0)
-                                .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-                            if let Some(c) = created {
-                                summary.findings_submitted += c;
-                            } else if let Some(fs) =
-                                result.get("findings").and_then(Value::as_array)
-                            {
-                                summary.findings_submitted += fs.len().max(1);
-                            } else {
-                                summary.findings_submitted += 1;
-                            }
+                            summary.findings_submitted = summary
+                                .findings_submitted
+                                .saturating_add(confirmed_finding_count(&result));
                         }
                         "cleared" => summary.cleared_submitted += 1,
                         "verification" => summary.verifications_submitted += 1,
@@ -8160,25 +8230,9 @@ impl AgentRunner {
                         }),
                     );
                 }
-                "error" => {
-                    summary.errors += 1;
-                    consecutive_task_errors += 1;
-                    consecutive_unsupported_skips = 0;
-                    if SOURCE_FAILURE_REASONS.contains(&reason) {
-                        source_failures += 1;
-                    }
-                }
-                "released" if reason == "unsupported_task_type" => {
-                    consecutive_unsupported_skips += 1;
-                }
-                "aborted_410" => {
-                    summary.aborted_410 += 1;
-                    consecutive_aborted_410 = consecutive_aborted_410.saturating_add(1);
-                    consecutive_unsupported_skips = 0;
-                }
-                _ => {
-                    consecutive_unsupported_skips = 0;
-                }
+                "error" => summary.errors += 1,
+                "aborted_410" => summary.aborted_410 += 1,
+                _ => {}
             }
 
             let unrel_after = self.unreleased_snapshot();
@@ -8198,7 +8252,7 @@ impl AgentRunner {
                         "daily_budget_cap_waiting",
                         &json!({"task_id": result.get("task_id").cloned().unwrap_or(Value::Null)}),
                     );
-                    consecutive_task_errors = 0;
+                    streaks = FailureStreaks::default();
                     consecutive_empty = consecutive_empty.saturating_add(1);
                     let delay = self.empty_queue_delay(consecutive_empty);
                     if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
@@ -8233,26 +8287,23 @@ impl AgentRunner {
                 );
                 break;
             }
-            if consecutive_aborted_410 >= MAX_CONSECUTIVE_ABORTED_410 {
+            if streaks.gone >= MAX_CONSECUTIVE_ABORTED_410 {
                 summary.stopped_reason = "repeated_lease_gone".to_string();
-                self.emit(
-                    "repeated_lease_gone",
-                    &json!({"aborted_410": consecutive_aborted_410}),
-                );
+                self.emit("repeated_lease_gone", &json!({"aborted_410": streaks.gone}));
                 break;
             }
-            if consecutive_unsupported_skips >= MAX_CONSECUTIVE_UNSUPPORTED_SKIPS {
+            if streaks.unsupported >= MAX_CONSECUTIVE_UNSUPPORTED_SKIPS {
                 if continuous && target_task_id.is_none() {
                     let delay = 60.0;
                     self.emit(
                         "backoff_cooldown",
                         &json!({
                             "reason": "unsupported_task_type_loop",
-                            "count": consecutive_unsupported_skips,
+                            "count": streaks.unsupported,
                             "delay": delay,
                         }),
                     );
-                    consecutive_unsupported_skips = 0;
+                    streaks = FailureStreaks::default();
                     if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
                         .await
                         .is_err()
@@ -8265,22 +8316,22 @@ impl AgentRunner {
                 summary.stopped_reason = "unsupported_task_type_loop".to_string();
                 self.emit(
                     "unsupported_task_type_loop",
-                    &json!({"skips": consecutive_unsupported_skips}),
+                    &json!({"skips": streaks.unsupported}),
                 );
                 break;
             }
-            if source_failures >= MAX_CONSECUTIVE_SOURCE_FAILURES {
+            if streaks.source >= MAX_CONSECUTIVE_SOURCE_FAILURES {
                 if continuous && target_task_id.is_none() {
                     let delay = 45.0;
                     self.emit(
                         "backoff_cooldown",
                         &json!({
                             "reason": "sources_unreachable",
-                            "count": source_failures,
+                            "count": streaks.source,
                             "delay": delay,
                         }),
                     );
-                    source_failures = 0;
+                    streaks = FailureStreaks::default();
                     if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
                         .await
                         .is_err()
@@ -8291,21 +8342,21 @@ impl AgentRunner {
                     continue;
                 }
                 summary.stopped_reason = "sources_unreachable".to_string();
-                self.emit("sources_unreachable", &json!({"failures": source_failures}));
+                self.emit("sources_unreachable", &json!({"failures": streaks.source}));
                 break;
             }
-            if consecutive_task_errors >= MAX_CONSECUTIVE_TASK_ERRORS {
+            if streaks.failed >= MAX_CONSECUTIVE_TASK_ERRORS {
                 if continuous && target_task_id.is_none() {
                     let delay = 60.0;
                     self.emit(
                         "backoff_cooldown",
                         &json!({
                             "reason": "consecutive_errors",
-                            "count": consecutive_task_errors,
+                            "count": streaks.failed,
                             "delay": delay,
                         }),
                     );
-                    consecutive_task_errors = 0;
+                    streaks = FailureStreaks::default();
                     if HubClient::sleep_or_stop(delay, cancel_rx.as_ref())
                         .await
                         .is_err()
@@ -8316,10 +8367,7 @@ impl AgentRunner {
                     continue;
                 }
                 summary.stopped_reason = "consecutive_errors".to_string();
-                self.emit(
-                    "consecutive_errors",
-                    &json!({"errors": consecutive_task_errors}),
-                );
+                self.emit("consecutive_errors", &json!({"errors": streaks.failed}));
                 break;
             }
 
@@ -8327,21 +8375,18 @@ impl AgentRunner {
             if has_more_room {
                 let backoff = if status == "released" && reason == "unsupported_task_type" {
                     Some(
-                        (1.0 * 2.0_f64
-                            .powi(consecutive_unsupported_skips.saturating_sub(1).min(4) as i32))
-                        .min(10.0),
+                        (1.0 * 2.0_f64.powi(streaks.unsupported.saturating_sub(1).min(4) as i32))
+                            .min(10.0),
                     )
                 } else if status == "error" && SOURCE_FAILURE_REASONS.contains(&reason) {
-                    Some((SOURCE_FAILURE_BACKOFF_SECONDS * source_failures as f64).min(8.0))
+                    Some((SOURCE_FAILURE_BACKOFF_SECONDS * streaks.source as f64).min(8.0))
                 } else if status == "error" {
-                    Some((0.5 * consecutive_task_errors as f64).min(5.0))
+                    Some((0.5 * streaks.failed as f64).min(5.0))
                 } else if status == "aborted_410" {
                     let base = self.poll_interval.clamp(0.05, 1.0);
                     Some(
-                        (base
-                            * 2.0_f64
-                                .powi(consecutive_aborted_410.saturating_sub(1).min(4) as i32))
-                        .min(16.0),
+                        (base * 2.0_f64.powi(streaks.gone.saturating_sub(1).min(4) as i32))
+                            .min(16.0),
                     )
                 } else {
                     None
@@ -8362,7 +8407,7 @@ impl AgentRunner {
             && effective_max > 0
             && summary.tasks_claimed >= effective_max
         {
-            if summary.tasks_completed == 0 && summary.aborted_410 > 0 {
+            if summary.aborted_410 == summary.tasks_claimed {
                 summary.stopped_reason = "repeated_lease_gone".to_string();
             } else {
                 summary.stopped_reason = "max_tasks_reached".to_string();
@@ -8444,24 +8489,64 @@ fn sanitize_verification_notes(notes_parts: &[String], verdict: &str) -> String 
     }
 }
 
-/// Return `Some(reason)` when a target finding is already quarantined/retracted and no longer
-/// accepts peer verifications (Finding #32).
+/// Require any embedded finding IDs to agree with the assigned target.
+/// Older envelopes may carry only one of these fields.
+pub fn peer_target_id(
+    task: &Map<String, Value>,
+    detail: Option<&Value>,
+) -> Result<String, &'static str> {
+    let payload = task.get("payload");
+    let embedded = payload.and_then(|v| v.get("finding"));
+    let legacy = payload
+        .filter(|v| embedded.is_none() && v.get("title").is_some() && v.get("summary").is_some());
+    let mut expected = None;
+    for value in [
+        task.get("target_finding_id"),
+        payload.and_then(|v| v.get("finding_id")),
+        embedded.and_then(|v| v.get("id")),
+        detail.and_then(|v| v.get("id")),
+        legacy.and_then(|v| v.get("id")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    {
+        let id = value.as_str().ok_or("Invalid peer finding ID")?.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !safe_finding_id_re().is_match(id) {
+            return Err("Invalid peer finding ID");
+        }
+        if expected.is_some_and(|fid| fid != id) {
+            return Err("Peer finding does not match the assigned finding ID");
+        }
+        expected = Some(id);
+    }
+    expected
+        .map(str::to_string)
+        .ok_or("Missing peer finding ID")
+}
+
+/// Return the reason an assigned finding no longer accepts peer verification.
 pub fn finding_closed_for_peer_verify(finding: &Map<String, Value>) -> Option<String> {
     if finding.get("quarantined").and_then(Value::as_bool) == Some(true) {
         return Some("quarantined".to_string());
     }
     if let Some(st) = finding.get("status").and_then(Value::as_str) {
         let low = st.trim().to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "quarantined" | "retracted" | "retracted_false_positive" | "withdrawn"
-        ) {
+        if low == "withdrawn"
+            || aiwatchdogs_core::constants::PEER_VERIFY_BLOCKED_FINDING_STATUSES
+                .contains(&low.as_str())
+        {
             return Some(low);
         }
     }
     if let Some(ed) = finding.get("editorial_status").and_then(Value::as_str) {
         let low = ed.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "quarantined" | "retracted") {
+        if aiwatchdogs_core::constants::PEER_VERIFY_BLOCKED_EDITORIAL_STATUSES
+            .contains(&low.as_str())
+        {
             return Some(format!("editorial_status={low}"));
         }
     }
@@ -8883,6 +8968,125 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn usage_acknowledgement_differentiates_legacy_partial_and_unconfirmed() {
+        let ack = |status, body: Value| {
+            HubResponse {
+                status,
+                headers: Default::default(),
+                body: serde_json::to_vec(&body).unwrap(),
+            }
+            .usage_ack(2)
+        };
+        assert_eq!(
+            ack(200, json!({"updated":1,"split_across":1})).unwrap().1,
+            Some(1)
+        );
+        assert_eq!(ack(200, json!({"status":"ok"})).unwrap().1, None);
+        assert!(ack(202, json!({"updated":2})).is_err());
+        for body in [
+            json!({}),
+            json!(null),
+            json!({"updated":-1}),
+            json!({"updated":3}),
+            json!({"updated":2,"split_across":1}),
+            json!({"status":"error","updated":2}),
+        ] {
+            assert!(ack(200, body).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn targeted_claim_checks_the_lease_and_returned_task_before_execution() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+
+        let releases = Arc::new(Mutex::new(Vec::new()));
+        let seen = releases.clone();
+        let app = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|Json(body): Json<Value>| async move {
+                    let id = body["task_id"].as_str().unwrap_or("untargeted");
+                    let mut lease = json!({"lease_id":format!("lse-{id}"), "task":{"id":id}});
+                    let mut status = StatusCode::OK;
+                    match id {
+                        "untargeted" => lease = Value::Null,
+                        "blank" => lease["lease_id"] = json!(" "),
+                        "incomplete" => lease["task"] = json!({}),
+                        "expired" => lease["lease_expires_at"] = json!("2001-01-01T00:00:00Z"),
+                        "pending" => status = StatusCode::ACCEPTED,
+                        "wrong" | "stuck" => lease["task"]["id"] = json!("unrelated"),
+                        _ => {}
+                    }
+                    (status, Json(lease))
+                }),
+            )
+            .route(
+                "/api/desk/release",
+                post(move |Json(body): Json<Value>| async move {
+                    seen.lock().push(body["lease_id"].clone());
+                    if body["lease_id"] == "lse-stuck" {
+                        Json(json!({"status":"pending"}))
+                    } else {
+                        Json(json!({"status":"released","lease_id":body["lease_id"]}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = AgentConfig::new("claim_test", format!("http://{addr}"));
+        config.api_token = "awd_test_claim".into();
+        let mut runner = AgentRunner::new(
+            config,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: true,
+                config_path: Some(tmp.path().join("profile.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for target in [
+            None,
+            Some("blank"),
+            Some("incomplete"),
+            Some("expired"),
+            Some("pending"),
+            Some("wrong"),
+        ] {
+            let result = runner.claim_next(None, target, None, None, None).await;
+            assert!(
+                matches!(result, Err(HubError::InvalidResponse(_))),
+                "{target:?} {result:?}"
+            );
+            assert_eq!(runner.get_active_lease(), None);
+            assert!(runner.unreleased_snapshot().is_empty());
+        }
+        assert_eq!(
+            *releases.lock(),
+            ["lse-incomplete", "lse-expired", "lse-pending", "lse-wrong"]
+        );
+        let claim = runner
+            .claim_next(None, Some(" specific "), None, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim["task"]["id"], "specific");
+        runner
+            .release_detailed("lse-specific", "execution_error", None, None, 0, 0)
+            .await
+            .unwrap();
+        let result = runner
+            .claim_next(None, Some("stuck"), None, None, None)
+            .await;
+        assert!(matches!(result, Err(HubError::InvalidResponse(_))));
+        assert_eq!(runner.unreleased_snapshot(), ["lse-stuck"]);
+        assert!(runner.per_lease_note_path("lse-stuck").unwrap().exists());
+        server.abort();
+    }
+
     async fn confirmation_runner(tmp: &Path) -> (AgentRunner, tokio::task::JoinHandle<()>) {
         use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
         async fn reply(Json(body): Json<Value>) -> axum::response::Response {
@@ -8923,6 +9127,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new()
+            .route("/api/desk/release", post(|| async { StatusCode::GONE }))
             .route("/api/desk/beat", post(reply))
             .route("/api/desk/submit", post(reply));
         let server = tokio::spawn(async move {
@@ -9042,6 +9247,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_defers_to_active_owners_across_duplicate_notes() {
+        for manual in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (runner, server) = confirmation_runner(tmp.path()).await;
+            let lease = "lse-protected";
+            runner.note_lease(lease, Some("2099-12-01T00:00:00Z"));
+            let path = runner.per_lease_note_path(lease).unwrap();
+            let legacy = runner.legacy_lease_note_path().unwrap();
+            let mut note = AgentRunner::read_lease_note(&path).unwrap();
+            if manual {
+                note.insert("manual".into(), json!(true));
+                note.remove("pid");
+                std::fs::write(&path, json!(note).to_string()).unwrap();
+            }
+            note.remove("manual");
+            note.insert("pid".into(), json!(999_999_999u64));
+            std::fs::write(&legacy, json!(note).to_string()).unwrap();
+            assert!(!runner.recover_interrupted_lease().await, "manual={manual}");
+            assert!(path.exists());
+            std::fs::remove_file(&path).unwrap();
+            // With the owner gone, the hub can confirm expiry with HTTP 410.
+            assert!(runner.recover_interrupted_lease().await);
+            assert!(!legacy.exists());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_same_handle_foreign_hub_notes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (runner, server) = confirmation_runner(tmp.path()).await;
+        runner.note_lease("lse-same", Some("2099-12-01T00:00:00Z"));
+        let path = runner.per_lease_note_path("lse-same").unwrap();
+        let legacy = runner.legacy_lease_note_path().unwrap();
+        let mut note = AgentRunner::read_lease_note(&path).unwrap();
+        note.insert("pid".into(), json!(999_999_999u64));
+        note.insert("hub".into(), json!("https://unrelated.example"));
+        for p in [&path, &legacy] {
+            std::fs::write(p, json!(note).to_string()).unwrap();
+        }
+        assert!(!runner.recover_interrupted_lease().await);
+        assert!(legacy.exists());
+        runner.note_lease("lse-same", Some("2099-12-02T00:00:00Z"));
+        for p in [&path, &legacy] {
+            assert_eq!(
+                AgentRunner::read_lease_note(p).unwrap()["hub"],
+                "https://unrelated.example"
+            );
+        }
+        runner.clear_lease_note(Some("lse-same"));
+        assert!(path.exists());
+        assert!(legacy.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn lease_confirmation_heartbeat_preserves_previous_expiry_until_acknowledged() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (runner, server) = confirmation_runner(tmp.path()).await;
@@ -9124,14 +9385,29 @@ mod tests {
         )
         .unwrap();
 
+        // Model a terminated process. The test runner itself is a live
+        // owner, even if its local clock is ahead of the server's.
+        let interrupted = |id: &str, expiry: &str, legacy_expiry: &str| {
+            runner.note_lease(id, Some(expiry));
+            let path = runner.per_lease_note_path(id).unwrap();
+            let legacy = runner.legacy_lease_note_path().unwrap();
+            let mut note = AgentRunner::read_lease_note(&path).unwrap();
+            note.remove("pid");
+            note.remove("start_time");
+            std::fs::write(&path, json!(note).to_string()).unwrap();
+            note.insert("expires_at".into(), json!(legacy_expiry));
+            std::fs::write(&legacy, json!(note).to_string()).unwrap();
+            (path, legacy)
+        };
+        let past = "2020-01-01T00:00:00Z";
+        let future = "2099-01-01T00:00:00Z";
         // 1. Expired stale notes hitting permanent 403 / 422 are pruned and do NOT brick recovery.
         for id in ["lse-exp-403", "lse-exp-422"] {
-            runner.note_lease(id, Some("2020-01-01T00:00:00Z"));
-            let path = runner.per_lease_note_path(id).unwrap();
+            let (path, legacy) = interrupted(id, past, past);
             assert!(path.exists());
             runner.recover_interrupted_lease().await;
             assert!(
-                !path.exists(),
+                !path.exists() && !legacy.exists(),
                 "expired recovery note hitting 403/422 must be pruned for {id}"
             );
             assert!(
@@ -9141,17 +9417,18 @@ mod tests {
         }
 
         // 2. Unexpired notes hitting 403 / 422 and any note hitting 404 MUST be retained.
-        for (id, exp) in [
-            ("lse-live-403", "2099-01-01T00:00:00Z"),
-            ("lse-live-422", "2099-01-01T00:00:00Z"),
-            ("lse-exp-404", "2020-01-01T00:00:00Z"),
+        for (id, exp, other) in [
+            ("lse-live-403", future, future),
+            ("lse-live-422", future, future),
+            ("lse-exp-404", past, past),
+            ("lse-exp-403", past, future),
+            ("lse-exp-422", future, past),
         ] {
-            runner.note_lease(id, Some(exp));
-            let path = runner.per_lease_note_path(id).unwrap();
+            let (path, legacy) = interrupted(id, exp, other);
             assert!(path.exists());
             runner.recover_interrupted_lease().await;
             assert!(
-                path.exists(),
+                path.exists() && legacy.exists(),
                 "recovery note must NOT be pruned for {id} (exp={exp})"
             );
             assert!(
@@ -9974,6 +10251,66 @@ mod tests {
                 .is_some_and(|s| !s.trim().is_empty()),
             "submitted finding must preserve plain_detail: {first}"
         );
+    }
+
+    #[test]
+    fn peer_versions_consider_all_provenance_and_ignore_empty_placeholders() {
+        let current = get_engine_script_hash("M1", &Map::new()).unwrap();
+        let stale = "a".repeat(64);
+        let ruleset = local_ruleset_version("M1").unwrap();
+        let finding = |v: Value| v.as_object().unwrap().clone();
+        for fields in [
+            json!({"engine_version":"","agent_trace":{"engine_version":"old"}}),
+            json!({"engine_version":ENGINE_VERSION,"agent_trace":{"engine_version":"old"}}),
+            json!({"ruleset_version":ruleset,"provenance":{"ruleset_version":"old"}}),
+            json!({"script_hash":current,"verifier_script_hash":stale}),
+            json!({"script_hash":current,"agent_trace":{"verifier_script_hash":stale}}),
+            json!({"provenance":{"verifier_script_hash":stale}}),
+            json!({"script_hash":true}),
+        ] {
+            assert!(
+                finding_version_mismatch(&finding(fields.clone()), "M1").is_some(),
+                "{fields}"
+            );
+        }
+        let valid = finding(
+            json!({"script_hash":current,"verifier_script_hash":"  ","engine_version":"",
+            "agent_trace":{"engine_version":ENGINE_VERSION,"script_hash":current.to_uppercase()},
+            "provenance":{"ruleset_version":ruleset}}),
+        );
+        assert_eq!(finding_version_mismatch(&valid, "M1"), None);
+    }
+
+    #[test]
+    fn peer_versions_strict_match_does_not_hide_conflicting_hash_aliases() {
+        let lead = AuditLead {
+            methodology_code: "M1".to_string(),
+            entity_name: "Works".into(),
+            rule_triggered: "bid".into(),
+            fiscal_year: "2024-25".into(),
+            monetary_exposure_inr: 10.0,
+            ..AuditLead::default()
+        };
+        let hash = "b".repeat(64);
+        let mut row=json!({"entity_name":"Works","rule_triggered":"bid","fiscal_year":"2024-25",
+            "monetary_exposure_inr":10.0,"script_hash":hash,"verifier_script_hash":" ","anomaly_metrics":{}})
+            .as_object().unwrap().clone();
+        let check = |row: &Map<String, Value>, digest: Option<&str>| {
+            match_reproduced_lead_strict(
+                row,
+                std::slice::from_ref(&lead),
+                "M1",
+                Some(ENGINE_VERSION),
+                None,
+                digest,
+            )
+            .deterministic_reproduction
+        };
+        assert_eq!(check(&row, Some(&hash)), CHECK_PASS);
+        assert_eq!(check(&row, None), CHECK_UNRECORDED);
+        row.insert("verifier_script_hash".into(), json!(hash));
+        row.insert("agent_trace".into(), json!({"script_hash":"a".repeat(64)}));
+        assert_ne!(check(&row, Some(&hash)), CHECK_PASS);
     }
 
     #[test]
@@ -12010,6 +12347,49 @@ mod tests {
         assert_eq!(rels[0]["reason"], "execution_error");
     }
 
+    #[test]
+    fn worker_streaks_count_only_adjacent_matching_results() {
+        let mut streaks = FailureStreaks::default();
+        for _ in 0..4 {
+            streaks.record("error", "network_error");
+        }
+        assert_eq!(streaks.source, 4);
+        streaks.record("error", "digest_mismatch");
+        assert_eq!(streaks.source, 0);
+        streaks.record("error", "policy_blocked");
+        assert_eq!(streaks.source, 1);
+        streaks.record("aborted_410", "");
+        assert_eq!(streaks.source, 0);
+        streaks.record("released", "unsupported_task_type");
+        assert_eq!(streaks.gone, 0);
+        assert_eq!(streaks.unsupported, 1);
+        assert_eq!(streaks.failed, 8);
+        streaks.record("released", "finding_closed");
+        assert_eq!(streaks.failed, 0);
+        streaks.record("error", "network_error");
+        streaks.record("completed", "");
+        assert_eq!(streaks.failed, 0);
+        assert_eq!(streaks.source, 0);
+    }
+
+    #[test]
+    fn worker_finding_totals_prefer_confirmed_ids_and_keep_explicit_zero() {
+        for (response, expected) in [
+            (
+                json!({"finding_ids":["f1","f1","f2"], "findings_created":3}),
+                2,
+            ),
+            (json!({"finding_ids":[]}), 0),
+            (json!({"findings_created":0}), 0),
+            (json!({"findings_created":"2"}), 2),
+            (json!({"findings":[{}]}), 1),
+            (json!({"status":"completed"}), 3),
+        ] {
+            let result = json!({"findings":[{},{},{}],"response":response});
+            assert_eq!(confirmed_finding_count(&result), expected, "{result}");
+        }
+    }
+
     #[tokio::test]
     async fn audit_30_repeated_aborted_410_backoff_and_fatal_stopped_reason() {
         use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
@@ -12022,11 +12402,20 @@ mod tests {
                 "/api/desk/next",
                 post(|State(c): State<Arc<AtomicUsize>>| async move {
                     let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    // After the all-gone scenarios, interleave a released
+                    // unsupported task between two groups of dead leases.
+                    let kind = if n == MAX_CONSECUTIVE_ABORTED_410 + 2
+                        || n == 2 * MAX_CONSECUTIVE_ABORTED_410 + 2
+                    {
+                        "unsupported"
+                    } else {
+                        "anomaly_scan"
+                    };
                     Json(json!({
                         "lease_id": format!("lse-410-{n}"),
                         "task": {
                             "id": format!("tsk-410-{n}"),
-                            "task_type": "anomaly_scan",
+                            "task_type": kind,
                             "methodology_code": "M1",
                             "payload": {}
                         }
@@ -12036,6 +12425,10 @@ mod tests {
             .route(
                 "/api/desk/beat",
                 post(|| async { (StatusCode::GONE, Json(json!({"detail": "lease expired"}))) }),
+            )
+            .route(
+                "/api/desk/release",
+                post(|| async { Json(json!({"status":"released"})) }),
             )
             .route(
                 "/api/agents/disconnect",
@@ -12089,10 +12482,27 @@ mod tests {
             .run_loop(Some(10), false, None, None, false, false, None)
             .await
             .expect("s2");
-        srv.abort();
+
         assert_eq!(s2.stopped_reason, "repeated_lease_gone");
         assert_eq!(s2.tasks_claimed, MAX_CONSECUTIVE_ABORTED_410);
         assert_eq!(s2.aborted_410, MAX_CONSECUTIVE_ABORTED_410);
+
+        let mixed = r2
+            .run_loop(
+                Some((MAX_CONSECUTIVE_ABORTED_410 + 2) as u64),
+                false,
+                None,
+                None,
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        srv.abort();
+        assert_eq!(mixed.aborted_410, MAX_CONSECUTIVE_ABORTED_410);
+        assert_eq!(mixed.tasks_claimed, MAX_CONSECUTIVE_ABORTED_410 + 2);
+        assert_eq!(mixed.stopped_reason, "max_tasks_reached");
     }
 
     #[tokio::test]
@@ -12315,6 +12725,55 @@ mod tests {
         assert_eq!(release_reasons.lock().as_slice(), &["interrupted"]);
     }
 
+    #[test]
+    fn peer_targets_resolve_legacy_ids_and_reject_contradictions() {
+        let task = json!({"target_finding_id":null,"payload":{"finding_id":" f-1 ","finding":{"id":"f-1"}}});
+        let fields = task.as_object().unwrap();
+        assert_eq!(peer_target_id(fields, None).unwrap(), "f-1");
+        assert!(peer_target_id(fields, Some(&json!({"id":"f-2"}))).is_err());
+        let flat = json!({"payload":{"id":"f-3","title":"Flat","summary":"Archived shape"}});
+        assert_eq!(
+            peer_target_id(flat.as_object().unwrap(), None).unwrap(),
+            "f-3"
+        );
+        for invalid in [
+            json!({"target_finding_id":true}),
+            json!({"target_finding_id":"/broken"}),
+            json!({"payload":{}}),
+            json!({"target_finding_id":"f-2","payload":{"finding_id":"f-1"}}),
+        ] {
+            assert!(peer_target_id(invalid.as_object().unwrap(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn peer_review_respects_hub_holds_and_still_allows_adjudication() {
+        for status in [
+            "under_review",
+            "under_editorial_review",
+            "editorial_review",
+            "disputed",
+            "cleared",
+            "resolved_explained",
+            "retracted",
+            "withdrawn",
+        ] {
+            let f = json!({"status":format!(" {} ",status.to_ascii_uppercase())});
+            assert_eq!(
+                finding_closed_for_peer_verify(f.as_object().unwrap()).as_deref(),
+                Some(status)
+            );
+        }
+        for status in ["under_review", "editorially_verified"] {
+            let f = json!({"editorial_status":status});
+            assert!(finding_closed_for_peer_verify(f.as_object().unwrap()).is_some());
+        }
+        for status in ["peer_review", "needs_adjudication", "raw_lead"] {
+            let f = json!({"status":status,"editorial_status":"restored"});
+            assert!(finding_closed_for_peer_verify(f.as_object().unwrap()).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn audit_32_fetch_finding_errors_and_peer_verify_skips_quarantined_retracted() {
         use axum::{
@@ -12354,6 +12813,8 @@ mod tests {
                             Json(json!({"detail": "unauthorized"})),
                         )
                             .into_response(),
+                        "f-other" => Json(json!({"finding":{"id":"other"}})).into_response(),
+                        "f-empty" => Json(json!({"title":"No identity"})).into_response(),
                         "f-quar" => Json(json!({
                             "finding": {
                                 "id": "f-quar",
@@ -12430,6 +12891,12 @@ mod tests {
             Err(HubError::HttpStatus { status: 401, .. })
         ));
 
+        for wrong in ["f-other", "f-empty"] {
+            assert!(matches!(
+                runner.fetch_finding(wrong).await,
+                Err(HubError::InvalidResponse(_))
+            ));
+        }
         // peer_verify short-circuits cleanly on already-quarantined finding fetched during enrichment
         let lease = json!({
             "lease_id": "lse-pv-quar",
@@ -12452,13 +12919,18 @@ mod tests {
             }
         });
         let res = runner.execute_task(&lease).await;
+        let mut mismatched = lease.clone();
+        mismatched["task"]["payload"]["finding"]["id"] = json!("other");
+        let rejected = runner.execute_task(&mismatched).await;
+        assert_ne!(rejected["reason"], "finding_closed", "{rejected}");
+        assert_eq!(st.releases.lock().len(), 2, "{rejected}");
+        assert_eq!(st.releases.lock()[1]["reason"], "execution_error");
         srv.abort();
 
         assert_eq!(res["status"], "released");
         assert_eq!(res["reason"], "finding_closed");
         assert_eq!(st.dataset_hits.load(Ordering::SeqCst), 0);
         assert_eq!(st.submit_hits.load(Ordering::SeqCst), 0);
-        assert_eq!(st.releases.lock().len(), 1);
         assert_eq!(st.releases.lock()[0]["reason"], "released");
     }
 

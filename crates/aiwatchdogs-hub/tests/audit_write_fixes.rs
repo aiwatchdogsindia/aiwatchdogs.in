@@ -368,12 +368,25 @@ async fn vb_c01_vb_h13_vb_m24_submit_nul_urls_cleared_usage_and_output_whitelist
         .expect_err("oversized/negative usage must be rejected");
     assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
 
+    // A final submission can supply the missing half of a prior cache report.
+    desk.report_usage(
+        &[cl1["task"]["id"].as_str().unwrap().to_string()],
+        &UsageReport {
+            cache_read_tokens: Some(80),
+            ..Default::default()
+        },
+        Some(&tok),
+    )
+    .await
+    .unwrap();
+
     // VB-M24: Whitelisted tasks.output_json strips unvalidated top-level keys
     desk.submit_task(
         &json!({
             "lease_id": lease1,
             "outcome": "finding",
             "finding": valid_finding_obj(),
+            "usage": {"cache_write_tokens":20},
             "arbitrary_unvalidated_blob": "should_not_be_persisted_9876543210"
         }),
         Some(&tok),
@@ -383,15 +396,18 @@ async fn vb_c01_vb_h13_vb_m24_submit_nul_urls_cleared_usage_and_output_whitelist
     .expect("valid finding submit");
     {
         let read = desk.db.read().await;
-        let out_raw = read
+        let task = read
             .query_opt(
-                "SELECT output_json FROM tasks WHERE id = ?",
+                "SELECT output_json, reported_tokens, usage_json FROM tasks WHERE id = ?",
                 &[DbValue::from(cl1["task"]["id"].as_str().unwrap())],
             )
             .await
             .unwrap()
-            .unwrap()
-            .get_str("output_json");
+            .unwrap();
+        assert_eq!(task.get_i64("reported_tokens"), 100);
+        let usage: Value = serde_json::from_str(&task.get_str("usage_json")).unwrap();
+        assert_eq!(usage["agent"]["cached_input_tokens"], 100);
+        let out_raw = task.get_str("output_json");
         assert!(
             !out_raw.contains("arbitrary_unvalidated_blob"),
             "VB-M24: raw unvalidated top-level payload keys must NOT persist to tasks.output_json"
@@ -1363,6 +1379,24 @@ async fn vb_h14_vb_h15_vb_h17_vb_h18_vb_l17_vb_l19_leases_and_unsupported_engine
         desk.db.write_generation() > gen_u,
         "VB-L19: report_usage must call tx.mark_mutated() when updating tasks"
     );
+    // A write-only report must preserve the earlier cache read count.
+    for (read, write, expected) in [
+        (Some(80), None, 248),
+        (None, Some(20), 268),
+        (None, Some(20), 268),
+        (Some(100), None, 288),
+    ] {
+        let delta = UsageReport {
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+            ..Default::default()
+        };
+        let reply = desk
+            .report_usage(std::slice::from_ref(&t3_id), &delta, Some(&tok_a))
+            .await
+            .unwrap();
+        assert_eq!(reply["reported_tokens"], expected);
+    }
     let _ = aid_a;
 }
 
@@ -2247,6 +2281,34 @@ async fn vb_l15_vb_l16_vb_l18_vb_m22_vb_m31_quarantine_hygiene_ub1_retire_and_r1
         .await
         .unwrap()
         .unwrap();
+    // A legacy assignment without a file pin cannot receive text verification.
+    // Repair the catalog entry, then exercise the grounded verifier on the same lease.
+    let error = desk
+        .submit_task(
+            &json!({
+                "lease_id": cl_r1["lease_id"],"outcome":"reading_extraction",
+                "extraction":{"document_sha256":TEST_SHA,"rows":[{"page":1,"label":"Missing"}]}
+            }),
+            Some(&tg1),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR, "{error:?}");
+    assert!(error.message.contains("page_texts_sha256"), "{error:?}");
+    let hash = aiwatchdogs_core::safety::compute_sha256(
+        &std::fs::read(pages_dir.join("pages.json")).unwrap(),
+    );
+    let mut fixed = cl_r1["task"]["payload"].clone();
+    fixed["context"]["reading"]["page_texts_sha256"] = json!(hash);
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE tasks SET payload_json=? WHERE id='prj-r1-preloaded'",
+        &[DbValue::from(fixed.to_string())],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
     let r1_err = desk
         .submit_task(
             &json!({
@@ -3148,6 +3210,11 @@ async fn w2_vb2_awd_h08_h09_h10_h40_sybil_reclaim_disconnect_and_golden_strip() 
         .expect("claim golden R1")
         .expect("claimed");
     let cl_payload = &cl_gold["task"]["payload"];
+    assert_eq!(cl_payload["requires_matching_rows"], true);
+    assert!(!cl_gold["task"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("no_qualifying_records"));
     assert!(cl_payload.get("golden_expected").is_none());
     assert!(cl_payload.get("min_golden_accuracy").is_none());
     assert!(cl_payload.pointer("/context/golden_expected").is_none());
@@ -6849,4 +6916,89 @@ async fn review_limit_quorum_audit_does_not_reopen_into_an_empty_queue() {
             }
         );
     }
+}
+
+#[tokio::test]
+async fn budget_editorial_updates_refresh_exposure_and_keep_canonical_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let desk = cleared_project(&tmp).await;
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE missions SET methodology_code='UB1' WHERE slug='dual-doc'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "UPDATE tasks SET methodology_code='UB1' WHERE id='prj-dual'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let metrics = json!({"budget_estimate_crore":100,"actual_crore":40,"revised_estimate":90,
+        "unspent":60,"unspent_pct":60,"compare":"actual_vs_budget_estimate"});
+    tx.execute("UPDATE findings SET methodology_code='UB1', status='verified', monetary_exposure_inr=600000000, anomaly_metrics_json=? WHERE task_id='prj-dual'",
+        &[DbValue::from(metrics.to_string())]).await.unwrap();
+    let id = tx
+        .query_opt("SELECT id FROM findings WHERE task_id='prj-dual'", &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("id");
+    tx.commit().await.unwrap();
+    let update = |metrics, exposure| EditorialCorrectionParams {
+        correction_type: "correction".into(),
+        new_status: "corrected".into(),
+        editorial_status: "corrected".into(),
+        summary: "Edited the figure for the budget line.".into(),
+        details: "Use the updated statement.".into(),
+        reviewed_by: "editor".into(),
+        updated_anomaly_metrics: Some(metrics),
+        updated_monetary_exposure_inr: exposure,
+        ..Default::default()
+    };
+    let change = json!({"actual_crore":75});
+    desk.record_editorial_correction(&id, update(change.clone(), None))
+        .await
+        .unwrap();
+    let det = desk.get_finding_detail(&id).await.unwrap();
+    assert_eq!(det["monetary_exposure_inr"], 250_000_000.0);
+    assert_eq!(det["anomaly_metrics"]["unspent"], 25.0);
+    assert_eq!(det["anomaly_metrics"]["unspent_pct"], 25.0);
+    let repeat = desk
+        .record_editorial_correction(&id, update(change, None))
+        .await
+        .unwrap();
+    assert_eq!(repeat["already_applied"], true);
+
+    desk.record_editorial_correction(&id, update(json!({"actual":null,"actual_crore":40}), None))
+        .await
+        .unwrap();
+    let det = desk.get_finding_detail(&id).await.unwrap();
+    assert_eq!(det["monetary_exposure_inr"], 0.0);
+    assert!(det["anomaly_metrics"]["actual"].is_null());
+    assert!(det["anomaly_metrics"].get("actual_crore").is_none());
+
+    desk.record_editorial_correction(&id, update(json!({"actual":60}), Some(0.0)))
+        .await
+        .unwrap();
+    let det = desk.get_finding_detail(&id).await.unwrap();
+    assert_eq!(det["monetary_exposure_inr"], 0.0);
+
+    desk.record_editorial_correction(&id, update(json!({"revised_estimate":75}), None))
+        .await
+        .unwrap();
+    let det = desk.get_finding_detail(&id).await.unwrap();
+    assert_eq!(
+        det["monetary_exposure_inr"], 0.0,
+        "revised estimate is context for an actuals comparison"
+    );
+    let detail = desk
+        .get_mission_detail("dual-doc", None, 0, None, 0)
+        .await
+        .unwrap();
+    let summary = &detail["visual_summary"]["union_budget"];
+    assert_eq!(summary["leads"], 1);
+    assert_eq!(summary["below_estimate_cr"], 0.0);
+    assert_eq!(summary["top_leads"], json!([]));
 }

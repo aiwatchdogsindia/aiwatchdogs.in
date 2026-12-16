@@ -2,7 +2,7 @@
   "slug": "east-singhbhum-highway-land-acquisition",
   "priority": 3,
   "title": "East Singhbhum Highway Land Acquisition, 3A/3D Notifications & Compensation",
-  "summary": "Audits public land acquisition notifications (NH Act 1956 Sections 3A, 3D, and 3G), award disbursements, and pending compensation aggregates across NH-33 (Rargaon-Mahulia, Mahulia-Baharagora), NH-6 (Baharagora-Jamshola), and bypass road corridors in East Singhbhum, Jharkhand, scrubbing all personal PII.",
+  "summary": "Audits published corridor, village and institutional land-acquisition and compensation totals for East Singhbhum NH-33, NH-6 and bypass works. It keeps sanctioned, disbursed and pending amounts separate and excludes all individual landowner data.",
   "posted_by": {
     "name": "Abhishek",
     "handle": "gietabhi10",
@@ -25,7 +25,8 @@
   ],
   "out_of_scope": [
     "Anything about private individuals, personal names, Aadhaar, PAN, bank details, or plot-level personal PII",
-    "Investigations beyond published public records"
+    "Investigations beyond published public records",
+    "Individual landowner rows and any personal or parcel-level identifiers, including plot and khata numbers"
   ],
   "sources": [
     {
@@ -44,10 +45,10 @@
       "id": "es-hla-discover-sources",
       "type": "find_sources",
       "methodology_code": "S1",
-      "title": "Locate official highway land acquisition records for East Singhbhum",
-      "instructions": "Search the East Singhbhum Land Acquisition portal and BhoomiRashi for published PDF/CSV public notifications covering NH-33, NH-6, and bypass land acquisition in East Singhbhum, fingerprint each file with `aiwatchdogs fetch-source`, and submit verified URLs + SHA-256 digests.",
-      "dataset_key": "east-singhbhum-highway-land-acquisition-discovery-1",
-      "financial_quantity_type": "not_applicable",
+      "title": "Find East Singhbhum district acquisition aggregates",
+      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256.",
+      "dataset_key": "es-hla-discover-sources",
+      "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
       "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
       "payload": {
@@ -55,7 +56,7 @@
         "source_landing_page": "https://jamshedpur.nic.in/land-acquisition/",
         "context": {
           "discovery": {
-            "audit_question": "Which NH-33, NH-6, and bypass highway land acquisition notifications and institutional compensation aggregates are published for East Singhbhum, and what gaps appear between awards declared and disbursed?",
+            "audit_question": "Which acquisition area and financial aggregates are explicitly published for the corridor, village or institution?",
             "preferred_formats": [
               "pdf",
               "csv",
@@ -63,9 +64,81 @@
             ],
             "max_sources": 4,
             "seed_urls": [
-              "https://jamshedpur.nic.in/land-acquisition/",
+              "https://jamshedpur.nic.in/land-acquisition/"
+            ],
+            "allowed_domains": [
+              "jamshedpur.nic.in"
+            ],
+            "extraction_schema": {
+              "document_type": "es_hla_district_acquisition_aggregate",
+              "extraction_goal": "Use one row for each published area or compensation aggregate and keep the corridor, aggregate level, publication period or notification date, amount and source unit. Supported measure types are land_area, compensation_awarded, sanctioned_deposit, disbursed_amount and pending_amount; never combine them or substitute zero for a missing value. Normalize monetary values to INR only when the printed unit is known; never convert land area into currency. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "corridor_id",
+                "aggregate_level",
+                "reporting_period",
+                "measure_type",
+                "amount_printed",
+                "unit"
+              ],
+              "numeric_fields": [
+                "amount_printed"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "es-hla-bhoomirashi-aggregates",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find BhoomiRashi highway acquisition aggregates",
+      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256.",
+      "dataset_key": "es-hla-bhoomirashi-aggregates",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "payload": {
+        "official_publisher": "Ministry of Road Transport and Highways, Government of India",
+        "source_landing_page": "https://bhoomirashi.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which acquisition area and financial aggregates are explicitly published for the corridor, village or institution?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 4,
+            "seed_urls": [
               "https://bhoomirashi.gov.in/"
-            ]
+            ],
+            "allowed_domains": [
+              "bhoomirashi.gov.in"
+            ],
+            "extraction_schema": {
+              "document_type": "es_hla_bhoomirashi_acquisition_aggregate",
+              "extraction_goal": "Use one row for each published area or compensation aggregate and keep the corridor, aggregate level, publication period or notification date, amount and source unit. Supported measure types are land_area, compensation_awarded, sanctioned_deposit, disbursed_amount and pending_amount; never combine them or substitute zero for a missing value. Normalize monetary values to INR only when the printed unit is known; never convert land area into currency. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "corridor_id",
+                "aggregate_level",
+                "reporting_period",
+                "measure_type",
+                "amount_printed",
+                "unit"
+              ],
+              "numeric_fields": [
+                "amount_printed"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
           }
         }
       }

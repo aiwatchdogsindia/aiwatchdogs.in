@@ -257,36 +257,93 @@ fn engine_module_sha256(code: &str) -> Option<&'static str> {
             Some(
                 W1_HASH
                     .get_or_init(|| {
-                        let mut hasher = Sha256::new();
-                        for (path, src) in [
+                        source_digest(&[
                             ("gov_pages.rs", include_str!("gov_pages.rs")),
                             (
                                 "aiwatchdogs-verifiers/gigw_matrix.rs",
                                 include_str!("../../aiwatchdogs-verifiers/src/gigw_matrix.rs"),
                             ),
-                        ] {
-                            hasher.update(path.as_bytes());
-                            hasher.update(b"\0");
-                            hasher.update(src.as_bytes());
-                            hasher.update(b"\0");
-                        }
-                        hex::encode(hasher.finalize())
+                            (
+                                "w1-non-union.sha256",
+                                aiwatchdogs_verifiers::gigw_matrix::non_union_hosts_sha256(),
+                            ),
+                        ])
                     })
                     .as_str(),
             )
         }
-        "R1" => Some(cached_sha!(include_str!(
-            "../../aiwatchdogs-verifiers/src/reading_verifier.rs"
-        ))),
+        "R1" => {
+            static HASH: OnceLock<String> = OnceLock::new();
+            Some(
+                HASH.get_or_init(|| source_digest(&READING_SOURCES))
+                    .as_str(),
+            )
+        }
         _ => None,
     }
 }
 
+fn source_digest(sources: &[(&str, &str)]) -> String {
+    let mut hasher = Sha256::new();
+    for (path, src) in sources {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(src.as_bytes());
+        hasher.update(b"\0");
+    }
+    hex::encode(hasher.finalize())
+}
+
+// These rules are compiled into the engines and verifiers, independently of
+// the data in each project manifest. Keep the two inputs distinguishable.
+fn projects_source_sha256() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        source_digest(&[
+            (
+                "police.rs",
+                include_str!("../../aiwatchdogs-projects/src/police.rs"),
+            ),
+            (
+                "reading.rs",
+                include_str!("../../aiwatchdogs-projects/src/reading.rs"),
+            ),
+            (
+                "reading/bundle.rs",
+                include_str!("../../aiwatchdogs-projects/src/reading/bundle.rs"),
+            ),
+            (
+                "redos.rs",
+                include_str!("../../aiwatchdogs-projects/src/redos.rs"),
+            ),
+            (
+                "schema.rs",
+                include_str!("../../aiwatchdogs-projects/src/schema.rs"),
+            ),
+            (
+                "udise.rs",
+                include_str!("../../aiwatchdogs-projects/src/udise.rs"),
+            ),
+        ])
+    })
+    .as_str()
+}
+
+const READING_SOURCES: [(&str, &str); 2] = [
+    (
+        "reading_verifier.rs",
+        include_str!("../../aiwatchdogs-verifiers/src/reading_verifier.rs"),
+    ),
+    (
+        "reading_verifier/eci.rs",
+        include_str!("../../aiwatchdogs-verifiers/src/reading_verifier/eci.rs"),
+    ),
+];
+
 fn verifiers_source_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
-        let mut hasher = Sha256::new();
-        for (path, src) in [
+        source_digest(&[
             (
                 "lib.rs",
                 include_str!("../../aiwatchdogs-verifiers/src/lib.rs"),
@@ -296,38 +353,79 @@ fn verifiers_source_sha256() -> &'static str {
                 include_str!("../../aiwatchdogs-verifiers/src/gigw_matrix.rs"),
             ),
             (
-                "reading_verifier.rs",
-                include_str!("../../aiwatchdogs-verifiers/src/reading_verifier.rs"),
+                "reading_verifier.sha256",
+                engine_module_sha256("R1").expect("R1 module"),
             ),
             (
                 "swarm_verifier.rs",
                 include_str!("../../aiwatchdogs-verifiers/src/swarm_verifier.rs"),
             ),
-        ] {
-            hasher.update(path.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(src.as_bytes());
-            hasher.update(b"\0");
-        }
-        hex::encode(hasher.finalize())
+            (
+                "website_directory.rs",
+                include_str!("../../aiwatchdogs-verifiers/src/website_directory.rs"),
+            ),
+            (
+                "../build.rs",
+                include_str!("../../aiwatchdogs-verifiers/build.rs"),
+            ),
+        ])
     })
     .as_str()
+}
+
+// Cargo can resolve a new shared protocol revision without changing its
+// version. Restrict this input to the resolved package identity fields
+// (name, version, source, checksum) so unrelated workspace dependency updates
+// that re-disambiguate `dependencies = [...]` cannot invalidate peer checks.
+// If Cargo changes the lockfile format, retain provenance by falling back to
+// the complete lock.
+fn protocol_dependency_digest(lock: &str) -> String {
+    let lock = lock.replace("\r\n", "\n");
+    let mut packages: Vec<String> = Vec::new();
+    for section in lock.split("[[package]]").skip(1) {
+        let mut identity: Vec<&str> = Vec::new();
+        let mut is_protocol = false;
+        for raw_line in section.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('[') {
+                break;
+            }
+            if line == r#"name = "crowdsourcecompute""# {
+                is_protocol = true;
+            }
+            if line.starts_with("name = ")
+                || line.starts_with("version = ")
+                || line.starts_with("source = ")
+                || line.starts_with("checksum = ")
+            {
+                identity.push(line);
+            }
+        }
+        if is_protocol && identity.len() >= 2 {
+            packages.push(identity.join("\n"));
+        }
+    }
+    if packages.is_empty() {
+        compute_sha256(lock.as_bytes())
+    } else {
+        packages.sort();
+        compute_sha256(packages.join("\n\n").as_bytes())
+    }
+}
+
+fn protocol_dependency_sha256() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| protocol_dependency_digest(include_str!("../../../Cargo.lock")))
+        .as_str()
 }
 
 fn registry_source_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
-        let mut hasher = Sha256::new();
-        for (path, src) in [
+        source_digest(&[
             ("registry.rs", include_str!("registry.rs")),
             ("lib.rs", include_str!("lib.rs")),
-        ] {
-            hasher.update(path.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(src.as_bytes());
-            hasher.update(b"\0");
-        }
-        hex::encode(hasher.finalize())
+        ])
     })
     .as_str()
 }
@@ -587,6 +685,51 @@ pub(crate) fn secondary_document_role(
     valid_roles.contains(&role.as_str()).then_some(role)
 }
 
+/// Full date and timestamp formats used in public tenders and scheme exports.
+/// Offset timestamps follow the same India-time conversion as reporting dates.
+pub(crate) fn parse_portal_date(val: Option<&Value>) -> Option<chrono::NaiveDate> {
+    parse_portal_datetime(val).map(|dt| dt.date())
+}
+
+/// Keep sub-day precision for elapsed bid windows. Date-only values
+/// represent local midnight. A malformed timestamp cannot fall back to
+/// a valid date prefix.
+pub(crate) fn parse_portal_datetime(val: Option<&Value>) -> Option<chrono::NaiveDateTime> {
+    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
+    let raw = val?.as_str()?.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw)
+        .or_else(|_| DateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f%z"))
+    {
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60)?;
+        return dt.naive_utc().checked_add_offset(ist);
+    }
+    for fmt in [
+        "%Y-%m-%d", "%d-%b-%Y", "%d/%b/%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d",
+    ] {
+        if let Ok(date) = NaiveDate::parse_from_str(raw, fmt) {
+            return date.and_hms_opt(0, 0, 0);
+        }
+    }
+    [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M",
+        "%d-%b-%Y %I:%M %p",
+        "%d-%b-%Y %H:%M",
+        "%d/%b/%Y %I:%M %p",
+        "%d/%b/%Y %H:%M",
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+    ]
+    .iter()
+    .find_map(|fmt| NaiveDateTime::parse_from_str(raw, fmt).ok())
+}
+
 pub(crate) fn normalize_as_of_date_val(val: Option<&Value>) -> Option<String> {
     parse_reporting_date(val?.as_str()?).map(|date| date.to_string())
 }
@@ -749,12 +892,20 @@ pub fn get_engine_fingerprint(
     );
     core_map.insert("core_sha256".into(), Value::String(core_sha256.to_string()));
     core_map.insert(
+        "projects_sha256".into(),
+        Value::String(projects_source_sha256().to_string()),
+    );
+    core_map.insert(
         "connectors_sha256".into(),
         Value::String(connectors_sha256.to_string()),
     );
     core_map.insert(
         "verifiers_sha256".into(),
         Value::String(verifiers_sha256.to_string()),
+    );
+    core_map.insert(
+        "crowdsourcecompute_sha256".into(),
+        Value::String(protocol_dependency_sha256().to_string()),
     );
     core_map.insert("config_hash".into(), Value::String(config_hash));
     core_map.insert(
@@ -1557,6 +1708,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_the_protocol_dependency_pin_affects_its_digest() {
+        let pinned = include_str!("../../../Cargo.lock");
+        let hash = protocol_dependency_digest(pinned);
+        assert_ne!(hash, compute_sha256(pinned.as_bytes()));
+        assert_eq!(
+            hash,
+            protocol_dependency_digest(&pinned.replace('\n', "\r\n"))
+        );
+        let edited = pinned.replace(
+            "crowdsourcecompute.git?rev=",
+            "crowdsourcecompute.git?rev=other",
+        );
+        assert_ne!(hash, protocol_dependency_digest(&edited));
+        let unrelated =
+            format!("{pinned}\n[[package]]\nname = \"unrelated\"\nversion = \"0.1.0\"\n");
+        assert_eq!(hash, protocol_dependency_digest(&unrelated));
+        // Unrelated workspace dep disambiguation inside crowdsourcecompute's dependencies
+        // array or trailing non-package TOML tables must not churn the protocol digest.
+        let disambiguated_deps = pinned.replace("\"base64 0.22.1\"", "\"base64\"");
+        assert_ne!(disambiguated_deps, pinned);
+        assert_eq!(hash, protocol_dependency_digest(&disambiguated_deps));
+        let trailing_table = format!("{pinned}\n[metadata]\nfoo = \"bar\"\n");
+        assert_eq!(hash, protocol_dependency_digest(&trailing_table));
+        let unknown = "unrecognized lock format";
+        assert_eq!(
+            protocol_dependency_digest(unknown),
+            compute_sha256(unknown.as_bytes())
+        );
+    }
+
+    #[test]
     fn list_engines_returns_all_19_and_supported_matches_17() {
         let engines = list_engines();
         assert_eq!(
@@ -1572,6 +1754,39 @@ mod tests {
         assert!(!is_supported_methodology("W1"));
         assert!(!is_supported_methodology("R1"));
         assert!(!is_supported_methodology("UNKNOWN"));
+    }
+
+    #[test]
+    fn portal_timestamps_must_be_valid_in_full() {
+        for bad in [
+            "2024-03-31Tbad",
+            "2024-03-31T24:99",
+            "2024-03-31T00:00:00+65:20",
+            "2024-03-31T",
+            "31-Mar-2024Tunknown",
+            "2024-03-31 25:99",
+        ] {
+            assert_eq!(parse_portal_date(Some(&json!(bad))), None, "{bad}");
+        }
+        for good in [
+            "2024-03-31T18:30:00Z",
+            "2024-03-31T18:30:00z",
+            "2024-03-31T18:30:00+0000",
+            "2024/04/01 01:30:45",
+            "2024-04-01T00:00",
+            "2024-04-01 00:00:00.125",
+            "01-Apr-2024",
+            "01/Apr/2024",
+            "01-Apr-2024 12:00 AM",
+            "01/04/2024 10:10",
+            "2024/04/01",
+        ] {
+            assert_eq!(
+                parse_portal_date(Some(&json!(good))),
+                chrono::NaiveDate::from_ymd_opt(2024, 4, 1),
+                "{good}"
+            );
+        }
     }
 
     #[test]
@@ -2193,13 +2408,14 @@ mod tests {
             );
         }
         let r1_fp = get_engine_fingerprint("R1", &Context::new(), None).expect("R1 fp");
-        let reading_verifier_sha = compute_sha256(
-            include_str!("../../aiwatchdogs-verifiers/src/reading_verifier.rs").as_bytes(),
-        );
         assert_eq!(
-            r1_fp["engine_module_sha256"].as_str(),
-            Some(reading_verifier_sha.as_str()),
-            "R1 engine_module_sha256 must hash reading_verifier.rs, not reproduce_suite.rs"
+            r1_fp["engine_module_sha256"],
+            source_digest(&READING_SOURCES),
+            "R1 must include the ECI table reader"
+        );
+        assert_ne!(
+            r1_fp["engine_module_sha256"],
+            source_digest(&READING_SOURCES[..1])
         );
         let w1_fp = get_engine_fingerprint("W1", &Context::new(), None).expect("W1 fp");
         let gov_pages_only_sha = compute_sha256(include_str!("gov_pages.rs").as_bytes());

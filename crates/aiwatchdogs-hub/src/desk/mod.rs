@@ -32,7 +32,7 @@ use aiwatchdogs_core::safety::{
     unseal_registration_token_with_key, validate_safe_http_url_opts,
     validate_strict_single_line_text, verify_token_digest, MAX_VALUE_PII_DEPTH,
 };
-use aiwatchdogs_core::usage::{merge_usage_layers, public_usage, tokens_used, UsageReport};
+use aiwatchdogs_core::usage::{public_usage, tokens_used, UsageReport};
 use aiwatchdogs_projects::{
     filter_completed_ub_payload, former_slugs, is_hub_spawned_task, list_project_headers,
     project_mission_id, project_task_id, try_fingerprint_and_headers, try_load_projects,
@@ -138,17 +138,7 @@ pub const GRAVEYARD_FINDING_STATUSES: &[&str] = &[
     "editorial_review",
 ];
 
-pub const PEER_VERIFY_BLOCKED_FINDING_STATUSES: &[&str] = &[
-    "quarantined",
-    "retracted",
-    "retracted_false_positive",
-    "under_review",
-    "under_editorial_review",
-    "editorial_review",
-    "disputed",
-    "cleared",
-    "resolved_explained",
-];
+pub use aiwatchdogs_core::constants::PEER_VERIFY_BLOCKED_FINDING_STATUSES;
 
 pub(crate) const VERIFIED_FINDING_STATUSES_SQL: &str =
     "('verified', 'rti_filed', 'corrected', 'official_response_logged')";
@@ -169,6 +159,7 @@ mod leases;
 mod reads;
 mod submit;
 mod treasury;
+mod union_budget;
 mod visuals;
 mod website;
 

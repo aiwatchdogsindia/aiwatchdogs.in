@@ -212,7 +212,10 @@ export interface VisualBudgetDivergence {
   entity_name: string;
   title: string;
   pct_difference: number | null;
-  monetary_exposure_inr_cr: number;
+  threshold_pct?: number | null;
+  compare?: string | null;
+  monetary_exposure_inr?: number | null;
+  monetary_exposure_inr_cr?: number;
   status: string;
   severity: string;
   fiscal_year: string;
@@ -224,6 +227,8 @@ export interface VisualBudgetAudit {
   peer_review_count: number;
   cleared_count: number;
   disputed_count: number;
+  total_exposure_inr?: number | null;
+  verified_exposure_inr?: number | null;
   total_exposure_inr_cr: number;
   verified_exposure_inr_cr?: number;
   top_divergences: VisualBudgetDivergence[];
@@ -364,7 +369,9 @@ export interface VisualUnionBudgetLead {
   below_estimate_pct: number | null;
   revised_cut_pct?: number | null;
   /** 'actual_vs_budget_estimate' | 'revised_vs_budget_estimate'. */
-  compare: string;
+  compare: string | null;
+  actual_printed?: boolean | null;
+  revised_printed?: boolean | null;
   /** Why actuals were not compared ('not_published' | 'unmatched'), or null when actuals were compared. */
   actuals_reason?: 'not_published' | 'unmatched' | null;
 }
@@ -376,6 +383,12 @@ export interface VisualUnionBudget {
   alone_from_crore: number;
   set_size: number;
   statements: number;
+  reading_tasks?: number;
+  readings_done?: number;
+  readings_claimed?: number;
+  actual_shortfall_cr?: number;
+  revised_cut_cr?: number;
+  other_shortfall_cr?: number;
   financial_years: string[];
   generated_on: string;
   leads: number;

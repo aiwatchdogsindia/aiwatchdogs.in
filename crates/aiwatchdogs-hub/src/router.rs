@@ -1796,22 +1796,17 @@ async fn api_website_batch_csv(
     if !website_batch_filename_re().is_match(&filename) {
         return Err(HubError::not_found("Batch manifest not found"));
     }
-    let expected_dir =
-        tokio::fs::canonicalize(state.projects_dir.join("gov-in-public-information"))
-            .await
-            .map_err(|_| HubError::not_found("Batch manifest not found"))?;
-    let batch_path = tokio::fs::canonicalize(expected_dir.join(&filename))
-        .await
-        .map_err(|_| HubError::not_found("Batch manifest not found"))?;
-    let meta = tokio::fs::metadata(&batch_path)
-        .await
-        .map_err(|_| HubError::not_found("Batch manifest not found"))?;
-    if batch_path.parent() != Some(expected_dir.as_path()) || !meta.is_file() {
-        return Err(HubError::not_found("Batch manifest not found"));
-    }
-    let bytes = tokio::fs::read(&batch_path)
-        .await
-        .map_err(|_| HubError::not_found("Batch manifest not found"))?;
+    let projects_dir = state.projects_dir.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        aiwatchdogs_projects::catalog::read_website_batch_file(
+            &projects_dir,
+            "gov-in-public-information",
+            &filename,
+        )
+    })
+    .await
+    .map_err(|_| HubError::internal("Batch loader unavailable"))?
+    .map_err(|_| HubError::not_found("Batch manifest not found"))?;
     let mut h = HeaderMap::new();
     h.insert(
         header::CONTENT_TYPE,
