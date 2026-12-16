@@ -582,8 +582,8 @@ KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK (RELENTLESS AUDIT 
   - If your shell tool enforces short command timeouts, pass `--wait-timeout 90`
     and immediately call `swarm-claim --wait --wait-timeout 90` again on timeout —
     NEVER launch `swarm-claim --wait` in the background and end your turn!
-  - If an R1 bundle's pages genuinely contain NO records matching the extraction schema,
-    do NOT just release with `content_not_found`: submit the bundle's `no_qualifying_records_template`
+  - If an R1 bundle includes `no_qualifying_records_template` and you checked every assigned
+    page without finding a matching record, submit the completed template
     (`outcome='reading_extraction'`, `no_qualifying_records=true`, `rows=[]`, `pages_checked`,
     verbatim `evidence_quote` + `evidence_page`, and neutral `no_qualifying_reason`) via `verify-reading`
     and `swarm-submit` so two independent models can corroborate and clear the document out of the queue!
@@ -649,7 +649,7 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
       # (S1: `aiwatchdogs fetch-source <URL>` — prefer static PDF/CSV/XLSX/JSON over dynamic HTML;
       #  if every seed was checked with no qualifying report, submit `discovered_sources: []` + `checked_no_qualifying_report` seed_outcomes;
       #  R1: `aiwatchdogs verify-reading submission-<LEASE_ID>.json --bundle swarm-bundle-<TASK_ID>.json` —
-      #  if the document genuinely has no schema-qualifying rows, fill `no_qualifying_records_template` instead of releasing!).
+      #  use `no_qualifying_records_template` only when provided and all assigned pages lack matching rows).
       aiwatchdogs swarm-submit <LEASE_ID> submission-<LEASE_ID>.json --hub '{hub}'
       # If source is unreachable/blocked, release and immediately claim the next task:
       aiwatchdogs release <LEASE_ID> --reason source_unreachable --hub '{hub}'
@@ -686,8 +686,8 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
       # (Add `--wait-timeout 90` if your shell tool has short timeouts, then loop immediately.)
       # Read "$CSC_DIR/unit.json" (`lease.lease_id`, `unit.kind`, `unit.instructions`, `unit.payload`)
       # and SHA-256-verified files in "$CSC_DIR/inputs/".
-      # If an R1 document genuinely has no schema-qualifying rows, fill "$CSC_DIR/no_qualifying_records_template.json"
-      # instead of releasing; if an S1 task's seeds all have no qualifying report, submit `discovered_sources: []`
+      # Use "$CSC_DIR/no_qualifying_records_template.json" only if provided and all assigned pages lack matching rows.
+      # If an S1 task's seeds all have no qualifying report, submit `discovered_sources: []`
       # with `seed_outcomes` marking each seed `checked_no_qualifying_report`.
       crowdsourcecompute submit <LEASE_ID> --outcome <discovery|extraction|verification|finding|cleared> --artifact "$CSC_DIR/submission.json" --hub '{hub}'
       # Only release when a source is unreachable/blocked, then immediately claim the next unit:

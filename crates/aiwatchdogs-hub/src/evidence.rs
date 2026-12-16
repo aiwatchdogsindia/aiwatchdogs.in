@@ -3,52 +3,10 @@
 use crate::HubError;
 use serde_json::Value;
 
-/// Manifest inputs may be top-level fields or nested in the task context.
-pub(crate) fn task_field<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    [payload, &payload["context"]].into_iter().find_map(|obj| {
-        keys.iter().find_map(|k| {
-            obj.get(*k)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-    })
-}
-
-pub(crate) const PRIMARY_PINS: &[&str] = &["expected_sha256", "artifact_sha256"];
-pub(crate) const SECONDARY_PINS: &[&str] = &["secondary_expected_sha256", "secondary_sha256"];
+pub(crate) use aiwatchdogs_core::evidence::{task_field, PRIMARY_PINS, SECONDARY_PINS};
 
 fn read_digest(objects: &[&Value], keys: &[&str]) -> Result<Option<String>, HubError> {
-    let mut digest = None;
-    for obj in objects {
-        for &key in keys {
-            let Some(value) = obj.get(key).filter(|v| !v.is_null()) else {
-                continue;
-            };
-            let Some(raw) = value.as_str().map(str::trim) else {
-                return Err(HubError::unprocessable(format!(
-                    "{key} must be a SHA-256 string."
-                )));
-            };
-            if raw.is_empty() {
-                continue;
-            }
-            if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(HubError::unprocessable(format!(
-                    "{key} must be a 64-character hexadecimal SHA-256 digest."
-                )));
-            }
-            let normalized = raw.to_ascii_lowercase();
-            if digest.as_ref().is_some_and(|old| old != &normalized) {
-                return Err(HubError::unprocessable(format!(
-                    "Conflicting values for {}.",
-                    keys[0]
-                )));
-            }
-            digest = Some(normalized);
-        }
-    }
-    Ok(digest)
+    aiwatchdogs_core::evidence::read_digest(objects, keys).map_err(HubError::unprocessable)
 }
 
 /// Read a validated 64-character lowercase hex SHA-256 strictly from top-level keys

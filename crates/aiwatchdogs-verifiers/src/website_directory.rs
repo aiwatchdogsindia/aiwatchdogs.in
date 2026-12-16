@@ -23,6 +23,40 @@ pub fn website_domain_header(name: &str) -> bool {
         .any(|key| name.trim().eq_ignore_ascii_case(key))
 }
 
+/// A report treats bare and www variants as one observation, but the
+/// exact hostname in the assignment determines what the worker must visit.
+#[derive(Default)]
+pub(crate) struct WebsiteHosts {
+    domains: HashSet<String>,
+    distinct: HashSet<String>,
+}
+
+impl WebsiteHosts {
+    pub(crate) fn insert(&mut self, raw: &str, record: usize) -> Result<(), String> {
+        let domain = normalize_website_domain(raw);
+        if !is_valid_gov_domain(&domain) {
+            return Err(format!(
+                "Invalid or missing website host at record {record}"
+            ));
+        }
+        if !self
+            .distinct
+            .insert(domain.strip_prefix("www.").unwrap_or(&domain).to_owned())
+        {
+            return Err(format!("Repeated website host at record {record}"));
+        }
+        self.domains.insert(domain);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<HashSet<String>, String> {
+        if self.domains.is_empty() {
+            return Err("Website batch contained zero domains".into());
+        }
+        Ok(self.domains)
+    }
+}
+
 /// Read the same assigned hosts in the CLI and the hub. Accept the historical
 /// headerless first column as well as a named column in any position.
 pub fn website_batch_domains(bytes: &[u8]) -> Result<HashSet<String>, String> {
@@ -32,8 +66,7 @@ pub fn website_batch_domains(bytes: &[u8]) -> Result<HashSet<String>, String> {
         .flexible(true)
         .trim(csv::Trim::All)
         .from_reader(text.trim_start_matches('\u{feff}').trim_start().as_bytes());
-    let mut domains = HashSet::new();
-    let mut distinct = HashSet::new();
+    let mut hosts = WebsiteHosts::default();
     let mut column = None;
     for (index, record) in reader.records().enumerate() {
         let row = record.map_err(|e| format!("Invalid website batch CSV: {e}"))?;
@@ -60,23 +93,9 @@ pub fn website_batch_domains(bytes: &[u8]) -> Result<HashSet<String>, String> {
             }
             column = Some(0);
         }
-        let domain = normalize_website_domain(row.get(column.unwrap_or_default()).unwrap_or(""));
-        if !is_valid_gov_domain(&domain) {
-            return Err(format!(
-                "Invalid or missing website host at record {}",
-                index + 1
-            ));
-        }
-        // Report validation treats www and bare variants as a single observation.
-        if !distinct.insert(domain.strip_prefix("www.").unwrap_or(&domain).to_owned()) {
-            return Err(format!("Repeated website host at record {}", index + 1));
-        }
-        domains.insert(domain);
+        hosts.insert(row.get(column.unwrap_or_default()).unwrap_or(""), index + 1)?;
     }
-    if domains.is_empty() {
-        return Err("Website batch contained zero domains".into());
-    }
-    Ok(domains)
+    hosts.finish()
 }
 
 /// Return true if `domain` is a valid lowercase `.gov.in` or `.nic.in` hostname (<= 253 chars).

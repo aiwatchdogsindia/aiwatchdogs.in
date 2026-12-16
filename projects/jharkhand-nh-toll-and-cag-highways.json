@@ -52,7 +52,7 @@
       "title": "Find CAG highway cost and delay findings",
       "instructions": "Find English CAG audit PDFs with quantified cost findings on Jharkhand NH-18/NH-33/NH-2 corridors. Fingerprint official URLs with `aiwatchdogs fetch-source '<PDF_URL>'`. Only for PDF links published by CAG on its exact CDN host, use `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`. Submit the URL and SHA-256; no login or CAPTCHA.",
       "dataset_key": "jh-nh-cag-discover-sources",
-      "financial_quantity_type": "not_applicable",
+      "financial_quantity_type": "cag_report_monetary_figures",
       "estimated_tokens": 200000,
       "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
       "payload": {
@@ -90,7 +90,11 @@
               ],
               "min_rows": 1,
               "spawn_cross_check": true
-            }
+            },
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ]
           }
         }
       }
@@ -102,7 +106,7 @@
       "title": "Find CAG toll collection and compliance findings",
       "instructions": "Find official CAG audit PDFs with quantified Jharkhand toll observations. Fingerprint official URLs with `aiwatchdogs fetch-source '<PDF_URL>'`. Only for PDF links published by CAG on its exact CDN host, use `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`. Submit the URL and SHA-256; no login or CAPTCHA.",
       "dataset_key": "jh-nh-cag-toll-findings",
-      "financial_quantity_type": "not_applicable",
+      "financial_quantity_type": "cag_report_monetary_figures",
       "estimated_tokens": 200000,
       "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
       "payload": {
@@ -140,7 +144,11 @@
               ],
               "min_rows": 1,
               "spawn_cross_check": true
-            }
+            },
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ]
           }
         }
       }

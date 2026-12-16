@@ -77,38 +77,53 @@ fn repo_projects_dir() -> PathBuf {
     repo_root().join("projects")
 }
 
-/// Build a tiny, valid, pure-ASCII PDF 1.4 containing `text` on page 1 so PDF parsers extract it cleanly.
-fn build_minimal_pdf(text: &str) -> Vec<u8> {
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)");
-    let stream_body = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
-    let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
-    let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
-    let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n";
-    let obj4 = format!(
-        "4 0 obj\n<< /Length {} >>\nstream\n{stream_body}\nendstream\nendobj\n",
-        stream_body.len()
-    );
-    let obj5 = "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n";
-
-    let mut pdf = Vec::new();
-    pdf.extend_from_slice(b"%PDF-1.4\n");
-    let mut offsets = Vec::new();
-    for obj in [obj1, obj2, obj3, obj4.as_str(), obj5] {
+/// Build a PDF 1.4 with one text stream per page for native CLI tests.
+fn build_pdf(pages: &[&str]) -> Vec<u8> {
+    let font_id = 3 + 2 * pages.len();
+    let kids = (3..3 + pages.len())
+        .map(|id| format!("{id} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()),
+    ];
+    for idx in 0..pages.len() {
+        let stream_id = 3 + pages.len() + idx;
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {stream_id} 0 R /Resources << /Font << /F1 {font_id} 0 R >> >> >>"));
+    }
+    for text in pages {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let body = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{body}\nendstream",
+            body.len()
+        ));
+    }
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned());
+    let size = objects.len() + 1;
+    let mut pdf = "%PDF-1.4\n".to_owned();
+    let mut offsets = vec![];
+    for (i, body) in objects.iter().enumerate() {
         offsets.push(pdf.len());
-        pdf.extend_from_slice(obj.as_bytes());
+        pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
     }
-    let xref_offset = pdf.len();
-    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
-    for off in offsets {
-        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    let xref = pdf.len();
+    pdf.push_str(&format!("xref\n0 {size}\n0000000000 65535 f \n"));
+    for offset in offsets {
+        pdf.push_str(&format!("{offset:010} 00000 n \n"));
     }
-    pdf.extend_from_slice(
-        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
-    );
-    pdf
+    pdf.push_str(&format!(
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    ));
+    pdf.into_bytes()
+}
+
+fn build_minimal_pdf(text: &str) -> Vec<u8> {
+    build_pdf(&[text])
 }
 
 /// Build an M1 CSV that deterministically triggers a high-confidence single-bidder concentration lead.
@@ -596,6 +611,130 @@ fn verify_reading_enforces_pdf_sha256_and_parses_pdf_strictly() {
     );
     let parsed: Value = serde_json::from_str(&ok_out).expect("json");
     assert_eq!(parsed["accepted"], true);
+
+    // A matching CLI flag and PDF cannot override a different bundled source.
+    let mut bundle: Value = serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
+    bundle["document_sha256"] = json!(wrong_sha);
+    fs::write(&bundle_path, bundle.to_string()).unwrap();
+    let conflict = Command::new(cli_bin())
+        .arg("verify-reading")
+        .arg(&sub_path)
+        .arg("--bundle")
+        .arg(&bundle_path)
+        .arg("--pdf")
+        .arg(&pdf_path)
+        .args(["--sha256", &good_sha])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("SHA-256 mismatch"));
+
+    bundle["document_sha256"] = json!(good_sha.to_ascii_uppercase());
+    let verify = |data: &Value| {
+        fs::write(&bundle_path, data.to_string()).unwrap();
+        Command::new(cli_bin())
+            .arg("verify-reading")
+            .arg(&sub_path)
+            .arg("--bundle")
+            .arg(&bundle_path)
+            .args(["--sha256", &good_sha])
+            .output()
+            .unwrap()
+    };
+    assert!(verify(&bundle).status.success());
+    for invalid in [
+        json!([]),
+        json!({"0":"zero"}),
+        json!({"1":false}),
+        json!({"1":"text","01":"other"}),
+    ] {
+        bundle["page_texts"] = invalid;
+        assert!(!verify(&bundle).status.success(), "{bundle}");
+    }
+    bundle["page_texts"] = json!({});
+    bundle["reading_context"]["require_text_verification"] = json!(true);
+    assert!(!verify(&bundle).status.success());
+    bundle["page_texts"] =
+        json!({"1":"Demand 10 Health Scheme Revenue 100.00 Capital 50.00 Total 150.00"});
+    assert!(verify(&bundle).status.success());
+}
+
+#[test]
+fn verify_reading_checks_evidence_near_the_end_of_a_280_page_pdf() {
+    let tmp = TempDir::new().unwrap();
+    let mut pages = vec!["Public records and administrative notes"; 280];
+    pages[278] = "District A registered 125 entries";
+    let bytes = build_pdf(&pages);
+    let sha = compute_sha256(&bytes);
+    let pdf = tmp.path().join("source.pdf");
+    let bundle = tmp.path().join("bundle.json");
+    let submission = tmp.path().join("rows.json");
+    fs::write(&pdf, bytes).unwrap();
+    fs::write(
+        &bundle,
+        json!({
+            "document_sha256":sha,"reading_context":{
+                "document_type":"public_record","page_count":280,"table_pages":[279,280],
+                "required_fields":["label","entries"],"numeric_fields":["entries"],
+                "require_text_verification":true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &submission,
+        json!({
+            "document_sha256":sha,"page":279,
+            "rows":[{"page":279,"label":"District A","entries":125,"verbatim_quote":pages[278]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = Command::new(cli_bin())
+        .arg("verify-reading")
+        .arg(&submission)
+        .arg("--bundle")
+        .arg(&bundle)
+        .arg("--pdf")
+        .arg(&pdf)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let original: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
+    for (key, value) in [
+        ("target_pages", json!([280])),
+        ("table_pages", json!([280, 280])),
+        ("page_count", json!(278)),
+        ("target_pages", json!([279, "bad"])),
+    ] {
+        let mut data = original.clone();
+        data["reading_context"][key] = value;
+        data["page_texts"] = json!({"279":pages[278]});
+        fs::write(&bundle, data.to_string()).unwrap();
+        let mut command = Command::new(cli_bin());
+        command
+            .arg("verify-reading")
+            .arg(&submission)
+            .arg("--bundle")
+            .arg(&bundle);
+        assert!(!command.output().unwrap().status.success(), "{key}");
+        assert!(
+            !command
+                .arg("--pdf")
+                .arg(&pdf)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "{key} with PDF"
+        );
+    }
 }
 
 #[test]
@@ -1631,6 +1770,36 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
         "D-47 bare --out bundle.json must be written into CWD"
     );
 
+    // A one-shot heartbeat exits immediately. It must not register itself
+    // as a daemon owner whose death would cause recovery to release this lease.
+    let bundle: serde_json::Value = serde_json::from_slice(
+        &fs::read(work_cwd.join("bundle.json")).expect("manual reading bundle"),
+    )
+    .unwrap();
+    let lid = bundle["lease_id"].as_str().expect("lease ID").to_owned();
+    let heartbeat = {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args(["heartbeat", &lid, "--hub", &hu, "--progress", "10"])
+                .output()
+                .expect("one-shot heartbeat")
+        })
+        .await
+        .expect("heartbeat blocking")
+    };
+    assert!(
+        heartbeat.status.success(),
+        "heartbeat failed: {}",
+        String::from_utf8_lossy(&heartbeat.stderr)
+    );
+
+    assert!(!cfg_file.with_extension("json.lease").exists());
+    let lease_dir = cfg_file.parent().unwrap().join(".leases");
+    assert!(!lease_dir.exists() || fs::read_dir(&lease_dir).unwrap().next().is_none());
+
     // D-18: Starting `aiwatchdogs run` MUST NOT auto-release the manual `read-claim` lease!
     let run_out = {
         let hu = hub_url.clone();
@@ -1700,6 +1869,45 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
         String::from_utf8_lossy(&usage_out.stderr)
     );
 
+    let reported: Value = serde_json::from_slice(&usage_out.stdout).unwrap();
+    assert_eq!(reported["task_ids_reported"], 1);
+    assert_eq!(reported["responses"][0]["reported_tokens"], 720);
+
+    // The hub may return HTTP 200 after matching only part of the batch.
+    for (ids, requested, updated) in [
+        ("tsk-missing", 1, 0),
+        ("tsk-r1-manual,tsk-missing,tsk-r1-manual", 2, 1),
+    ] {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args([
+                    "report-usage",
+                    "--hub",
+                    &hu,
+                    "--task-ids",
+                    ids,
+                    "--iterations",
+                    "2",
+                ])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            !output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["task_ids_requested"], requested);
+        assert_eq!(result["task_ids_reported"], updated);
+        assert_eq!(result["responses"][0]["updated"], updated);
+    }
+
     // D-46: Targeted `--task-id` run on nonexistent task MUST exit non-zero!
     let missing_target = {
         let hu = hub_url.clone();
@@ -1755,48 +1963,6 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
     data_handle.abort();
 }
 
-/// Build a 2-page PDF 1.4 where page 1 contains `p1` and page 2 contains `p2`.
-fn build_two_page_pdf(p1: &str, p2: &str) -> Vec<u8> {
-    let esc = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace('(', "\\(")
-            .replace(')', "\\)")
-    };
-    let s1 = format!("BT /F1 12 Tf 72 720 Td ({}) Tj ET", esc(p1));
-    let s2 = format!("BT /F1 12 Tf 72 720 Td ({}) Tj ET", esc(p2));
-    let o1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string();
-    let o2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n".to_string();
-    let o3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n".to_string();
-    let o4 = "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n".to_string();
-    let o5 = format!(
-        "5 0 obj\n<< /Length {} >>\nstream\n{s1}\nendstream\nendobj\n",
-        s1.len()
-    );
-    let o6 = format!(
-        "6 0 obj\n<< /Length {} >>\nstream\n{s2}\nendstream\nendobj\n",
-        s2.len()
-    );
-    let o7 =
-        "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string();
-
-    let mut pdf = Vec::new();
-    pdf.extend_from_slice(b"%PDF-1.4\n");
-    let mut offsets = Vec::new();
-    for obj in [o1, o2, o3, o4, o5, o6, o7] {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(obj.as_bytes());
-    }
-    let xref_offset = pdf.len();
-    pdf.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
-    for off in offsets {
-        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
-    );
-    pdf
-}
-
 fn valid_w1_observation(domain: &str) -> Value {
     let mut checks = serde_json::Map::new();
     for &(k, _, _, _, _) in aiwatchdogs_engines::gigw_matrix::W1_CHECK_SPECS {
@@ -1815,6 +1981,111 @@ fn valid_w1_observation(domain: &str) -> Value {
         "pages": [format!("https://{domain}/")],
         "checks": Value::Object(checks)
     })
+}
+
+#[test]
+fn protocol_exec_checks_worker_ids_before_writing_results() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("unit.json");
+    for (worker_unit, worker_lease, declared_lease, success) in [
+        ("unit-1", "lease-1", "lease-1", true),
+        ("unit-1", "lease-1", "  ", true),
+        ("wrong", "lease-1", "lease-1", false),
+        ("unit-1", "wrong", "lease-1", false),
+    ] {
+        let result = tmp.path().join(format!(
+            "{worker_unit}-{worker_lease}-{}.json",
+            declared_lease.len()
+        ));
+        let doc = json!({"lease":{"lease_id":declared_lease,"unit_id":"unit-1"},
+            "unit":{"id":"unit-1","program":"R1","kind":"extract"}});
+        fs::write(&path, doc.to_string()).unwrap();
+        let output = Command::new(cli_bin())
+            .arg("protocol-exec")
+            .env("CSC_UNIT_PATH", &path)
+            .env("CSC_OUTPUT_PATH", &result)
+            .env("CSC_UNIT_ID", worker_unit)
+            .env("CSC_LEASE_ID", worker_lease)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+        assert_eq!(result.exists(), success);
+        if success {
+            let release: Value = serde_json::from_slice(&fs::read(&result).unwrap()).unwrap();
+            assert_eq!(release["release_reason"], "ruleset_mismatch");
+        }
+    }
+}
+
+#[test]
+fn verify_submission_reads_a_claimed_w1_unit_and_checks_its_assignment() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("unit.json");
+    let artifact = tmp.path().join("artifact.json");
+    let project = tmp.path().join("projects/website-check");
+    fs::create_dir_all(&project).unwrap();
+    let csv = b"domain\nministry.gov.in\n";
+    fs::write(project.join("assignment.csv"), csv).unwrap();
+    let unit = json!({"id":"w1-1","program":"W1","project":"website-check",
+        "payload":{"methodology_code":"","retrieval_url":"https://example.org/assignment.csv","expected_sha256":compute_sha256(csv)}
+    });
+    let check = |claim: &Value, report: Value| {
+        fs::write(&file, claim.to_string()).unwrap();
+        fs::write(&artifact, report.to_string()).unwrap();
+        Command::new(cli_bin())
+            .args(["verify-submission", "--unit-path"])
+            .arg(&file)
+            .arg("--artifact-path")
+            .arg(&artifact)
+            .arg("--base-dir")
+            .arg(tmp.path())
+            .env_remove("CSC_OUTCOME")
+            .env_remove("CSC_PROJECT_SLUG")
+            .env_remove("CSC_SUBMISSION_PATH")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    // A project-only unit without a stage must still run the website verifier.
+    for slug in ["gov-pages", "gov-in-public-information"] {
+        let unit = json!({"id":"w1-1","project":slug,"payload":{"domains":["ministry.gov.in"]}});
+        assert!(!check(&unit, json!({})));
+        assert!(check(&unit, valid_w1_observation("ministry.gov.in")));
+    }
+    // Matching observations cannot override a different assigned project.
+    let mut inline = unit.clone();
+    inline["payload"] = json!({"hosts":["ministry.gov.in"]});
+    assert!(check(&inline, valid_w1_observation("ministry.gov.in")));
+    let wrong_project = Command::new(cli_bin())
+        .args(["verify-submission", "--unit-path"])
+        .arg(&file)
+        .arg("--artifact-path")
+        .arg(&artifact)
+        .env("CSC_PROJECT_SLUG", "another-project")
+        .env_remove("CSC_OUTCOME")
+        .env_remove("CSC_SUBMISSION_PATH")
+        .output()
+        .unwrap();
+    assert!(!wrong_project.status.success(), "{wrong_project:?}");
+    assert!(String::from_utf8_lossy(&wrong_project.stdout).contains("project"));
+    let claim = json!({"unit":unit,"lease":{"unit_id":"w1-1"}});
+    for envelope in [&unit, &claim] {
+        assert!(!check(envelope, json!({})));
+        assert!(!check(
+            envelope,
+            json!([valid_w1_observation("other.gov.in")])
+        ));
+        assert!(check(
+            envelope,
+            json!([valid_w1_observation("ministry.gov.in")])
+        ));
+        assert!(check(envelope, valid_w1_observation("ministry.gov.in")));
+    }
+    assert!(!check(
+        &json!({"unit":unit,"lease":{"unit_id":"other"}}),
+        json!([valid_w1_observation("ministry.gov.in")])
+    ));
 }
 
 #[test]
@@ -2074,10 +2345,10 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
     fs::create_dir_all(&fake_home).expect("home");
     fs::create_dir_all(&fake_xdg).expect("xdg");
 
-    let two_page_pdf = build_two_page_pdf(
+    let two_page_pdf = build_pdf(&[
         "Page 1 Cover Letter Unrelated",
         "Page 2 Demand 87 Revenue 10.00 Capital 2.00 Total 12.00",
-    );
+    ]);
     let two_page_sha = compute_sha256(&two_page_pdf);
 
     #[derive(Clone)]
@@ -2131,9 +2402,18 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
             )
             .route(
                 "/api/desk/next",
-                post(|State(s): State<StateData>| async move {
+                post(|State(s): State<StateData>, axum::Json(body):axum::Json<Value>| async move {
                     let mode = s.mode.lock().expect("m").clone();
                     let base = s.base_url.lock().expect("m").clone();
+                    if mode == "peer" || (mode == "read_only" && body["mode"] != "investigate") {
+                        return axum::Json(json!({
+                            "lease_id":"lse-r1-peer",
+                            "task":{"id":"tsk-r1-peer","task_type":"peer_verify","methodology_code":"R1",
+                              "target_finding_id":"f-r1","payload":{"finding_id":"f-r1"}},
+                            "finding_detail":{"id":"f-r1","title":"District roster discrepancy",
+                                "status":"peer_review","verifications":[],"anomaly_metrics":{"count":5}}
+                        })).into_response();
+                    }
                     if mode == "ai_waiting" {
                         let mut hdrs = HeaderMap::new();
                         hdrs.insert("x-aiw-open-ai-tasks", "3".parse().unwrap());
@@ -2316,37 +2596,30 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
 
     // F091: swarm-claim forwards context.reading target_pages=[2]/table_pages=[2] so page 1 is excluded!
     let swarm_bundle = tmp.path().join("swarm_r1.json");
-    let sc_out = {
+    let claim = |command: &'static str, bundle: PathBuf| {
         let hu = hub1_url.clone();
         let h_dir = fake_home.clone();
         let x_dir = fake_xdg.clone();
-        let sb = swarm_bundle.clone();
         tokio::task::spawn_blocking(move || {
-            Command::new(cli_bin())
-                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+            let mut cmd = Command::new(cli_bin());
+            cmd.env_remove("AIWATCHDOGS_CONFIG_PATH")
                 .env_remove("AIWATCHDOGS_API_TOKEN")
                 .env("HOME", &h_dir)
                 .env("XDG_CONFIG_HOME", &x_dir)
+                .args([command, "--hub", &hu, "--handle", "multi-user", "--out"])
+                .arg(bundle)
                 .args([
-                    "swarm-claim",
-                    "--hub",
-                    &hu,
-                    "--handle",
-                    "multi-user",
-                    "--stage",
-                    "R1",
-                    "--out",
-                    sb.to_str().expect("sb"),
                     "--allow-private-urls",
                     "--allow-insecure-source-http",
                     "--allow-insecure-http",
-                ])
-                .output()
-                .expect("swarm-claim")
+                ]);
+            if command == "swarm-claim" {
+                cmd.args(["--stage", "R1", "--max-skip-retries", "1"]);
+            }
+            cmd.output().expect("claim")
         })
-        .await
-        .expect("blocking")
     };
+    let sc_out = claim("swarm-claim", swarm_bundle.clone()).await.unwrap();
     assert!(
         sc_out.status.success(),
         "F091 swarm-claim failed:\n{}",
@@ -2361,6 +2634,32 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
         .cloned()
         .collect();
     assert_eq!(page_keys, vec!["2".to_string()]);
+
+    *st1.mode.lock().unwrap() = "peer".into();
+    let peer_path = tmp.path().join("r1_peer.json");
+    let review = claim("swarm-claim", peer_path.clone()).await.unwrap();
+    assert!(
+        review.status.success(),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    let peer: Value = serde_json::from_slice(&fs::read(peer_path).unwrap()).unwrap();
+    assert_eq!(peer["finding_to_verify"]["id"], "f-r1");
+    assert_eq!(peer["submission_template"]["outcome"], "verification");
+    assert!(peer.get("page_texts").is_none());
+
+    // A dedicated read command only accepts primary reading assignments.
+    *st1.mode.lock().unwrap() = "read_only".into();
+    let read_path = tmp.path().join("r1_read.json");
+    let read = claim("read-claim", read_path.clone()).await.unwrap();
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let primary: Value = serde_json::from_slice(&fs::read(read_path).unwrap()).unwrap();
+    assert_eq!(primary["task_id"], "tsk-r1-pages");
+    *st1.mode.lock().unwrap() = "swarm_r1".into();
 
     // F030: swarm-submit infers flat finding WITHOUT outcome/finding wrapper and refuses unknown JSON!
     let flat_finding_file = tmp.path().join("flat_finding.json");
@@ -2492,6 +2791,9 @@ async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
         .expect("blocking")
     };
     assert!(ru_out.status.success());
+    let legacy: Value = serde_json::from_slice(&ru_out.stdout).unwrap();
+    assert!(legacy["task_ids_reported"].is_null());
+    assert_eq!(legacy["task_ids_without_counts"], 1);
     {
         let usg = st1.usages.lock().expect("m");
         assert_eq!(usg.len(), 1);

@@ -1,0 +1,9 @@
+{
+  "task_id": "elps-r1-ge2024-dnh-and-dd",
+  "document_sha256": "c37c42c91fed839507580f076c7635995c630dede3b615277d4c5eeb2cd7fc46",
+  "source_url": "https://www.eci.gov.in/eci-backend/public/all_files/GE-2024-statistical-report/15-Assembly-SegmentWise-Information-Electors.pdf",
+  "pages": {
+    "266": "State: Dadra & Nagar Haveli\nand Daman & Diu\nPC:- Daman & Diu\nDAMAN 50892 46255 0 97147 8 7 0 15 10 0 10 97172 66387\nDIU 16774 20204 0 36978 24 25 0 49 2 0 2 37029 25892\nPC:- Daman & Diu 67666 66459 0 134125 32 32 0 64 12 0 12 134201 92279\nPC:- Dadar & Nagar Haveli",
+    "267": "DADRA & NAGAR HAVELI 148095 134929 0 283024 0 0 0 0 11 0 11 283035 205257\nPC:- Dadar & Nagar Haveli 148095 134929 0 283024 0 0 0 0 11 0 11 283035 205257\nDadra & Nagar Haveli and\n215761 201388 0 417149 32 32 0 64 23 0 23 417236 297536\nDaman & Diu"
+  }
+}
