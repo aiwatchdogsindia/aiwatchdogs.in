@@ -1060,7 +1060,21 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         docker_args = self.docker_args_log.read_text(encoding="utf-8")
         self.assertIn("--user\n", docker_args)
         self.assertIn("--read-only\n", docker_args)
-        self.assertIn("litestream/litestream:0.5.19@sha256:", docker_args)
+        compose_prod = (OPS_DIR.parent / "docker-compose.prod.yml").read_text(encoding="utf-8")
+        pinned_images = set(
+            re.findall(
+                r"^\s+image:\s+(litestream/litestream:\S+@sha256:[0-9a-f]{64})\s*$",
+                compose_prod,
+                re.MULTILINE,
+            )
+        )
+        self.assertEqual(
+            len(pinned_images),
+            1,
+            f"expected a single consistent digest-pinned litestream image in docker-compose.prod.yml, got {pinned_images}",
+        )
+        expected_image = next(iter(pinned_images))
+        self.assertIn(f"\n{expected_image}\n", f"\n{docker_args}\n")
 
     def test_verify_restore_fails_and_alerts_on_empty_core_table(self) -> None:
         conn = sqlite3.connect(self.fixture_db)

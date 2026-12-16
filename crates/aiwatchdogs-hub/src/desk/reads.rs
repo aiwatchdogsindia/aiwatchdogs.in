@@ -29,41 +29,117 @@ const VISIBLE_COVERAGE_SQL: &str = "\
         OR fc.editorial_status IN ('retracted', 'under_review')\
     ))";
 
-// Portable SQLite + PostgreSQL 16 expression matching `public_exposure_inr` so
-// rejected/withdrawn P8 and undisclosed OR1 findings never outrank verified exposures.
-const PUBLIC_EXPOSURE_SORT_SQL: &str = "\
-    CASE \
-      WHEN UPPER(TRIM(COALESCE(f.methodology_code, ''))) = 'P8' \
-        AND ( \
-          f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\":false%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\": false%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\":null%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr_verified\": null%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr\":null%' \
-          OR f.anomaly_metrics_json LIKE '%\"estimated_exposure_inr\": null%' \
-          OR ( \
-            f.anomaly_metrics_json LIKE '%\"unverified_estimated_exposure_claimed\"%' \
-            AND f.anomaly_metrics_json NOT LIKE '%\"unverified_estimated_exposure_claimed\":null%' \
-            AND f.anomaly_metrics_json NOT LIKE '%\"unverified_estimated_exposure_claimed\": null%' \
-          ) \
-        ) \
-      THEN 0.0 \
-      WHEN UPPER(TRIM(COALESCE(f.methodology_code, ''))) = 'OR1' \
-        AND ( \
-          f.anomaly_metrics_json LIKE '%\"amount_disclosed\":false%' \
-          OR f.anomaly_metrics_json LIKE '%\"amount_disclosed\": false%' \
-          OR f.anomaly_metrics_json LIKE '%\"amount_disclosed\":null%' \
-          OR f.anomaly_metrics_json LIKE '%\"amount_disclosed\": null%' \
-        ) \
-      THEN 0.0 \
-      WHEN COALESCE(f.monetary_exposure_inr, 0.0) > 0.0 THEN f.monetary_exposure_inr \
-      ELSE 0.0 \
-    END";
-
 const FINDING_LIST_ENRICH_SQL: &str = "\
     EXISTS(SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = f.id AND COALESCE(pv.stale, 0) = 1) AS has_stale_pv, \
     EXISTS(SELECT 1 FROM rti_drafts rd WHERE rd.finding_id = f.id AND rd.status NOT IN ('quarantined', 'editorial_hold')) AS has_rti_draft, \
     (SELECT COUNT(*) FROM finding_corrections fc WHERE fc.finding_id = f.id) AS corr_count";
+
+// Older PostgreSQL servers cannot validate a TEXT column before casting it to
+// JSONB. Resolve disclosure in bounded batches there so a single bad legacy row
+// cannot break the whole page. Only IDs, never the JSON, return to the database.
+async fn legacy_withheld_ids(
+    read: &crate::db::DbRead<'_>,
+    where_sql: &str,
+    filters: &[DbValue],
+) -> Result<DbValue, HubError> {
+    const BATCH: usize = 256;
+    let mut ids = Vec::new();
+    let mut params = filters.to_vec();
+    loop {
+        let next = if params.len() == filters.len() {
+            ""
+        } else {
+            "AND f.id > ?"
+        };
+        let rows = read
+            .query_all(
+                &format!(
+                    "SELECT f.id, f.methodology_code, f.anomaly_metrics_json FROM findings f \
+                      WHERE {where_sql} AND UPPER(TRIM(f.methodology_code)) IN ('P8','OR1') \
+                      AND f.monetary_exposure_inr > 0 {next} ORDER BY f.id LIMIT {BATCH}"
+                ),
+                &params,
+            )
+            .await?;
+        for row in &rows {
+            let metrics = loads_json(
+                row.get_opt_str("anomaly_metrics_json").as_deref(),
+                json!({}),
+            );
+            if exposure_withheld(&row.get_str("methodology_code"), &metrics) {
+                ids.push(row.get_str("id"));
+            }
+        }
+        if rows.len() < BATCH {
+            break;
+        }
+        params.truncate(filters.len());
+        params.push(DbValue::from(rows[BATCH - 1].get_str("id")));
+    }
+    Ok(DbValue::from(dumps_json(&json!(ids))))
+}
+
+// Keep these predicates in sync with public_exposure_inr. Only this sort needs
+// metrics. Rank the narrow keys before applying the page boundary, then enrich
+// the selected IDs. In particular, keep large JSON values out of the window.
+fn largest_findings_sql(
+    pg_json_validation: Option<bool>,
+    mix_projects: bool,
+    where_sql: &str,
+) -> String {
+    let (metrics, road_ok, scheme_ok) = if pg_json_validation == Some(false) {
+        // The legacy path binds the withheld IDs before the list filters.
+        (
+            "f.id NOT IN (SELECT json_array_elements_text(CAST(CAST(? AS TEXT) AS JSON)))",
+            "m",
+            "m",
+        )
+    } else if pg_json_validation == Some(true) {
+        (
+            "CASE WHEN pg_input_is_valid(f.anomaly_metrics_json, 'jsonb') \
+             THEN f.anomaly_metrics_json::jsonb ELSE '{}'::jsonb END",
+            "COALESCE(m->'amount_disclosed', 'true'::jsonb) = 'true'::jsonb",
+            "COALESCE(m->'estimated_exposure_inr_verified', 'true'::jsonb) = 'true'::jsonb \
+             AND COALESCE(m->'unverified_estimated_exposure_claimed', 'null'::jsonb) = 'null'::jsonb \
+             AND (m->'estimated_exposure_inr' IS NULL OR (\
+                 jsonb_typeof(m->'estimated_exposure_inr') = 'number' \
+                 AND m->'estimated_exposure_inr' > '0'::jsonb))",
+        )
+    } else {
+        (
+            "CASE WHEN json_valid(f.anomaly_metrics_json) THEN f.anomaly_metrics_json ELSE '{}' END",
+            "COALESCE(json_type(m, '$.amount_disclosed'), 'true') = 'true'",
+            "COALESCE(json_type(m, '$.estimated_exposure_inr_verified'), 'true') = 'true' \
+             AND COALESCE(json_type(m, '$.unverified_estimated_exposure_claimed'), 'null') = 'null' \
+             AND (json_type(m, '$.estimated_exposure_inr') IS NULL OR (\
+                 json_type(m, '$.estimated_exposure_inr') IN ('integer', 'real') \
+                 AND json_extract(m, '$.estimated_exposure_inr') > 0))",
+        )
+    };
+    let mix_rank = if mix_projects {
+        "ROW_NUMBER() OVER (PARTITION BY mission_slug ORDER BY amount DESC, created_at DESC, id DESC)"
+    } else {
+        "0"
+    };
+    format!(
+        "WITH candidates AS (\
+             SELECT f.id, f.created_at, f.mission_slug, UPPER(TRIM(f.methodology_code)) AS methodology_code, f.monetary_exposure_inr, \
+                    CASE WHEN UPPER(TRIM(f.methodology_code)) IN ('P8','OR1') AND f.monetary_exposure_inr > 0 \
+                         THEN {metrics} END AS m \
+             FROM findings f WHERE {where_sql}\
+         ), amounts AS (\
+             SELECT id, created_at, mission_slug, \
+                    CASE WHEN monetary_exposure_inr <= 0 THEN 0 \
+                         WHEN methodology_code = 'OR1' AND NOT ({road_ok}) THEN 0 \
+                         WHEN methodology_code = 'P8' AND NOT ({scheme_ok}) THEN 0 \
+                         ELSE COALESCE(monetary_exposure_inr, 0) END AS amount FROM candidates\
+         ), paged AS (\
+             SELECT id, amount, created_at, {mix_rank} AS mix_rn FROM amounts \
+             ORDER BY mix_rn ASC, amount DESC, created_at DESC, id DESC LIMIT ? OFFSET ?\
+         ) SELECT f.*, {FINDING_LIST_ENRICH_SQL} FROM paged JOIN findings f ON f.id = paged.id \
+         ORDER BY paged.mix_rn ASC, paged.amount DESC, paged.created_at DESC, paged.id DESC"
+    )
+}
 
 async fn read_canonical_project_json(
     projects_dir: &std::path::Path,
@@ -112,6 +188,29 @@ fn json_val_f64_finite(val: &Value, key: &str) -> Option<f64> {
     val.get(key)
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
+}
+
+// A statement can supply estimates in one task and actuals in another.
+// The source edition, unlike the comparison year, stays the same in both roles.
+fn union_statement_key(doc: &Value, pin: &Value) -> Option<(String, String)> {
+    let edition =
+        json_val_str_nonempty(doc, "budget").or_else(|| json_val_str_nonempty(doc, "union_budget"));
+    let demand = doc.get("demand_no").and_then(|v| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| json_val_str_nonempty(doc, "demand_no"))
+    });
+    if let (Some(edition), Some(demand)) = (edition, demand) {
+        let demand = demand
+            .parse::<u64>()
+            .map(|n| n.to_string())
+            .unwrap_or(demand);
+        return Some((edition.trim_start_matches("FY").trim().to_string(), demand));
+    }
+    pin.as_str()
+        .map(str::trim)
+        .filter(|pin| !pin.is_empty())
+        .map(|pin| ("sha256".to_string(), pin.to_ascii_lowercase()))
 }
 
 fn budget_group_label(method: &str, task: &DbRow, payload: &Value) -> String {
@@ -2147,6 +2246,8 @@ impl DeskService {
             "p6-reviewed-v2|"
         } else if method.eq_ignore_ascii_case("P1") || method.eq_ignore_ascii_case("M5") {
             "budget-chart-v2|"
+        } else if method.eq_ignore_ascii_case("UB1") {
+            "ub-shortfall-v3|"
         } else {
             ""
         };
@@ -2420,6 +2521,8 @@ impl DeskService {
                 has_summary_data = true;
             }
             "UB1" => {
+                use union_budget::{Comparison, Shortfall};
+
                 #[derive(Default)]
                 struct UbYearAgg {
                     tasks: i64,
@@ -2449,53 +2552,43 @@ impl DeskService {
                 // demo samples, and findings linked to retired tasks.
                 let f_rows = read
                     .query_all(
-                        &format!("SELECT id, title, entity_name, fiscal_year, status, monetary_exposure_inr, anomaly_metrics_json \
-                         FROM findings f WHERE mission_id = ? AND {PROJECT_RESULT_SQL} \
-                         ORDER BY COALESCE(monetary_exposure_inr, 0) DESC"),
+                        &format!("SELECT id, title, entity_name, fiscal_year, status, editorial_status, rule_triggered, monetary_exposure_inr, anomaly_metrics_json \
+                         FROM findings f WHERE mission_id = ? AND f.methodology_code = 'UB1' AND {PROJECT_RESULT_SQL} \
+                         ORDER BY f.id ASC"),
                         &[DbValue::from(mid)],
                     )
                     .await?;
                 if !t_rows.is_empty() || !f_rows.is_empty() {
                     let mut years_map: BTreeMap<String, UbYearAgg> = BTreeMap::new();
-                    let mut statements_set: std::collections::HashSet<(String, String)> =
-                        std::collections::HashSet::new();
+                    let mut statements_set = std::collections::HashSet::new();
+                    let (mut reading_tasks, mut readings_done, mut readings_claimed) =
+                        (0i64, 0i64, 0i64);
                     for tr in &t_rows {
                         let payload =
                             loads_json(tr.get_opt_str("payload_json").as_deref(), json!({}));
-                        let ub = payload
-                            .get("context")
-                            .and_then(|c| c.get("union_budget"))
-                            .unwrap_or(&Value::Null);
-                        let fy = ub
-                            .get("financial_year")
-                            .and_then(Value::as_str)
-                            .or_else(|| payload.get("fiscal_year").and_then(Value::as_str))
-                            .or_else(|| {
-                                ub.pointer("/estimates_document/budget")
-                                    .and_then(Value::as_str)
-                            })
-                            .or_else(|| {
-                                payload
-                                    .pointer("/context/reading/union_budget")
-                                    .and_then(Value::as_str)
-                            })
-                            .map(|s| s.trim().trim_start_matches("FY").trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_default();
-                        let demand = ub
-                            .pointer("/estimates_document/demand_no")
-                            .or_else(|| payload.pointer("/context/reading/demand_no"))
-                            .and_then(|v| {
-                                v.as_str()
-                                    .map(|s| s.trim().to_string())
-                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-                            })
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| tr.get_str("id"));
-                        if !fy.is_empty() {
-                            statements_set.insert((fy.clone(), demand));
-                        }
+                        let ub = &payload["context"]["union_budget"];
+                        let reading = &payload["context"]["reading"];
                         let st = tr.get_str("status");
+                        if reading["union_budget"].is_string() && ub.is_null() {
+                            statements_set
+                                .extend(union_statement_key(reading, &payload["expected_sha256"]));
+                            reading_tasks += 1;
+                            readings_done += i64::from(st == "completed");
+                            readings_claimed += i64::from(st == "claimed");
+                            continue;
+                        }
+                        statements_set.extend(union_statement_key(
+                            &ub["estimates_document"],
+                            &payload["expected_sha256"],
+                        ));
+                        statements_set.extend(union_statement_key(
+                            &ub["actuals_document"],
+                            &payload["secondary_expected_sha256"],
+                        ));
+                        let fy = json_val_str_nonempty(ub, "financial_year")
+                            .or_else(|| json_val_str_nonempty(&payload, "fiscal_year"))
+                            .map(|s| s.trim_start_matches("FY").trim().to_string())
+                            .unwrap_or_default();
                         let y = years_map.entry(fy).or_default();
                         y.tasks += 1;
                         match st.as_str() {
@@ -2532,38 +2625,19 @@ impl DeskService {
 
                     let mut verified = 0i64;
                     let mut peer_review = 0i64;
-                    let mut below_estimate_cr = 0.0f64;
-                    let mut active_findings_cnt = 0i64;
+                    let mut actual_shortfall_cr = 0.0;
+                    let mut revised_cut_cr = 0.0;
+                    let mut other_shortfall_cr = 0.0;
                     let mut active_findings_with_actuals = 0i64;
-                    let mut top_leads = Vec::new();
+                    let mut top_leads: Vec<(f64, Value)> = Vec::new();
                     for r in &f_rows {
                         let st = r.get_str("status");
-                        if matches!(st.as_str(), "cleared" | "resolved_explained") {
-                            continue;
-                        }
-                        if matches!(
-                            st.as_str(),
-                            "quarantined"
-                                | "retracted"
-                                | "retracted_false_positive"
-                                | "disputed"
-                                | "under_review"
-                                | "under_editorial_review"
-                                | "editorial_review"
-                        ) {
-                            continue;
-                        }
-                        active_findings_cnt += 1;
-                        if matches!(
-                            st.as_str(),
-                            "verified" | "rti_filed" | "corrected" | "official_response_logged"
-                        ) {
-                            verified += 1;
-                        } else if matches!(
-                            st.as_str(),
-                            "peer_review" | "raw_lead" | "needs_adjudication"
-                        ) {
-                            peer_review += 1;
+                        match st.as_str() {
+                            "verified" | "rti_filed" | "corrected" | "official_response_logged" => {
+                                verified += 1
+                            }
+                            "peer_review" | "raw_lead" | "needs_adjudication" => peer_review += 1,
+                            _ => continue,
                         }
                         let fy = r
                             .get_str("fiscal_year")
@@ -2573,61 +2647,81 @@ impl DeskService {
                             .to_string();
                         let am =
                             loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
-                        let be = am.get("budget_estimate").and_then(Value::as_f64);
-                        let re = am.get("revised_estimate").and_then(Value::as_f64);
-                        let act = am.get("actual").and_then(Value::as_f64);
-                        let short_cr = json_val_f64_finite(&am, "unspent")
-                            .or_else(|| json_val_f64_finite(&am, "revised_cut"))
-                            .unwrap_or_else(|| {
-                                round2(r.get_f64("monetary_exposure_inr").max(0.0) / 10_000_000.0)
-                            });
-                        let rev_cut_pct = json_val_f64_finite(&am, "revised_cut_pct");
-                        let pct = json_val_f64_finite(&am, "unspent_pct").or(rev_cut_pct);
-                        let lead_actuals_reason: Option<String> = if act.is_some() {
-                            None
-                        } else {
-                            am.get("actuals_reason")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ToString::to_string)
-                                .or_else(|| {
-                                    if fy.as_str() >= "2025-26" {
-                                        Some("not_published".to_string())
-                                    } else {
-                                        Some("unmatched".to_string())
-                                    }
-                                })
-                        };
-                        below_estimate_cr += short_cr.max(0.0);
+                        let gap = Shortfall::from_metrics(
+                            &am,
+                            &r.get_str("rule_triggered"),
+                            r.get_f64("monetary_exposure_inr"),
+                        );
                         let y_entry = years_map.entry(fy.clone()).or_default();
                         y_entry.leads += 1;
-                        y_entry.below_estimate_cr += short_cr.max(0.0);
-                        if let Some(be_val) = be.filter(|v| v.is_finite() && *v > 0.0) {
-                            y_entry.finding_budget_estimate_cr += be_val;
-                        }
-                        if act.is_some() {
+                        y_entry.finding_budget_estimate_cr += gap.budget.unwrap_or_default();
+                        if gap.actual.is_some() {
                             y_entry.finding_actuals += 1;
                             active_findings_with_actuals += 1;
                         }
-                        if top_leads.len() < 10 {
-                            top_leads.push(json!({
+                        // Editors can explicitly zero an amount while leaving the
+                        // underlying figures available in the corrected finding.
+                        let ed_st = r.get_str("editorial_status");
+                        if (st == "corrected"
+                            || matches!(ed_st.as_str(), "corrected" | "editorially_verified"))
+                            && r.get_opt_f64("monetary_exposure_inr") == Some(0.0)
+                        {
+                            continue;
+                        }
+                        let Some(short_cr) = gap.amount else { continue };
+                        y_entry.below_estimate_cr += short_cr;
+                        let compare = match gap.basis {
+                            Comparison::Actual => {
+                                actual_shortfall_cr += short_cr;
+                                Some("actual_vs_budget_estimate")
+                            }
+                            Comparison::Revised => {
+                                revised_cut_cr += short_cr;
+                                Some("revised_vs_budget_estimate")
+                            }
+                            Comparison::Unknown => {
+                                other_shortfall_cr += short_cr;
+                                None
+                            }
+                        };
+                        // The stored exposure may predate an editorial correction.
+                        // Keep ten by the displayed amount, preserving ID order on ties.
+                        let pos = top_leads.partition_point(|(n, _)| *n >= short_cr);
+                        if pos < 10 {
+                            let reason = (gap.basis == Comparison::Revised).then(|| {
+                                json_val_str_nonempty(&am, "actuals_reason").unwrap_or_else(|| {
+                                    if fy.as_str() >= "2025-26" {
+                                        "not_published"
+                                    } else {
+                                        "unmatched"
+                                    }
+                                    .to_string()
+                                })
+                            });
+                            top_leads.insert(pos, (short_cr, json!({
                                 "finding_id": r.get_str("id"),
                                 "title": r.get_str("title"),
                                 "entity_name": r.get_str("entity_name"),
                                 "fiscal_year": fy,
                                 "status": st,
-                                "budget_estimate_cr": be,
-                                "revised_estimate_cr": re,
-                                "actual_cr": act,
+                                "budget_estimate_cr": gap.budget,
+                                "revised_estimate_cr": gap.revised,
+                                "actual_cr": gap.actual,
+                                "actual_printed": am.get("actual_printed").and_then(Value::as_bool),
+                                "revised_printed": am.get("revised_printed").and_then(Value::as_bool),
                                 "below_estimate_cr": round2(short_cr),
-                                "below_estimate_pct": pct,
-                                "revised_cut_pct": rev_cut_pct,
-                                "actuals_reason": lead_actuals_reason,
-                                "compare": if act.is_some() { "actual_vs_budget_estimate" } else { "revised_vs_budget_estimate" },
-                            }));
+                                "below_estimate_pct": gap.pct,
+                                "revised_cut_pct": gap.pct.filter(|_| gap.basis == Comparison::Revised),
+                                "actuals_reason": reason,
+                                "compare": compare,
+                            })));
+                            top_leads.truncate(10);
                         }
                     }
+                    let top_leads: Vec<_> = top_leads.into_iter().map(|(_, row)| row).collect();
+                    let below_estimate_cr =
+                        actual_shortfall_cr + revised_cut_cr + other_shortfall_cr;
+                    let active_findings_cnt = verified + peer_review;
 
                     // WV-04, VF-M01, VF-M02: Read optional checked-in `coverage.json` (canonical path check)
                     // for `by_year` budget_estimate & actuals availability plus index metadata.
@@ -2724,12 +2818,6 @@ impl DeskService {
                     let final_lines = total_lines.max(active_findings_cnt);
                     let final_with_actuals =
                         total_lines_with_actuals.max(active_findings_with_actuals);
-                    // WV-04 & HD-16: Never defeat (fy, demand) deduplication with `.max(t_rows.len())`!
-                    let statements_cnt = if statements_set.is_empty() {
-                        t_rows.len()
-                    } else {
-                        statements_set.len()
-                    };
                     let cov_lines_alone = ub_cov
                         .as_ref()
                         .and_then(|v| v.get("lines_alone").and_then(Value::as_i64))
@@ -2758,7 +2846,10 @@ impl DeskService {
                             "lines_alone": cov_lines_alone,
                             "alone_from_crore": cov_alone_from_crore,
                             "set_size": cov_set_size,
-                            "statements": statements_cnt,
+                            "statements": statements_set.len(),
+                            "reading_tasks": reading_tasks,
+                            "readings_done": readings_done,
+                            "readings_claimed": readings_claimed,
                             "financial_years": fy_keys,
                             "generated_on": cov_generated_on,
                             "leads": verified + peer_review,
@@ -2766,6 +2857,9 @@ impl DeskService {
                             "peer_review": peer_review,
                             "cleared_tasks": cleared_tasks_cnt,
                             "below_estimate_cr": round2(below_estimate_cr),
+                            "actual_shortfall_cr": round2(actual_shortfall_cr),
+                            "revised_cut_cr": round2(revised_cut_cr),
+                            "other_shortfall_cr": round2(other_shortfall_cr),
                             "years": years_json,
                             "top_leads": top_leads,
                             "documents_url": format!("/api/missions/{canon_slug}/documents.csv"),
@@ -4450,7 +4544,7 @@ impl DeskService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            clauses.push("UPPER(f.methodology_code) = UPPER(?)".into());
+            clauses.push("UPPER(TRIM(f.methodology_code)) = UPPER(?)".into());
             qparams.push(DbValue::from(m));
         }
         if let Some(ms) = params
@@ -4516,12 +4610,9 @@ impl DeskService {
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "latest".to_string());
-        let largest_order_sql =
-            format!("({PUBLIC_EXPOSURE_SORT_SQL}) DESC, f.created_at DESC, f.id DESC");
         let order_sql: &str = match norm_sort.as_str() {
             "oldest" => "f.created_at ASC, f.id ASC",
             "most_read" => "COALESCE(f.view_count, 0) DESC, f.created_at DESC, f.id DESC",
-            "largest" => largest_order_sql.as_str(),
             "top" => {
                 "COALESCE(f.vote_score, 0) DESC, COALESCE(f.upvotes, 0) DESC, f.created_at DESC, f.id DESC"
             }
@@ -4530,36 +4621,55 @@ impl DeskService {
         let where_sql = clauses.join(" AND ");
 
         let read = self.db.read().await;
-        let total = read
+        // Detect PostgreSQL's optional input validator without an extra round trip.
+        let pg_largest = read.is_postgres() && norm_sort == "largest";
+        let capability = if pg_largest {
+            ", to_regprocedure('pg_catalog.pg_input_is_valid(text,text)') IS NOT NULL AS can_validate"
+        } else {
+            ""
+        };
+        let (total, pg_json_validation) = read
             .query_opt(
-                &format!("SELECT COUNT(*) AS c FROM findings f WHERE {where_sql}"),
+                &format!("SELECT COUNT(*) AS c{capability} FROM findings f WHERE {where_sql}"),
                 &qparams,
             )
             .await?
-            .map(|r| r.get_i64("c"))
-            .unwrap_or(0);
+            .map(|r| {
+                (
+                    r.get_i64("c"),
+                    pg_largest.then(|| r.get_bool("can_validate")),
+                )
+            })
+            .unwrap_or((0, None));
 
         let mut page_params = qparams;
+        if pg_json_validation == Some(false) {
+            let withheld = if total > 0 {
+                legacy_withheld_ids(&read, &where_sql, &page_params).await?
+            } else {
+                DbValue::from("[]")
+            };
+            page_params.insert(0, withheld);
+        }
         page_params.push(DbValue::Int(eff_limit));
         page_params.push(DbValue::Int(eff_offset));
         let mix_projects = params
             .mix
             .as_deref()
             .is_some_and(|m| m.trim().eq_ignore_ascii_case("projects"));
-        let rows = if mix_projects {
-            let outer_order_sql = if norm_sort == "largest" {
-                "ranked.eff_exposure_inr DESC, ranked.created_at DESC, ranked.id DESC".to_string()
-            } else {
-                order_sql.replace("f.", "ranked.")
-            };
+        let rows = if norm_sort == "largest" {
+            read.query_all(
+                &largest_findings_sql(pg_json_validation, mix_projects, &where_sql),
+                &page_params,
+            )
+            .await?
+        } else if mix_projects {
+            let outer_order_sql = order_sql.replace("f.", "ranked.");
             // Select only minimal sort-key columns in the window subquery so `mix=projects`
             // never buffers 57 full `f.*` columns across 20k+ rows (and stays index-only for
             // default `latest`/`oldest` via `idx_findings_mission_slug_mix_v45`).
-            let largest_mix_cols =
-                format!("f.id, f.created_at, ({PUBLIC_EXPOSURE_SORT_SQL}) AS eff_exposure_inr");
             let mix_key_cols: &str = match norm_sort.as_str() {
                 "most_read" => "f.id, f.created_at, f.view_count",
-                "largest" => largest_mix_cols.as_str(),
                 "top" => "f.id, f.created_at, f.vote_score, f.upvotes",
                 _ => "f.id, f.created_at",
             };
@@ -5047,7 +5157,13 @@ impl DeskService {
                 (Some(p_dt), Some(e_dt)) => (e_dt - p_dt).num_seconds().max(0),
                 _ => 0,
             };
-            let exp_cr = round2(r.get_f64("monetary_exposure_inr").max(0.0) / 10_000_000.0);
+            let metrics = loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
+            let exposure = public_exposure_inr(
+                &r.get_str("methodology_code"),
+                r.get_f64("monetary_exposure_inr"),
+                &metrics,
+            );
+            let exp_cr = round2(exposure / 10_000_000.0);
             let rti_on_hold = matches!(
                 r.get_opt_str("rti_status").as_deref(),
                 Some("editorial_hold") | Some("quarantined")
@@ -8399,5 +8515,76 @@ mod tests {
         assert_eq!(detail["tasks_listed"], json!(25));
         assert_eq!(detail["tasks_truncated"], json!(true));
         assert_eq!(detail["tasks"].as_array().unwrap().len(), 25);
+    }
+
+    #[tokio::test]
+    async fn legacy_withheld_ids_batches_past_256_and_pg_sql_placeholders_align() {
+        let (db, _desk) = make_desk().await;
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-p8', 'sovereign-lies', 'Sovereign Lies', 'desc', 'scheme', 'P8', 'India', 'GoI', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .unwrap();
+            for i in 0..265 {
+                let id = format!("f-{i:03}");
+                let (method, metrics) = if i == 260 {
+                    (
+                        " p8 ",
+                        r#"{"estimated_exposure_inr_verified":true,"estimated_exposure_inr":500}"#,
+                    )
+                } else if i == 261 {
+                    (" or1 ", r#"{"amount_disclosed":false}"#)
+                } else {
+                    (" P8 ", r#"{"estimated_exposure_inr_verified":false}"#)
+                };
+                tx.execute(
+                    "INSERT INTO findings (id, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+                     VALUES (?, 'm-p8', 'sovereign-lies', ?, 'scheme', 'India', '2024-25', 'high', 'R1', 'https://example.gov.in', 't', 's', 'e', 'verified', 0, ?, 1000000.0, 'bot', ?)",
+                    &[
+                        DbValue::from(id.as_str()),
+                        DbValue::from(method),
+                        DbValue::from(metrics),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        let read = db.read().await;
+        let withheld_val = legacy_withheld_ids(
+            &read,
+            "f.mission_slug = ?",
+            &[DbValue::from("sovereign-lies")],
+        )
+        .await
+        .expect("legacy_withheld_ids");
+        let ids: Vec<String> = match withheld_val {
+            DbValue::Text(raw) => serde_json::from_str(&raw).unwrap(),
+            other => panic!("expected text JSON array, got {other:?}"),
+        };
+        assert_eq!(
+            ids.len(),
+            264,
+            "263 rejected P8 + 1 undisclosed OR1 across >256 batch"
+        );
+        assert!(!ids.iter().any(|id| id == "f-260"));
+        assert!(ids.iter().any(|id| id == "f-261"));
+        assert!(ids.iter().any(|id| id == "f-264"));
+
+        // Verify placeholder counts align with list_findings parameter bindings on PG 16+ and PG < 16.
+        let pg16_sql = largest_findings_sql(Some(true), true, "f.mission_slug = ?");
+        assert_eq!(pg16_sql.matches('?').count(), 3); // 1 filter + LIMIT + OFFSET
+        assert!(pg16_sql.contains("pg_input_is_valid"));
+
+        let pg_legacy_sql = largest_findings_sql(Some(false), false, "f.mission_slug = ?");
+        assert_eq!(pg_legacy_sql.matches('?').count(), 4); // withheld + 1 filter + LIMIT + OFFSET
+        assert!(pg_legacy_sql.contains("json_array_elements_text"));
     }
 }

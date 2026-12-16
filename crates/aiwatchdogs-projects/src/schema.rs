@@ -865,10 +865,15 @@ fn scalar_to_trimmed_string(val: Option<&Value>) -> String {
 
 /// Distinguish BE-vs-RE (`revised_vs_budget_estimate`) from Actuals-vs-BE (`actual_vs_budget_estimate`).
 pub fn ub_line_stage(ub: &Map<String, Value>, line: &Map<String, Value>) -> String {
-    for candidate in [line.get("stage"), ub.get("stage"), ub.get("comparison")] {
-        let explicit = scalar_to_trimmed_string(candidate).to_ascii_lowercase();
-        if !explicit.is_empty() {
-            return explicit;
+    // The engine chooses from the row locators. A stale stage label
+    // cannot turn an actuals upgrade into an already completed RE check.
+    // Legacy keys without row locators still use their explicit stage.
+    if !line.contains_key("estimates") && !line.contains_key("actuals") {
+        for candidate in [line.get("stage"), ub.get("stage"), ub.get("comparison")] {
+            let explicit = scalar_to_trimmed_string(candidate).to_ascii_lowercase();
+            if !explicit.is_empty() {
+                return explicit;
+            }
         }
     }
     let has_actuals_doc = ub.get("actuals_document").is_some_and(|v| !v.is_null());
@@ -1829,44 +1834,30 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
             "{reading_prefix}.document_type must be a short non-empty string."
         ));
     }
-    const MAX_R1_PAGE_COUNT: i64 = 50_000;
-    let mut valid_page_count: Option<i64> = None;
-    if let Some(pc) = raw_reading.get("page_count") {
-        if !pc.is_null() {
-            match pc.as_i64() {
-                Some(v) if (1..=MAX_R1_PAGE_COUNT).contains(&v) => valid_page_count = Some(v),
-                _ => errors.push(format!(
-                    "{reading_prefix}.page_count must be an integer between 1 and {MAX_R1_PAGE_COUNT}."
-                )),
-            }
+    if let Some(value) = raw_reading.get("eci_state") {
+        if !doc_type.eq_ignore_ascii_case(crate::reading::ECI_SEGMENT_REPORT)
+            || crate::reading::eci_state_label(value).is_none()
+        {
+            errors.push(format!(
+                "{reading_prefix}.eci_state requires a printed state name in an ECI assembly segment report."
+            ));
         }
     }
-    if let Some(tp) = raw_reading.get("table_pages") {
-        if !tp.is_null() {
-            let mut end_page: Option<i64> = None;
-            let valid = tp.as_array().is_some_and(|arr| {
-                if arr.len() != 2 {
-                    return false;
-                }
-                match (arr[0].as_i64(), arr[1].as_i64()) {
-                    (Some(a), Some(b)) if a >= 1 && b >= 1 && a <= b && b <= MAX_R1_PAGE_COUNT => {
-                        end_page = Some(b);
-                        true
-                    }
-                    _ => false,
-                }
-            });
-            if !valid {
-                errors.push(format!(
-                    "{reading_prefix}.table_pages must be [start_page, end_page]."
-                ));
-            } else if let (Some(b), Some(pc)) = (end_page, valid_page_count) {
-                if b > pc {
-                    errors.push(format!(
-                        "{reading_prefix}.table_pages end_page ({b}) exceeds page_count ({pc})."
-                    ));
-                }
-            }
+    let page_count = match crate::reading::reading_page_count(raw_reading.get("page_count")) {
+        Ok(limit) => limit,
+        Err(error) => {
+            errors.push(format!("{reading_prefix}.{error}"));
+            None
+        }
+    };
+    // A checked-in table range must also be valid when explicit targets
+    // currently override it. Removing the targets should remain safe.
+    for (table, target) in [
+        (raw_reading.get("table_pages"), None),
+        (None, raw_reading.get("target_pages")),
+    ] {
+        if let Err(error) = crate::reading::ReadingPageSelection::parse(table, target, page_count) {
+            errors.push(format!("{reading_prefix}.{error}"));
         }
     }
     let exp_gt = reading.get("expected_grand_total");
@@ -1881,18 +1872,9 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
     }
     if let Some(pt_val) = raw_reading.get("page_texts_path") {
         if !pt_val.is_null() {
-            let safe_path = pt_val.as_str().is_some_and(|pt_path| {
-                let cleaned = pt_path.trim();
-                let norm = cleaned.replace('\\', "/");
-                let first_seg = norm.split('/').next().unwrap_or("");
-                !cleaned.is_empty()
-                    && pt_path == cleaned
-                    && !cleaned.contains('\0')
-                    && !norm.starts_with('/')
-                    && !norm.split('/').any(|s| s == "..")
-                    && !norm.contains("..")
-                    && !first_seg.contains(':')
-            });
+            let safe_path = pt_val
+                .as_str()
+                .is_some_and(crate::reading::safe_page_texts_path);
             if !safe_path {
                 errors.push(format!(
                     "{reading_prefix}.page_texts_path must be a safe relative path under projects/."
@@ -1908,6 +1890,17 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
                 ));
             }
         }
+    }
+    if raw_reading
+        .get("page_texts_path")
+        .is_none_or(Value::is_null)
+        && raw_reading
+            .get("page_texts_sha256")
+            .is_some_and(|v| !v.is_null())
+    {
+        errors.push(format!(
+            "{reading_prefix}.page_texts_path is required with page_texts_sha256."
+        ));
     }
     if let Some(mga) = raw_reading.get("min_golden_accuracy") {
         if !mga.is_null()
@@ -2120,6 +2113,64 @@ fn validate_x1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
     }
 }
 
+/// The hub filters completed lines by year, demand, key and stage. A second
+/// assignment at the same stage cannot claim the same key or printed row.
+#[derive(PartialEq, Eq, Hash)]
+enum BudgetItem<'a> {
+    Key(&'a str),
+    Estimate(&'a str),
+    Actual(&'a str),
+}
+
+#[derive(Default)]
+struct BudgetAssignments<'a> {
+    seen: HashSet<(&'a str, i64, bool, BudgetItem<'a>)>,
+}
+
+impl<'a> BudgetAssignments<'a> {
+    fn check(&mut self, spec: &'a Map<String, Value>, task: &str, errors: &mut Vec<String>) {
+        let demand = |doc: &str| spec.get(doc)?.get("demand_no")?.as_i64();
+        let (Some(fy), Some(estimates), Some(lines)) = (
+            spec.get("financial_year").and_then(Value::as_str),
+            demand("estimates_document"),
+            spec.get("lines").and_then(Value::as_array),
+        ) else {
+            return;
+        };
+        for (i, line) in lines.iter().enumerate() {
+            let actuals = demand("actuals_document");
+            let with_actuals =
+                actuals.is_some() && line.get("actuals").is_some_and(|v| !v.is_null());
+            if let Some(key) = line["key"].as_str().map(str::trim) {
+                if !self
+                    .seen
+                    .insert((fy, estimates, with_actuals, BudgetItem::Key(key)))
+                {
+                    errors.push(format!("{task}.payload.context.union_budget.lines[{i}] repeats line key '{key}' for this demand and stage."));
+                }
+            }
+            for (side, source) in [("estimates", Some(estimates)), ("actuals", actuals)] {
+                let (Some(rows), Some(source)) = (line[side].as_array(), source) else {
+                    continue;
+                };
+                for row in rows {
+                    let Some(number) = row["number"].as_str() else {
+                        continue;
+                    };
+                    let item = if side == "estimates" {
+                        BudgetItem::Estimate(number)
+                    } else {
+                        BudgetItem::Actual(number)
+                    };
+                    if !self.seen.insert((fy, source, with_actuals, item)) {
+                        errors.push(format!("{task}.payload.context.union_budget.lines[{i}] repeats {side} row {number} for this demand and stage."));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn validate_ub1_rows(rows_val: Option<&Value>, where_: &str, errors: &mut Vec<String>) {
     const MAX_ROWS_PER_LINE: usize = 12;
     let Some(rows) = rows_val.and_then(Value::as_array) else {
@@ -2294,11 +2345,10 @@ fn validate_ub1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: 
                 Some(th) => {
                     for tkey in ["unspent_pct", "unspent_crore"] {
                         if let Some(v) = th.get(tkey) {
-                            if !v.is_null()
-                                && !v.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0)
+                            if !v.is_null() && !v.as_f64().is_some_and(|f| f.is_finite() && f > 0.0)
                             {
                                 errors.push(format!(
-                                    "{base}.thresholds.{tkey} must be a number, zero or more."
+                                    "{base}.thresholds.{tkey} must be a positive number."
                                 ));
                             }
                         }
@@ -4609,6 +4659,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         errors.push("A project with no tasks yet must use \"status\": \"needs_data\".".to_string());
     }
 
+    let mut budget_assignments = BudgetAssignments::default();
     let mut seen_task_ids: HashSet<&str> = HashSet::new();
     let mut seen_p6_assurance_keys: HashSet<String> = HashSet::new();
     let mut seen_p7_case_keys: HashSet<String> = HashSet::new();
@@ -5291,6 +5342,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 .and_then(|c| c.get("union_budget"))
                 .and_then(Value::as_object)
             {
+                budget_assignments.check(spec, &where_, &mut errors);
                 let has_act = spec.get("actuals_document").is_some_and(|v| !v.is_null());
                 if has_act != !is_null_or_empty_str(sec_url) {
                     errors.push(format!(
