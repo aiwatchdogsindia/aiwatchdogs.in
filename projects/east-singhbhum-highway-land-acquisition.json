@@ -2,7 +2,7 @@
   "slug": "east-singhbhum-highway-land-acquisition",
   "priority": 3,
   "title": "East Singhbhum Highway Land Acquisition, 3A/3D Notifications & Compensation",
-  "summary": "Audits published corridor, village and institutional land-acquisition and compensation totals for East Singhbhum NH-33, NH-6 and bypass works. It keeps sanctioned, disbursed and pending amounts separate and excludes all individual landowner data.",
+  "summary": "Audits published corridor, village and institutional land-acquisition and compensation totals for East Singhbhum NH-33, NH-6 and bypass works. It keeps sanctioned, disbursed and pending amounts separate and excludes all individual landowner data. Separate timeline tasks capture dated public notifications and aggregate milestones.",
   "posted_by": {
     "name": "Abhishek",
     "handle": "gietabhi10",
@@ -142,17 +142,111 @@
           }
         }
       }
+    },
+    {
+      "id": "es-hla-district-acquisition-timeline",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find dated district acquisition and disbursement records",
+      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. For this task use only public, non-personal notification headers or explicitly dated aggregate milestones; do not enter a landowner schedule or individual award as evidence.",
+      "dataset_key": "es-hla-district-acquisition-timeline",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "payload": {
+        "official_publisher": "District Administration, East Singhbhum",
+        "source_landing_page": "https://jamshedpur.nic.in/land-acquisition/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which notification and aggregate acquisition or disbursement milestones are dated in this publisher's records?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 4,
+            "seed_urls": [
+              "https://jamshedpur.nic.in/land-acquisition/"
+            ],
+            "allowed_domains": [
+              "jamshedpur.nic.in"
+            ],
+            "extraction_schema": {
+              "document_type": "es_hla_district_acquisition_timeline",
+              "extraction_goal": "Record one publicly dated event per corridor, village or institution. A Section 3A, 3D or 3G notice row must preserve the section and actual notification date: record the printed section in notification_section and the notification date in event_date. For a dated acquisition, possession, deposit or disbursement milestone, retain the published stage and exact date in event_date; do not invent a statutory section when one is not stated. Keep issue, publication, scheduled and actual milestone dates distinct in event_type. Never infer a disbursement date from the date of a compensation award or publication. Prefer a notice number where published. Use only public, non-personal notice headers and explicitly published aggregates; no individual rows, identifiers, plot or khata numbers, even in the evidence quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "corridor_id",
+                "aggregate_level",
+                "event_type",
+                "event_date"
+              ],
+              "numeric_fields": [],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "es-hla-bhoomirashi-acquisition-timeline",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find dated BhoomiRashi acquisition and disbursement records",
+      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. For this task use only public, non-personal notification headers or explicitly dated aggregate milestones; do not enter a landowner schedule or individual award as evidence.",
+      "dataset_key": "es-hla-bhoomirashi-acquisition-timeline",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "payload": {
+        "official_publisher": "Ministry of Road Transport and Highways, Government of India",
+        "source_landing_page": "https://bhoomirashi.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which notification and aggregate acquisition or disbursement milestones are dated in this publisher's records?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 4,
+            "seed_urls": [
+              "https://bhoomirashi.gov.in/"
+            ],
+            "allowed_domains": [
+              "bhoomirashi.gov.in"
+            ],
+            "extraction_schema": {
+              "document_type": "es_hla_bhoomirashi_acquisition_timeline",
+              "extraction_goal": "Record one publicly dated event per corridor, village or institution. A Section 3A, 3D or 3G notice row must preserve the section and actual notification date: record the printed section in notification_section and the notification date in event_date. For a dated acquisition, possession, deposit or disbursement milestone, retain the published stage and exact date in event_date; do not invent a statutory section when one is not stated. Keep issue, publication, scheduled and actual milestone dates distinct in event_type. Never infer a disbursement date from the date of a compensation award or publication. Prefer a notice number where published. Use only public, non-personal notice headers and explicitly published aggregates; no individual rows, identifiers, plot or khata numbers, even in the evidence quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "corridor_id",
+                "aggregate_level",
+                "event_type",
+                "event_date"
+              ],
+              "numeric_fields": [],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
     }
   ],
   "planned_tasks": [
     {
-      "title": "Dual-model R1 extraction of aggregate highway acquisition area and compensation totals",
+      "title": "Extract published acquisition aggregates, notification dates and aggregate milestones",
       "type": "extract_data",
       "estimated_tokens": 120000,
       "estimate_basis": "Stage 2 dual-reading extraction with strict PII scrubbing"
     },
     {
-      "title": "Cross-check acquisition timelines and aggregate disbursements against NH Act 1956 norms",
+      "title": "Cross-check notification stages, dated milestones and aggregate disbursements against published records",
       "type": "cross_check",
       "estimated_tokens": 180000,
       "estimate_basis": "Stage 3 X1 verification of aggregate compensation records"
