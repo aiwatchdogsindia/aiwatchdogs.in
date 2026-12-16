@@ -347,7 +347,9 @@ impl PreloadedReading {
         task_id: &str,
         payload: &Value,
     ) -> Result<&BTreeMap<usize, String>, HubError> {
-        if self.task_id != task_id || &self.payload != payload {
+        if self.task_id != task_id
+            || super::helpers::payload_values_inputs_changed(&self.payload, payload)
+        {
             return Err(HubError::conflict(
                 "The reading assignment changed while loading evidence. Retry the submission.",
             ));
@@ -4674,16 +4676,25 @@ impl DeskService {
 
 #[test]
 fn preloaded_pages_belong_to_one_unchanged_task() {
-    let payload = json!({"expected_sha256":"document"});
+    let payload = json!({"expected_sha256":"document","cohort":"initial"});
     let cached = PreloadedReading {
         task_id: "original".into(),
         payload: payload.clone(),
         pages: Ok(BTreeMap::from([(1, "page".to_string())])),
     };
     assert_eq!(cached.for_task("original", &payload).unwrap()[&1], "page");
+    // Metadata-only cohort changes applied inside the write tx must not trigger a 409 deadlock.
+    let cohort_only = json!({"expected_sha256":"document","cohort":"updated"});
+    assert_eq!(
+        cached.for_task("original", &cohort_only).unwrap()[&1],
+        "page"
+    );
     for (id, current) in [
         ("different", payload),
-        ("original", json!({"expected_sha256":"changed"})),
+        (
+            "original",
+            json!({"expected_sha256":"changed","cohort":"initial"}),
+        ),
     ] {
         let error = cached.for_task(id, &current).unwrap_err();
         assert_eq!(error.status, axum::http::StatusCode::CONFLICT);

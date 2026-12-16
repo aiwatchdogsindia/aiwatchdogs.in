@@ -405,7 +405,9 @@ export function UnionBudgetVisualizer({
                         {budgetAmount(lead.budget_estimate_cr)}
                       </td>
                       <td className="num pv-ub-lead-re" data-label="Revised est.">
-                        {lead.revised_printed === false ? 'No figure printed' : budgetAmount(lead.revised_estimate_cr)}
+                        {lead.revised_printed === false && (lead.revised_estimate_cr == null || lead.revised_estimate_cr === 0)
+                          ? 'No figure printed'
+                          : budgetAmount(lead.revised_estimate_cr)}
                       </td>
                       <td
                         className="num pv-ub-lead-actual"
@@ -415,7 +417,7 @@ export function UnionBudgetVisualizer({
                         <span className="pv-ub-cell-val">
                           {noActuals
                             ? '—'
-                            : lead.actual_printed === false
+                            : lead.actual_printed === false && (lead.actual_cr == null || lead.actual_cr === 0)
                               ? 'No figure printed'
                               : budgetAmount(lead.actual_cr)}
                         </span>

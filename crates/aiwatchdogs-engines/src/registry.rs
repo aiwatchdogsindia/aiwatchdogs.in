@@ -374,24 +374,42 @@ fn verifiers_source_sha256() -> &'static str {
 }
 
 // Cargo can resolve a new shared protocol revision without changing its
-// version. Restrict this input to the resolved package so an unrelated hub
-// dependency cannot invalidate peer checks. If Cargo changes the lockfile
-// format, retain provenance by falling back to the complete lock.
+// version. Restrict this input to the resolved package identity fields
+// (name, version, source, checksum) so unrelated workspace dependency updates
+// that re-disambiguate `dependencies = [...]` cannot invalidate peer checks.
+// If Cargo changes the lockfile format, retain provenance by falling back to
+// the complete lock.
 fn protocol_dependency_digest(lock: &str) -> String {
     let lock = lock.replace("\r\n", "\n");
-    let packages: Vec<_> = lock
-        .split("[[package]]")
-        .map(str::trim)
-        .filter(|section| {
-            section
-                .lines()
-                .any(|line| line.trim() == r#"name = "crowdsourcecompute""#)
-        })
-        .collect();
+    let mut packages: Vec<String> = Vec::new();
+    for section in lock.split("[[package]]").skip(1) {
+        let mut identity: Vec<&str> = Vec::new();
+        let mut is_protocol = false;
+        for raw_line in section.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('[') {
+                break;
+            }
+            if line == r#"name = "crowdsourcecompute""# {
+                is_protocol = true;
+            }
+            if line.starts_with("name = ")
+                || line.starts_with("version = ")
+                || line.starts_with("source = ")
+                || line.starts_with("checksum = ")
+            {
+                identity.push(line);
+            }
+        }
+        if is_protocol && identity.len() >= 2 {
+            packages.push(identity.join("\n"));
+        }
+    }
     if packages.is_empty() {
         compute_sha256(lock.as_bytes())
     } else {
-        compute_sha256(packages.join("\n").as_bytes())
+        packages.sort();
+        compute_sha256(packages.join("\n\n").as_bytes())
     }
 }
 
@@ -1706,6 +1724,13 @@ mod tests {
         let unrelated =
             format!("{pinned}\n[[package]]\nname = \"unrelated\"\nversion = \"0.1.0\"\n");
         assert_eq!(hash, protocol_dependency_digest(&unrelated));
+        // Unrelated workspace dep disambiguation inside crowdsourcecompute's dependencies
+        // array or trailing non-package TOML tables must not churn the protocol digest.
+        let disambiguated_deps = pinned.replace("\"base64 0.22.1\"", "\"base64\"");
+        assert_ne!(disambiguated_deps, pinned);
+        assert_eq!(hash, protocol_dependency_digest(&disambiguated_deps));
+        let trailing_table = format!("{pinned}\n[metadata]\nfoo = \"bar\"\n");
+        assert_eq!(hash, protocol_dependency_digest(&trailing_table));
         let unknown = "unrecognized lock format";
         assert_eq!(
             protocol_dependency_digest(unknown),

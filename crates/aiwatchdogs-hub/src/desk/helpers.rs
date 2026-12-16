@@ -65,22 +65,31 @@ pub(super) fn pending_sync_update_changes_execution_inputs(
     payload_inputs_changed(&old_task.get_str("payload_json"), revised)
 }
 
-pub(super) fn payload_inputs_changed(original: &str, revised: &str) -> bool {
+pub(super) fn payload_values_inputs_changed(original: &Value, revised: &Value) -> bool {
     if original == revised {
         return false;
     }
-    let (Ok(mut before), Ok(mut after)) = (
-        serde_json::from_str::<Value>(original),
-        serde_json::from_str::<Value>(revised),
-    ) else {
-        return true;
-    };
+    let mut before = original.clone();
+    let mut after = revised.clone();
     for payload in [&mut before, &mut after] {
         if let Some(fields) = payload.as_object_mut() {
             fields.remove("cohort");
         }
     }
     before != after
+}
+
+pub(super) fn payload_inputs_changed(original: &str, revised: &str) -> bool {
+    if original == revised {
+        return false;
+    }
+    let (Ok(before), Ok(after)) = (
+        serde_json::from_str::<Value>(original),
+        serde_json::from_str::<Value>(revised),
+    ) else {
+        return true;
+    };
+    payload_values_inputs_changed(&before, &after)
 }
 
 /// Effective per-agent concurrent lease ceiling (defaults to 20; overrideable via

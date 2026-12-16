@@ -4276,7 +4276,10 @@ impl AgentRunner {
             Some("Hub returned a claim without a valid task ID.")
         } else if target.is_some() && target != returned {
             Some("Hub returned a different task from the requested task ID.")
-        } else if expiry.is_some_and(|v| is_expired_iso(v.as_str())) {
+        } else if expiry
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| is_expired_iso(v.as_str()))
+        {
             Some("Hub returned an expired or invalid lease expiry.")
         } else {
             None
@@ -6803,7 +6806,7 @@ impl AgentRunner {
         let legacy = task.get("payload").filter(|v| {
             v.get("title").is_some() && v.get("summary").is_some() && v.get("finding").is_none()
         });
-        let inline = [payload.get("finding"), detail, legacy]
+        let inline = [detail, payload.get("finding"), legacy]
             .into_iter()
             .flatten()
             .filter_map(Value::as_object)

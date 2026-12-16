@@ -2552,7 +2552,7 @@ impl DeskService {
                 // demo samples, and findings linked to retired tasks.
                 let f_rows = read
                     .query_all(
-                        &format!("SELECT id, title, entity_name, fiscal_year, status, rule_triggered, monetary_exposure_inr, anomaly_metrics_json \
+                        &format!("SELECT id, title, entity_name, fiscal_year, status, editorial_status, rule_triggered, monetary_exposure_inr, anomaly_metrics_json \
                          FROM findings f WHERE mission_id = ? AND f.methodology_code = 'UB1' AND {PROJECT_RESULT_SQL} \
                          ORDER BY f.id ASC"),
                         &[DbValue::from(mid)],
@@ -2661,7 +2661,10 @@ impl DeskService {
                         }
                         // Editors can explicitly zero an amount while leaving the
                         // underlying figures available in the corrected finding.
-                        if st == "corrected" && r.get_opt_f64("monetary_exposure_inr") == Some(0.0)
+                        let ed_st = r.get_str("editorial_status");
+                        if (st == "corrected"
+                            || matches!(ed_st.as_str(), "corrected" | "editorially_verified"))
+                            && r.get_opt_f64("monetary_exposure_inr") == Some(0.0)
                         {
                             continue;
                         }
@@ -4541,7 +4544,7 @@ impl DeskService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            clauses.push("UPPER(f.methodology_code) = UPPER(?)".into());
+            clauses.push("UPPER(TRIM(f.methodology_code)) = UPPER(?)".into());
             qparams.push(DbValue::from(m));
         }
         if let Some(ms) = params
@@ -4641,7 +4644,11 @@ impl DeskService {
 
         let mut page_params = qparams;
         if pg_json_validation == Some(false) {
-            let withheld = legacy_withheld_ids(&read, &where_sql, &page_params).await?;
+            let withheld = if total > 0 {
+                legacy_withheld_ids(&read, &where_sql, &page_params).await?
+            } else {
+                DbValue::from("[]")
+            };
             page_params.insert(0, withheld);
         }
         page_params.push(DbValue::Int(eff_limit));
@@ -8508,5 +8515,76 @@ mod tests {
         assert_eq!(detail["tasks_listed"], json!(25));
         assert_eq!(detail["tasks_truncated"], json!(true));
         assert_eq!(detail["tasks"].as_array().unwrap().len(), 25);
+    }
+
+    #[tokio::test]
+    async fn legacy_withheld_ids_batches_past_256_and_pg_sql_placeholders_align() {
+        let (db, _desk) = make_desk().await;
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-p8', 'sovereign-lies', 'Sovereign Lies', 'desc', 'scheme', 'P8', 'India', 'GoI', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .unwrap();
+            for i in 0..265 {
+                let id = format!("f-{i:03}");
+                let (method, metrics) = if i == 260 {
+                    (
+                        " p8 ",
+                        r#"{"estimated_exposure_inr_verified":true,"estimated_exposure_inr":500}"#,
+                    )
+                } else if i == 261 {
+                    (" or1 ", r#"{"amount_disclosed":false}"#)
+                } else {
+                    (" P8 ", r#"{"estimated_exposure_inr_verified":false}"#)
+                };
+                tx.execute(
+                    "INSERT INTO findings (id, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, quarantined, anomaly_metrics_json, monetary_exposure_inr, submitted_by, created_at) \
+                     VALUES (?, 'm-p8', 'sovereign-lies', ?, 'scheme', 'India', '2024-25', 'high', 'R1', 'https://example.gov.in', 't', 's', 'e', 'verified', 0, ?, 1000000.0, 'bot', ?)",
+                    &[
+                        DbValue::from(id.as_str()),
+                        DbValue::from(method),
+                        DbValue::from(metrics),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        let read = db.read().await;
+        let withheld_val = legacy_withheld_ids(
+            &read,
+            "f.mission_slug = ?",
+            &[DbValue::from("sovereign-lies")],
+        )
+        .await
+        .expect("legacy_withheld_ids");
+        let ids: Vec<String> = match withheld_val {
+            DbValue::Text(raw) => serde_json::from_str(&raw).unwrap(),
+            other => panic!("expected text JSON array, got {other:?}"),
+        };
+        assert_eq!(
+            ids.len(),
+            264,
+            "263 rejected P8 + 1 undisclosed OR1 across >256 batch"
+        );
+        assert!(!ids.iter().any(|id| id == "f-260"));
+        assert!(ids.iter().any(|id| id == "f-261"));
+        assert!(ids.iter().any(|id| id == "f-264"));
+
+        // Verify placeholder counts align with list_findings parameter bindings on PG 16+ and PG < 16.
+        let pg16_sql = largest_findings_sql(Some(true), true, "f.mission_slug = ?");
+        assert_eq!(pg16_sql.matches('?').count(), 3); // 1 filter + LIMIT + OFFSET
+        assert!(pg16_sql.contains("pg_input_is_valid"));
+
+        let pg_legacy_sql = largest_findings_sql(Some(false), false, "f.mission_slug = ?");
+        assert_eq!(pg_legacy_sql.matches('?').count(), 4); // withheld + 1 filter + LIMIT + OFFSET
+        assert!(pg_legacy_sql.contains("json_array_elements_text"));
     }
 }

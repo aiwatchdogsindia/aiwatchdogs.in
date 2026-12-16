@@ -148,11 +148,12 @@ pub fn load_pinned_reading_bundle(
             return Err("pinned page_texts document_sha256 does not match the document".into());
         }
     }
-    if let (Some(url), Some(expected)) = (
-        bundle.source_url,
-        payload.get("retrieval_url").and_then(Value::as_str),
-    ) {
-        if url != expected {
+    if let Some(url) = bundle.source_url {
+        if !payload
+            .get("retrieval_url")
+            .and_then(Value::as_str)
+            .is_some_and(|expected| !expected.trim().is_empty() && url == expected)
+        {
             return Err("pinned page_texts source_url does not match the document".into());
         }
     }
@@ -227,5 +228,20 @@ mod tests {
         assert!(load_pinned_reading_bundle(root.path(), "x", &payload)
             .unwrap_err()
             .contains("exceeds maximum"));
+
+        let with_url = br#"{"source_url":"https://example.gov.in/report.pdf","page_texts":{"1":"Sufficient report text for pinned verification"}}"#;
+        std::fs::write(root.path().join("with_url.json"), with_url).unwrap();
+        let sha = compute_sha256(with_url);
+        let missing_url_payload = json!({"context":{"reading":{"page_texts_path":"with_url.json","page_texts_sha256":sha}}});
+        assert!(
+            load_pinned_reading_bundle(root.path(), "x", &missing_url_payload)
+                .unwrap_err()
+                .contains("source_url")
+        );
+        let ok_url_payload = json!({
+            "retrieval_url": "https://example.gov.in/report.pdf",
+            "context":{"reading":{"page_texts_path":"with_url.json","page_texts_sha256":sha}}
+        });
+        assert!(load_pinned_reading_bundle(root.path(), "x", &ok_url_payload).is_ok());
     }
 }

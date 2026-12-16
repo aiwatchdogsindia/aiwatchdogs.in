@@ -278,9 +278,18 @@ fn row_num_for(rec: &Record, idx: usize) -> i64 {
     }
 }
 
-// Absent fields can use the documented fallback. Invalid fields cannot.
+// Absent fields (including explicit NA/N/A/- placeholders) can use the
+// documented fallback. Invalid fields cannot.
 fn nonnegative_input(rec: &Record, keys: &[&str]) -> Result<Option<f64>, ()> {
     first_non_blank_value(rec, keys)
+        .filter(|value| {
+            !value.as_str().is_some_and(|s| {
+                let t = s.trim();
+                t.eq_ignore_ascii_case("NA")
+                    || t.eq_ignore_ascii_case("N/A")
+                    || matches!(t, "-" | "--")
+            })
+        })
         .map(|value| to_float_opt(Some(value)).filter(|v| *v >= 0.0).ok_or(()))
         .transpose()
 }
@@ -295,6 +304,9 @@ fn progress_share(
 ) -> Option<f64> {
     if total == Some(0.0) {
         return None;
+    }
+    if part == Some(0.0) && total.is_none() {
+        return reported.filter(|&value| value.abs() < 1e-9);
     }
     let Some((part, total)) = part.zip(total) else {
         return reported;
@@ -352,22 +364,35 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     let sanctioned_cost = sanctioned_opt.unwrap_or(0.0);
     let expenditure = expenditure_opt.unwrap_or(0.0);
 
-    let dpr_cost = to_float_opt(rec.get("dpr_cost_inr")).filter(|v| *v > 0.0);
-    let awarded_cost = to_float_opt(rec.get("awarded_cost_inr")).filter(|v| *v > 0.0);
+    let dpr_input = nonnegative_input(rec, &["dpr_cost_inr"]).and_then(|v| {
+        if v == Some(0.0) {
+            Err(())
+        } else {
+            Ok(v)
+        }
+    });
+    let awarded_input = nonnegative_input(rec, &["awarded_cost_inr"]).and_then(|v| {
+        if v == Some(0.0) {
+            Err(())
+        } else {
+            Ok(v)
+        }
+    });
+    let delay_input = nonnegative_input(rec, &["delay_months"]);
+    let low_bid_invalid = dpr_input.is_err() || awarded_input.is_err() || delay_input.is_err();
+    let dpr_cost = dpr_input.ok().flatten();
+    let awarded_cost = awarded_input.ok().flatten();
 
     let length = nonnegative_input(rec, &["sanctioned_km", "LENGTH_OF_ROAD_WORK_SANCTIONED"]);
     let done = nonnegative_input(rec, &["completed_km", "LENGTH_OF_ROAD_WORK_COMPLETED"]);
     let sanctioned_km = length.unwrap_or_default();
     let completed_km = done.unwrap_or_default();
-    let delay_months = to_float_opt(rec.get("delay_months")).filter(|v| *v >= 0.0);
+    let delay_months = delay_input.ok().flatten();
     let quality = to_bool_opt(rec.get("dlp_quality_unsatisfactory"));
     let dlp_unsat = quality == Some(true);
 
-    let fin_pct = match (
-        sanction,
-        spending,
-        nonnegative_input(rec, &["financial_progress_pct"]),
-    ) {
+    let fin_reported = nonnegative_input(rec, &["financial_progress_pct"]);
+    let fin_pct = match (sanction, spending, fin_reported) {
         (Ok(_), Ok(_), Ok(reported)) => {
             progress_share(reported, expenditure_opt, sanctioned_opt, 90.0)
         }
@@ -383,6 +408,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     };
 
     let physical_progress_observed = phys_pct.is_some();
+    let progress_evaluated = fin_pct.is_some() && phys_pct.is_some();
     let low_bid_discount_pct = dpr_cost
         .zip(awarded_cost)
         .map(|(dpr, award)| ((dpr - award) / dpr) * 100.0)
@@ -392,7 +418,24 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     } else {
         0.0
     };
-    let audited = clamp_nonneg_finite(sanctioned_cost.max(expenditure).max(reviewed_dpr));
+    // DLP exposure and coverage may only use expenditure that did not fail financial reconciliation.
+    let dlp_expenditure = if spending.is_ok()
+        && (fin_pct.is_some()
+            || (sanction.is_ok()
+                && sanctioned_opt.is_none()
+                && fin_reported.is_ok_and(|v| v.is_none())))
+    {
+        expenditure
+    } else {
+        0.0
+    };
+    let progress_audited = if progress_evaluated {
+        sanctioned_cost.max(expenditure)
+    } else {
+        0.0
+    };
+    let dlp_audited = if dlp_unsat { dlp_expenditure } else { 0.0 };
+    let audited = clamp_nonneg_finite(progress_audited.max(reviewed_dpr).max(dlp_audited));
 
     let mut triggers: Vec<String> = Vec::new();
     let mut gap_fired = false;
@@ -424,7 +467,7 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     }
 
     if triggers.is_empty() {
-        let unevaluable = fin_pct.is_none() || phys_pct.is_none();
+        let unevaluable = fin_pct.is_none() || phys_pct.is_none() || low_bid_invalid;
         return (None, audited, unevaluable);
     }
 
@@ -490,7 +533,11 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     };
     let exposure = clamp_nonneg_finite(
         (expenditure * gap_fraction)
-            .max(if dlp_unsat { expenditure * 0.25 } else { 0.0 })
+            .max(if dlp_unsat {
+                dlp_expenditure * 0.25
+            } else {
+                0.0
+            })
             .max(0.0),
     );
     let severity =
@@ -517,34 +564,38 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
         (None, Some(_), Some(_)) => "physical progress figures cannot be reconciled".to_string(),
         _ => "physical completion unrecorded in source row".to_string(),
     };
-    let fin_clause = match (fin_pct, expenditure_opt, sanctioned_opt) {
-        (Some(fp), Some(exp), Some(sanc)) => format!(
-            "{fp:.1}% cumulative expenditure vs sanctioned cost (INR {} of INR {}; unit: {financial_unit})",
-            format_commas_0(exp),
-            format_commas_0(sanc)
-        ),
-        (Some(fp), Some(exp), None) => format!(
-            "{fp:.1}% financial progress reported (cumulative expenditure INR {}; sanctioned cost unrecorded; unit: {financial_unit})",
-            format_commas_0(exp)
-        ),
-        (Some(fp), None, Some(sanc)) => format!(
-            "{fp:.1}% financial progress reported (sanctioned cost INR {}; cumulative expenditure unrecorded; unit: {financial_unit})",
-            format_commas_0(sanc)
-        ),
-        (Some(fp), None, None) => format!(
-            "{fp:.1}% financial progress reported (cumulative expenditure and sanctioned cost unrecorded)"
-        ),
-        (None, Some(_), Some(_)) => "financial progress figures cannot be reconciled".to_string(),
-        (None, Some(exp), None) => format!(
-            "cumulative expenditure INR {} (sanctioned cost unrecorded)",
-            format_commas_0(exp)
-        ),
-        (None, None, Some(sanc)) => format!(
-            "cumulative expenditure unrecorded (sanctioned cost INR {}; unit: {financial_unit})",
-            format_commas_0(sanc)
-        ),
-        (None, None, None) => {
-            "cumulative expenditure and sanctioned cost unrecorded in source row".to_string()
+    let fin_clause = if sanction.is_err() || spending.is_err() || fin_reported.is_err() {
+        "financial progress figures cannot be reconciled".to_string()
+    } else {
+        match (fin_pct, expenditure_opt, sanctioned_opt) {
+            (Some(fp), Some(exp), Some(sanc)) => format!(
+                "{fp:.1}% cumulative expenditure vs sanctioned cost (INR {} of INR {}; unit: {financial_unit})",
+                format_commas_0(exp),
+                format_commas_0(sanc)
+            ),
+            (Some(fp), Some(exp), None) => format!(
+                "{fp:.1}% financial progress reported (cumulative expenditure INR {}; sanctioned cost unrecorded; unit: {financial_unit})",
+                format_commas_0(exp)
+            ),
+            (Some(fp), None, Some(sanc)) => format!(
+                "{fp:.1}% financial progress reported (sanctioned cost INR {}; cumulative expenditure unrecorded; unit: {financial_unit})",
+                format_commas_0(sanc)
+            ),
+            (Some(fp), None, None) => format!(
+                "{fp:.1}% financial progress reported (cumulative expenditure and sanctioned cost unrecorded)"
+            ),
+            (None, Some(_), Some(_)) => "financial progress figures cannot be reconciled".to_string(),
+            (None, Some(exp), None) => format!(
+                "cumulative expenditure INR {} (sanctioned cost unrecorded)",
+                format_commas_0(exp)
+            ),
+            (None, None, Some(sanc)) => format!(
+                "cumulative expenditure unrecorded (sanctioned cost INR {}; unit: {financial_unit})",
+                format_commas_0(sanc)
+            ),
+            (None, None, None) => {
+                "cumulative expenditure and sanctioned cost unrecorded in source row".to_string()
+            }
         }
     };
 
@@ -767,19 +818,24 @@ fn eval_mplads(
         return (None, 0.0, true);
     }
 
-    let explicit_elapsed = to_float_opt(rec.get("months_elapsed"));
+    let explicit_elapsed = first_non_blank_value(rec, &["months_elapsed"])
+        .map(|v| to_float_opt(Some(v)).filter(|ee| *ee >= 0.0));
     let (start, date_basis) = if let Some(value) = first_non_blank_value(rec, &["sanction_date"]) {
         (parse_date(Some(value)), "sanction_date")
     } else {
         (parse_date(rec.get("RECOMMENDED DATE")), "recommended_date")
     };
-    let effective_as_of = as_of_override
-        .or_else(|| parse_date(rec.get("as_of_date")))
-        .or_else(|| parse_date(rec.get("snapshot_date")));
+    let effective_as_of = as_of_override.or_else(|| {
+        if let Some(value) = first_non_blank_value(rec, &["as_of_date"]) {
+            parse_date(Some(value))
+        } else {
+            parse_date(rec.get("snapshot_date"))
+        }
+    });
 
     // Strictly deterministic: NEVER fall back to wall clock!
     let (months_elapsed, basis) = if let Some(ee) = explicit_elapsed {
-        ((ee >= 0.0).then_some(ee), "months_elapsed")
+        (ee, "months_elapsed")
     } else {
         (
             start
@@ -2394,5 +2450,96 @@ mod tests {
         assert!(bad_out.leads.is_empty());
         assert_eq!(bad_out.unevaluable_count, 1);
         assert_eq!(bad_out.engine_meta["verdict"], json!("unevaluable"));
+    }
+
+    #[test]
+    fn pmgsy_scopes_coverage_rejects_corrupt_low_bid_and_zero_part_shares() {
+        // 1. Low-bid-only lead must not borrow unevaluated sanctioned_cost into monetary_audited_inr.
+        let low_bid_only = rec(json!({
+            "scheme": "PMGSY",
+            "work_id": "PMGSY-LB-1",
+            "sanctioned_cost_inr": 50_000_000.0,
+            "dpr_cost_inr": 10_000_000.0,
+            "awarded_cost_inr": 7_000_000.0,
+            "delay_months": 8
+        }));
+        let out = run_m7(&[low_bid_only], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.monetary_audited_inr, 10_000_000.0);
+
+        // 2. DLP lead with irreconcilable financial progress must not use unreconciled outlay/exposure.
+        let dlp_bad_fin = rec(json!({
+            "scheme": "PMGSY",
+            "work_id": "PMGSY-DLP-1",
+            "sanctioned_cost_inr": 10_000_000.0,
+            "expenditure_inr": 9_400_000.0,
+            "financial_progress_pct": 40.0,
+            "dlp_quality_unsatisfactory": true
+        }));
+        let out_dlp = run_m7(&[dlp_bad_fin], &Context::new()).unwrap();
+        assert_eq!(out_dlp.leads.len(), 1);
+        assert_eq!(out_dlp.monetary_audited_inr, 0.0);
+        assert_eq!(out_dlp.leads[0].monetary_exposure_inr, 0.0);
+        assert!(out_dlp.leads[0].summary.contains("cannot be reconciled"));
+
+        // 3. Unit-conflicting sanction with valid expenditure must say irreconcilable, not unrecorded.
+        let dlp_bad_sanc = rec(json!({
+            "scheme": "PMGSY",
+            "work_id": "PMGSY-DLP-2",
+            "sanctioned_cost_inr": 10_000_000.0,
+            "COST_OF_WORKS_SANCTIONED": 100.0,
+            "expenditure_inr": 5_000_000.0,
+            "dlp_quality_unsatisfactory": true
+        }));
+        let out_sanc = run_m7(&[dlp_bad_sanc], &Context::new()).unwrap();
+        assert_eq!(out_sanc.leads.len(), 1);
+        assert!(out_sanc.leads[0].summary.contains("cannot be reconciled"));
+        assert!(!out_sanc.leads[0]
+            .summary
+            .contains("sanctioned cost unrecorded"));
+
+        // 4. Negative or malformed low-bid fields must mark row unevaluable rather than cleared.
+        let corrupt_delay = rec(json!({
+            "scheme": "PMGSY",
+            "work_id": "PMGSY-BAD-DELAY",
+            "sanctioned_cost_inr": 10_000_000.0,
+            "expenditure_inr": 5_000_000.0,
+            "sanctioned_km": 10.0,
+            "completed_km": 8.0,
+            "delay_months": -8
+        }));
+        let out_corrupt = run_m7(&[corrupt_delay], &Context::new()).unwrap();
+        assert_eq!(out_corrupt.unevaluable_count, 1);
+        assert_eq!(out_corrupt.cleared_count, 0);
+
+        // 5. progress_share rejects positive reported percentages when part == 0 and total is absent.
+        assert_eq!(progress_share(Some(90.0), Some(0.0), None, 80.0), None);
+        assert_eq!(progress_share(Some(0.0), Some(0.0), None, 80.0), Some(0.0));
+        let mplads_zero_rel = rec(json!({
+            "scheme": "MPLADS",
+            "work_id": "MP-ZERO-1",
+            "work_status": "ongoing",
+            "released_inr": 0.0,
+            "funds_released_pct": 90.0,
+            "months_elapsed": 18
+        }));
+        let out_mp = run_m7(&[mplads_zero_rel], &Context::new()).unwrap();
+        assert_eq!(out_mp.unevaluable_count, 1);
+        assert!(out_mp.leads.is_empty());
+
+        // 6. eval_mplads does not fall back past malformed months_elapsed or as_of_date strings.
+        let mplads_bad_elapsed = rec(json!({
+            "scheme": "MPLADS",
+            "work_id": "MP-BAD-ELAPSED",
+            "work_status": "ongoing",
+            "sanctioned_inr": 1_000_000.0,
+            "released_inr": 900_000.0,
+            "months_elapsed": "pending",
+            "sanction_date": "2023-01-01",
+            "as_of_date": "2025-01-01"
+        }));
+        let out_bad_elapsed = run_m7(&[mplads_bad_elapsed], &Context::new()).unwrap();
+        assert!(out_bad_elapsed.leads.is_empty());
+        assert_eq!(out_bad_elapsed.unevaluable_count, 1);
     }
 }

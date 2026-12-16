@@ -2265,4 +2265,22 @@ async fn public_exposure_sort_covers_later_batches_without_losing_filters() {
     assert_eq!(rows[1]["id"], "e-legacy");
     assert_eq!(rows[2]["id"], "z-259");
     assert_eq!(rows[2]["monetary_exposure_inr_cr"], 0.0);
+
+    // Padded/lowercase legacy methodology codes must also match `?methodology=p8`.
+    let mut tx2 = state.db.tx().await.unwrap();
+    tx2.execute(
+        "UPDATE findings SET methodology_code = ' p8 ' WHERE id = 'f-verified'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx2.commit().await.unwrap();
+    let (st2, body2) = get_json(
+        &app,
+        "/api/findings?sort=largest&methodology=p8&status=disputed&limit=1",
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "{body2}");
+    assert_eq!(body2["total"], 265);
+    assert_eq!(body2["findings"][0]["id"], "f-verified");
 }

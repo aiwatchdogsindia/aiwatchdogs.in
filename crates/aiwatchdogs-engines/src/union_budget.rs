@@ -2157,6 +2157,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             metrics.insert("unspent".into(), json!(unspent));
             metrics.insert("unspent_pct".into(), json!(round2(pct)));
             metrics.insert("revised_cut".into(), json!(revised_cut));
+            metrics.insert("revised_printed".into(), json!(revised_printed.is_some()));
             metrics.insert("actual_printed".into(), json!(actual_printed.is_some()));
             metrics.insert("rows_added".into(), json!(est_rows.len()));
             metrics.insert("unit".into(), Value::String("crore".into()));
@@ -3739,5 +3740,74 @@ mod tests {
         let out = run_ub1(&[r1, r2], &ctx).expect("run_ub1 must not panic on leading ws + UTF-8");
         assert_eq!(out.leads.len(), 1);
         assert!(!out.leads[0].entity_name.starts_with(' '));
+    }
+
+    #[test]
+    fn actuals_lead_records_revised_printed_false_when_re_is_nil() {
+        let est = [
+            "Notes on Demands for Grants, 2020-2021 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 42",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2018-2019 Budget 2019-2020 Revised 2019-2020 Budget 2020-2021",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Scheme Alpha 10.00 ... 10.00 100.00 ... 100.00 ... ... ... 80.00 ... 80.00",
+            "Grand Total 10.00 ... 10.00 100.00 ... 100.00 ... ... ... 80.00 ... 80.00",
+        ]
+        .join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2021-2022 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 44",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Scheme Alpha 20.00 ... 20.00 80.00 ... 80.00 60.00 ... 60.00 90.00 ... 90.00",
+            "Grand Total 20.00 ... 20.00 80.00 ... 80.00 60.00 ... 60.00 90.00 ... 90.00",
+        ]
+        .join("\n");
+        let est_sha = "1".repeat(64);
+        let sec_sha = "2".repeat(64);
+        let r1: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": est,
+            "document": "primary",
+            "observed_sha256": est_sha
+        }))
+        .expect("r1");
+        let r2: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": act,
+            "document": "secondary",
+            "secondary_sha256": sec_sha
+        }))
+        .expect("r2");
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://indiabudget.gov.in/sbe42.pdf",
+            "secondary_url": "https://indiabudget.gov.in/sbe44.pdf",
+            "expected_sha256": est_sha,
+            "secondary_expected_sha256": sec_sha,
+            "union_budget": {
+                "financial_year": "2019-20",
+                "estimates_document": {"budget": "2020-21", "demand_no": 42},
+                "actuals_document": {"budget": "2021-22", "demand_no": 44},
+                "lines": [{
+                    "key": "1",
+                    "name": "Scheme Alpha",
+                    "estimates": [{"number": "1"}],
+                    "actuals": [{"number": "1"}]
+                }]
+            }
+        }))
+        .expect("ub1 ctx");
+        let out = run_ub1(&[r1, r2], &ctx).expect("run_ub1");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].anomaly_metrics["revised_printed"],
+            json!(false)
+        );
+        assert_eq!(out.leads[0].anomaly_metrics["actual_printed"], json!(true));
     }
 }

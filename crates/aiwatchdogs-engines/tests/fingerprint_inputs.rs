@@ -129,15 +129,33 @@ fn verifier_digest_includes_the_directory_loader_and_build_snapshot_rules() {
 fn method_fingerprints_record_the_locked_protocol_dependency() {
     let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
     let text = std::fs::read_to_string(lock).unwrap().replace("\r\n", "\n");
-    let package = text
-        .split("\n\n")
-        .find_map(|block| {
-            block
-                .strip_prefix("[[package]]\n")
-                .filter(|pkg| pkg.starts_with("name = \"crowdsourcecompute\"\n"))
-        })
-        .unwrap();
-    let expected = hex::encode(Sha256::digest(package.trim().as_bytes()));
+    let mut packages: Vec<String> = Vec::new();
+    for section in text.split("[[package]]").skip(1) {
+        let mut identity: Vec<&str> = Vec::new();
+        let mut is_protocol = false;
+        for raw_line in section.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('[') {
+                break;
+            }
+            if line == r#"name = "crowdsourcecompute""# {
+                is_protocol = true;
+            }
+            if line.starts_with("name = ")
+                || line.starts_with("version = ")
+                || line.starts_with("source = ")
+                || line.starts_with("checksum = ")
+            {
+                identity.push(line);
+            }
+        }
+        if is_protocol && identity.len() >= 2 {
+            packages.push(identity.join("\n"));
+        }
+    }
+    assert!(!packages.is_empty());
+    packages.sort();
+    let expected = hex::encode(Sha256::digest(packages.join("\n\n").as_bytes()));
     for code in ["M8", "P1", "UB1", "R1", "W1"] {
         let fp = get_engine_fingerprint(code, &Context::new(), None).unwrap();
         assert_eq!(fp["crowdsourcecompute_sha256"], expected, "{code}");

@@ -5103,7 +5103,7 @@ pub fn verify_document_extraction(
                         }
                         for (fname, fval) in str_fields_to_check {
                             if eci_report.is_some()
-                                && matches!(fname, "state" | "parliamentary_constituency")
+                                && matches!(fname, "state" | "parliamentary_constituency" | "label")
                             {
                                 continue;
                             }

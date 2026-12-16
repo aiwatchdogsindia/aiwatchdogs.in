@@ -136,6 +136,12 @@ pub(super) fn merge_correction(
             merged.remove("rows_added");
         }
     }
+    if changed("actual") && !changed("actual_printed") {
+        merged.remove("actual_printed");
+    }
+    if changed("revised_estimate") && !changed("revised_printed") {
+        merged.remove("revised_printed");
+    }
     merged.extend(patch.clone());
     let budget = merged.get("budget_estimate").and_then(Value::as_f64);
     for (measure, gap, ratio) in [
@@ -178,4 +184,42 @@ pub(super) fn merge_correction(
         };
     let exposure = affected.then(|| round2(gap.amount.unwrap_or_default() * 1e7));
     (result, exposure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn merge_correction_clears_stale_printed_flags_when_figures_change() {
+        let current = json!({
+            "compare": "actual_vs_budget_estimate",
+            "budget_estimate": 100.0,
+            "revised_estimate": 0.0,
+            "revised_printed": false,
+            "actual": 0.0,
+            "actual_printed": false,
+            "unspent": 100.0,
+            "unspent_pct": 100.0
+        });
+        let (merged, exposure) = merge_correction(
+            &current,
+            &json!({"actual": 60.0, "revised_estimate": 80.0}),
+            "UB1",
+        );
+        assert_eq!(merged["actual"], json!(60.0));
+        assert_eq!(merged["revised_estimate"], json!(80.0));
+        assert!(merged.get("actual_printed").is_none());
+        assert!(merged.get("revised_printed").is_none());
+        assert_eq!(merged["unspent"], json!(40.0));
+        assert_eq!(exposure, Some(40.0 * 1e7));
+
+        let (explicit, _) = merge_correction(
+            &current,
+            &json!({"actual": 0.0, "actual_printed": true}),
+            "UB1",
+        );
+        assert_eq!(explicit["actual_printed"], json!(true));
+    }
 }

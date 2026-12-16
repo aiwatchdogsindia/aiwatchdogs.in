@@ -4656,9 +4656,12 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 for (key, value) in pages {
-                    let (Some(pno), Some(text)) =
-                        (key.parse::<usize>().ok().filter(|&n| n > 0), value.as_str())
-                    else {
+                    let (Some(pno), Some(text)) = (
+                        key.parse::<usize>()
+                            .ok()
+                            .filter(|&n| n > 0 && n.to_string() == *key),
+                        value.as_str(),
+                    ) else {
                         eprintln!(
                             "ERROR: Expected a positive page number and string in page_texts."
                         );

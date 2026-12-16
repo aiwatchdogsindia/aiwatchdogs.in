@@ -474,4 +474,76 @@ mod tests {
         assert!(!verify_document_extraction(&no_rows, &pages, &ctx).accepted);
         assert!(!verify_document_extraction(&good, &BTreeMap::new(), &ctx).accepted);
     }
+
+    #[test]
+    fn canonical_hyphenated_eci_labels_match_wrapped_or_spaced_pdf_names() {
+        let page_text = "\
+State: Maharashtra
+PC:- Yavatmal- Washim
+Muhammadabad- Gohna
+100 50 0 150 1 0 0 1 2 0 2 153 81
+(SC)
+PC:- Yavatmal- Washim 100 50 0 150 1 0 0 1 2 0 2 153 81";
+        let pages = BTreeMap::from([(111, page_text.to_string())]);
+        let ctx = json!({
+            "document_type": ECI,
+            "eci_state": "Maharashtra",
+            "required_fields": ["label", "state", "parliamentary_constituency", "total_electors"],
+            "numeric_fields": ["total_electors"],
+            "min_rows": 2
+        });
+        let seg = json!({
+            "page": 111,
+            "state": "Maharashtra",
+            "parliamentary_constituency": "Yavatmal-Washim",
+            "assembly_segment": "Muhammadabad-Gohna (SC)",
+            "label": "Muhammadabad-Gohna (SC)",
+            "general_electors_male": 100,
+            "general_electors_female": 50,
+            "general_electors_third_gender": 0,
+            "general_electors_total": 150,
+            "nri_electors_male": 1,
+            "nri_electors_female": 0,
+            "nri_electors_third_gender": 0,
+            "nri_electors_total": 1,
+            "service_electors_male": 2,
+            "service_electors_female": 0,
+            "service_electors_total": 2,
+            "total_electors": 153,
+            "polling_stations": 81,
+            "verbatim_quote": "Muhammadabad- Gohna\n100 50 0 150 1 0 0 1 2 0 2 153 81\n(SC)"
+        });
+        let pc_row = json!({
+            "page": 111,
+            "state": "Maharashtra",
+            "parliamentary_constituency": "Yavatmal-Washim",
+            "assembly_segment": null,
+            "label": "PC:- Yavatmal-Washim",
+            "general_electors_male": 100,
+            "general_electors_female": 50,
+            "general_electors_third_gender": 0,
+            "general_electors_total": 150,
+            "nri_electors_male": 1,
+            "nri_electors_female": 0,
+            "nri_electors_third_gender": 0,
+            "nri_electors_total": 1,
+            "service_electors_male": 2,
+            "service_electors_female": 0,
+            "service_electors_total": 2,
+            "total_electors": 153,
+            "polling_stations": 81,
+            "verbatim_quote": "PC:- Yavatmal- Washim 100 50 0 150 1 0 0 1 2 0 2 153 81"
+        });
+        let sub = json!({
+            "document_sha256": "a".repeat(64),
+            "page": 111,
+            "rows": [seg, pc_row]
+        });
+        let res = verify_document_extraction(&sub, &pages, &ctx);
+        assert!(
+            res.accepted,
+            "expected acceptance, got errors: {:?}",
+            res.errors
+        );
+    }
 }

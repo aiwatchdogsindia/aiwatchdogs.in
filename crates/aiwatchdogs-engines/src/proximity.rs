@@ -396,14 +396,21 @@ impl BidderRef {
     fn parse(rec: &Record, name_keys: &[&str]) -> Option<Self> {
         let name = registry_field(rec, name_keys)
             .map(|name| {
-                if name.is_ascii() {
+                if name
+                    .chars()
+                    .all(|c| !c.is_alphanumeric() || c.is_ascii_alphanumeric())
+                {
                     normalize_company_name(&name).0
                 } else {
                     norm_ws_lower(&name)
                 }
             })
             .filter(|s| !s.is_empty());
-        let cin = registry_field(rec, &["cin"]).map(|id| id.to_uppercase());
+        let cin_ids = source_company_ids(rec, &["cin", "CIN"]);
+        if cin_ids.len() > 1 {
+            return None;
+        }
+        let cin = cin_ids.into_iter().next();
         if name.is_none() && cin.is_none() {
             return None;
         }
@@ -718,8 +725,27 @@ struct BondJoin {
 // a boolean alone is not evidence of an identifier match.
 fn bond_join(rec: &Record, purchaser: &str, source_cin: Option<&str>) -> Result<BondJoin, ()> {
     let basis = norm_str(rec.get("join_basis"), "");
+    let has_join_evidence = !source_company_ids(rec, &["matched_csr_cin"]).is_empty()
+        || registry_field(rec, &["csr_company_name"]).is_some()
+        || rec
+            .get("exact_identifier_verified")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || rec.get("join_ambiguous").and_then(Value::as_bool) == Some(true)
+        || as_str_list(rec.get("join_candidate_cins"))
+            .iter()
+            .any(|s| usable_registry_text(s))
+        || as_str_list(rec.get("join_candidate_names"))
+            .iter()
+            .any(|s| usable_registry_text(s))
+        || to_int_opt(rec.get("join_candidate_count")).is_some_and(|n| n > 0);
     match basis.as_str() {
-        "" | "unmatched" => return Ok(BondJoin::default()),
+        "" | "unmatched" => {
+            if has_join_evidence {
+                return Err(());
+            }
+            return Ok(BondJoin::default());
+        }
         "exact_cin" | "normalized_name" => {}
         _ => return Err(()),
     }
@@ -843,14 +869,21 @@ impl Purchase {
             )
         })
         .map(|label| label.split_whitespace().collect::<Vec<_>>().join(" "));
-        let dt = parse_date(first_non_blank_value(
-            original,
-            &["date_of_purchase", "Date of Purchase"],
-        ));
-        let encashment = parse_date(first_non_blank_value(
-            original,
-            &["date_of_encashment", "Date of Encashment"],
-        ));
+        let parse_optional_date = |keys: &[&str]| -> Option<Option<NaiveDate>> {
+            match first_non_blank_value(original, keys).filter(|v| {
+                !v.as_str().is_some_and(|s| {
+                    let t = s.trim();
+                    t.eq_ignore_ascii_case("NA")
+                        || t.eq_ignore_ascii_case("N/A")
+                        || matches!(t, "-" | "--")
+                })
+            }) {
+                Some(v) => parse_date(Some(v)).map(Some),
+                None => Some(None),
+            }
+        };
+        let dt = parse_optional_date(&["date_of_purchase", "Date of Purchase"])?;
+        let encashment = parse_optional_date(&["date_of_encashment", "Date of Encashment"])?;
         if dt.zip(encashment).is_some_and(|(start, end)| end < start) {
             return None;
         }
@@ -1156,19 +1189,21 @@ fn run_electoral_bond_csr_disclosure(
         entry.exact_bonds += usize::from(exact_verified);
         entry.candidate_count = entry.candidate_count.max(candidate_count);
         entry.row_indices.push(row_idx);
-        if let Some(label) = &party {
-            let (name, total) = entry
-                .party_totals
-                .entry(norm_ws_lower(label))
-                .or_insert_with(|| (label.clone(), 0.0));
-            if label < name {
-                name.clone_from(label);
+        if amt > 0.0 {
+            if let Some(label) = &party {
+                let (name, total) = entry
+                    .party_totals
+                    .entry(norm_ws_lower(label))
+                    .or_insert_with(|| (label.clone(), 0.0));
+                if label < name {
+                    name.clone_from(label);
+                }
+                if (*total + amt).is_finite() {
+                    *total += amt;
+                }
+            } else if (entry.unmatched_recipient_inr + amt).is_finite() {
+                entry.unmatched_recipient_inr += amt;
             }
-            if (*total + amt).is_finite() {
-                *total += amt;
-            }
-        } else if (entry.unmatched_recipient_inr + amt).is_finite() {
-            entry.unmatched_recipient_inr += amt;
         }
 
         if let Some(d) = dt {
@@ -1284,17 +1319,38 @@ fn run_electoral_bond_csr_disclosure(
                     safe_matched_csr_cin.as_deref().unwrap_or("None")
                 )
             } else if entry.join_ambiguous {
-                if !safe_cand_cins.is_empty() {
+                if safe_cand_cins.len() >= 2 && safe_cand_cins.len() >= entry.candidate_count {
                     format!(
                         "Ambiguous Normalized-Name Match ({} candidate CSR CINs: {}; no CIN in electoral bond source)",
                         safe_cand_cins.len(),
                         safe_cand_cins.join(", ")
                     )
                 } else {
+                    let mut cand_items = if safe_cand_names.len() >= entry.candidate_count
+                        && !safe_cand_names.is_empty()
+                    {
+                        safe_cand_names.clone()
+                    } else {
+                        let mut combined = safe_cand_cins.clone();
+                        for n in &safe_cand_names {
+                            if !combined.contains(n) {
+                                combined.push(n.clone());
+                            }
+                        }
+                        combined
+                    };
+                    let cand_cnt = entry.candidate_count.max(cand_items.len());
+                    if cand_items.is_empty() {
+                        cand_items.push("candidates unrecorded".to_string());
+                    }
+                    let cin_note = if safe_cand_cins.is_empty() {
+                        "no CIN recorded"
+                    } else {
+                        "no CIN in electoral bond source"
+                    };
                     format!(
-                        "Ambiguous Normalized-Name Match ({} candidate CSR records: {}; no CIN recorded)",
-                        safe_cand_names.len(),
-                        safe_cand_names.join(", ")
+                        "Ambiguous Normalized-Name Match ({cand_cnt} candidate CSR records: {}; {cin_note})",
+                        cand_items.join(", ")
                     )
                 }
             } else {
@@ -1309,11 +1365,25 @@ fn run_electoral_bond_csr_disclosure(
                 format!("Disclosure / Proximity Lead: SC Electoral Bond & MCA CSR Registry Overlap — {safe_company}")
             };
             let csr_clause = if entry.join_ambiguous {
-                let (cand_cnt, cand_disp) = if !safe_cand_cins.is_empty() {
-                    (safe_cand_cins.len(), safe_cand_cins.join(", "))
-                } else {
-                    (safe_cand_names.len(), safe_cand_names.join(", "))
-                };
+                let (cand_cnt, cand_disp) =
+                    if safe_cand_cins.len() >= 2 && safe_cand_cins.len() >= entry.candidate_count {
+                        (safe_cand_cins.len(), safe_cand_cins.join(", "))
+                    } else if safe_cand_names.len() >= entry.candidate_count
+                        && !safe_cand_names.is_empty()
+                    {
+                        (safe_cand_names.len(), safe_cand_names.join(", "))
+                    } else {
+                        let mut combined = safe_cand_cins.clone();
+                        for n in &safe_cand_names {
+                            if !combined.contains(n) {
+                                combined.push(n.clone());
+                            }
+                        }
+                        (
+                            entry.candidate_count.max(combined.len()),
+                            combined.join(", "),
+                        )
+                    };
                 format!(
                     "Normalized purchaser name matches {cand_cnt} distinct MCA CSR records ({cand_disp}); entity identity is ambiguous without a corroborating identifier. "
                 )
@@ -3106,5 +3176,105 @@ mod tests {
         let bad_out = run_m8(&[eb_neg_csr], &bad_ctx).unwrap();
         assert!(bad_out.leads.is_empty());
         assert_eq!(bad_out.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn bond_join_rejects_partial_metadata_and_bidder_purchase_invariants_hold() {
+        // 1. Standalone EB row with stray matched_csr_cin / csr_company_name without join_basis must fail closed, not clear.
+        let stray_join = rec(json!({
+            "purchaser_name": "ALPHA INFRA LIMITED",
+            "amount": 600_000_000.0,
+            "matched_csr_cin": "L12345MH2000PLC000001"
+        }));
+        let out_stray = run_m8(&[stray_join], &Context::new()).unwrap();
+        assert_eq!(out_stray.unevaluable_count, 1);
+        assert_eq!(out_stray.cleared_count, 0);
+
+        let unmatched_conflict = rec(json!({
+            "purchaser_name": "ALPHA INFRA LIMITED",
+            "amount": 600_000_000.0,
+            "join_basis": "unmatched",
+            "exact_identifier_verified": true
+        }));
+        let out_conflict = run_m8(&[unmatched_conflict], &Context::new()).unwrap();
+        assert_eq!(out_conflict.unevaluable_count, 1);
+        assert_eq!(out_conflict.cleared_count, 0);
+
+        // 2. Curly apostrophe / NBSP must not cause a single bidder to self-overlap; uppercase CIN must distinguish entities.
+        let b1 = rec(json!({
+            "tender_id": "T-ASCII-1",
+            "vendor_name": "Alpha\u{2019}s Ltd",
+            "director_dins": ["00012345"]
+        }));
+        let b2 = rec(json!({
+            "tender_id": "T-ASCII-1",
+            "vendor_name": "Alpha's Ltd",
+            "director_dins": ["00012345"]
+        }));
+        let out_same = run_m8(&[b1, b2], &Context::new()).unwrap();
+        assert!(out_same.leads.is_empty());
+
+        let c1 = rec(json!({
+            "tender_id": "T-CIN-CASE-1",
+            "vendor_name": "Beta Works Ltd",
+            "cin": "U11111MH2020PTC000001",
+            "director_dins": ["00099999"],
+            "award_value_inr": 20_000_000.0
+        }));
+        let c2 = rec(json!({
+            "tender_id": "T-CIN-CASE-1",
+            "vendor_name": "Beta Works Ltd",
+            "CIN": "U22222MH2020PTC000002",
+            "director_dins": ["00099999"],
+            "award_value_inr": 20_000_000.0
+        }));
+        let out_cins = run_m8(&[c1, c2], &Context::new()).unwrap();
+        assert_eq!(out_cins.leads.len(), 1);
+
+        // 3. Malformed purchase date must be unevaluable; zero-rupee bond must not become largest named recipient.
+        let bad_date = rec(json!({
+            "purchaser_name": "BAD DATE BONDS LTD",
+            "amount": 600_000_000.0,
+            "date_of_purchase": "2024-03-31Tbad"
+        }));
+        let out_bad_date = run_m8(&[bad_date], &Context::new()).unwrap();
+        assert_eq!(out_bad_date.unevaluable_count, 1);
+
+        let real_unnamed = rec(json!({
+            "purchaser_name": "ZERO PARTY TEST LTD",
+            "amount": 600_000_000.0,
+            "date_of_purchase": "2023-05-01"
+        }));
+        let zero_named = rec(json!({
+            "purchaser_name": "ZERO PARTY TEST LTD",
+            "political_party_name": "Phantom Party",
+            "amount": 0.0,
+            "date_of_purchase": "2023-05-02"
+        }));
+        let out_zero_party = run_m8(&[real_unnamed, zero_named], &Context::new()).unwrap();
+        assert_eq!(out_zero_party.leads.len(), 1);
+        assert!(!out_zero_party.leads[0].summary.contains("Phantom Party"));
+        assert!(out_zero_party.leads[0]
+            .summary
+            .contains("No political recipient was identified."));
+
+        // 4. Mixed CIN / CIN-less ambiguous CSR match reports actual candidate count (>=2), not "1 distinct".
+        let mixed_ambig = rec(json!({
+            "purchaser_name": "MIXED AMBIG LTD",
+            "amount": 600_000_000.0,
+            "join_basis": "normalized_name",
+            "join_ambiguous": true,
+            "join_candidate_count": 2,
+            "join_candidate_cins": ["L11111MH2000PLC000001"],
+            "join_candidate_names": ["Mixed Ambig Ltd", "Mixed Ambig Private Limited"]
+        }));
+        let out_ambig = run_m8(&[mixed_ambig], &Context::new()).unwrap();
+        assert_eq!(out_ambig.leads.len(), 1);
+        assert!(out_ambig.leads[0]
+            .summary
+            .contains("matches 2 distinct MCA CSR records"));
+        assert!(!out_ambig.leads[0]
+            .summary
+            .contains("matches 1 distinct MCA CSR records"));
     }
 }

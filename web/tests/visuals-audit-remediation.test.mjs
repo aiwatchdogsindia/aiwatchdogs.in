@@ -475,6 +475,25 @@ test('Union Budget separates statement readings, mixed year coverage and the dif
   assert.equal((html.match(/No figure printed/g) || []).length, 2);
   assert.match(html, /100\.0% \(RE vs BE\)/);
   assert.doesNotMatch(html, /6\.0%|₹501 Cr|₹0 Cr|Each check reads one numbered line|was not spent/);
+
+  // Stale *_printed: false flags must not hide non-zero editorially corrected figures.
+  const correctedHtml = renderHtml(React.createElement(UnionBudgetVisualizer, {
+    mission: { slug: 'union-budget-unspent-funds', methodology_code: 'UB1' },
+    visualSummary: { union_budget: {
+      statements: 1, reading_tasks: 0, readings_done: 0, readings_claimed: 0,
+      leads: 1, below_estimate_cr: 40, actual_shortfall_cr: 40, revised_cut_cr: 0, other_shortfall_cr: 0,
+      years: [{ year: '2024-25', tasks: 1, done: 1, claimed: 0, lines: 1, with_actuals: 1, leads: 1, below_estimate_cr: 40, compares: 'actual' }],
+      top_leads: [{
+        finding_id: 'corr-1', entity_name: 'Corrected Line', status: 'corrected', fiscal_year: '2024-25',
+        budget_estimate_cr: 100, revised_estimate_cr: 80, revised_printed: false,
+        actual_cr: 60, actual_printed: false, below_estimate_cr: 40,
+        compare: 'actual_vs_budget_estimate',
+      }],
+    } },
+  }));
+  assert.match(correctedHtml, /₹80 Cr/);
+  assert.match(correctedHtml, /₹60 Cr/);
+  assert.doesNotMatch(correctedHtml, /No figure printed/);
 });
 
 /* ============================================================================
