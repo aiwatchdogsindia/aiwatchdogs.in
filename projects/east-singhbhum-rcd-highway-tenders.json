@@ -42,6 +42,11 @@
       "name": "East Singhbhum District Tenders Portal",
       "publisher": "District Administration, East Singhbhum",
       "url": "https://jamshedpur.nic.in/notice_category/tenders/"
+    },
+    {
+      "name": "East Singhbhum District Tender Archive",
+      "publisher": "District Administration, East Singhbhum",
+      "url": "https://jamshedpur.nic.in/past-notices/tenders/"
     }
   ],
   "tasks": [
@@ -50,9 +55,9 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Find highway and bridge tender notices with official estimates",
-      "instructions": "Find East Singhbhum RCD/district tender notices that print the tender ID and estimated cost. Capture the issuing office as printed. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "instructions": "Find East Singhbhum RCD/district tender notices that print the tender ID and estimated cost. Capture the issuing office as printed. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs. Start from official RCD or district tender and archive pages. Use a direct public document link only after verifying it opens without an account, CAPTCHA or session; keep the official listing and issuing office as provenance. Treat GePNIC as reference-only and record a coverage gap when no eligible direct source is available.",
       "dataset_key": "es-rcd-discover-sources",
-      "financial_quantity_type": "not_applicable",
+      "financial_quantity_type": "tender_estimates",
       "estimated_tokens": 200000,
       "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
       "payload": {
@@ -69,8 +74,8 @@
             "max_sources": 3,
             "seed_urls": [
               "https://rcd.jharkhand.gov.in/",
-              "https://jharkhandtenders.gov.in/nicgep/app",
-              "https://jamshedpur.nic.in/notice_category/tenders/"
+              "https://jamshedpur.nic.in/notice_category/tenders/",
+              "https://jamshedpur.nic.in/past-notices/tenders/"
             ],
             "extraction_schema": {
               "document_type": "es_rcd_tender_estimates",
@@ -79,10 +84,13 @@
                 "label",
                 "entity_name",
                 "tender_id",
-                "estimated_cost_inr"
+                "estimated_cost_inr",
+                "estimated_cost_printed",
+                "estimated_cost_unit"
               ],
               "numeric_fields": [
-                "estimated_cost_inr"
+                "estimated_cost_inr",
+                "estimated_cost_printed"
               ],
               "min_rows": 1,
               "spawn_cross_check": true
@@ -96,14 +104,14 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Find award and bid comparison records for highway and bridge tenders",
-      "instructions": "Locate public comparative bid summaries and award records that identify the tender, reported bid count, award value and organizational awardee. Use only sources that publish these fields. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "instructions": "Locate public comparative bid summaries and award records that identify the tender, reported bid count, award value and organizational awardee. Use only sources that publish these fields. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs. Start from official RCD or district tender and archive pages. Use a direct public document link only after verifying it opens without an account, CAPTCHA or session; keep the official listing and issuing office as provenance. Treat GePNIC as reference-only and record a coverage gap when no eligible direct source is available.",
       "dataset_key": "es-rcd-award-competition",
-      "financial_quantity_type": "not_applicable",
+      "financial_quantity_type": "awarded_contract_values",
       "estimated_tokens": 200000,
       "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
       "payload": {
         "official_publisher": "Road Construction Department, Government of Jharkhand / District Administration, East Singhbhum (as printed)",
-        "source_landing_page": "https://jharkhandtenders.gov.in/nicgep/app",
+        "source_landing_page": "https://rcd.jharkhand.gov.in/",
         "context": {
           "discovery": {
             "audit_question": "Which tenders were awarded, for how much, and how many bids were reported?",
@@ -114,24 +122,28 @@
             ],
             "max_sources": 3,
             "seed_urls": [
-              "https://jharkhandtenders.gov.in/nicgep/app",
               "https://rcd.jharkhand.gov.in/",
-              "https://jamshedpur.nic.in/notice_category/tenders/"
+              "https://jamshedpur.nic.in/notice_category/tenders/",
+              "https://jamshedpur.nic.in/past-notices/tenders/"
             ],
             "extraction_schema": {
               "document_type": "es_rcd_tender_awards",
-              "extraction_goal": "Extract the number of bids and its published definition (received or qualifying), award value, and published awardee organization. Match using the exact tender identifier; preserve award date and work-order identifier when printed. Use organizational awardees only; do not extract private individuals. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero.",
+              "extraction_goal": "Extract the number of bids and its published definition (received or qualifying), award value, and published awardee organization. Match using the exact tender identifier; preserve award date and work-order identifier when printed. Use organizational awardees only; do not extract private individuals. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero. Use received only for a published submission count and qualifying only for a published count of eligible bids. If both are published, retain separately; never infer one from the other or call one qualifying bid a single submission. Omit rows with an undefined bid count from this combined extract.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "tender_id",
                 "bid_count",
                 "awarded_value_inr",
-                "awardee_organization"
+                "awardee_organization",
+                "awarded_value_printed",
+                "awarded_value_unit",
+                "bid_count_definition"
               ],
               "numeric_fields": [
                 "bid_count",
-                "awarded_value_inr"
+                "awarded_value_inr",
+                "awarded_value_printed"
               ],
               "min_rows": 1,
               "spawn_cross_check": true
@@ -145,7 +157,7 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Find official highway contract extension and completion records",
-      "instructions": "Find dated work orders, extension orders and completion records tied to East Singhbhum RCD/district works. Require a traceable contract or work-order ID. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "instructions": "Find dated work orders, extension orders and completion records tied to East Singhbhum RCD/district works. Require a traceable contract or work-order ID. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs. Start from official RCD or district tender and archive pages. Use a direct public document link only after verifying it opens without an account, CAPTCHA or session; keep the official listing and issuing office as provenance. Treat GePNIC as reference-only and record a coverage gap when no eligible direct source is available.",
       "dataset_key": "es-rcd-contract-timelines",
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 200000,
@@ -165,7 +177,7 @@
             "seed_urls": [
               "https://rcd.jharkhand.gov.in/",
               "https://jamshedpur.nic.in/notice_category/tenders/",
-              "https://jharkhandtenders.gov.in/nicgep/app"
+              "https://jamshedpur.nic.in/past-notices/tenders/"
             ],
             "extraction_schema": {
               "document_type": "es_rcd_contract_timeline",

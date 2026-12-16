@@ -80,11 +80,26 @@ fn non_empty_str_vec(val: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u64) -> Value {
+fn protocol_r1_submission_template(
+    payload: &Value,
+    doc_sha: &str,
+    page_count: u64,
+) -> Option<Value> {
     let reading_ctx = payload
         .as_object()
         .map(aiwatchdogs_projects::reading::reading_settings)
         .unwrap_or_default();
+    let selection = aiwatchdogs_projects::reading::ReadingPageSelection::parse(
+        reading_ctx.get("table_pages"),
+        reading_ctx.get("target_pages"),
+        aiwatchdogs_projects::reading::reading_page_count(reading_ctx.get("page_count")).ok()?,
+    )
+    .ok()?;
+    let first = selection.first_page().unwrap_or(1);
+    let checked = selection
+        .selected_count()
+        .map(|n| n as u64)
+        .unwrap_or(page_count);
     let doc_type = reading_ctx
         .get("document_type")
         .and_then(Value::as_str)
@@ -103,7 +118,19 @@ fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u
     let num_fields = non_empty_str_vec(reading_ctx.get("numeric_fields"));
 
     let mut sample_row = Map::new();
-    sample_row.insert("page".into(), json!(1));
+    sample_row.insert("page".into(), json!(first));
+    if doc_type.eq_ignore_ascii_case(aiwatchdogs_projects::reading::ECI_SEGMENT_REPORT) {
+        if let Some(state) = reading_ctx
+            .get("eci_state")
+            .and_then(aiwatchdogs_projects::reading::eci_state_label)
+        {
+            sample_row.insert("state".into(), json!(state));
+            sample_row.insert(
+                "assembly_segment".into(),
+                json!("<printed segment name, or null for a PC total>"),
+            );
+        }
+    }
     sample_row.insert("label".into(), json!("<transcribed row/record label>"));
     if doc_type == "union_budget_sbe" {
         sample_row.insert("line_number".into(), json!("1.01"));
@@ -128,9 +155,9 @@ fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u
 
     let mut extraction = Map::new();
     extraction.insert("document_sha256".into(), json!(doc_sha));
-    extraction.insert("page".into(), json!(1));
-    extraction.insert("pages".into(), json!([1]));
-    extraction.insert("pages_checked".into(), json!(page_count));
+    extraction.insert("page".into(), json!(first));
+    extraction.insert("pages".into(), json!([first]));
+    extraction.insert("pages_checked".into(), json!(checked));
     if doc_type == "union_budget_sbe" || !exp_gt_placeholder.is_empty() {
         extraction.insert(
             "printed_grand_total".into(),
@@ -139,35 +166,11 @@ fn protocol_r1_submission_template(payload: &Value, doc_sha: &str, page_count: u
     }
     extraction.insert("rows".into(), json!([Value::Object(sample_row)]));
 
-    json!({
+    Some(json!({
         "outcome": "extraction",
         "extraction": Value::Object(extraction),
         "whisper": "<optional short public summary>"
-    })
-}
-
-fn metric_placeholder(key: &str, value: &Value, depth: usize) -> Value {
-    if depth > aiwatchdogs_core::MAX_VALUE_PII_DEPTH {
-        return Value::Null;
-    }
-    match value {
-        Value::Number(_) => json!(0.0),
-        Value::Bool(_) => json!(false),
-        Value::String(_) => json!(format!("<{key}>")),
-        Value::Object(entries) => Value::Object(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), metric_placeholder(k, v, depth + 1)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|v| metric_placeholder(key, v, depth + 1))
-                .collect(),
-        ),
-        Value::Null => Value::Null,
-    }
+    }))
 }
 
 fn protocol_non_r1_submission_template(
@@ -257,19 +260,6 @@ fn protocol_non_r1_submission_template(
             let f_obj = finding_detail
                 .filter(|v| v.is_object())
                 .or_else(|| payload.get("finding").filter(|v| v.is_object()));
-            let mut repro_metrics = Map::new();
-            if let Some(am) = f_obj
-                .and_then(|f| f.get("anomaly_metrics"))
-                .and_then(Value::as_object)
-            {
-                for (k, v) in am {
-                    let placeholder = metric_placeholder(k, v, 1);
-                    repro_metrics.insert(k.clone(), placeholder);
-                }
-            }
-            if repro_metrics.is_empty() {
-                repro_metrics.insert("metric_name".into(), json!(0.0));
-            }
             let has_secondary_sha = task_field(payload, SECONDARY_PINS)
                 .or_else(|| f_obj.and_then(|f| task_field(f, SECONDARY_PINS)))
                 .or_else(|| {
@@ -279,21 +269,9 @@ fn protocol_non_r1_submission_template(
                 })
                 .is_some();
 
-            let mut ver = Map::new();
-            ver.insert(
-                "verdict".into(),
-                json!("confirm | dispute | reject_false_positive | needs_review"),
+            let mut ver = aiwatchdogs_core::metrics::peer_review_fields(
+                f_obj.and_then(|f| f.get("anomaly_metrics")),
             );
-            ver.insert(
-                "checks".into(),
-                json!({
-                    "bytes_digest": "pass",
-                    "deterministic_reproduction": "pass",
-                    "metric_tolerance": "pass",
-                    "neutrality_privacy": "pass",
-                }),
-            );
-            ver.insert("reproduced_metrics".into(), Value::Object(repro_metrics));
             ver.insert(
                 "artifact_sha256".into(),
                 json!("<64-char lowercase SHA-256 computed from independently downloaded source file>"),
@@ -2261,10 +2239,12 @@ async fn v1_claim(
     // VB-M50: Only attach primary R1/S1 empty-settlement instructions and primary R1 extraction
     // templates to non-review units; peer_verify/adjudicate units must receive verification templates.
     let is_review_unit = matches!(unit_kind, "verify" | "adjudicate");
-    if !is_review_unit
+    let allow_empty = !is_review_unit
         && method_upper == "R1"
-        && !instructions_str.contains("no_qualifying_records")
-    {
+        && t_payload
+            .as_object()
+            .is_some_and(aiwatchdogs_verifiers::reading_verifier::allows_empty_reading);
+    if allow_empty && !instructions_str.contains("no_qualifying_records") {
         instructions_str.push_str(
             "\n\nEMPTY-DOCUMENT SETTLEMENT: If the inspected document genuinely contains NO rows matching the extraction schema, do NOT release with content_not_found; submit outcome='extraction' using unit.no_qualifying_records_template (no_qualifying_records=true, rows=[], pages_checked, verbatim evidence_quote >= 12 chars, evidence_page, and neutral no_qualifying_reason >= 20 chars).",
         );
@@ -2290,26 +2270,27 @@ async fn v1_claim(
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1);
-        unit_map.insert(
-            "submission_template".into(),
-            protocol_r1_submission_template(&t_payload, doc_sha, page_count),
-        );
-        unit_map.insert(
-            "no_qualifying_records_template".into(),
-            json!({
-                "outcome": "extraction",
-                "extraction": {
-                    "document_sha256": doc_sha,
-                    "no_qualifying_records": true,
-                    "rows": [],
-                    "pages_checked": page_count,
-                    "evidence_page": 1,
-                    "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
-                    "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>"
-                },
-                "whisper": "<optional short public summary>"
-            }),
-        );
+        if let Some(primary) = protocol_r1_submission_template(&t_payload, doc_sha, page_count) {
+            if allow_empty {
+                unit_map.insert(
+                    "no_qualifying_records_template".into(),
+                    json!({
+                        "outcome": "extraction",
+                        "extraction": {
+                            "document_sha256": doc_sha,
+                            "no_qualifying_records": true,
+                            "rows": [],
+                            "pages_checked": primary["extraction"]["pages_checked"],
+                            "evidence_page": primary["extraction"]["page"],
+                            "evidence_quote": "<verbatim excerpt >= 12 chars from the document proving what it actually contains>",
+                            "no_qualifying_reason": "<neutral factual explanation >= 20 chars of what the document contains and why no schema-qualifying records appear>"
+                        },
+                        "whisper": "<optional short public summary>"
+                    }),
+                );
+            }
+            unit_map.insert("submission_template".into(), primary);
+        }
     } else if let Some(tpl) = protocol_non_r1_submission_template(
         &method_upper,
         unit_kind,
@@ -2760,8 +2741,12 @@ fn build_protocol_submit_payload(
         }
         "result" | "finding" => {
             submit_payload.insert("outcome".into(), json!("finding"));
-            if let Some(m) = art.get("metrics").cloned() {
-                submit_payload.insert("metrics".into(), m);
+            // Keep duplicate declarations visible to the same checks as a
+            // direct desk submission, including an outer demo marker.
+            for key in ["metrics", "monetary_audited_inr", "is_demo_sample"] {
+                if let Some(value) = art.get(key) {
+                    submit_payload.insert(key.into(), value.clone());
+                }
             }
             if let Some(arr) = art.get("findings").and_then(Value::as_array) {
                 submit_payload.insert("findings".into(), Value::Array(arr.clone()));
@@ -3065,7 +3050,11 @@ async fn v1_usage(
     {
         Ok(mut res) => {
             if let Some(m) = res.as_object_mut() {
-                m.insert("recorded".into(), json!(true));
+                let recorded = m
+                    .get("updated")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0);
+                m.insert("recorded".into(), json!(recorded));
                 m.insert("points_awarded".into(), json!(0));
             }
             protocol_json(StatusCode::OK, res, Some("no-store"))
@@ -4591,6 +4580,34 @@ mod tests {
             "D-72 /v1/desk/usage cache_read_tokens-only must succeed: {u_resp}"
         );
         assert_eq!(u_resp["updated"], json!(1));
+        assert_eq!(u_resp["recorded"], true);
+        assert_eq!(u_resp["reported_tokens"], 400);
+        for (id, matched) in [(&exec_unit_id[..], true), ("missing-unit", false)] {
+            let (status, response) = send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/desk/usage")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &auth_w)
+                    .body(Body::from(
+                        json!({
+                            "unit_ids": [id],
+                            "usage": {"cache_write_tokens": 75}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["recorded"], matched);
+            assert_eq!(response["points_awarded"], 0);
+            if matched {
+                assert_eq!(response["reported_tokens"], 425);
+            } else {
+                assert_eq!(response["updated"], 0);
+            }
+        }
     }
 
     #[test]
@@ -4756,7 +4773,8 @@ mod tests {
         // 5. finding preserves sibling metrics
         let fnd_art = json!({
             "finding": {"title": "Lead"},
-            "metrics": {"is_demo_sample": true, "rows_checked": 5}
+            "metrics": {"is_demo_sample": false, "rows_checked": 5},
+            "is_demo_sample":true,"monetary_audited_inr":160.5
         });
         let p_fnd = build_protocol_submit_payload(
             "lease-4",
@@ -4767,7 +4785,9 @@ mod tests {
             None,
         )
         .expect("finding payload");
-        assert_eq!(p_fnd["metrics"]["is_demo_sample"], json!(true));
+        assert_eq!(p_fnd["metrics"]["is_demo_sample"], json!(false));
+        assert_eq!(p_fnd["is_demo_sample"], json!(true));
+        assert_eq!(p_fnd["monetary_audited_inr"], json!(160.5));
 
         // 6. reading_extraction with nested extraction preserves sibling artifact_sha256
         let ext_art = json!({
@@ -4893,6 +4913,30 @@ mod tests {
     }
 
     #[test]
+    fn protocol_reading_templates_start_at_the_first_assigned_page() {
+        let payload = json!({"context":{"reading":{"document_type":"eci_assembly_segment_electors",
+            "eci_state":"Ladakh","page_count":280,"table_pages":[279,280]}}});
+        let template = protocol_r1_submission_template(&payload, "pin", 280).unwrap();
+        let extraction = &template["extraction"];
+        assert_eq!(extraction["page"], 279);
+        assert_eq!(extraction["pages"], json!([279]));
+        assert_eq!(extraction["pages_checked"], 2);
+        assert_eq!(extraction["rows"][0]["page"], 279);
+        assert_eq!(extraction["rows"][0]["state"], "Ladakh");
+        assert!(extraction["rows"][0].get("assembly_segment").is_some());
+        let sparse = json!({"context":{"reading":{"document_type":"public_record","page_count":12,
+            "target_pages":[8,6,8],"table_pages":[1,12]}}});
+        let template = protocol_r1_submission_template(&sparse, "pin", 12).unwrap();
+        assert_eq!(template["extraction"]["page"], 6);
+        assert_eq!(template["extraction"]["pages_checked"], 2);
+        assert!(
+            aiwatchdogs_verifiers::reading_verifier::allows_empty_reading(
+                sparse.as_object().unwrap()
+            )
+        );
+    }
+
+    #[test]
     fn evidence_digest_unit_inputs_and_templates_use_context_pins() {
         let sha = "b".repeat(64);
         let payload = json!({
@@ -4911,12 +4955,17 @@ mod tests {
         for kind in ["verify", "adjudicate"] {
             let template =
                 protocol_non_r1_submission_template("M5", kind, &json!({}), Some(&detail)).unwrap();
-            let fields = &template["verification"]["reproduced_metrics"];
+            let verification = &template["verification"];
+            assert!(crate::quorum::normalize_checks(verification.get("checks"), true).is_err());
+            for verdict in crate::quorum::KNOWN_DISPUTE_VERDICTS {
+                assert!(verification["verdict"].as_str().unwrap().contains(verdict));
+            }
+            let fields = &verification["reproduced_metrics"];
             assert_eq!(
                 fields["lots"],
-                json!([{"amount":0.0,"id":"<id>"},{"amount":0.0,"id":"<id>"}])
+                json!([{"amount":"<number>","id":"<id>"},{"amount":"<number>","id":"<id>"}])
             );
-            assert_eq!(fields["values"], json!([0.0, 0.0]));
+            assert_eq!(fields["values"], json!(["<number>", "<number>"]));
         }
     }
 
@@ -5237,6 +5286,13 @@ mod tests {
         )
         .await;
         assert_eq!(st_ok, StatusCode::OK);
+        assert!(ok_json["unit"]
+            .get("no_qualifying_records_template")
+            .is_none());
+        assert!(!ok_json["unit"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("EMPTY-DOCUMENT SETTLEMENT"));
         let r1_tpl = &ok_json["unit"]["submission_template"];
         assert_eq!(r1_tpl["outcome"], json!("extraction"));
         assert_eq!(r1_tpl["extraction"]["document_sha256"], json!(sha1));
@@ -5331,30 +5387,18 @@ mod tests {
         let pv_lid = pv_json["lease"]["lease_id"].as_str().unwrap().to_string();
         let mut pv_tpl = pv_json["unit"]["submission_template"].clone();
         assert_eq!(pv_tpl["outcome"], json!("verification"));
-        assert_eq!(
-            pv_tpl["verification"]["checks"]["bytes_digest"],
-            json!("pass")
-        );
-        assert_eq!(
-            pv_tpl["verification"]["checks"]["deterministic_reproduction"],
-            json!("pass")
-        );
-        assert_eq!(
-            pv_tpl["verification"]["checks"]["metric_tolerance"],
-            json!("pass")
-        );
-        assert_eq!(
-            pv_tpl["verification"]["checks"]["neutrality_privacy"],
-            json!("pass")
-        );
-        assert_eq!(
-            pv_tpl["verification"]["reproduced_metrics"]["budget_cr"],
-            json!(0.0)
-        );
-        assert_eq!(
-            pv_tpl["verification"]["reproduced_metrics"]["actual_cr"],
-            json!(0.0)
-        );
+        for key in crate::quorum::CANONICAL_CHECKS {
+            assert_eq!(
+                pv_tpl["verification"]["checks"][*key],
+                "<pass | fail | unrecorded>"
+            );
+        }
+        for key in ["budget_cr", "actual_cr"] {
+            assert_eq!(
+                pv_tpl["verification"]["reproduced_metrics"][key],
+                "<number>"
+            );
+        }
         assert!(pv_tpl["verification"]["artifact_sha256"].is_string());
         assert!(pv_tpl["verification"]["secondary_sha256"].is_string());
 
@@ -5367,6 +5411,25 @@ mod tests {
         pv_tpl["verification"]["notes"] = json!(
             "Independently reproduced both documents and verified all four canonical checks."
         );
+        // Even if the verdict, notes, metrics and digests are complete,
+        // untouched check prompts cannot count as an independent confirmation.
+        let (status, _, _, rejected) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/desk/leases/{pv_lid}/submit"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_v)
+                .body(Body::from(
+                    json!({"outcome":pv_tpl["outcome"],"artifact":pv_tpl}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+        assert!(rejected.to_string().contains("checks."), "{rejected}");
+        for key in crate::quorum::CANONICAL_CHECKS {
+            pv_tpl["verification"]["checks"][*key] = json!("pass");
+        }
         let (st_sub, _, _, sub_json) = send(
             Request::builder()
                 .method(Method::POST)

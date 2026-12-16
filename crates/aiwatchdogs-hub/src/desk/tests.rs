@@ -2812,6 +2812,13 @@ async fn reading_shape_structural_submissions_honor_project_fields_and_page_boun
         ext["rows"][0][key] = bad;
         assert!(validate(&ext).is_err(), "accepted {ext}");
     }
+    let mut scoped_task = task.clone();
+    scoped_task["context"]["reading"]["target_pages"] = json!([1]);
+    let off_page = json!({"document_sha256":TEST_SHA,"page":1,"rows":[row]});
+    let err = desk
+        .validate_r1_extraction_completeness(&scoped_task, &off_page, &json!({}), None)
+        .unwrap_err();
+    assert!(err.message.contains("assigned pages"), "{}", err.message);
     let legacy = json!({"artifact_sha256":TEST_SHA,"records":[row]});
     let (mode, clean) = validate(&legacy).unwrap();
     assert_eq!(mode, "structural_only");
@@ -5665,6 +5672,12 @@ async fn wave3_hd08_hd09_hd10_hd13_io06_vw05_vw06_vw07_editorial_counters_and_re
         f_det["anomaly_metrics"]["revised_cut_pct"],
         json!(25.0),
         "IO-06: revised_cut_pct must recompute even when revised_cut is supplied"
+    );
+
+    assert_eq!(
+        f_det["monetary_exposure_inr"],
+        json!(2_500_000_000.0),
+        "the corrected 250 crore cut must replace the original 400 crore"
     );
 
     // HD-08 + HD-13: Quarantine -> Restore -> Re-Quarantine with the SAME reason MUST NOT be dropped
@@ -15050,10 +15063,10 @@ async fn dec13_audit_pr286_provenance_sha256_no_context_lockout_and_malformed_pi
     assert_eq!(disp["dispute_count"], json!(1));
 }
 
-#[tokio::test]
-async fn dec13_audit_pr345_w1_legacy_duplicate_pages_deduped_while_homepage_still_required() {
-    let tmp = TempDir::new().unwrap();
-    let (desk, _pdir) = make_test_desk(&tmp).await;
+async fn website_assignment_fixture(
+    tmp: &TempDir,
+) -> (DeskService, PathBuf, String, Map<String, Value>) {
+    let (desk, pdir) = make_test_desk(tmp).await;
     let tok = register_test_agent(
         &desk,
         "w1_legacy",
@@ -15097,6 +15110,85 @@ async fn dec13_audit_pr345_w1_legacy_duplicate_pages_deduped_while_homepage_stil
     checks.insert("rti_link".into(), json!("not_observed"));
     checks.insert("pio_faa_disclosure".into(), json!("not_observed"));
 
+    (desk, pdir, tok, checks)
+}
+
+#[tokio::test]
+async fn w1_assignment_checks_the_complete_batch_before_settlement() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir, token, checks) = website_assignment_fixture(&tmp).await;
+    let claim = desk
+        .claim_next_task(ClaimParams {
+            token: Some(token.clone()),
+            task_id: Some("t-w1-dup".into()),
+            website_observations: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let row = |domain: &str| {
+        json!({"domain":domain, "outcome":"observed",
+        "pages":[format!("https://{domain}/")], "checks":checks})
+    };
+    let mut submission = json!({"lease_id":claim["lease_id"],"outcome":"observations",
+        "observations":[row("alpha.gov.in")]});
+    let dir = pdir.join("gov-in-public-information");
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = b"domain\nalpha.gov.in\nbeta.nic.in\n";
+    std::fs::write(dir.join("batch-0001.csv"), csv).unwrap();
+    let url = "https://example.org/batch-0001.csv";
+    let pin = aiwatchdogs_core::compute_sha256(csv);
+    let bad_pin = "f".repeat(64);
+    let repaired = json!({"retrieval_url":"","dataset_url":url,"expected_sha256":null,"artifact_sha256":pin,
+        "hosts":["beta.nic.in","ALPHA.GOV.IN."]});
+    for invalid in [
+        json!({"expected_domains":["alpha.gov.in", null]}),
+        json!({"domains":["alpha.gov.in"],"hosts":["beta.nic.in"]}),
+        json!({"expected_domains":["alpha.gov.in","www.alpha.gov.in"]}),
+        json!({"retrieval_url":url,"hosts":["alpha.gov.in"]}),
+        json!({"retrieval_url":url,"expected_sha256":pin,"artifact_sha256":bad_pin}),
+        json!({"retrieval_url":url,"expected_sha256":"","artifact_sha256":bad_pin}),
+        repaired.clone(),
+    ] {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE tasks SET payload_json=? WHERE id='t-w1-dup'",
+            &[DbValue::from(invalid.to_string())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let err = desk
+            .submit_task(&submission, Some(&token), None)
+            .await
+            .unwrap_err();
+        if invalid == repaired {
+            assert_eq!(err.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(err.message.contains("beta.nic.in"), "{err:?}");
+        } else {
+            assert_eq!(
+                err.status,
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "{invalid} {err:?}"
+            );
+        }
+    }
+    submission["observations"]
+        .as_array_mut()
+        .unwrap()
+        .push(row("beta.nic.in"));
+    let accepted = desk
+        .submit_task(&submission, Some(&token), None)
+        .await
+        .unwrap();
+    assert_eq!(accepted["status"], "completed");
+}
+
+#[tokio::test]
+async fn dec13_audit_pr345_w1_legacy_duplicate_pages_deduped_while_homepage_still_required() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir, tok, checks) = website_assignment_fixture(&tmp).await;
     // Legacy CLI worker sends equivalent `/` + `/en` + `/contact` -> dedupes to 2 distinct pages!
     let c1 = desk
         .claim_next_task(ClaimParams {

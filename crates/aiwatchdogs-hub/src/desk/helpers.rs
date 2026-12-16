@@ -6,12 +6,20 @@ use aiwatchdogs_core::numbers::{parse_decimal, within_tolerance, METRIC_TOLERANC
 /// verification fields. Explicit rejections or withdrawals take precedence
 /// over stale amounts on public finding cards and dashboards.
 pub(super) fn public_exposure_inr(method: &str, stored: f64, metrics: &Value) -> f64 {
+    if !stored.is_finite() || exposure_withheld(method, metrics) {
+        0.0
+    } else {
+        stored.max(0.0)
+    }
+}
+
+pub(super) fn exposure_withheld(method: &str, metrics: &Value) -> bool {
     if method.trim().eq_ignore_ascii_case("OR1")
         && metrics
             .get("amount_disclosed")
             .is_some_and(|v| v.as_bool() != Some(true))
     {
-        return 0.0;
+        return true;
     }
     if method.trim().eq_ignore_ascii_case("P8") {
         let failed = metrics
@@ -23,15 +31,9 @@ pub(super) fn public_exposure_inr(method: &str, stored: f64, metrics: &Value) ->
         let claim_only = metrics
             .get("unverified_estimated_exposure_claimed")
             .is_some_and(|v| !v.is_null());
-        if failed || withdrawn || claim_only {
-            return 0.0;
-        }
+        return failed || withdrawn || claim_only;
     }
-    if stored.is_finite() {
-        stored.max(0.0)
-    } else {
-        0.0
-    }
+    false
 }
 
 /// Compare the original assignment with a deferred catalog revision. Engines,
@@ -63,22 +65,31 @@ pub(super) fn pending_sync_update_changes_execution_inputs(
     payload_inputs_changed(&old_task.get_str("payload_json"), revised)
 }
 
-pub(super) fn payload_inputs_changed(original: &str, revised: &str) -> bool {
+pub(super) fn payload_values_inputs_changed(original: &Value, revised: &Value) -> bool {
     if original == revised {
         return false;
     }
-    let (Ok(mut before), Ok(mut after)) = (
-        serde_json::from_str::<Value>(original),
-        serde_json::from_str::<Value>(revised),
-    ) else {
-        return true;
-    };
+    let mut before = original.clone();
+    let mut after = revised.clone();
     for payload in [&mut before, &mut after] {
         if let Some(fields) = payload.as_object_mut() {
             fields.remove("cohort");
         }
     }
     before != after
+}
+
+pub(super) fn payload_inputs_changed(original: &str, revised: &str) -> bool {
+    if original == revised {
+        return false;
+    }
+    let (Ok(before), Ok(after)) = (
+        serde_json::from_str::<Value>(original),
+        serde_json::from_str::<Value>(revised),
+    ) else {
+        return true;
+    };
+    payload_values_inputs_changed(&before, &after)
 }
 
 /// Effective per-agent concurrent lease ceiling (defaults to 20; overrideable via
@@ -969,10 +980,7 @@ pub(super) fn finding_accepts_peer_verification(
         return false;
     }
     let ed = editorial_status.trim().to_ascii_lowercase();
-    !matches!(
-        ed.as_str(),
-        "under_review" | "retracted" | "quarantined" | "editorially_verified"
-    )
+    !aiwatchdogs_core::constants::PEER_VERIFY_BLOCKED_EDITORIAL_STATUSES.contains(&ed.as_str())
 }
 
 /// Sanitize a caller-provided worker `instance_id` (ASCII printable identifier, <= 96 chars).
