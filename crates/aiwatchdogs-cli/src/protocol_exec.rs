@@ -459,14 +459,141 @@ pub struct ProtocolExecArgs {
     pub allow_insecure_http: bool,
 }
 
-fn nonblank(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn optional_nonblank<'a>(label: &str, value: Option<&'a Value>) -> Result<Option<&'a str>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("Invalid {label}"))?
+        .trim();
+    Ok((!text.is_empty()).then_some(text))
 }
 
-fn consistent_id<'a>(
+fn is_empty_override(value: &Value) -> bool {
+    value.is_null()
+        || value.as_str().is_some_and(|s| s.trim().is_empty())
+        || value.as_array().is_some_and(Vec::is_empty)
+}
+
+fn merge_payload_objects(
+    base: &serde_json::Map<String, Value>,
+    overlay: &serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut merged = base.clone();
+    for (key, value) in overlay {
+        if key == "context" {
+            if let (Some(Value::Object(base_ctx)), Value::Object(overlay_ctx)) =
+                (merged.get("context"), value)
+            {
+                let mut ctx = base_ctx.clone();
+                for (ck, cv) in overlay_ctx {
+                    if !is_empty_override(cv) || !ctx.contains_key(ck) {
+                        ctx.insert(ck.clone(), cv.clone());
+                    }
+                }
+                merged.insert(key.clone(), Value::Object(ctx));
+                continue;
+            }
+        }
+        if !is_empty_override(value) || !merged.contains_key(key) {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    merged
+}
+
+fn explicit_host_set(
+    payload: &Value,
+) -> Result<Option<std::collections::BTreeSet<String>>, String> {
+    let mut sets: Vec<std::collections::BTreeSet<String>> = Vec::new();
+    for key in ["expected_domains", "domains", "hosts"] {
+        let Some(raw) = payload.get(key) else {
+            continue;
+        };
+        if raw.is_null() {
+            continue;
+        }
+        let arr = raw
+            .as_array()
+            .ok_or_else(|| format!("Invalid website host list '{key}'"))?;
+        if arr.is_empty() {
+            continue;
+        }
+        let mut set = std::collections::BTreeSet::new();
+        for item in arr {
+            let host = item
+                .as_str()
+                .ok_or_else(|| format!("Invalid website host entry in '{key}'"))?
+                .trim()
+                .to_ascii_lowercase();
+            if !host.is_empty() {
+                set.insert(host);
+            }
+        }
+        if !set.is_empty() {
+            sets.push(set);
+        }
+    }
+    let Some(first) = sets.first() else {
+        return Ok(None);
+    };
+    if sets.iter().any(|other| other != first) {
+        return Err("Conflicting website domain lists in the assignment".into());
+    }
+    Ok(Some(first.clone()))
+}
+
+fn merge_protocol_inputs(task_inputs: &Value, unit_inputs: &Value) -> Result<Value, String> {
+    fn parse_list(v: &Value) -> Result<Option<&[Value]>, String> {
+        match v {
+            Value::Null => Ok(None),
+            Value::Array(items) if items.is_empty() => Ok(None),
+            Value::Array(items) => Ok(Some(items.as_slice())),
+            _ => Err("Protocol inputs must be a list".into()),
+        }
+    }
+    let t_list = parse_list(task_inputs)?;
+    let u_list = parse_list(unit_inputs)?;
+    match (t_list, u_list) {
+        (None, None) => Ok(if task_inputs.is_array() {
+            task_inputs.clone()
+        } else if unit_inputs.is_array() {
+            unit_inputs.clone()
+        } else {
+            Value::Null
+        }),
+        (Some(items), None) | (None, Some(items)) => Ok(Value::Array(items.to_vec())),
+        (Some(t_items), Some(u_items)) => {
+            let mut merged = t_items.to_vec();
+            for u_item in u_items {
+                if merged.iter().any(|existing| existing == u_item) {
+                    continue;
+                }
+                if let Some(u_name) = u_item.get("name").and_then(Value::as_str) {
+                    if let Some(existing) = merged
+                        .iter()
+                        .find(|t_item| t_item.get("name").and_then(Value::as_str) == Some(u_name))
+                    {
+                        if existing != u_item {
+                            return Err(format!(
+                                "Conflicting {u_name} inputs between task and unit"
+                            ));
+                        }
+                        continue;
+                    }
+                }
+                merged.push(u_item.clone());
+            }
+            Ok(Value::Array(merged))
+        }
+    }
+}
+
+pub fn consistent_id<'a>(
     label: &str,
     values: impl IntoIterator<Item = Option<&'a Value>>,
     from_worker: Option<&'a str>,
@@ -503,20 +630,22 @@ fn bind_protocol_inputs(
         Value::Null => &[],
         _ => return Err("Protocol inputs must be a list".into()),
     };
+    let task_hosts = explicit_host_set(task_payload)?;
+    let unit_hosts = explicit_host_set(unit_payload)?;
+    if matches!((&task_hosts, &unit_hosts), (Some(a), Some(b)) if a != b) {
+        return Err("Conflicting website domain lists in the assignment".into());
+    }
     let sources = [
         task_payload,
         &task_payload["context"],
         unit_payload,
         &unit_payload["context"],
     ];
-    let mut payload = unit_payload.as_object().cloned().unwrap_or_default();
-    if let Some(fields) = task_payload.as_object() {
-        for (key, value) in fields {
-            if !value.is_null() || !payload.contains_key(key) {
-                payload.insert(key.clone(), value.clone());
-            }
-        }
-    }
+    let unit_map = unit_payload.as_object().cloned().unwrap_or_default();
+    let mut payload = match task_payload.as_object() {
+        Some(task_map) => merge_payload_objects(&unit_map, task_map),
+        None => unit_map,
+    };
     for (name, pins, urls) in [
         (
             "primary-source",
@@ -542,11 +671,11 @@ fn bind_protocol_inputs(
         if let Some(pin) = declared.or(staged) {
             payload.insert(pins[0].to_owned(), json!(pin));
         }
-        if task_field(task_payload, &urls)
+        let resolved_url = task_field(task_payload, &urls)
             .or_else(|| task_field(unit_payload, &urls))
-            .is_none()
-        {
-            if let Some(reference) = task_field(input, &["url", "uri"]).filter(|s| is_http_url(s)) {
+            .or_else(|| task_field(input, &["url", "uri"]).filter(|s| is_http_url(s)));
+        if let Some(reference) = resolved_url {
+            if task_field(&Value::Object(payload.clone()), &urls).is_none() {
                 payload.insert(urls[0].to_owned(), json!(reference));
             }
         }
@@ -606,42 +735,55 @@ pub fn protocol_task(envelope: &Value, worker_unit_id: Option<&str>) -> Result<V
     {
         return Err("Invalid protocol task payload".into());
     }
-    let explicit = [
+    let mut explicit = Vec::new();
+    for raw in [
         task.get("methodology_code"),
         task_payload.get("methodology_code"),
         unit.get("methodology_code"),
         unit_payload.get("methodology_code"),
-    ]
-    .into_iter()
-    .filter_map(nonblank);
+    ] {
+        if let Some(code) = optional_nonblank("methodology_code", raw)? {
+            explicit.push(code);
+        }
+    }
     // A protocol host may use arbitrary labels. Only use recognized
     // program and stage codes to fill in missing methodology information.
-    let inferred = [unit.get("stage"), unit.get("program")]
-        .into_iter()
-        .filter_map(nonblank)
-        .filter(|code| {
-            matches!(
+    let mut inferred = Vec::new();
+    for (label, raw) in [
+        ("stage", unit.get("stage")),
+        ("program", unit.get("program")),
+    ] {
+        if let Some(code) = optional_nonblank(label, raw)? {
+            if matches!(
                 code.to_ascii_uppercase().as_str(),
                 "S1" | "R1" | "X1" | "W1"
             ) || aiwatchdogs_engines::is_supported_methodology(code)
-        });
-    let mut codes = explicit.chain(inferred);
+            {
+                inferred.push(code);
+            }
+        }
+    }
+    let mut codes = explicit.into_iter().chain(inferred);
     let method = codes.next().unwrap_or("");
     if codes.any(|code| !method.eq_ignore_ascii_case(code)) {
         return Err("Conflicting methodology codes in the assignment".into());
     }
-    let kind = nonblank(unit.get("kind"))
+    let kind = optional_nonblank("unit kind", unit.get("kind"))?
         .unwrap_or("")
         .to_ascii_lowercase();
     let review = matches!(kind.as_str(), "verify" | "adjudicate");
-    let mut roles = [
+    let mut role_list = Vec::new();
+    for raw in [
         task.get("task_type"),
         task_payload.get("task_type"),
         unit.get("task_type"),
         unit_payload.get("task_type"),
-    ]
-    .into_iter()
-    .filter_map(nonblank);
+    ] {
+        if let Some(r) = optional_nonblank("task_type", raw)? {
+            role_list.push(r);
+        }
+    }
+    let mut roles = role_list.into_iter();
     let role = roles.next().unwrap_or(if review {
         "peer_verify"
     } else {
@@ -691,11 +833,12 @@ pub fn protocol_task(envelope: &Value, worker_unit_id: Option<&str>) -> Result<V
         None,
     )?;
     resolved["mission_slug"] = json!(project.unwrap_or(""));
-    for key in ["title", "instructions", "inputs"] {
+    for key in ["title", "instructions"] {
         if resolved[key].is_null() && !unit[key].is_null() {
             resolved[key] = unit[key].clone();
         }
     }
+    resolved["inputs"] = merge_protocol_inputs(&resolved["inputs"], &unit["inputs"])?;
     bind_protocol_inputs(task_payload, unit_payload, &mut resolved)?;
     Ok(resolved)
 }
@@ -722,6 +865,12 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     let envelope = Value::Object(envelope);
     let task_obj = protocol_task(&envelope, std::env::var("CSC_UNIT_ID").ok().as_deref())
         .map_err(ProtocolExecError::InvalidArgs)?;
+    consistent_id(
+        "project",
+        [task_obj.get("mission_slug")],
+        std::env::var("CSC_PROJECT_SLUG").ok().as_deref(),
+    )
+    .map_err(ProtocolExecError::InvalidArgs)?;
     let lease_id = consistent_id(
         "lease ID",
         [
@@ -1101,6 +1250,12 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                         secondary_repl.clone(),
                                     ));
                                     staged_secondary_data = Some((resolved_sec, sec_bytes));
+                                } else if opts_sec_url.is_none() {
+                                    return Err(ConnectorError::DigestMismatch {
+                                        source_ref: secondary_repl.clone(),
+                                        expected: sec_sha.trim().to_ascii_lowercase(),
+                                        observed: "missing_or_mismatched".to_string(),
+                                    });
                                 }
                             }
 
@@ -2118,5 +2273,152 @@ TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,202
             "VB2-AWD-L22 expanded past MAX_WHISPER_CHARS ({}): {out_expand}",
             out_expand.chars().count()
         );
+    }
+
+    #[test]
+    fn protocol_task_preserves_unit_payload_context_inputs_and_rejects_conflicts() {
+        let sha = "a".repeat(64);
+        // 1. Blank task.payload retrieval_url must not clobber populated unit.payload URL;
+        //    partial task.payload.context must merge with unit.payload.context;
+        //    empty task.inputs ([]) must fall back to unit.inputs.
+        let envelope = json!({
+            "task": {
+                "id": "u-1",
+                "methodology_code": "M1",
+                "inputs": [],
+                "payload": {
+                    "retrieval_url": "",
+                    "context": {"format": "csv"}
+                }
+            },
+            "unit": {
+                "id": "u-1",
+                "inputs": [{"name": "primary-source", "sha256": sha, "url": "https://data.gov.in/a.csv"}],
+                "payload": {
+                    "retrieval_url": "https://data.gov.in/a.csv",
+                    "context": {"as_of_date": "2026-01-15"}
+                }
+            }
+        });
+        let resolved = protocol_task(&envelope, Some("u-1")).expect("merged task");
+        assert_eq!(
+            resolved["payload"]["retrieval_url"],
+            json!("https://data.gov.in/a.csv")
+        );
+        assert_eq!(resolved["payload"]["expected_sha256"], json!(sha));
+        assert_eq!(
+            resolved["payload"]["context"]["as_of_date"],
+            json!("2026-01-15")
+        );
+        assert_eq!(resolved["payload"]["context"]["format"], json!("csv"));
+        assert_eq!(resolved["inputs"].as_array().unwrap().len(), 1);
+
+        // 2. Conflicting W1 host lists across task.payload and unit.payload must fail closed.
+        let host_conflict = json!({
+            "task": {
+                "id": "u-w1",
+                "methodology_code": "W1",
+                "payload": {"expected_domains": ["alpha.gov.in"]}
+            },
+            "unit": {
+                "id": "u-w1",
+                "payload": {"expected_domains": ["alpha.gov.in", "beta.nic.in"]}
+            }
+        });
+        assert!(protocol_task(&host_conflict, None)
+            .unwrap_err()
+            .contains("Conflicting website domain lists"));
+
+        // 3. Non-string assignment fields (e.g. task_type: 123) must be rejected, not skipped.
+        let bad_type = json!({
+            "task": {"id": "u-bad", "methodology_code": "M1", "task_type": 123},
+            "unit": {"id": "u-bad", "kind": "verify"}
+        });
+        assert!(protocol_task(&bad_type, None)
+            .unwrap_err()
+            .contains("Invalid task_type"));
+    }
+
+    #[tokio::test]
+    async fn staged_only_secondary_source_fails_closed_when_missing_or_mismatched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inputs = tmp.path().join("inputs");
+        std::fs::create_dir_all(&inputs).unwrap();
+
+        let primary_csv =
+            b"purchaser_name,amount,date_of_purchase\nALPHA INFRA LTD,600000000,2023-05-01\n";
+        let secondary_csv =
+            b"cin,company_name,csr_total_inr\nL12345MH2000PLC000001,ALPHA INFRA LTD,10000000\n";
+        let sha_p = aiwatchdogs_core::compute_sha256(primary_csv);
+        let sha_s = aiwatchdogs_core::compute_sha256(secondary_csv);
+
+        std::fs::write(inputs.join("primary-source"), primary_csv).unwrap();
+
+        // Missing staged-only secondary-source (no secondary_url) must fail closed, not succeed.
+        let unit_path = tmp.path().join("unit-missing-sec.json");
+        let out_path = tmp.path().join("out-missing-sec.json");
+        std::fs::write(
+            &unit_path,
+            serde_json::to_vec(&json!({
+                "unit": {
+                    "id": "u-sec-missing",
+                    "kind": "execute",
+                    "program": "M8",
+                    "inputs": [
+                        {"name": "primary-source", "sha256": sha_p},
+                        {"name": "secondary-source", "sha256": sha_s}
+                    ],
+                    "payload": {
+                        "format": "csv"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out_missing = run_protocol_exec(ProtocolExecArgs {
+            unit_path: unit_path.clone(),
+            output_path: out_path.clone(),
+            inputs_dir: Some(inputs.clone()),
+            hub_url: Some("https://aiwatchdogs.in".to_string()),
+            allow_insecure_http: false,
+        })
+        .await
+        .expect("protocol_exec should emit structured failure outcome");
+        assert!(out_missing.get("outcome").is_none(), "{out_missing}");
+        assert_eq!(
+            out_missing["release_reason"],
+            json!("source_integrity_failed")
+        );
+
+        // Tampered staged-only secondary-source must also fail closed.
+        std::fs::write(inputs.join("secondary-source"), b"tampered").unwrap();
+        let out_tampered = run_protocol_exec(ProtocolExecArgs {
+            unit_path: unit_path.clone(),
+            output_path: out_path.clone(),
+            inputs_dir: Some(inputs.clone()),
+            hub_url: Some("https://aiwatchdogs.in".to_string()),
+            allow_insecure_http: false,
+        })
+        .await
+        .expect("protocol_exec tampered secondary");
+        assert!(out_tampered.get("outcome").is_none(), "{out_tampered}");
+        assert_eq!(
+            out_tampered["release_reason"],
+            json!("source_integrity_failed")
+        );
+
+        // Valid staged-only secondary-source must succeed and verify both digests.
+        std::fs::write(inputs.join("secondary-source"), secondary_csv).unwrap();
+        let out_ok = run_protocol_exec(ProtocolExecArgs {
+            unit_path,
+            output_path: out_path,
+            inputs_dir: Some(inputs),
+            hub_url: Some("https://aiwatchdogs.in".to_string()),
+            allow_insecure_http: false,
+        })
+        .await
+        .expect("protocol_exec valid staged-only secondary");
+        assert_eq!(out_ok["outcome"], json!("result"));
     }
 }

@@ -2963,6 +2963,10 @@ fn resolve_w1_expected_domains(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
+                let has_sha = input
+                    .get("sha256")
+                    .or_else(|| input.get("expected_sha256"))
+                    .is_some_and(|v| !v.is_null());
                 match website_batch_domains(inline.as_bytes()) {
                     Ok(_) => {
                         let batch = assignment.check_batch(inline.as_bytes(), Some(input))?;
@@ -2972,6 +2976,9 @@ fn resolve_w1_expected_domains(
                         expected = Some(batch);
                     }
                     Err(err) => {
+                        if has_sha {
+                            return Err(err);
+                        }
                         if first_inline_err.is_none() {
                             first_inline_err = Some(err);
                         }
@@ -2985,6 +2992,8 @@ fn resolve_w1_expected_domains(
     }
 
     // UnitInput serializes url. Keep uri for older protocol files.
+    let payload_url =
+        aiwatchdogs_core::evidence::task_field(payload, &["retrieval_url", "dataset_url"]);
     let csv_input = primary
         .or_else(|| {
             inputs.iter().find(|v| {
@@ -3005,15 +3014,16 @@ fn resolve_w1_expected_domains(
             })
         })
         .or_else(|| {
-            inputs
-                .iter()
-                .find(|v| v["url"].is_string() || v["uri"].is_string())
+            payload_url
+                .is_none()
+                .then(|| {
+                    inputs
+                        .iter()
+                        .find(|v| v["url"].is_string() || v["uri"].is_string())
+                })
+                .flatten()
         });
-    let Some(retrieval_ref) = aiwatchdogs_core::evidence::task_field(
-        payload,
-        &["retrieval_url", "dataset_url"],
-    )
-    .or_else(|| {
+    let Some(retrieval_ref) = payload_url.or_else(|| {
         csv_input.and_then(|input| aiwatchdogs_core::evidence::task_field(input, &["url", "uri"]))
     }) else {
         if primary.is_some() {
@@ -3173,8 +3183,14 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
 
     let unit_val = match args.unit_path {
         Some(ref up) => match read_bounded_json_value(up, MAX_PROTOCOL_UNIT_BYTES, "unit JSON")
-            .and_then(|v| protocol_task(&v, std::env::var("CSC_UNIT_ID").ok().as_deref()))
-        {
+            .and_then(|v| {
+                aiwatchdogs_cli::protocol_exec::consistent_id(
+                    "lease ID",
+                    [v.pointer("/lease/lease_id"), v.get("lease_id")],
+                    std::env::var("CSC_LEASE_ID").ok().as_deref(),
+                )?;
+                protocol_task(&v, std::env::var("CSC_UNIT_ID").ok().as_deref())
+            }) {
             Ok(v) => Some(v),
             Err(e) => return emit_verifier_verdict("rejected", &format!("Invalid unit: {e}"), 1),
         },
@@ -3244,9 +3260,19 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
         }
     }
     // A single W1 row has its own observation outcome, such as
-    // "observed". That field does not declare the submission type.
+    // "observed" or "unassessable". Wrapper objects declaring an invalid
+    // submission outcome (e.g. "finding" alongside "observations") must not be masked.
+    let is_single_w1_row = artifact_val.get("observations").is_none()
+        && matches!(
+            artifact_outcome.as_deref(),
+            Some("observed" | "unassessable")
+        );
     let eff_outcome = declared
-        .or_else(|| artifact_outcome.filter(|s| matches!(s.as_str(), "observations" | "cleared")))
+        .or(if is_single_w1_row {
+            None
+        } else {
+            artifact_outcome
+        })
         .unwrap_or_default();
     let method = unit_val
         .as_ref()
