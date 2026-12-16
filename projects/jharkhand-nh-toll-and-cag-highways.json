@@ -49,29 +49,144 @@
       "id": "jh-nh-cag-discover-sources",
       "type": "find_sources",
       "methodology_code": "S1",
-      "title": "Locate official CAG and MoRTH audit reports on Jharkhand National Highways",
-      "instructions": "Search CAG audit report archives for Jharkhand and highway keywords plus MoRTH Annual Reports for official PDFs documenting Jharkhand NH-33/NH-18 (including East Singhbhum stretches) and NH-2 project costs, delays, and toll compliance; fingerprint each file with `aiwatchdogs fetch-source` and submit verified URLs + SHA-256 digests.",
-      "dataset_key": "jharkhand-nh-toll-and-cag-highways-discovery-1",
+      "title": "Find CAG highway cost and delay findings",
+      "instructions": "Find English CAG audit PDFs with quantified cost findings on Jharkhand NH-18/NH-33/NH-2 corridors. Fingerprint official URLs with `aiwatchdogs fetch-source '<PDF_URL>'`. Only for PDF links published by CAG on its exact CDN host, use `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`. Submit the URL and SHA-256; no login or CAPTCHA.",
+      "dataset_key": "jh-nh-cag-discover-sources",
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across CAG and MoRTH report archives",
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
       "payload": {
         "official_publisher": "Comptroller and Auditor General of India (CAG)",
         "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=Jharkhand",
         "context": {
           "discovery": {
-            "audit_question": "What cost escalations, four-laning delays, and toll-fee compliance gaps are documented in official CAG and MoRTH reports for Jharkhand National Highways including East Singhbhum?",
+            "audit_question": "Which Jharkhand corridors have quantified CAG cost or delay observations?",
             "preferred_formats": [
               "pdf",
               "csv",
               "json"
             ],
-            "max_sources": 4,
+            "max_sources": 3,
             "seed_urls": [
               "https://cag.gov.in/en/audit-report?keywords=Jharkhand",
+              "https://cag.gov.in/en/audit-report?keywords=highway"
+            ],
+            "extraction_schema": {
+              "document_type": "jh_cag_highway_cost_observations",
+              "extraction_goal": "Record the precise CAG paragraph and distinguish approved, awarded, revised and excess costs as separate cost measures. Capture published scheduled/actual dates and delay duration where stated. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "corridor_or_project",
+                "audit_paragraph",
+                "cost_measure",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "jh-nh-cag-toll-findings",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find CAG toll collection and compliance findings",
+      "instructions": "Find official CAG audit PDFs with quantified Jharkhand toll observations. Fingerprint official URLs with `aiwatchdogs fetch-source '<PDF_URL>'`. Only for PDF links published by CAG on its exact CDN host, use `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`. Submit the URL and SHA-256; no login or CAPTCHA.",
+      "dataset_key": "jh-nh-cag-toll-findings",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (CAG)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=highway",
+        "context": {
+          "discovery": {
+            "audit_question": "What quantified toll or concessionaire compliance findings apply to Jharkhand highways?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
               "https://cag.gov.in/en/audit-report?keywords=highway",
+              "https://cag.gov.in/en/audit-report?keywords=Jharkhand"
+            ],
+            "extraction_schema": {
+              "document_type": "jh_cag_toll_compliance_observations",
+              "extraction_goal": "Capture the named toll plaza or stretch, paragraph reference, observation period and reported figure. Separate excess collections, penalties and shortfalls. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "toll_plaza_or_corridor",
+                "audit_paragraph",
+                "toll_measure",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "jh-nh-morth-progress",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find MoRTH highway construction and progress records",
+      "instructions": "Locate MoRTH annual reports or tables with identifiable Jharkhand corridors. Attribute only MoRTH records to this task. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "dataset_key": "jh-nh-morth-progress",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "Ministry of Road Transport and Highways, Government of India",
+        "source_landing_page": "https://morth.gov.in/annual-report",
+        "context": {
+          "discovery": {
+            "audit_question": "What project progress or delays does MoRTH report for the same Jharkhand corridors?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
               "https://morth.gov.in/annual-report"
-            ]
+            ],
+            "extraction_schema": {
+              "document_type": "jh_morth_highway_progress_records",
+              "extraction_goal": "Extract the published corridor name, reporting period, length in km and the meaning of that length (planned, awarded or completed). Capture dated milestones or delays when published. Do not turn statewide totals into corridor figures.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "corridor_or_project",
+                "reporting_period",
+                "reported_length_km",
+                "progress_measure"
+              ],
+              "numeric_fields": [
+                "reported_length_km"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
           }
         }
       }
