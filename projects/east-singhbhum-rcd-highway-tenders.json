@@ -128,7 +128,7 @@
             ],
             "extraction_schema": {
               "document_type": "es_rcd_tender_awards",
-              "extraction_goal": "Extract one award per tender identifier. Use amount_printed, unit and amount_inr for the awarded value, never the estimate. Preserve the published awardee organization, award date and work-order ID where available; exclude private individuals. Record published received bids in bids_received and published qualifying bids in qualifying_bid_count. Keep both keys and both values if printed; use explicit JSON null for an unreported count, never zero or the other count. Only use award/competition rows where at least one count is published. A single qualifying bid is not evidence of a single bid received.",
+              "extraction_goal": "Extract one award per tender_id using amount_printed, unit and amount_inr for the awarded value, never the estimate. Record awardee_organization, and award date or work-order ID if printed; exclude private individuals. Put received bids in bids_received and qualifying bids in qualifying_bid_count, keeping both keys (JSON null if unprinted, never zero or the other count). Only include rows with at least one published count; 1 qualifying bid is not 1 bid received.",
               "required_fields": [
                 "label",
                 "entity_name",
