@@ -335,10 +335,12 @@ async fn w3_awd_c01_c02_reads_rewrites_functional_and_v45_covering_plans() {
         )
         .await;
         assert!(
-            eqp_f_total.contains("COVERING INDEX idx_findings_mission_summary_cover_v45")
+            (eqp_f_total.contains("COVERING INDEX idx_findings_mission_summary_cover_v45")
+                || eqp_f_total.contains("COVERING INDEX idx_findings_mission_summary_cover_v46"))
                 && (eqp_f_total.contains("COVERING INDEX idx_tasks_retired_id_v45")
+                    || eqp_f_total.contains("COVERING INDEX idx_tasks_retired_or_quar_id_v46")
                     || eqp_f_total.contains("COVERING INDEX idx_tasks_status_updated_desc_v44")),
-            "W3-AWD-C02: f_total must be 100% covering on Schema v45: {eqp_f_total}"
+            "W3-AWD-C02: f_total must be 100% covering on Schema v45/v46: {eqp_f_total}"
         );
 
         let eqp_pv = explain_plan(

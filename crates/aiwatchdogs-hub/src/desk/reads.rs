@@ -10,24 +10,34 @@ pub(super) const PUBLIC_WHISPER_FILTER_SQL: &str = "\
 
 // The mission list and visual summaries must use the same public results.
 // Held findings are still accessible to editors through the review flow.
+// Uses a 1-shot `NOT IN` backed by partial covering `idx_tasks_retired_or_quar_id_v46`
+// instead of a correlated `NOT EXISTS` PK lookup into `tasks` overflow pages.
 pub(super) const PROJECT_RESULT_SQL: &str = "\
     COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
     AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
     AND COALESCE(f.is_demo_sample, 0) = 0 \
-    AND NOT EXISTS (SELECT 1 FROM tasks tq WHERE tq.id = f.task_id \
-        AND tq.status IN ('retired', 'quarantined'))";
+    AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN (\
+        SELECT tq.id FROM tasks tq \
+        WHERE (tq.status = 'retired' OR tq.status = 'quarantined') AND tq.id IS NOT NULL\
+    ))";
 
 // A task reports one indivisible scan amount. Withhold it while any
 // component is on editorial hold, withdrawn, or identified as a sample.
 // TASK_NOT_QUARANTINED_SQL and HIDDEN_RELEASE_TASK_SQL apply alongside this.
 // Keep legacy completed tasks without a linked finding eligible.
+// Uses a 1-shot `NOT IN` backed by partial covering `idx_findings_hidden_cov_task_v46`
+// so `t_agg` and `cov_sql` stay 100% index-only on 2.67+ GB SQLite WAL / PostgreSQL DBs.
 const VISIBLE_COVERAGE_SQL: &str = "\
     t.status = 'completed' AND t.task_type != 'peer_verify' AND t.monetary_audited_inr > 0 \
-    AND NOT EXISTS (SELECT 1 FROM findings fc WHERE fc.task_id = t.id AND (\
-        COALESCE(fc.is_demo_sample, 0) != 0 \
-        OR fc.status IN ('retracted', 'retracted_false_positive', 'under_review', 'under_editorial_review', 'editorial_review') \
-        OR fc.editorial_status IN ('retracted', 'under_review')\
-    ))";
+    AND t.id NOT IN (\
+        SELECT fc.task_id FROM findings fc WHERE fc.task_id IS NOT NULL AND (\
+            fc.is_demo_sample != 0 \
+            OR fc.status = 'retracted' OR fc.status = 'retracted_false_positive' \
+            OR fc.status = 'under_review' OR fc.status = 'under_editorial_review' \
+            OR fc.status = 'editorial_review' \
+            OR fc.editorial_status = 'retracted' OR fc.editorial_status = 'under_review'\
+        )\
+    )";
 
 const FINDING_LIST_ENRICH_SQL: &str = "\
     EXISTS(SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = f.id AND COALESCE(pv.stale, 0) = 1) AS has_stale_pv, \
@@ -80,41 +90,57 @@ async fn legacy_withheld_ids(
 }
 
 // Keep these predicates in sync with public_exposure_inr. Only this sort needs
-// metrics. Rank the narrow keys before applying the page boundary, then enrich
-// the selected IDs. In particular, keep large JSON values out of the window.
+// metrics. Resolve withheld P8/OR1 IDs via partial `idx_findings_p8_or1_exposure_v46`
+// so the outer scan over `findings` stays 100% index-only (no full-table JSON reads),
+// rank the narrow keys before applying the page boundary, then enrich the selected IDs.
 fn largest_findings_sql(
     pg_json_validation: Option<bool>,
     mix_projects: bool,
     where_sql: &str,
 ) -> String {
-    let (metrics, road_ok, scheme_ok) = if pg_json_validation == Some(false) {
+    let withheld_cte = if pg_json_validation == Some(false) {
         // The legacy path binds the withheld IDs before the list filters.
-        (
-            "f.id NOT IN (SELECT json_array_elements_text(CAST(CAST(? AS TEXT) AS JSON)))",
-            "m",
-            "m",
-        )
+        "withheld AS (\
+             SELECT json_array_elements_text(CAST(CAST(? AS TEXT) AS JSON)) AS id\
+         )"
     } else if pg_json_validation == Some(true) {
-        (
-            "CASE WHEN pg_input_is_valid(f.anomaly_metrics_json, 'jsonb') \
-             THEN f.anomaly_metrics_json::jsonb ELSE '{}'::jsonb END",
-            "COALESCE(m->'amount_disclosed', 'true'::jsonb) = 'true'::jsonb",
-            "COALESCE(m->'estimated_exposure_inr_verified', 'true'::jsonb) = 'true'::jsonb \
-             AND COALESCE(m->'unverified_estimated_exposure_claimed', 'null'::jsonb) = 'null'::jsonb \
-             AND (m->'estimated_exposure_inr' IS NULL OR (\
-                 jsonb_typeof(m->'estimated_exposure_inr') = 'number' \
-                 AND m->'estimated_exposure_inr' > '0'::jsonb))",
-        )
+        "p8_or1 AS (\
+             SELECT fw.id, UPPER(TRIM(fw.methodology_code)) AS methodology_code, \
+                    CASE WHEN pg_input_is_valid(fw.anomaly_metrics_json, 'jsonb') \
+                         THEN fw.anomaly_metrics_json::jsonb ELSE '{}'::jsonb END AS m \
+             FROM findings fw \
+             WHERE fw.monetary_exposure_inr > 0 \
+               AND UPPER(TRIM(fw.methodology_code)) IN ('P8', 'OR1')\
+         ), withheld AS (\
+             SELECT id FROM p8_or1 \
+             WHERE (methodology_code = 'OR1' AND NOT (\
+                     COALESCE(m->'amount_disclosed', 'true'::jsonb) = 'true'::jsonb)) \
+                OR (methodology_code = 'P8' AND NOT (\
+                     COALESCE(m->'estimated_exposure_inr_verified', 'true'::jsonb) = 'true'::jsonb \
+                     AND COALESCE(m->'unverified_estimated_exposure_claimed', 'null'::jsonb) = 'null'::jsonb \
+                     AND (m->'estimated_exposure_inr' IS NULL OR (\
+                         jsonb_typeof(m->'estimated_exposure_inr') = 'number' \
+                         AND m->'estimated_exposure_inr' > '0'::jsonb))))\
+         )"
     } else {
-        (
-            "CASE WHEN json_valid(f.anomaly_metrics_json) THEN f.anomaly_metrics_json ELSE '{}' END",
-            "COALESCE(json_type(m, '$.amount_disclosed'), 'true') = 'true'",
-            "COALESCE(json_type(m, '$.estimated_exposure_inr_verified'), 'true') = 'true' \
-             AND COALESCE(json_type(m, '$.unverified_estimated_exposure_claimed'), 'null') = 'null' \
-             AND (json_type(m, '$.estimated_exposure_inr') IS NULL OR (\
-                 json_type(m, '$.estimated_exposure_inr') IN ('integer', 'real') \
-                 AND json_extract(m, '$.estimated_exposure_inr') > 0))",
-        )
+        "p8_or1 AS (\
+             SELECT fw.id, UPPER(TRIM(fw.methodology_code)) AS methodology_code, \
+                    CASE WHEN json_valid(fw.anomaly_metrics_json) \
+                         THEN fw.anomaly_metrics_json ELSE '{}' END AS m \
+             FROM findings fw \
+             WHERE fw.monetary_exposure_inr > 0 \
+               AND UPPER(TRIM(fw.methodology_code)) IN ('P8', 'OR1')\
+         ), withheld AS (\
+             SELECT id FROM p8_or1 \
+             WHERE (methodology_code = 'OR1' AND NOT (\
+                     COALESCE(json_type(m, '$.amount_disclosed'), 'true') = 'true')) \
+                OR (methodology_code = 'P8' AND NOT (\
+                     COALESCE(json_type(m, '$.estimated_exposure_inr_verified'), 'true') = 'true' \
+                     AND COALESCE(json_type(m, '$.unverified_estimated_exposure_claimed'), 'null') = 'null' \
+                     AND (json_type(m, '$.estimated_exposure_inr') IS NULL OR (\
+                         json_type(m, '$.estimated_exposure_inr') IN ('integer', 'real') \
+                         AND json_extract(m, '$.estimated_exposure_inr') > 0))))\
+         )"
     };
     let mix_rank = if mix_projects {
         "ROW_NUMBER() OVER (PARTITION BY mission_slug ORDER BY amount DESC, created_at DESC, id DESC)"
@@ -122,17 +148,13 @@ fn largest_findings_sql(
         "0"
     };
     format!(
-        "WITH candidates AS (\
-             SELECT f.id, f.created_at, f.mission_slug, UPPER(TRIM(f.methodology_code)) AS methodology_code, f.monetary_exposure_inr, \
-                    CASE WHEN UPPER(TRIM(f.methodology_code)) IN ('P8','OR1') AND f.monetary_exposure_inr > 0 \
-                         THEN {metrics} END AS m \
+        "WITH {withheld_cte}, amounts AS (\
+             SELECT f.id, f.created_at, f.mission_slug, \
+                    CASE WHEN COALESCE(f.monetary_exposure_inr, 0) <= 0 THEN 0 \
+                         WHEN UPPER(TRIM(f.methodology_code)) IN ('P8', 'OR1') \
+                              AND f.id IN (SELECT id FROM withheld) THEN 0 \
+                         ELSE COALESCE(f.monetary_exposure_inr, 0) END AS amount \
              FROM findings f WHERE {where_sql}\
-         ), amounts AS (\
-             SELECT id, created_at, mission_slug, \
-                    CASE WHEN monetary_exposure_inr <= 0 THEN 0 \
-                         WHEN methodology_code = 'OR1' AND NOT ({road_ok}) THEN 0 \
-                         WHEN methodology_code = 'P8' AND NOT ({scheme_ok}) THEN 0 \
-                         ELSE COALESCE(monetary_exposure_inr, 0) END AS amount FROM candidates\
          ), paged AS (\
              SELECT id, amount, created_at, {mix_rank} AS mix_rn FROM amounts \
              ORDER BY mix_rn ASC, amount DESC, created_at DESC, id DESC LIMIT ? OFFSET ?\
@@ -8586,5 +8608,212 @@ mod tests {
         let pg_legacy_sql = largest_findings_sql(Some(false), false, "f.mission_slug = ?");
         assert_eq!(pg_legacy_sql.matches('?').count(), 4); // withheld + 1 filter + LIMIT + OFFSET
         assert!(pg_legacy_sql.contains("json_array_elements_text"));
+    }
+
+    #[tokio::test]
+    async fn v46_actual_mission_summary_head_clearance_and_largest_eqp_are_covering() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("eqp_v46.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            for m in 0..30 {
+                tx.execute(
+                    "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                     VALUES (?, ?, ?, 'desc', 'budget', 'P1', 'Union', 'MoF', 'active', ?)",
+                    &[
+                        DbValue::from(format!("mis-v46-{m}")),
+                        DbValue::from(format!("proj-v46-{m}")),
+                        DbValue::from(format!("Project {m}")),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            for i in 0..600 {
+                let m = i % 30;
+                let st = if i < 420 {
+                    "completed"
+                } else if i < 570 {
+                    "queued"
+                } else {
+                    "retired"
+                };
+                let tt = if i % 4 == 0 {
+                    "peer_verify"
+                } else {
+                    "anomaly_scan"
+                };
+                let amt = if st == "completed" && tt != "peer_verify" {
+                    1_000_000.0
+                } else {
+                    0.0
+                };
+                tx.execute(
+                    "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, dataset_key, financial_quantity_type, monetary_audited_inr, created_at, updated_at, completed_at) \
+                     VALUES (?, ?, ?, 'P1', ?, 'T', 'inst', ?, ?, 'budget', ?, ?, ?, ?)",
+                    &[
+                        DbValue::from(format!("tsk-v46-{i}")),
+                        DbValue::from(format!("mis-v46-{m}")),
+                        DbValue::from(format!("proj-v46-{m}")),
+                        DbValue::from(tt),
+                        DbValue::from(st),
+                        DbValue::from(format!("ds-{}", i % 100)),
+                        DbValue::Float(amt),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(now.as_str()),
+                        if st == "completed" {
+                            DbValue::from(now.as_str())
+                        } else {
+                            DbValue::Null
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            for i in 0..600 {
+                let m = i % 30;
+                let st = if i % 50 == 0 {
+                    "cleared"
+                } else if i % 100 == 1 {
+                    "retracted"
+                } else {
+                    "verified"
+                };
+                let meth = if i % 40 == 0 { "P8" } else { "P1" };
+                let metrics = if st == "cleared" {
+                    r#"{"cleared_count":3}"#
+                } else if meth == "P8" {
+                    r#"{"estimated_exposure_inr_verified":false}"#
+                } else {
+                    "{}"
+                };
+                tx.execute(
+                    "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, anomaly_metrics_json, submitted_by, status, editorial_status, quarantined, is_demo_sample, created_at, verified_at) \
+                     VALUES (?, ?, ?, 'budget', ?, 'F', 's', ?, 'Ent', 'Union', '2024', 5000.0, ?, 'bot', ?, 'none', 0, 0, ?, ?)",
+                    &[
+                        DbValue::from(format!("fnd-v46-{i}")),
+                        DbValue::from(format!("mis-v46-{m}")),
+                        DbValue::from(format!("proj-v46-{m}")),
+                        DbValue::from(format!("tsk-v46-{i}")),
+                        DbValue::from(meth),
+                        DbValue::from(metrics),
+                        DbValue::from(st),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            tx.execute("ANALYZE", &[]).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        drop(db);
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("reopen after ANALYZE");
+        let read = db.read().await;
+        // Refresh SQLite schema/stat1 cache on pooled read connection.
+        let _ = read
+            .query_opt("SELECT COUNT(*) AS c FROM tasks", &[])
+            .await
+            .unwrap();
+
+        async fn explain(read: &crate::db::DbRead<'_>, sql: &str, params: &[DbValue]) -> String {
+            read.query_all(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+                .await
+                .expect("EXPLAIN QUERY PLAN")
+                .into_iter()
+                .map(|r| r.get_str("detail"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        }
+
+        // 1. Actual `mission_summary_select_sql("m.status != 'archived'")` used by `/api/missions` & `/api/head`
+        let list_sql = format!(
+            "{} ORDER BY m.priority ASC, m.created_at ASC, m.slug ASC",
+            DeskService::mission_summary_select_sql("m.status != 'archived'")
+        );
+        let eqp_list = explain(&read, &list_sql, &[]).await;
+        assert!(
+            eqp_list.contains("COVERING INDEX idx_tasks_mission_summary_cover_v46"),
+            "mission_summary t_agg must use covering idx_tasks_mission_summary_cover_v46: {eqp_list}"
+        );
+        assert!(
+            eqp_list.contains("COVERING INDEX idx_findings_hidden_cov_task_v46"),
+            "mission_summary VISIBLE_COVERAGE_SQL must use partial covering idx_findings_hidden_cov_task_v46: {eqp_list}"
+        );
+        assert!(
+            eqp_list.contains("COVERING INDEX idx_findings_mission_summary_cover_v46"),
+            "mission_summary f_agg must use covering idx_findings_mission_summary_cover_v46: {eqp_list}"
+        );
+        assert!(
+            eqp_list.contains("COVERING INDEX idx_tasks_retired_or_quar_id_v46"),
+            "mission_summary PROJECT_RESULT_SQL must use partial covering idx_tasks_retired_or_quar_id_v46: {eqp_list}"
+        );
+        assert!(
+            !eqp_list.contains("CORRELATED SCALAR SUBQUERY"),
+            "mission_summary must not regress to correlated per-row subqueries: {eqp_list}"
+        );
+
+        // 2. Actual `get_head` `cov_sql` with `VISIBLE_COVERAGE_SQL`
+        let cov_sql = format!(
+            "SELECT COALESCE(NULLIF(TRIM(t.financial_quantity_type), ''), 'budget_and_treasury_expenditure') AS financial_quantity_type, \
+             TRIM(COALESCE(t.dataset_key, '')) AS dataset_key, \
+             CASE WHEN TRIM(COALESCE(t.dataset_key, '')) = '' THEN t.id END AS fallback_task_id, \
+             t.mission_slug, MAX(t.monetary_audited_inr) AS max_inr, SUM(t.monetary_audited_inr) AS sum_inr \
+             FROM tasks t JOIN missions m ON m.id = t.mission_id \
+             WHERE {VISIBLE_COVERAGE_SQL} AND m.status != 'archived' \
+               AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             GROUP BY 1, 2, 3, 4"
+        );
+        let eqp_cov = explain(&read, &cov_sql, &[]).await;
+        assert!(
+            eqp_cov.contains("COVERING INDEX idx_tasks_cov_v44")
+                && eqp_cov.contains("COVERING INDEX idx_findings_hidden_cov_task_v46"),
+            "get_head cov_sql must stay 100% covering: {eqp_cov}"
+        );
+
+        // 3. Actual `fill_clearance_record_counts` query must never full-scan `findings` (`SCAN f`)
+        let m_ids: Vec<DbValue> = (0..30)
+            .map(|m| DbValue::from(format!("mis-v46-{m}")))
+            .collect();
+        let ph = vec!["?"; m_ids.len()].join(",");
+        let clr_sql = format!(
+            "SELECT f.mission_id, f.anomaly_metrics_json FROM findings f \
+             WHERE f.mission_id IN ({ph}) AND f.status = 'cleared' AND {PROJECT_RESULT_SQL}"
+        );
+        let eqp_clr = explain(&read, &clr_sql, &m_ids).await;
+        assert!(
+            !eqp_clr.split('|').any(|seg| seg.trim() == "SCAN f"),
+            "fill_clearance_record_counts must use index lookup, never full SCAN f: {eqp_clr}"
+        );
+        assert!(
+            eqp_clr.contains("COVERING INDEX idx_tasks_retired_or_quar_id_v46"),
+            "fill_clearance_record_counts must use partial covering retired/quarantined task index: {eqp_clr}"
+        );
+
+        // 4. Actual `largest_findings_sql` (`sort=largest`) outer scan must be 100% covering
+        let largest_sql = largest_findings_sql(
+            None,
+            false,
+            "COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined'",
+        );
+        let eqp_largest = explain(&read, &largest_sql, &[DbValue::Int(25), DbValue::Int(0)]).await;
+        assert!(
+            !eqp_largest.split('|').any(|seg| seg.trim() == "SCAN f"),
+            "largest_findings_sql must not full-table-scan findings: {eqp_largest}"
+        );
+        assert!(
+            eqp_largest.contains("idx_findings_p8_or1_exposure_v46"),
+            "largest_findings_sql must scope JSON inspection via idx_findings_p8_or1_exposure_v46: {eqp_largest}"
+        );
     }
 }
