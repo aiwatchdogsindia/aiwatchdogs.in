@@ -177,7 +177,7 @@
             ],
             "extraction_schema": {
               "document_type": "jh_cag_toll_compliance_observations",
-              "extraction_goal": "Capture the named toll plaza or stretch, paragraph reference, observation period and reported figure. Separate excess collections, penalties and shortfalls. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero. Require the observation period as published for the figure, not the report publication date. If the figure has no attributable period, skip it and record the coverage gap; do not fabricate dates. Attribute qualifications to CAG and do not decide compliance independently.",
+              "extraction_goal": "Capture the toll plaza/stretch, paragraph ref, observation period, and reported figure; separate excess collections, penalties, and shortfalls. Normalize only printed monetary values to INR using the source unit, preserving printed value and unit; never infer unprinted values or treat as zero. Require the figure's published observation period (not report date); if absent, skip and log the coverage gap without fabricating dates. Attribute qualifications to CAG; do not decide compliance.",
               "required_fields": [
                 "label",
                 "entity_name",
@@ -228,6 +228,11 @@
             "max_sources": 3,
             "seed_urls": [
               "https://morth.gov.in/annual-report"
+            ],
+            "allowed_domains": [
+              "morth.gov.in",
+              "www.morth.gov.in",
+              "morth.nic.in"
             ],
             "extraction_schema": {
               "document_type": "jh_morth_highway_progress_records",
