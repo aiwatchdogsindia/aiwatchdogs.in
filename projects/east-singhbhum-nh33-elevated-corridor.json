@@ -2,7 +2,7 @@
   "slug": "east-singhbhum-nh33-elevated-corridor",
   "priority": 3,
   "title": "East Singhbhum NH-33 Elevated Corridor (Kalimandir-Baliguma) Cost & Milestones",
-  "summary": "Audits the EPC award, project-level original and revised costs, physical progress, dated milestones, and recorded wildlife decisions for the Kalimandir–Dimna Chowk–Baliguma elevated corridor using NHAI, MoSPI and MoEFCC/PARIVESH records.",
+  "summary": "Audits the EPC award, project-level original and revised costs, cumulative expenditure, physical progress, and dated milestones for the 10.021 km NH-33 (New NH-18) Kalimandir–Dimna Chowk–Baliguma elevated corridor using verified NHAI MIS and MoSPI Flash Report PDFs (MoEFCC/PARIVESH wildlife trail deferred due to HTTP 403).",
   "posted_by": {
     "name": "Abhishek",
     "handle": "gietabhi10",
@@ -12,7 +12,7 @@
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "East Singhbhum, Jharkhand",
-  "authority": "National Highways Authority of India (NHAI), Ministry of Statistics and Programme Implementation (MoSPI), and Ministry of Environment, Forest and Climate Change (MoEFCC/PARIVESH)",
+  "authority": "National Highways Authority of India (NHAI) and Ministry of Statistics and Programme Implementation (MoSPI)",
   "statutory_anchors": [
     "National Highways Act, 1956",
     "General Financial Rules, 2017 (Capital Works & Cost Escalation Norms)",
@@ -21,7 +21,7 @@
   "scope": [
     "Trace the NHAI EPC award separately from original and revised project costs reported by MoSPI",
     "Track dated NHAI milestones and MoSPI physical progress without treating targets as actual completion",
-    "Trace published MoEFCC/PARIVESH decisions and mitigation conditions for the Dalma proposal without inferring clearance or compliance"
+    "Defer MoEFCC/PARIVESH NBWL wildlife minutes (WL/JH/ROAD/530647/2025) to planned_tasks until publicly fetchable without HTTP 403"
   ],
   "out_of_scope": [
     "Anything about private individuals",
@@ -37,11 +37,6 @@
       "name": "NHAI under-construction MIS, October 2026 edition, PDF p. 30, row 346",
       "publisher": "National Highways Authority of India",
       "url": "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf"
-    },
-    {
-      "name": "88th NBWL Standing Committee minutes, PDF p. 47, item 88.5.17, proposal WL/JH/ROAD/530647/2025",
-      "publisher": "Ministry of Environment, Forest and Climate Change",
-      "url": "https://parivesh.nic.in/publicdocument/NBWL_MOM_DOCUMENT/MOM_WL_MoM_NBWL_134048_2026_MOM_NBWL_CATEGORY_NEW.pdf"
     },
     {
       "name": "MoSPI October 2026 Flash Report, PDF p. 114, row 1140, project 618736",
@@ -172,11 +167,10 @@
             ],
             "extraction_schema": {
               "document_type": "mospi_corridor_cost_progress",
-              "extraction_goal": "Extract project ID 618736 with separate rows for original project cost, revised project cost, and cumulative expenditure (identifying each in label). Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/Cr), and compute amount_inr. Record as_of_date (report month), physical_progress_pct, and target completion date when printed. Keep project budget distinct from EPC award and never infer an unprinted value.",
+              "extraction_goal": "Extract project 618736 with separate rows for original cost, revised cost, and cumulative expenditure, citing each row's own distinct verbatim line (so quotes never duplicate). Record project_id 618736, cost type, report month, physical_progress_pct, and target completion in label or optional fields. Keep amount_printed and unit verbatim and compute amount_inr; keep project cost distinct from EPC award.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "project_id",
                 "amount_printed",
                 "unit",
                 "amount_inr"
@@ -191,61 +185,26 @@
           }
         }
       }
-    },
-    {
-      "id": "es-nh33-elevated-wildlife",
-      "type": "find_sources",
-      "methodology_code": "S1",
-      "title": "Find Dalma wildlife decisions and mitigation conditions",
-      "instructions": "Start with Standing Committee item 88.5.17 on PDF p. 47 and its continuation and follow later official decisions for the same proposal ID. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
-      "dataset_key": "es-nh33-elevated-wildlife",
-      "financial_quantity_type": "not_applicable",
-      "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
-      "payload": {
-        "official_publisher": "Ministry of Environment, Forest and Climate Change",
-        "source_landing_page": "https://parivesh.nic.in/publicdocument/NBWL_MOM_DOCUMENT/MOM_WL_MoM_NBWL_134048_2026_MOM_NBWL_CATEGORY_NEW.pdf",
-        "context": {
-          "discovery": {
-            "audit_question": "What decisions and mitigation conditions are documented for the Dalma wildlife proposal?",
-            "preferred_formats": [
-              "pdf",
-              "csv",
-              "json"
-            ],
-            "max_sources": 3,
-            "seed_urls": [
-              "https://parivesh.nic.in/publicdocument/NBWL_MOM_DOCUMENT/MOM_WL_MoM_NBWL_134048_2026_MOM_NBWL_CATEGORY_NEW.pdf"
-            ],
-            "extraction_schema": {
-              "document_type": "nbwl_corridor_wildlife_decisions",
-              "extraction_goal": "Extract proposal WL/JH/ROAD/530647/2025 and its continuation (p. 47-48), quoting the printed decision, appraisal request, or mitigation condition verbatim in mitigation_or_appraisal_text (matching verbatim_quote). Record proposal_id, decision_date, and status (proposed/deferred/approved/verified) in label or optional fields when printed. Do not infer clearance or compliance, and preserve source-specific chainage.",
-              "required_fields": [
-                "label",
-                "entity_name",
-                "mitigation_or_appraisal_text"
-              ],
-              "numeric_fields": [],
-              "min_rows": 1,
-              "spawn_cross_check": true
-            }
-          }
-        }
-      }
     }
   ],
   "planned_tasks": [
     {
-      "title": "Dual-model R1 extraction of corridor award, project cost, milestones and wildlife decisions",
+      "title": "Dual-model R1 extraction of NHAI EPC award, milestones, and MoSPI project cost and progress",
       "type": "extract_data",
       "estimated_tokens": 120000,
-      "estimate_basis": "Stage 2 dual-reading extraction of sanctioned and revised project figures"
+      "estimate_basis": "Stage 2 dual-reading extraction of verified NHAI MIS and MoSPI Flash Report tables"
     },
     {
-      "title": "Cross-check dated corridor costs and milestones; verify the Dalma decision trail separately",
+      "title": "Cross-check NHAI EPC award and dated milestones against MoSPI original/revised costs and expenditure",
       "type": "cross_check",
       "estimated_tokens": 180000,
-      "estimate_basis": "Verify the named corridor and published identifiers against the dated source records, preserve their separate monetary scopes, and distinguish the PARIVESH proposal from any later decision"
+      "estimate_basis": "Reconcile verified NHAI row 346 and MoSPI project 618736 figures while preserving separate monetary scopes"
+    },
+    {
+      "title": "Locate accessible MoEFCC/NBWL minutes for Dalma wildlife proposal WL/JH/ROAD/530647/2025",
+      "type": "find_sources",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Deferred: parivesh.nic.in currently fails closed with HTTP 403 to automated fetch-source requests"
     }
   ]
 }
