@@ -1882,7 +1882,7 @@ impl DeskService {
                        AND COALESCE(f.is_demo_sample, 0) = 0 \
                        AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
                        AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
-                           SELECT tq.id FROM tasks tq WHERE tq.status IN ('retired', 'quarantined') \
+                           SELECT tq.id FROM tasks tq WHERE (tq.status = 'retired' OR tq.status = 'quarantined') AND tq.id IS NOT NULL \
                        ))"
                 ),
                 &[DbValue::from(refresh_mid)],
@@ -1899,7 +1899,7 @@ impl DeskService {
                    AND COALESCE(f.is_demo_sample, 0) = 0 \
                    AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
                    AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
-                       SELECT tq.id FROM tasks tq WHERE tq.status IN ('retired', 'quarantined') \
+                       SELECT tq.id FROM tasks tq WHERE (tq.status = 'retired' OR tq.status = 'quarantined') AND tq.id IS NOT NULL \
                    ))",
                 &[DbValue::from(refresh_mid)],
             )

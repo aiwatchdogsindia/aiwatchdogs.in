@@ -1409,9 +1409,9 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
     let tmp = TempDir::new().expect("tempdir");
     let (desk, _pdir) = make_desk(&tmp).await;
 
-    // Schema v45 + indexes + VB-L12 reopen short-circuit
-    assert_eq!(LATEST_SCHEMA_VERSION, 45);
-    assert_eq!(desk.db.schema_version().await, 45);
+    // Schema v46 + indexes + VB-L12 reopen short-circuit
+    assert_eq!(LATEST_SCHEMA_VERSION, 46);
+    assert_eq!(desk.db.schema_version().await, 46);
     {
         let read = desk.db.read().await;
         for idx in [
@@ -1428,8 +1428,12 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
             "idx_tasks_lower_claimed_models_v45",
             "idx_peer_verif_finding_cover_v45",
             "idx_peer_verif_lower_handle_cover_v45",
-            "idx_findings_mission_summary_cover_v45",
-            "idx_tasks_retired_id_v45",
+            "idx_tasks_mission_summary_cover_v46",
+            "idx_findings_mission_summary_cover_v46",
+            "idx_tasks_retired_or_quar_id_v46",
+            "idx_findings_hidden_cov_task_v46",
+            "idx_findings_cleared_mission_v46",
+            "idx_findings_p8_or1_exposure_v46",
         ] {
             let exists = read
                 .query_opt(
@@ -1439,15 +1443,15 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
                 .await
                 .unwrap()
                 .is_some();
-            assert!(exists, "Schema v45 index '{idx}' must exist");
+            assert!(exists, "Schema v46 index '{idx}' must exist");
         }
     }
-    // Reopen existing v45 DB (VB-L12 short-circuit)
+    // Reopen existing v46 DB (VB-L12 short-circuit)
     let db_path = tmp.path().join("hub.db");
     let db2 = Database::open(Some(&db_path), None, false, false)
         .await
-        .expect("reopen v45 db");
-    assert_eq!(db2.schema_version().await, 45);
+        .expect("reopen v46 db");
+    assert_eq!(db2.schema_version().await, 46);
 
     // VB-M34: Invalid pledge amounts rejected with 422
     for bad_amt in [json!(-10.0), json!("not-a-num"), json!(2.0e13)] {
@@ -2373,11 +2377,11 @@ async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
         .expect("downgrade to v43");
     }
 
-    // Upgrade v43 -> v45 cleanly and idempotently.
+    // Upgrade v43 -> v46 cleanly and idempotently.
     let db = Database::open(Some(&db_path), None, false, false)
         .await
-        .expect("upgrade v43 -> v45");
-    assert_eq!(db.schema_version().await, 45);
+        .expect("upgrade v43 -> v46");
+    assert_eq!(db.schema_version().await, 46);
     {
         let r = db.read().await;
         for dropped in [
@@ -4047,11 +4051,11 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
 
     let db = Database::open(Some(&db_path), None, false, false)
         .await
-        .expect("upgrade v44 -> v45");
-    assert_eq!(db.schema_version().await, 45);
-    db.bootstrap_schema().await.expect("idempotent v45");
+        .expect("upgrade v44 -> v46");
+    assert_eq!(db.schema_version().await, 46);
+    db.bootstrap_schema().await.expect("idempotent v46");
 
-    // Verify all v45 indexes created and all shadowed indexes dropped.
+    // Verify all v45/v46 indexes created and all shadowed indexes dropped.
     {
         let r = db.read().await;
         for expected in [
@@ -4062,8 +4066,6 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
             "idx_score_events_ref_cover_v45",
             "idx_score_events_created_cover_v45",
             "idx_score_events_lower_handle_cover_v45",
-            "idx_findings_mission_summary_cover_v45",
-            "idx_tasks_retired_id_v45",
             "idx_peer_verif_lower_handle_cover_v45",
             "idx_tasks_completed_models_global_v45",
             "idx_tasks_completed_window_v45",
@@ -4072,6 +4074,12 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
             "idx_findings_created_desc_cover_v45",
             "idx_findings_mission_slug_mix_v45",
             "idx_findings_quar_task_id_v45",
+            "idx_tasks_mission_summary_cover_v46",
+            "idx_findings_mission_summary_cover_v46",
+            "idx_tasks_retired_or_quar_id_v46",
+            "idx_findings_hidden_cov_task_v46",
+            "idx_findings_cleared_mission_v46",
+            "idx_findings_p8_or1_exposure_v46",
         ] {
             let exists = r
                 .query_opt(
@@ -4081,7 +4089,7 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
                 .await
                 .unwrap()
                 .is_some();
-            assert!(exists, "v45 upgrade must create {expected}");
+            assert!(exists, "v46 upgrade must create {expected}");
         }
         for dropped in [
             "idx_tasks_mission_slug_completed_lb_v44",
@@ -4093,6 +4101,10 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
             "idx_score_events_ref_id",
             "idx_findings_mission_status_quar",
             "idx_findings_status",
+            "idx_tasks_mission_summary_cover",
+            "idx_tasks_mission_completed_amt",
+            "idx_findings_mission_summary_cover_v45",
+            "idx_tasks_retired_id_v45",
         ] {
             let exists = r
                 .query_opt(
@@ -4102,7 +4114,7 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
                 .await
                 .unwrap()
                 .is_some();
-            assert!(!exists, "v45 upgrade must drop shadowed index {dropped}");
+            assert!(!exists, "v46 upgrade must drop shadowed index {dropped}");
         }
     }
 
@@ -4351,20 +4363,21 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
         "project leaderboard mission_refs + se_agg must be 100% covering: {eqp_lb}"
     );
 
-    // 4. W3-AWD-C02 EQP proofs: f_agg, pv_sql, get_head, mb_task_sql, last_hour_count, contributor profile, mix=projects.
+    // 4. W3-AWD-C02 / Schema v46 EQP proofs: f_agg, pv_sql, get_head, mb_task_sql, last_hour_count, contributor profile, mix=projects.
     let eqp_fagg = explain(
         &read,
         "SELECT f.mission_id, COUNT(*) FROM findings f \
          WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
-           AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN (SELECT tq.id FROM tasks tq WHERE tq.status = 'retired')) \
+           AND COALESCE(f.is_demo_sample, 0) = 0 \
+           AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN (SELECT tq.id FROM tasks tq WHERE (tq.status = 'retired' OR tq.status = 'quarantined') AND tq.id IS NOT NULL)) \
          GROUP BY f.mission_id",
         &[],
     )
     .await;
     assert!(
-        eqp_fagg.contains("COVERING INDEX idx_findings_mission_summary_cover_v45")
-            && eqp_fagg.contains("COVERING INDEX idx_tasks_retired_id_v45"),
-        "mission_summary f_agg must use covering findings + retired tasks indexes: {eqp_fagg}"
+        eqp_fagg.contains("COVERING INDEX idx_findings_mission_summary_cover_v46")
+            && eqp_fagg.contains("COVERING INDEX idx_tasks_retired_or_quar_id_v46"),
+        "mission_summary f_agg must use v46 covering findings + retired/quarantined tasks indexes: {eqp_fagg}"
     );
 
     let eqp_pv = explain(
@@ -4443,7 +4456,7 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
     .await;
     assert!(
         eqp_total_contrib.contains("COVERING INDEX idx_tasks_completed_models_global_v45")
-            && eqp_total_contrib.contains("COVERING INDEX idx_findings_mission_summary_cover_v45")
+            && eqp_total_contrib.contains("COVERING INDEX idx_findings_mission_summary_cover_v46")
             && eqp_total_contrib.contains("COVERING INDEX idx_peer_verif_finding_cover_v45"),
         "get_mission_detail total_contrib_row must be 100% covering: {eqp_total_contrib}"
     );
