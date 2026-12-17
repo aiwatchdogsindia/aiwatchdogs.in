@@ -322,9 +322,8 @@ pub fn resolve_spa_markdown_path(norm_path: &str) -> Option<String> {
 // Live Markdown Page Renderers
 // ---------------------------------------------------------------------------
 
-pub async fn render_index_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+pub fn render_index_md_from_head(head: &Value, base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
-    let head = desk.get_head().await?;
     let stats = head.get("stats").cloned().unwrap_or_else(|| json!({}));
     let missions = head
         .get("missions")
@@ -408,14 +407,36 @@ pub async fn render_index_md(desk: &DeskService, base_url: &str) -> Result<Strin
             pct
         ));
     }
-    Ok(out)
+    out
+}
+
+pub async fn render_index_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let head = desk.get_head().await?;
+    Ok(render_index_md_from_head(&head, base_url))
+}
+
+pub async fn render_index_md_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+) -> Result<String, HubError> {
+    let desk_c = desk.clone();
+    let head = read_cache
+        .get_or_compute_swr(
+            "/api/head",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.get_head().await },
+        )
+        .await?;
+    Ok(render_index_md_from_head(&head, base_url))
 }
 
 /// Render `/brief.md` with dynamic active project counts (e.g., 29 projects), dynamic UB1 count
 /// (e.g., 10,011 tasks), and accurate 3-year P4 description.
-pub async fn render_brief_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+pub fn render_brief_md_from_data(missions_val: &Value, base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
-    let missions_val = desk.list_missions().await?;
     let missions = missions_val
         .get("missions")
         .and_then(Value::as_array)
@@ -467,12 +488,34 @@ pub async fn render_brief_md(desk: &DeskService, base_url: &str) -> Result<Strin
             active_count - 4
         ));
     }
-    Ok(out)
+    out
 }
 
-pub async fn render_projects_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+pub async fn render_brief_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let missions_val = desk.list_missions().await?;
+    Ok(render_brief_md_from_data(&missions_val, base_url))
+}
+
+pub async fn render_brief_md_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+) -> Result<String, HubError> {
+    let desk_c = desk.clone();
+    let missions_val = read_cache
+        .get_or_compute_swr(
+            "/api/missions",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.list_missions().await },
+        )
+        .await?;
+    Ok(render_brief_md_from_data(&missions_val, base_url))
+}
+
+pub fn render_projects_md_from_data(data: &Value, base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
-    let data = desk.list_missions().await?;
     let missions = data
         .get("missions")
         .and_then(Value::as_array)
@@ -512,7 +555,30 @@ pub async fn render_projects_md(desk: &DeskService, base_url: &str) -> Result<St
             pct
         ));
     }
-    Ok(out)
+    out
+}
+
+pub async fn render_projects_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let data = desk.list_missions().await?;
+    Ok(render_projects_md_from_data(&data, base_url))
+}
+
+pub async fn render_projects_md_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+) -> Result<String, HubError> {
+    let desk_c = desk.clone();
+    let data = read_cache
+        .get_or_compute_swr(
+            "/api/missions",
+            "",
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.list_missions().await },
+        )
+        .await?;
+    Ok(render_projects_md_from_data(&data, base_url))
 }
 
 pub async fn render_project_detail_md(
@@ -760,9 +826,8 @@ pub async fn render_finding_detail_md(
     Ok(out)
 }
 
-pub async fn render_live_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+pub fn render_live_md_from_data(live: &Value, base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
-    let live = desk.get_live().await?;
     let active_total = live
         .get("active_count")
         .and_then(Value::as_i64)
@@ -801,7 +866,30 @@ pub async fn render_live_md(desk: &DeskService, base_url: &str) -> Result<String
             ));
         }
     }
-    Ok(out)
+    out
+}
+
+pub async fn render_live_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let live = desk.get_live().await?;
+    Ok(render_live_md_from_data(&live, base_url))
+}
+
+pub async fn render_live_md_cached(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+) -> Result<String, HubError> {
+    let desk_c = desk.clone();
+    let live = read_cache
+        .get_or_compute_swr(
+            "/api/live",
+            "",
+            LIVE_SWR_FRESH_TTL,
+            LIVE_SWR_STALE_TTL,
+            move || async move { desk_c.get_live().await },
+        )
+        .await?;
+    Ok(render_live_md_from_data(&live, base_url))
 }
 
 pub async fn render_leaderboard_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
@@ -1152,11 +1240,13 @@ pub async fn render_markdown_for_path_cached(
         let val = read_cache
             .get_or_compute("/md/static", &cache_key, || async move {
                 let text = match md_alt_c.as_str() {
-                    "/index.md" => render_index_md(desk, &origin_c).await?,
-                    "/brief.md" => render_brief_md(desk, &origin_c).await?,
-                    "/projects.md" => render_projects_md(desk, &origin_c).await?,
+                    "/index.md" => render_index_md_cached(desk, read_cache, &origin_c).await?,
+                    "/brief.md" => render_brief_md_cached(desk, read_cache, &origin_c).await?,
+                    "/projects.md" => {
+                        render_projects_md_cached(desk, read_cache, &origin_c).await?
+                    }
                     "/findings.md" => render_findings_md(desk, &origin_c).await?,
-                    "/live.md" => render_live_md(desk, &origin_c).await?,
+                    "/live.md" => render_live_md_cached(desk, read_cache, &origin_c).await?,
                     "/leaderboard.md" => render_leaderboard_md(desk, &origin_c).await?,
                     "/graveyard.md" => render_graveyard_md(desk, &origin_c).await?,
                     "/releases.md" => render_releases_md(desk, &origin_c).await?,
