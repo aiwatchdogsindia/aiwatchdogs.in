@@ -2,7 +2,7 @@
   "slug": "east-singhbhum-highway-blackspots-safety",
   "priority": 3,
   "title": "East Singhbhum National & State Highway Blackspots and Road Safety Works",
-  "summary": "Audits identified highway accident blackspots, rectification engineering works, signage/lighting tenders, and official road-fatality statistics across NH-18 (NH-33), NH-220 (Hata-Chaibasa), and East Singhbhum corridors using District Road Safety Committee and MoRTH publications.",
+  "summary": "Audits identified highway accident blackspots, short-term and permanent rectification works, and official road-crash and fatality statistics across NH-18 (NH-33), NH-220 (Hata-Chaibasa), and East Singhbhum corridors using District Road Safety Committee and MoRTH publications.",
   "posted_by": {
     "name": "Abhishek",
     "handle": "gietabhi10",
@@ -20,7 +20,7 @@
   ],
   "scope": [
     "Tracking published accident blackspot lists and rectification status along NH-18 (NH-33), NH-220, and East Singhbhum arterial highways",
-    "Compare district blackspot records with MoRTH publications only where location and period match; retain Jharkhand-wide statistics as separate context",
+    "Comparing district blackspot records with MoRTH publications only where location and period match; retaining Jharkhand-wide statistics as separate context",
     "Verifying whether short-term and permanent engineering safety measures have documented completion records"
   ],
   "out_of_scope": [
@@ -54,7 +54,7 @@
       "dataset_key": "es-hbs-discover-sources",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district road safety and MoRTH portals",
+      "estimate_basis": "Stage 1 swarm source discovery on the East Singhbhum district road safety portal",
       "payload": {
         "official_publisher": "District Administration, East Singhbhum",
         "source_landing_page": "https://jamshedpur.nic.in/road-safety/",
@@ -70,15 +70,18 @@
             "seed_urls": [
               "https://jamshedpur.nic.in/road-safety/"
             ],
+            "allowed_domains": [
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in",
+              "jharkhand.gov.in"
+            ],
             "extraction_schema": {
               "document_type": "es_district_blackspot_observations",
-              "extraction_goal": "Use one row per published site, reporting period and observation type. Preserve a printed blackspot ID when available and use the source location (route and chainage, intersection or village) as the site reference. Record a numeric count for crash or fatality observations and the published status for rectification observations. Keep proposed, sanctioned, underway and documented complete distinct. Never infer an ID, substitute zero for an unreported count, or assign statewide counts to sites.",
+              "extraction_goal": "Use one row per printed site line with a unique verbatim_quote. Preserve a printed blackspot_id if present and put the route/chainage, intersection or village in site_reference. Record the crash/fatality count or rectification status in reported_observation, plus optional reporting_period and observation_type when stated. Keep proposed, sanctioned, underway and complete distinct. Never infer IDs, substitute 0 for unprinted counts, or assign state totals to sites.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "site_reference",
-                "reporting_period",
-                "observation_type",
                 "reported_observation"
               ],
               "numeric_fields": [],
@@ -98,7 +101,7 @@
       "dataset_key": "es-hbs-morth-site-safety",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district road safety and MoRTH portals",
+      "estimate_basis": "Stage 1 swarm source discovery on MoRTH annual report and road accident portals",
       "payload": {
         "official_publisher": "Ministry of Road Transport and Highways, Government of India",
         "source_landing_page": "https://morth.gov.in/annual-report",
@@ -115,15 +118,18 @@
               "https://morth.gov.in/annual-report",
               "https://morth.gov.in/road-accident-in-india"
             ],
+            "allowed_domains": [
+              "morth.gov.in",
+              "www.morth.gov.in",
+              "morth.nic.in"
+            ],
             "extraction_schema": {
               "document_type": "es_morth_highway_site_observations",
-              "extraction_goal": "Use one row per published site, reporting period and observation type. Preserve a printed blackspot ID when available and use the source location (route and chainage, intersection or village) as the site reference. Record a numeric count for crash or fatality observations and the published status for rectification observations. Keep proposed, sanctioned, underway and documented complete distinct. Never infer an ID, substitute zero for an unreported count, or assign statewide counts to sites.",
+              "extraction_goal": "Use one row per printed site line with a unique verbatim_quote. Preserve a printed blackspot_id if present and put the route/chainage, intersection or village in site_reference. Record the crash/fatality count or rectification status in reported_observation, plus optional reporting_period and observation_type when stated. Keep proposed, sanctioned, underway and complete distinct. Never infer IDs, substitute 0 for unprinted counts, or assign state totals to sites.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "site_reference",
-                "reporting_period",
-                "observation_type",
                 "reported_observation"
               ],
               "numeric_fields": [],
@@ -143,7 +149,7 @@
       "dataset_key": "es-hbs-morth-crash-counts",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district road safety and MoRTH portals",
+      "estimate_basis": "Stage 1 swarm source discovery on the MoRTH Road Accidents in India portal",
       "payload": {
         "official_publisher": "Ministry of Road Transport and Highways, Government of India",
         "source_landing_page": "https://morth.gov.in/road-accident-in-india",
@@ -159,21 +165,28 @@
             "seed_urls": [
               "https://morth.gov.in/road-accident-in-india"
             ],
+            "allowed_domains": [
+              "morth.gov.in",
+              "www.morth.gov.in",
+              "morth.nic.in"
+            ],
             "extraction_schema": {
               "document_type": "es_morth_road_accident_count",
-              "extraction_goal": "Use a separate row for each published count. Preserve exact geography and reporting period. Never substitute non-fatal injuries or counts of fatal crashes for deaths.",
+              "extraction_goal": "Extract published road accident, persons killed, and persons injured counts (one row per printed geography/period line with a unique verbatim_quote). Set unprinted non-monetary columns explicitly to null, never 0. Record reporting_period (and count_type if a table prints one metric) from the heading or row. Keep Jharkhand totals separate from district or city data. Never substitute non-fatal injuries or fatal-crash counts for deaths.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "reported_geography",
-                "reporting_period",
-                "count_type",
-                "reported_count"
+                "accidents",
+                "persons_killed",
+                "persons_injured"
               ],
               "numeric_fields": [
-                "reported_count"
+                "accidents",
+                "persons_killed",
+                "persons_injured"
               ],
-              "min_rows": 1,
+              "min_rows": 2,
               "spawn_cross_check": true
             }
           }
