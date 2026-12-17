@@ -2,7 +2,7 @@
   "slug": "east-singhbhum-highway-land-acquisition",
   "priority": 3,
   "title": "East Singhbhum Highway Land Acquisition, 3A/3D Notifications & Compensation",
-  "summary": "Audits published corridor, village and institutional land-acquisition and compensation totals for East Singhbhum NH-33, NH-6 and bypass works. It keeps sanctioned, disbursed and pending amounts separate and excludes all individual landowner data. Separate timeline tasks capture dated public notifications and aggregate milestones.",
+  "summary": "Audits published corridor, village and institutional land-acquisition and compensation totals for East Singhbhum NH-33, NH-6 and bypass works from District Land Acquisition notices. Keeps sanctioned, disbursed and pending amounts separate, excludes all individual landowner data, and defers BhoomiRashi until an unauthenticated public endpoint is available.",
   "posted_by": {
     "name": "Abhishek",
     "handle": "gietabhi10",
@@ -12,7 +12,7 @@
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "East Singhbhum, Jharkhand",
-  "authority": "District Land Acquisition Office, East Singhbhum and MoRTH / NHAI (BhoomiRashi)",
+  "authority": "District Land Acquisition Office, East Singhbhum (District Administration, Jamshedpur)",
   "statutory_anchors": [
     "National Highways Act, 1956 Sections 3A, 3D, 3G and 3H",
     "Right to Fair Compensation and Transparency in Land Acquisition, Rehabilitation and Resettlement Act, 2013",
@@ -33,11 +33,6 @@
       "name": "East Singhbhum District Land Acquisition Notices",
       "publisher": "District Administration, East Singhbhum",
       "url": "https://jamshedpur.nic.in/land-acquisition/"
-    },
-    {
-      "name": "BhoomiRashi — MoRTH National Highway Land Acquisition Portal",
-      "publisher": "Ministry of Road Transport and Highways, Government of India",
-      "url": "https://bhoomirashi.gov.in/"
     }
   ],
   "tasks": [
@@ -169,11 +164,10 @@
             ],
             "extraction_schema": {
               "document_type": "es_hla_district_acquisition_timeline_notice",
-              "extraction_goal": "Use only notices printing the NH Act section and notice date. Record printed notification_section and notification_date (plus notice number if printed); never substitute upload or milestone dates. Record corridor_id and aggregate_level in label or optional fields when printed. Extract only non-personal notice headers and aggregates; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
+              "extraction_goal": "Use only notices printing a statutory section (NH Act 3A/3D/3G or LARR Act Section 11(1)) and notice date. Record printed notification_date and put notification_section, notice number, corridor_id, and aggregate_level in label or optional fields; never substitute upload dates. Extract only non-personal notice headers and aggregates; never extract or quote individual landowner rows, names, plot or khata numbers.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "notification_section",
                 "notification_date"
               ],
               "numeric_fields": [],
@@ -228,190 +222,6 @@
           }
         }
       }
-    },
-    {
-      "id": "es-hla-bhoomirashi-aggregates",
-      "type": "find_sources",
-      "methodology_code": "S1",
-      "title": "BhoomiRashi: find published compensation aggregates",
-      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use only compensation amounts in this task, not land area.",
-      "dataset_key": "es-hla-bhoomirashi-aggregates",
-      "financial_quantity_type": "public_record_audit",
-      "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery on MoRTH BhoomiRashi portal",
-      "payload": {
-        "official_publisher": "Ministry of Road Transport and Highways, Government of India",
-        "source_landing_page": "https://bhoomirashi.gov.in/",
-        "context": {
-          "discovery": {
-            "audit_question": "What compensation amounts are published by aggregate, measure and period?",
-            "preferred_formats": [
-              "pdf",
-              "csv",
-              "json"
-            ],
-            "max_sources": 4,
-            "seed_urls": [
-              "https://bhoomirashi.gov.in/"
-            ],
-            "allowed_domains": [
-              "bhoomirashi.gov.in"
-            ],
-            "extraction_schema": {
-              "document_type": "es_hla_bhoomirashi_acquisition_aggregate_compensation",
-              "extraction_goal": "One row per published compensation awarded, sanctioned deposit, disbursed or pending amount. Require amount_printed, unit, and amount_inr; keep measures separate (never zero blanks or put area here). Record corridor_id, aggregate_level, reporting_period, measure_type in label or optional fields when printed. Extract only corridor/village/institutional aggregates and non-personal headers; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
-              "required_fields": [
-                "label",
-                "entity_name",
-                "amount_printed",
-                "unit",
-                "amount_inr"
-              ],
-              "numeric_fields": [
-                "amount_printed",
-                "amount_inr"
-              ],
-              "min_rows": 1,
-              "spawn_cross_check": true
-            }
-          }
-        }
-      }
-    },
-    {
-      "id": "es-hla-bhoomirashi-aggregates-area",
-      "type": "find_sources",
-      "methodology_code": "S1",
-      "title": "BhoomiRashi: find published land-area aggregates",
-      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use only published land-area aggregates in this task, not money.",
-      "dataset_key": "es-hla-bhoomirashi-aggregates-area",
-      "financial_quantity_type": "public_record_audit",
-      "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery on MoRTH BhoomiRashi portal",
-      "payload": {
-        "official_publisher": "Ministry of Road Transport and Highways, Government of India",
-        "source_landing_page": "https://bhoomirashi.gov.in/",
-        "context": {
-          "discovery": {
-            "audit_question": "What land area is published for each corridor, village or institution?",
-            "preferred_formats": [
-              "pdf",
-              "csv",
-              "json"
-            ],
-            "max_sources": 4,
-            "seed_urls": [
-              "https://bhoomirashi.gov.in/"
-            ],
-            "allowed_domains": [
-              "bhoomirashi.gov.in"
-            ],
-            "extraction_schema": {
-              "document_type": "es_hla_bhoomirashi_acquisition_aggregate_area",
-              "extraction_goal": "One row per printed land-area aggregate. Put value in area_printed and record literal area_unit (e.g. hectares/acres), corridor_id, aggregate_level, reporting_period in label or optional fields when printed; never use amount_printed, amount_inr or currency unit. Do not merge incompatible units or infer totals. Extract only corridor/village/institutional aggregates and non-personal headers; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
-              "required_fields": [
-                "label",
-                "entity_name",
-                "area_printed"
-              ],
-              "numeric_fields": [
-                "area_printed"
-              ],
-              "min_rows": 1,
-              "spawn_cross_check": true
-            }
-          }
-        }
-      }
-    },
-    {
-      "id": "es-hla-bhoomirashi-acquisition-timeline-notice",
-      "type": "find_sources",
-      "methodology_code": "S1",
-      "title": "BhoomiRashi: find dated statutory acquisition notices",
-      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use only public, non-personal Section 3A, 3D or 3G notification headers with an explicit section and notification date; do not enter a landowner schedule or individual award as evidence.",
-      "dataset_key": "es-hla-bhoomirashi-acquisition-timeline-notice",
-      "financial_quantity_type": "public_record_audit",
-      "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery on MoRTH BhoomiRashi portal",
-      "payload": {
-        "official_publisher": "Ministry of Road Transport and Highways, Government of India",
-        "source_landing_page": "https://bhoomirashi.gov.in/",
-        "context": {
-          "discovery": {
-            "audit_question": "Which 3A, 3D or 3G notices identify a dated corridor or village stage?",
-            "preferred_formats": [
-              "pdf",
-              "csv",
-              "json"
-            ],
-            "max_sources": 4,
-            "seed_urls": [
-              "https://bhoomirashi.gov.in/"
-            ],
-            "allowed_domains": [
-              "bhoomirashi.gov.in"
-            ],
-            "extraction_schema": {
-              "document_type": "es_hla_bhoomirashi_acquisition_timeline_notice",
-              "extraction_goal": "Use only notices printing the NH Act section and notice date. Record printed notification_section and notification_date (plus notice number if printed); never substitute upload or milestone dates. Record corridor_id and aggregate_level in label or optional fields when printed. Extract only non-personal notice headers and aggregates; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
-              "required_fields": [
-                "label",
-                "entity_name",
-                "notification_section",
-                "notification_date"
-              ],
-              "numeric_fields": [],
-              "min_rows": 1,
-              "spawn_cross_check": true
-            }
-          }
-        }
-      }
-    },
-    {
-      "id": "es-hla-bhoomirashi-acquisition-timeline",
-      "type": "find_sources",
-      "methodology_code": "S1",
-      "title": "BhoomiRashi: find dated aggregate acquisition milestones",
-      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use only explicitly dated aggregate acquisition, possession, deposit or disbursement milestones, not statutory notification rows; do not enter a landowner schedule or individual award as evidence.",
-      "dataset_key": "es-hla-bhoomirashi-acquisition-timeline",
-      "financial_quantity_type": "public_record_audit",
-      "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery on MoRTH BhoomiRashi portal",
-      "payload": {
-        "official_publisher": "Ministry of Road Transport and Highways, Government of India",
-        "source_landing_page": "https://bhoomirashi.gov.in/",
-        "context": {
-          "discovery": {
-            "audit_question": "What acquisition, possession, deposit or disbursement milestones were explicitly dated?",
-            "preferred_formats": [
-              "pdf",
-              "csv",
-              "json"
-            ],
-            "max_sources": 4,
-            "seed_urls": [
-              "https://bhoomirashi.gov.in/"
-            ],
-            "allowed_domains": [
-              "bhoomirashi.gov.in"
-            ],
-            "extraction_schema": {
-              "document_type": "es_hla_bhoomirashi_acquisition_timeline_milestone",
-              "extraction_goal": "One row per dated corridor, village or institutional milestone. Record exact event_date and note event_type (planned vs actual), corridor_id, aggregate_level in label or optional fields when printed; never infer disbursement from an award date. Put statutory notices in the notice task. Extract only non-personal headers and aggregates; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
-              "required_fields": [
-                "label",
-                "entity_name",
-                "event_date"
-              ],
-              "numeric_fields": [],
-              "min_rows": 1,
-              "spawn_cross_check": true
-            }
-          }
-        }
-      }
     }
   ],
   "planned_tasks": [
@@ -426,6 +236,12 @@
       "type": "cross_check",
       "estimated_tokens": 180000,
       "estimate_basis": "Stage 3 X1 verification of aggregate compensation records"
+    },
+    {
+      "title": "Add BhoomiRashi NHAI/MoRTH aggregate discovery once unauthenticated public portal endpoints resume",
+      "type": "find_sources",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Deferred: bhoomirashi.gov.in currently redirects to /auth/revamp/login1.cshtml (under maintenance)"
     }
   ]
 }
