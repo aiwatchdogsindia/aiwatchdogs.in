@@ -50,7 +50,7 @@
       "dataset_key": "es-hla-discover-sources",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "estimate_basis": "Stage 1 swarm source discovery on East Singhbhum district land acquisition portal",
       "payload": {
         "official_publisher": "District Administration, East Singhbhum",
         "source_landing_page": "https://jamshedpur.nic.in/land-acquisition/",
@@ -67,18 +67,15 @@
               "https://jamshedpur.nic.in/land-acquisition/"
             ],
             "allowed_domains": [
-              "jamshedpur.nic.in"
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in"
             ],
             "extraction_schema": {
               "document_type": "es_hla_district_acquisition_aggregate_compensation",
-              "extraction_goal": "One row per published compensation awarded, sanctioned deposit, disbursed amount or pending amount. Require the printed monetary value and printed currency unit and convert to INR. Preserve each measure separately. Skip missing amounts; never turn blanks into zero or put land area in a monetary field. Use only public notice headers and explicitly published corridor, village or institutional aggregates. Do not use individual rows, identifiers, names, relatives’ names, addresses, contacts, plot or khata numbers, including in the evidence quote or any derived total. If a source exposes only individual entries, skip it.",
+              "extraction_goal": "One row per published compensation awarded, sanctioned deposit, disbursed or pending amount. Require amount_printed, unit, and amount_inr; keep measures separate (never zero blanks or put area here). Record corridor_id, aggregate_level, reporting_period, measure_type in label or optional fields when printed. Extract only corridor/village/institutional aggregates and non-personal headers; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "aggregate_level",
-                "reporting_period",
-                "measure_type",
                 "amount_printed",
                 "unit",
                 "amount_inr"
@@ -103,7 +100,7 @@
       "dataset_key": "es-hla-discover-sources-area",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "estimate_basis": "Stage 1 swarm source discovery on East Singhbhum district land acquisition portal",
       "payload": {
         "official_publisher": "District Administration, East Singhbhum",
         "source_landing_page": "https://jamshedpur.nic.in/land-acquisition/",
@@ -120,19 +117,16 @@
               "https://jamshedpur.nic.in/land-acquisition/"
             ],
             "allowed_domains": [
-              "jamshedpur.nic.in"
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in"
             ],
             "extraction_schema": {
               "document_type": "es_hla_district_acquisition_aggregate_area",
-              "extraction_goal": "Use one row per printed land-area aggregate. Store the numeric value in area_printed and the literal source unit in area_unit, e.g. hectares or acres. Never use amount_printed, amount_inr or the currency unit field. Do not combine incompatible area units or infer missing totals. Use only public notice headers and explicitly published corridor, village or institutional aggregates. Do not use individual rows, identifiers, names, relatives’ names, addresses, contacts, plot or khata numbers, including in the evidence quote or any derived total. If a source exposes only individual entries, skip it.",
+              "extraction_goal": "One row per printed land-area aggregate. Put value in area_printed and record literal area_unit (e.g. hectares/acres), corridor_id, aggregate_level, reporting_period in label or optional fields when printed; never use amount_printed, amount_inr or currency unit. Do not merge incompatible units or infer totals. Extract only corridor/village/institutional aggregates and non-personal headers; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "aggregate_level",
-                "reporting_period",
-                "area_printed",
-                "area_unit"
+                "area_printed"
               ],
               "numeric_fields": [
                 "area_printed"
@@ -149,11 +143,11 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "District: find dated statutory acquisition notices",
-      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. For this task use only public, non-personal notification headers or explicitly dated aggregate milestones; do not enter a landowner schedule or individual award as evidence. Use only non-personal Section 3A, 3D or 3G notice headers with an explicit section and notification date.",
+      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use only public, non-personal Section 3A, 3D or 3G notification headers with an explicit section and notification date; do not enter a landowner schedule or individual award as evidence.",
       "dataset_key": "es-hla-district-acquisition-timeline-notice",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "estimate_basis": "Stage 1 swarm source discovery on East Singhbhum district land acquisition portal",
       "payload": {
         "official_publisher": "District Administration, East Singhbhum",
         "source_landing_page": "https://jamshedpur.nic.in/land-acquisition/",
@@ -170,16 +164,15 @@
               "https://jamshedpur.nic.in/land-acquisition/"
             ],
             "allowed_domains": [
-              "jamshedpur.nic.in"
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in"
             ],
             "extraction_schema": {
               "document_type": "es_hla_district_acquisition_timeline_notice",
-              "extraction_goal": "Use only notices that explicitly print the applicable NH Act section and notice date. Enter the printed section in notification_section and the published notification date in notification_date. Capture the public notice number if printed. Do not substitute the upload date or any later milestone date. Use only public notice headers and explicitly published corridor, village or institutional aggregates. Do not use individual rows, identifiers, names, relatives’ names, addresses, contacts, plot or khata numbers, including in the evidence quote or any derived total. If a source exposes only individual entries, skip it.",
+              "extraction_goal": "Use only notices printing the NH Act section and notice date. Record printed notification_section and notification_date (plus notice number if printed); never substitute upload or milestone dates. Record corridor_id and aggregate_level in label or optional fields when printed. Extract only non-personal notice headers and aggregates; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "aggregate_level",
                 "notification_section",
                 "notification_date"
               ],
@@ -196,11 +189,11 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "District: find dated aggregate acquisition milestones",
-      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. For this task use only public, non-personal notification headers or explicitly dated aggregate milestones; do not enter a landowner schedule or individual award as evidence. Use dated aggregate milestones only, not statutory notification rows.",
+      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use only explicitly dated aggregate acquisition, possession, deposit or disbursement milestones, not statutory notification rows; do not enter a landowner schedule or individual award as evidence.",
       "dataset_key": "es-hla-district-acquisition-timeline",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "estimate_basis": "Stage 1 swarm source discovery on East Singhbhum district land acquisition portal",
       "payload": {
         "official_publisher": "District Administration, East Singhbhum",
         "source_landing_page": "https://jamshedpur.nic.in/land-acquisition/",
@@ -217,17 +210,15 @@
               "https://jamshedpur.nic.in/land-acquisition/"
             ],
             "allowed_domains": [
-              "jamshedpur.nic.in"
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in"
             ],
             "extraction_schema": {
               "document_type": "es_hla_district_acquisition_timeline_milestone",
-              "extraction_goal": "Use one row per dated corridor, village or institutional milestone. Preserve the published event type and date and distinguish planned from actual milestones. Never infer disbursement from an award date. Statutory notices belong in the separate notice task. Use only public notice headers and explicitly published corridor, village or institutional aggregates. Do not use individual rows, identifiers, names, relatives’ names, addresses, contacts, plot or khata numbers, including in the evidence quote or any derived total. If a source exposes only individual entries, skip it.",
+              "extraction_goal": "One row per dated corridor, village or institutional milestone. Record exact event_date and note event_type (planned vs actual), corridor_id, aggregate_level in label or optional fields when printed; never infer disbursement from an award date. Put statutory notices in the notice task. Extract only non-personal headers and aggregates; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "aggregate_level",
-                "event_type",
                 "event_date"
               ],
               "numeric_fields": [],
@@ -247,7 +238,7 @@
       "dataset_key": "es-hla-bhoomirashi-aggregates",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "estimate_basis": "Stage 1 swarm source discovery on MoRTH BhoomiRashi portal",
       "payload": {
         "official_publisher": "Ministry of Road Transport and Highways, Government of India",
         "source_landing_page": "https://bhoomirashi.gov.in/",
@@ -268,14 +259,10 @@
             ],
             "extraction_schema": {
               "document_type": "es_hla_bhoomirashi_acquisition_aggregate_compensation",
-              "extraction_goal": "One row per published compensation awarded, sanctioned deposit, disbursed amount or pending amount. Require the printed monetary value and printed currency unit and convert to INR. Preserve each measure separately. Skip missing amounts; never turn blanks into zero or put land area in a monetary field. Use only public notice headers and explicitly published corridor, village or institutional aggregates. Do not use individual rows, identifiers, names, relatives’ names, addresses, contacts, plot or khata numbers, including in the evidence quote or any derived total. If a source exposes only individual entries, skip it.",
+              "extraction_goal": "One row per published compensation awarded, sanctioned deposit, disbursed or pending amount. Require amount_printed, unit, and amount_inr; keep measures separate (never zero blanks or put area here). Record corridor_id, aggregate_level, reporting_period, measure_type in label or optional fields when printed. Extract only corridor/village/institutional aggregates and non-personal headers; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "aggregate_level",
-                "reporting_period",
-                "measure_type",
                 "amount_printed",
                 "unit",
                 "amount_inr"
@@ -300,7 +287,7 @@
       "dataset_key": "es-hla-bhoomirashi-aggregates-area",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "estimate_basis": "Stage 1 swarm source discovery on MoRTH BhoomiRashi portal",
       "payload": {
         "official_publisher": "Ministry of Road Transport and Highways, Government of India",
         "source_landing_page": "https://bhoomirashi.gov.in/",
@@ -321,15 +308,11 @@
             ],
             "extraction_schema": {
               "document_type": "es_hla_bhoomirashi_acquisition_aggregate_area",
-              "extraction_goal": "Use one row per printed land-area aggregate. Store the numeric value in area_printed and the literal source unit in area_unit, e.g. hectares or acres. Never use amount_printed, amount_inr or the currency unit field. Do not combine incompatible area units or infer missing totals. Use only public notice headers and explicitly published corridor, village or institutional aggregates. Do not use individual rows, identifiers, names, relatives’ names, addresses, contacts, plot or khata numbers, including in the evidence quote or any derived total. If a source exposes only individual entries, skip it.",
+              "extraction_goal": "One row per printed land-area aggregate. Put value in area_printed and record literal area_unit (e.g. hectares/acres), corridor_id, aggregate_level, reporting_period in label or optional fields when printed; never use amount_printed, amount_inr or currency unit. Do not merge incompatible units or infer totals. Extract only corridor/village/institutional aggregates and non-personal headers; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "aggregate_level",
-                "reporting_period",
-                "area_printed",
-                "area_unit"
+                "area_printed"
               ],
               "numeric_fields": [
                 "area_printed"
@@ -346,11 +329,11 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "BhoomiRashi: find dated statutory acquisition notices",
-      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. For this task use only public, non-personal notification headers or explicitly dated aggregate milestones; do not enter a landowner schedule or individual award as evidence. Use only non-personal Section 3A, 3D or 3G notice headers with an explicit section and notification date.",
+      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use only public, non-personal Section 3A, 3D or 3G notification headers with an explicit section and notification date; do not enter a landowner schedule or individual award as evidence.",
       "dataset_key": "es-hla-bhoomirashi-acquisition-timeline-notice",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "estimate_basis": "Stage 1 swarm source discovery on MoRTH BhoomiRashi portal",
       "payload": {
         "official_publisher": "Ministry of Road Transport and Highways, Government of India",
         "source_landing_page": "https://bhoomirashi.gov.in/",
@@ -371,12 +354,10 @@
             ],
             "extraction_schema": {
               "document_type": "es_hla_bhoomirashi_acquisition_timeline_notice",
-              "extraction_goal": "Use only notices that explicitly print the applicable NH Act section and notice date. Enter the printed section in notification_section and the published notification date in notification_date. Capture the public notice number if printed. Do not substitute the upload date or any later milestone date. Use only public notice headers and explicitly published corridor, village or institutional aggregates. Do not use individual rows, identifiers, names, relatives’ names, addresses, contacts, plot or khata numbers, including in the evidence quote or any derived total. If a source exposes only individual entries, skip it.",
+              "extraction_goal": "Use only notices printing the NH Act section and notice date. Record printed notification_section and notification_date (plus notice number if printed); never substitute upload or milestone dates. Record corridor_id and aggregate_level in label or optional fields when printed. Extract only non-personal notice headers and aggregates; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "aggregate_level",
                 "notification_section",
                 "notification_date"
               ],
@@ -393,11 +374,11 @@
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "BhoomiRashi: find dated aggregate acquisition milestones",
-      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. For this task use only public, non-personal notification headers or explicitly dated aggregate milestones; do not enter a landowner schedule or individual award as evidence. Use dated aggregate milestones only, not statutory notification rows.",
+      "instructions": "Find public NH-33, NH-6 and bypass acquisition records specific to East Singhbhum. Use only explicitly published corridor, village or institutional aggregates. Never read out, extract, transcribe, derive totals from, or submit individual landowner rows, names, relatives’ names, addresses, IDs, contacts, plot numbers, khata numbers or other personal identifiers. Do not quote personal data in labels, evidence excerpts or notes. Skip a source that exposes only individual rows; use a redacted or aggregate alternative. Use only openly accessible documents; do not sign in, solve CAPTCHAs or rely on portal sessions. Fingerprint eligible public files with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use only explicitly dated aggregate acquisition, possession, deposit or disbursement milestones, not statutory notification rows; do not enter a landowner schedule or individual award as evidence.",
       "dataset_key": "es-hla-bhoomirashi-acquisition-timeline",
       "financial_quantity_type": "public_record_audit",
       "estimated_tokens": 200000,
-      "estimate_basis": "Stage 1 swarm source discovery across district land acquisition and BhoomiRashi portals",
+      "estimate_basis": "Stage 1 swarm source discovery on MoRTH BhoomiRashi portal",
       "payload": {
         "official_publisher": "Ministry of Road Transport and Highways, Government of India",
         "source_landing_page": "https://bhoomirashi.gov.in/",
@@ -418,13 +399,10 @@
             ],
             "extraction_schema": {
               "document_type": "es_hla_bhoomirashi_acquisition_timeline_milestone",
-              "extraction_goal": "Use one row per dated corridor, village or institutional milestone. Preserve the published event type and date and distinguish planned from actual milestones. Never infer disbursement from an award date. Statutory notices belong in the separate notice task. Use only public notice headers and explicitly published corridor, village or institutional aggregates. Do not use individual rows, identifiers, names, relatives’ names, addresses, contacts, plot or khata numbers, including in the evidence quote or any derived total. If a source exposes only individual entries, skip it.",
+              "extraction_goal": "One row per dated corridor, village or institutional milestone. Record exact event_date and note event_type (planned vs actual), corridor_id, aggregate_level in label or optional fields when printed; never infer disbursement from an award date. Put statutory notices in the notice task. Extract only non-personal headers and aggregates; never extract or quote individual rows, names, relatives, addresses, contacts, plot or khata numbers.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "aggregate_level",
-                "event_type",
                 "event_date"
               ],
               "numeric_fields": [],
