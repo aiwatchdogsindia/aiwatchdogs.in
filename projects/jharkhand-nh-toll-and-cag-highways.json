@@ -73,13 +73,10 @@
             ],
             "extraction_schema": {
               "document_type": "jh_cag_highway_cost_observations",
-              "extraction_goal": "Record the precise CAG paragraph and distinguish approved, awarded, revised and excess costs as separate cost measures. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero.",
+              "extraction_goal": "Record corridor/project, CAG paragraph ref, and cost measure (approved, awarded, revised, or excess) in label or optional fields. Keep amount_printed and unit verbatim and compute amount_inr using the source unit. Never infer an unprinted value or treat it as zero.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_or_project",
-                "audit_paragraph",
-                "cost_measure",
                 "amount_printed",
                 "unit",
                 "amount_inr"
@@ -127,13 +124,10 @@
             ],
             "extraction_schema": {
               "document_type": "jh_cag_highway_delay_observations",
-              "extraction_goal": "Use only CAG paragraphs recording both the scheduled and actual dates of the same milestone. Preserve the route, paragraph and dates as printed; retain a reported delay and its unit separately if given, and calculate differences only where date precision permits. Never treat an expected or revised date as actual.",
+              "extraction_goal": "Use only CAG paragraphs recording both scheduled_date and actual_date of the same milestone. Record corridor/project, CAG paragraph ref, and milestone in label or optional fields; keep printed dates verbatim and any reported delay separately. Never treat an expected or revised date as actual.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_or_project",
-                "audit_paragraph",
-                "milestone",
                 "scheduled_date",
                 "actual_date"
               ],
@@ -177,17 +171,13 @@
             ],
             "extraction_schema": {
               "document_type": "jh_cag_toll_compliance_observations",
-              "extraction_goal": "Capture the toll plaza/stretch, paragraph ref, observation period, and reported figure; separate excess collections, penalties, and shortfalls. Normalize only printed monetary values to INR using the source unit, preserving printed value and unit; never infer unprinted values or treat as zero. Require the figure's published observation period (not report date); if absent, skip and log the coverage gap without fabricating dates. Attribute qualifications to CAG; do not decide compliance.",
+              "extraction_goal": "Record toll plaza/corridor, CAG paragraph ref, observation_period, and toll measure (excess collection, penalty, or shortfall) in label or optional fields. Keep amount_printed and unit verbatim and compute amount_inr. Require the figure's published observation period (not report date); skip if absent without fabricating dates. Report CAG observations neutrally without deciding compliance.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "toll_plaza_or_corridor",
-                "audit_paragraph",
-                "toll_measure",
                 "amount_printed",
                 "unit",
-                "amount_inr",
-                "observation_period"
+                "amount_inr"
               ],
               "numeric_fields": [
                 "amount_printed",
@@ -236,14 +226,11 @@
             ],
             "extraction_schema": {
               "document_type": "jh_morth_highway_progress_records",
-              "extraction_goal": "Extract the published corridor name, reporting period, length in km and the meaning of that length (planned, awarded or completed). Capture dated milestones or delays when published. Do not turn statewide totals into corridor figures.",
+              "extraction_goal": "Extract published corridor length in reported_length_km, recording corridor name, reporting period, and progress measure (planned, awarded, or completed) in label or optional fields. Capture dated milestones or delays when published. Do not turn statewide totals into corridor figures.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_or_project",
-                "reporting_period",
-                "reported_length_km",
-                "progress_measure"
+                "reported_length_km"
               ],
               "numeric_fields": [
                 "reported_length_km"
