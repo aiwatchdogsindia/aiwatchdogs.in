@@ -5,12 +5,12 @@
 use crate::agent_access::{
     build_link_header, estimate_markdown_tokens, handle_mcp_post, is_mcp_http_enabled,
     markdown_response, markdown_response_with_cdn_policy, prefers_markdown,
-    query_requests_markdown, render_back_md, render_brief_md, render_changelog_md,
+    query_requests_markdown, render_back_md, render_brief_md_cached, render_changelog_md,
     render_contributor_md_cached, render_finding_detail_md_cached, render_findings_md,
-    render_graveyard_md, render_how_it_works_md, render_index_md, render_leaderboard_md,
-    render_live_md, render_markdown_for_path_cached, render_mcp_discovery, render_mcp_markdown,
-    render_project_detail_md, render_projects_md, render_releases_md, resolve_spa_markdown_path,
-    MCP_MAX_BATCH_SIZE,
+    render_graveyard_md, render_how_it_works_md, render_index_md_cached, render_leaderboard_md,
+    render_live_md_cached, render_markdown_for_path_cached, render_mcp_discovery,
+    render_mcp_markdown, render_project_detail_md, render_projects_md_cached, render_releases_md,
+    resolve_spa_markdown_path, MCP_MAX_BATCH_SIZE,
 };
 use crate::cache::{
     DETAIL_SWR_FRESH_TTL, DETAIL_SWR_STALE_TTL, LIVE_SWR_FRESH_TTL, LIVE_SWR_STALE_TTL,
@@ -2774,7 +2774,17 @@ async fn api_reading_backlog(State(state): State<HubState>) -> Result<Response, 
     let val = state
         .read_cache
         .get_or_compute("/api/reading/backlog", "", || async {
-            let missions_data = state.desk.list_missions().await?;
+            let desk_c = state.desk.clone();
+            let missions_data = state
+                .read_cache
+                .get_or_compute_swr(
+                    "/api/missions",
+                    "",
+                    PUBLIC_SWR_FRESH_TTL,
+                    PUBLIC_SWR_STALE_TTL,
+                    move || async move { desk_c.list_missions().await },
+                )
+                .await?;
             let mut items: Vec<Value> = Vec::new();
             let mut total_est: i64 = 0;
             if let Some(arr) = missions_data.get("missions").and_then(Value::as_array) {
@@ -3723,7 +3733,17 @@ async fn llms_txt(
     let content = state
         .read_cache
         .get_or_compute("/llms.txt", &base, || async {
-            let missions_val = state.desk.list_missions().await?;
+            let desk_c = state.desk.clone();
+            let missions_val = state
+                .read_cache
+                .get_or_compute_swr(
+                    "/api/missions",
+                    "",
+                    PUBLIC_SWR_FRESH_TTL,
+                    PUBLIC_SWR_STALE_TTL,
+                    move || async move { desk_c.list_missions().await },
+                )
+                .await?;
             let missions = missions_val
                 .get("missions")
                 .and_then(Value::as_array)
@@ -3966,7 +3986,9 @@ async fn md_index(
     let md = state
         .read_cache
         .get_or_compute("/index.md", &base, || async {
-            Ok::<Value, HubError>(Value::String(render_index_md(&state.desk, &base).await?))
+            Ok::<Value, HubError>(Value::String(
+                render_index_md_cached(&state.desk, &state.read_cache, &base).await?,
+            ))
         })
         .await?
         .as_str()
@@ -3984,7 +4006,9 @@ async fn md_projects(
     let md = state
         .read_cache
         .get_or_compute("/projects.md", &base, || async {
-            Ok::<Value, HubError>(Value::String(render_projects_md(&state.desk, &base).await?))
+            Ok::<Value, HubError>(Value::String(
+                render_projects_md_cached(&state.desk, &state.read_cache, &base).await?,
+            ))
         })
         .await?
         .as_str()
@@ -4020,7 +4044,9 @@ async fn md_live(
     let md = state
         .read_cache
         .get_or_compute("/live.md", &base, || async {
-            Ok::<Value, HubError>(Value::String(render_live_md(&state.desk, &base).await?))
+            Ok::<Value, HubError>(Value::String(
+                render_live_md_cached(&state.desk, &state.read_cache, &base).await?,
+            ))
         })
         .await?
         .as_str()
@@ -4067,7 +4093,9 @@ async fn md_brief(
     let md = state
         .read_cache
         .get_or_compute("/brief.md", &base, || async {
-            Ok::<Value, HubError>(Value::String(render_brief_md(&state.desk, &base).await?))
+            Ok::<Value, HubError>(Value::String(
+                render_brief_md_cached(&state.desk, &state.read_cache, &base).await?,
+            ))
         })
         .await?
         .as_str()
@@ -6682,5 +6710,137 @@ mod tests {
             Some("no-store")
         );
         assert!(hdrs_hl.get("cloudflare-cdn-cache-control").is_none());
+    }
+
+    #[tokio::test]
+    async fn markdown_and_llms_routes_share_swr_read_cache() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("swr_share.db");
+        let (app, state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(db_path),
+            sync_projects_on_start: false,
+            ..Default::default()
+        })
+        .await
+        .expect("hub");
+
+        // Pre-populate /api/missions, /api/head, and /api/live SWR entries with sentinel values.
+        let _ = state
+            .read_cache
+            .get_or_compute_swr(
+                "/api/missions",
+                "",
+                PUBLIC_SWR_FRESH_TTL,
+                PUBLIC_SWR_STALE_TTL,
+                || async {
+                    Ok::<Value, HubError>(json!({
+                        "total": 2,
+                        "missions": [
+                            {
+                                "slug": "swr-sentinel-proj",
+                                "project_code": "SWR1",
+                                "title": "SWR Sentinel Project",
+                                "methodology_code": "P1",
+                                "status": "active",
+                                "completed_tasks": 7,
+                                "total_tasks": 10,
+                                "progress_pct": 70.0,
+                                "planned_tasks": [{"title": "Planned SWR Item", "type": "reading", "estimated_tokens": 1234}]
+                            },
+                            {
+                                "slug": "union-budget-unspent-funds",
+                                "project_code": "P3",
+                                "title": "Union Budget",
+                                "methodology_code": "UB1",
+                                "status": "active",
+                                "completed_tasks": 100,
+                                "total_tasks": 42424,
+                                "progress_pct": 1.0,
+                                "planned_tasks": []
+                            }
+                        ]
+                    }))
+                },
+            )
+            .await
+            .expect("seed missions cache");
+        let _ = state
+            .read_cache
+            .get_or_compute_swr(
+                "/api/head",
+                "",
+                PUBLIC_SWR_FRESH_TTL,
+                PUBLIC_SWR_STALE_TTL,
+                || async {
+                    Ok::<Value, HubError>(json!({
+                        "stats": {
+                            "tasks_completed": 77,
+                            "tasks_queued": 3,
+                            "findings_verified": 12,
+                            "findings_peer_review": 4,
+                            "rtis_drafted": 9,
+                            "agents_active": 2,
+                            "agents_total": 5
+                        },
+                        "missions": [{
+                            "slug": "swr-head-sentinel",
+                            "project_code": "SH1",
+                            "title": "SWR Head Sentinel",
+                            "status": "active",
+                            "progress_pct": 50.0
+                        }]
+                    }))
+                },
+            )
+            .await
+            .expect("seed head cache");
+        let _ = state
+            .read_cache
+            .get_or_compute_swr(
+                "/api/live",
+                "",
+                LIVE_SWR_FRESH_TTL,
+                LIVE_SWR_STALE_TTL,
+                || async {
+                    Ok::<Value, HubError>(json!({
+                        "active_count": 3,
+                        "total_count": 11,
+                        "whispers": [{
+                            "created_at": "2026-12-17T00:00:00Z",
+                            "agent_handle": "swr_bot",
+                            "event_type": "audit",
+                            "message": "SWR live sentinel message"
+                        }]
+                    }))
+                },
+            )
+            .await
+            .expect("seed live cache");
+
+        // All derived text/markdown/backlog endpoints must serve from the shared SWR cache entries.
+        for (uri, needle) in [
+            ("/llms.txt", "SWR Sentinel Project"),
+            ("/projects.md", "SWR Sentinel Project"),
+            ("/brief.md", "42424 tasks"),
+            ("/index.md", "SWR Head Sentinel"),
+            ("/live.md", "SWR live sentinel message"),
+            ("/api/reading/backlog", "Planned SWR Item"),
+        ] {
+            let (st, _, body) = oneshot_req(
+                &app,
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{uri} must return 200");
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                text.contains(needle),
+                "{uri} must read from shared SWR cache (expected '{needle}'): {text}"
+            );
+        }
     }
 }
