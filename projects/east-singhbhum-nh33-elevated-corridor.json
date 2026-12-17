@@ -83,18 +83,17 @@
             ],
             "extraction_schema": {
               "document_type": "nhai_corridor_epc_award",
-              "extraction_goal": "Preserve the printed EPC award value and unit alongside the normalized INR figure. Record published corridor length, chainages and route label when available, but do not require a length or milestone date on an otherwise valid award record. Do not use total project outlay as the award.",
+              "extraction_goal": "Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/Cr), and compute amount_inr. Record the printed concessionaire/agency in entity_name, and optional length_km, chainages, and corridor_id when printed. Do not use total project outlay as the award.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "award_amount_printed",
-                "award_amount_unit",
-                "award_amount_inr"
+                "amount_printed",
+                "unit",
+                "amount_inr"
               ],
               "numeric_fields": [
-                "award_amount_printed",
-                "award_amount_inr"
+                "amount_printed",
+                "amount_inr"
               ],
               "min_rows": 1,
               "spawn_cross_check": true
@@ -131,13 +130,10 @@
             ],
             "extraction_schema": {
               "document_type": "nhai_corridor_milestone",
-              "extraction_goal": "Record one dated milestone per row. Clearly distinguish appointed, scheduled, revised and documented actual dates. Do not require a cost, chainage or length for this task, and never infer completion from a plan.",
+              "extraction_goal": "Record one dated milestone per row, putting the milestone type and date basis (appointed, scheduled, revised, or documented actual) in label and optional milestone_type/date_basis/corridor_id fields, with the printed entity in entity_name. Never infer completion from a plan.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "corridor_id",
-                "milestone_type",
-                "date_basis",
                 "milestone_date"
               ],
               "numeric_fields": [],
@@ -176,26 +172,18 @@
             ],
             "extraction_schema": {
               "document_type": "mospi_corridor_cost_progress",
-              "extraction_goal": "Extract project ID 618736 with the publication date, original and revised project costs, and physical progress as reported. Capture cumulative expenditure and target completion date when printed. Keep project budget distinct from EPC award. Normalize only printed monetary values to INR using the source unit; preserve the printed value and unit in the evidence. Never infer an unprinted value or treat it as zero. Keep the printed original and revised cost values and their units in separate fields. If a common unit is printed in the table header, record it for each value.",
+              "extraction_goal": "Extract project ID 618736 with separate rows for original project cost, revised project cost, and cumulative expenditure (identifying each in label). Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/Cr), and compute amount_inr. Record as_of_date (report month), physical_progress_pct, and target completion date when printed. Keep project budget distinct from EPC award and never infer an unprinted value.",
               "required_fields": [
                 "label",
                 "entity_name",
                 "project_id",
-                "as_of_date",
-                "original_project_cost_inr",
-                "revised_project_cost_inr",
-                "physical_progress_pct",
-                "original_project_cost_printed",
-                "original_project_cost_unit",
-                "revised_project_cost_printed",
-                "revised_project_cost_unit"
+                "amount_printed",
+                "unit",
+                "amount_inr"
               ],
               "numeric_fields": [
-                "original_project_cost_inr",
-                "revised_project_cost_inr",
-                "physical_progress_pct",
-                "original_project_cost_printed",
-                "revised_project_cost_printed"
+                "amount_printed",
+                "amount_inr"
               ],
               "min_rows": 1,
               "spawn_cross_check": true
@@ -231,13 +219,10 @@
             ],
             "extraction_schema": {
               "document_type": "nbwl_corridor_wildlife_decisions",
-              "extraction_goal": "Extract proposal WL/JH/ROAD/530647/2025 and dated committee decisions, appraisal requests or explicit wildlife mitigation conditions. Keep proposed, deferred, approved and verified status distinct. Quote the printed decision or condition; do not infer clearance or compliance. That item is a locator, not evidence of clearance by itself. Read its continuation before recording a decision. Preserve the source-specific chainage rather than assuming that its endpoint is identical to the NHAI MIS.",
+              "extraction_goal": "Extract proposal WL/JH/ROAD/530647/2025 and its continuation (p. 47-48), quoting the printed decision, appraisal request, or mitigation condition verbatim in mitigation_or_appraisal_text (matching verbatim_quote). Record proposal_id, decision_date, and status (proposed/deferred/approved/verified) in label or optional fields when printed. Do not infer clearance or compliance, and preserve source-specific chainage.",
               "required_fields": [
                 "label",
                 "entity_name",
-                "proposal_id",
-                "decision_date",
-                "decision_status",
                 "mitigation_or_appraisal_text"
               ],
               "numeric_fields": [],
