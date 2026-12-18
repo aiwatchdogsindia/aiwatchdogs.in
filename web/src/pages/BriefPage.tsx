@@ -281,6 +281,46 @@ const LIVE_PROJECTS = [
     summary:
       'Compares electors and population per Lok Sabha and assembly seat across states.',
   },
+  {
+    code: 'P34',
+    slug: 'jharkhand-nh-toll-and-cag-highways',
+    title: 'Jharkhand NH & Toll Corridor Audits',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Collects CAG-reported highway costs, milestone delays, and toll observations alongside MoRTH progress records for Jharkhand corridors.',
+  },
+  {
+    code: 'P35',
+    slug: 'east-singhbhum-rcd-highway-tenders',
+    title: 'East Singhbhum RCD Highway & Bridge Tenders',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Audits Jharkhand RCD and East Singhbhum district highway and bridge tender estimates, bid counts, contract awards, and completion timelines.',
+  },
+  {
+    code: 'P36',
+    slug: 'east-singhbhum-highway-blackspots-safety',
+    title: 'East Singhbhum Highway Blackspots & Safety',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Audits highway accident blackspots, rectification works, and official road-crash and fatality statistics across East Singhbhum corridors.',
+  },
+  {
+    code: 'P37',
+    slug: 'east-singhbhum-highway-land-acquisition',
+    title: 'East Singhbhum Highway Land Acquisition',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Audits published corridor, village, and institutional highway land-acquisition totals and compensation aggregates in East Singhbhum without personal PII.',
+  },
+  {
+    code: 'P38',
+    slug: 'east-singhbhum-nh33-elevated-corridor',
+    title: 'East Singhbhum NH-33 Elevated Corridor',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Tracks NHAI EPC award, dated milestones, and MoSPI original vs. revised project costs and physical progress for the Kalimandir–Baliguma elevated corridor.',
+  },
 ];
 
 interface BriefProjectCardItem {

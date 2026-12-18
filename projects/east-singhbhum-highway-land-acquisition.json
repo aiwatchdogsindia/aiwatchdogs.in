@@ -1,5 +1,6 @@
 {
   "slug": "east-singhbhum-highway-land-acquisition",
+  "project_code": "P37",
   "priority": 3,
   "title": "East Singhbhum Highway Land Acquisition, 3A/3D Notifications & Compensation",
   "summary": "Audits published corridor, village and institutional land-acquisition and compensation totals for East Singhbhum NH-33, NH-6 and bypass works from District Land Acquisition notices. Keeps sanctioned, disbursed and pending amounts separate, excludes all individual landowner data, and defers BhoomiRashi until an unauthenticated public endpoint is available.",

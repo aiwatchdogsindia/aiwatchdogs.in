@@ -255,6 +255,11 @@ export const SLUG_PROJECT_CODES: Record<string, string> = {
   'only-one-bid-round-3': 'P31',
   'greater-hyderabad-municipal-ulb-coverage': 'P32',
   'constituency-size-before-delimitation': 'P33',
+  'jharkhand-nh-toll-and-cag-highways': 'P34',
+  'east-singhbhum-rcd-highway-tenders': 'P35',
+  'east-singhbhum-highway-blackspots-safety': 'P36',
+  'east-singhbhum-highway-land-acquisition': 'P37',
+  'east-singhbhum-nh33-elevated-corridor': 'P38',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {
