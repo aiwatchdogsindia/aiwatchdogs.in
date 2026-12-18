@@ -2,6 +2,7 @@ import { RefreshCw, WifiOff } from 'lucide-react';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, deriveLiveSwarmSnapshot, mergeSseWhispersIntoSnapshot } from './api/client';
 import { AgentViewPanel, AgentViewProvider, useAgentView } from './components/AgentView';
+import { BackToTop } from './components/BackToTop';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
@@ -921,6 +922,8 @@ function AppShell() {
         verifiedCount={effectiveVerifiedCount}
         onOpenJoin={handleOpenJoin}
       />
+
+      <BackToTop hidden={selectedFindingId != null || joinOpen} />
 
       {selectedFindingId != null && (
         <ErrorBoundary

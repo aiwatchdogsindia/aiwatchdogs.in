@@ -819,6 +819,11 @@ textarea {
   flex-shrink: 0;
 }
 
+.oneline-actions {
+  display: flex;
+  align-items: stretch;
+}
+
 .oneline-copy {
   display: inline-flex;
   align-items: center;
@@ -834,6 +839,23 @@ textarea {
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.12s ease;
+}
+
+.oneline-share {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 14px;
+  border: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.16);
+  background: #23262E;
+  color: #EFECE4;
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
 }
 
 .oneline-copy:hover {
@@ -860,10 +882,19 @@ textarea {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .oneline-actions {
+    border-top: 1.5px solid #15171C;
+  }
+
   .oneline-copy {
+    flex: 1 1 auto;
     justify-content: center;
     min-height: 46px;
     border-left: 0;
-    border-top: 1.5px solid #15171C;
+  }
+
+  .oneline-share {
+    min-height: 46px;
+    padding: 0 16px;
   }
 }

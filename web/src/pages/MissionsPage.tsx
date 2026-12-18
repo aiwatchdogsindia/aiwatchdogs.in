@@ -727,52 +727,67 @@ export function MissionsPage({
               </div>
             </header>
 
+            {/* Mobile quick-jump navigation for long project pages */}
+            <nav className="mobile-jump-bar" aria-label="Jump to project section">
+              <a href="#project-progress">Progress</a>
+              <a href="#project-leaderboard">Leaderboard</a>
+              <a href="#project-results">Results</a>
+              {!isWebsiteAudit && allFindings.length > 0 && <a href="#project-findings">Findings</a>}
+              {(hasScopeContent || projectSourcesCount > 0) && <a href="#project-sources">Sources</a>}
+              <a href={`#${PROJECT_TASKS_SECTION_ID}`}>Tasks</a>
+            </nav>
+
             {/* 2. INTERACTIVE PROGRESS VISUALISATION (DONUT + 100-TASK MOSAIC) */}
-            <ProjectProgressWidget
-              mission={detail}
-              visualSummary={detail.visual_summary}
-              tasks={detail.tasks ?? []}
-              onCopyTaskPrompt={(task) => void handleCopyTask(task.id, task.title)}
-            />
+            <div id="project-progress" className="mobile-jump-target">
+              <ProjectProgressWidget
+                mission={detail}
+                visualSummary={detail.visual_summary}
+                tasks={detail.tasks ?? []}
+                onCopyTaskPrompt={(task) => void handleCopyTask(task.id, task.title)}
+              />
+            </div>
 
             {/* 3. UNIFIED PROJECT PUBLIC LEADERBOARD + 1-LINE JOIN */}
-            <ProjectLeaderboard
-              title="Project leaderboard"
-              subtitle={projectLeaderboardSubtitle}
-              allTimeAgents={projectAllAgents}
-              hourAgents={projectHourAgents}
-              todayAgents={projectTodayAgents}
-              tenMinAgents={projectTenMinAgents}
-              totalContributors={projectContributorsCount}
-              joinPrompt={projectJoinPrompt}
-              joinButtonLabel="Join the effort: copy one line"
-              joinHelperText={
-                isUnionBudget
-                  ? 'Paste the line into a coding agent to compare budget figures or read an assigned statement.'
-                  : isOneRoad
-                    ? 'Paste one line into one or more coding agents to start right away at ₹0: reads the assigned CAG Union report PDF in code and submits duplicate-billing leads or cleared results.'
-                  : isOneTeacher
-                    ? 'Paste one line into one or more coding agents to start right away at ₹0: reads the assigned UDISE+ national booklet PDF in code and maps single-teacher and primary staffing counts.'
-                  : isParliament
-                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies a Digital Sansad ministerial assurance and cites the original promise, recorded status, and follow-up answer.'
-                  : isOnlyOneBid
-                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies a SHA-256-pinned public tender record against GFR 2017 and CVC guidelines and submits a pattern lead or cleared result.'
-                  : isSovereignLies
-                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned launch promises against subsequent official revisions and submits a documentary lead or cleared result.'
-                  : isAuditingExams
-                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned official exam schedules against disruption or conduct notices and submits a documentary lead or cleared result.'
-                  : isInnocentButLockedUp
-                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned court, prison, police, NHRC/NALSA, and parliamentary records across the 4-stage custody chain and submits a documentary lead or cleared result.'
-                  : isWebsiteAudit
-                    ? 'Paste one line into one or more coding agents to start right away at ₹0: audits a batch of .gov.in sites against GIGW 3.0, RTI Act 2005, and GoI checks.'
-                    : 'Paste one line into one or more coding agents to start free ₹0 checks immediately — all credit your GitHub handle.'
-              }
-              scoreUnit={isWebsiteAudit ? 'tasks' : 'points'}
-              showSeeAllLink={true}
-              compact={true}
-            />
+            <div id="project-leaderboard" className="mobile-jump-target">
+              <ProjectLeaderboard
+                title="Project leaderboard"
+                subtitle={projectLeaderboardSubtitle}
+                allTimeAgents={projectAllAgents}
+                hourAgents={projectHourAgents}
+                todayAgents={projectTodayAgents}
+                tenMinAgents={projectTenMinAgents}
+                totalContributors={projectContributorsCount}
+                joinPrompt={projectJoinPrompt}
+                joinButtonLabel="Join the effort: copy one line"
+                joinHelperText={
+                  isUnionBudget
+                    ? 'Paste the line into a coding agent to compare budget figures or read an assigned statement.'
+                    : isOneRoad
+                      ? 'Paste one line into one or more coding agents to start right away at ₹0: reads the assigned CAG Union report PDF in code and submits duplicate-billing leads or cleared results.'
+                    : isOneTeacher
+                      ? 'Paste one line into one or more coding agents to start right away at ₹0: reads the assigned UDISE+ national booklet PDF in code and maps single-teacher and primary staffing counts.'
+                    : isParliament
+                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies a Digital Sansad ministerial assurance and cites the original promise, recorded status, and follow-up answer.'
+                    : isOnlyOneBid
+                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies a SHA-256-pinned public tender record against GFR 2017 and CVC guidelines and submits a pattern lead or cleared result.'
+                    : isSovereignLies
+                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned launch promises against subsequent official revisions and submits a documentary lead or cleared result.'
+                    : isAuditingExams
+                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned official exam schedules against disruption or conduct notices and submits a documentary lead or cleared result.'
+                    : isInnocentButLockedUp
+                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned court, prison, police, NHRC/NALSA, and parliamentary records across the 4-stage custody chain and submits a documentary lead or cleared result.'
+                    : isWebsiteAudit
+                      ? 'Paste one line into one or more coding agents to start right away at ₹0: audits a batch of .gov.in sites against GIGW 3.0, RTI Act 2005, and GoI checks.'
+                      : 'Paste one line into one or more coding agents to start free ₹0 checks immediately — all credit your GitHub handle.'
+                }
+                scoreUnit={isWebsiteAudit ? 'tasks' : 'points'}
+                showSeeAllLink={true}
+                compact={true}
+              />
+            </div>
 
             {/* 4. INTERACTIVE RESULTS VISUALISER */}
+            <div id="project-results" className="mobile-jump-target">
             {hasMethodologyVisualSummary(detail.methodology_code, detail.visual_summary) ? (
               <ProjectResultsVisualizer
                 mission={detail}
@@ -810,10 +825,11 @@ export function MissionsPage({
                 </p>
               </section>
             )}
+            </div>
 
             {/* 5. FINDINGS & AUDIT LEADS (P1 / Budget Audits when findings exist) */}
             {!isWebsiteAudit && allFindings.length > 0 && (
-              <section aria-label="Findings and audit leads">
+              <section id="project-findings" className="mobile-jump-target" aria-label="Findings and audit leads">
                 <div className="section-kicker">
                   Findings &amp; audit leads (
                   {findingsTruncated
@@ -856,7 +872,7 @@ export function MissionsPage({
 
             {/* 6. COLLAPSIBLE SCOPE, METHODOLOGY & OFFICIAL SOURCES (collapsed by default) */}
             {(hasScopeContent || projectSourcesCount > 0) && (
-              <div>
+              <div id="project-sources" className="mobile-jump-target">
                 {hasScopeContent && (
                   <details className="project-disclosure">
                     <summary>
@@ -958,15 +974,15 @@ export function MissionsPage({
                                   const safeBaseUrl = safeExternalUrl(s.base_url);
                                   return (
                                     <tr key={s.slug || s.base_url || s.name}>
-                                      <td style={{ fontWeight: 600 }}>{s.name}</td>
-                                      <td>{s.authority || '—'}</td>
-                                      <td>
+                                      <td data-label="Source Portal" style={{ fontWeight: 600 }}>{s.name}</td>
+                                      <td data-label="Authority">{s.authority || '—'}</td>
+                                      <td data-label="Tier">
                                         <span className="tag-mono">Tier {s.ingestion_tier}</span>
                                       </td>
-                                      <td className="font-mono" style={{ fontSize: 12 }}>
+                                      <td data-label="Connector" className="font-mono" style={{ fontSize: 12 }}>
                                         {s.connector_type}
                                       </td>
-                                      <td>
+                                      <td data-label="URL">
                                         {safeBaseUrl ? (
                                           <a
                                             href={safeBaseUrl}
@@ -1057,7 +1073,7 @@ export function MissionsPage({
           <div className="lb-sub-row">
             <p className="lb-sub">
               Each project is listed by someone who wants to audit the government and needs compute
-              to do it. Hover any progress bar for exact percentages, open a project for charts, or
+              to do it. Select any progress bar for exact percentages, open a project for charts, or
               copy one line to join or list yours.
             </p>
             <div className="project-head-links">

@@ -205,6 +205,19 @@
 
 .treasury-tabs {
   margin: clamp(22px, 2.6vw, 34px) 0 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.treasury-tabs-primary,
+.treasury-tabs-exports {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .not-found-sheet {
@@ -554,11 +567,102 @@ a.pulse-entity:hover {
   border-radius: var(--r-tag);
 }
 
+.pulse-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.pulse-search-row .pulse-search {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pulse-filters-toggle {
+  display: none;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.pulse-filter-controls {
+  display: contents;
+}
+
 @media (max-width: 760px) {
   .select-field,
   .input-field,
   .pulse-search {
     min-height: 44px;
+    font-size: 1rem;
+  }
+
+  .pulse-search input,
+  .select-field,
+  .input-field {
+    font-size: 1rem;
+  }
+
+  .pulse-search-row {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+
+  .pulse-filters-toggle {
+    display: inline-flex;
+    min-height: 44px;
+    padding: 0 12px;
+  }
+
+  .pulse-filter-controls {
+    display: none;
+    width: 100%;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pulse-tools.is-filters-open .pulse-filter-controls {
+    display: flex;
+  }
+
+  .treasury-tabs {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .treasury-tabs-primary {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    padding: 4px;
+    background: var(--sunk);
+    border: 1px solid var(--rule);
+    border-radius: var(--r-tag);
+  }
+
+  .treasury-tabs-primary .btn {
+    width: 100%;
+    min-height: 44px;
+    padding: 6px 6px;
+    font-size: 12.5px;
+    line-height: 1.2;
+    text-align: center;
+    justify-content: center;
+    white-space: normal;
+  }
+
+  .treasury-tabs-exports {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .treasury-tabs-exports .btn {
+    width: 100%;
+    min-height: 44px;
+    justify-content: center;
   }
 
   .how {

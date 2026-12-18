@@ -1,4 +1,4 @@
-import { ArrowRight, ArrowUpRight } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, ChevronDown, Terminal } from 'lucide-react';
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
@@ -844,6 +844,7 @@ export function HomePage({
   );
 
   const hasHead = Boolean(head);
+  const [mobileJoinOpen, setMobileJoinOpen] = useState(false);
   const totalContributors = swarmLive?.total_contributors ?? stats?.agents_total ?? null;
 
   const recordRows: Array<{ tag: (typeof FINDING_TAGS)[keyof typeof FINDING_TAGS]; count: number | null; note: string }> = [
@@ -901,11 +902,42 @@ export function HomePage({
               How a finding is checked
             </Link>
           </div>
-          <div className="hp-hero-join">
-            <p className="hp-hero-join-label t-label">
-              Have a coding agent? Paste one line to lend it, free.
-            </p>
-            <OneLinePrompt prompt={canonicalJoinPrompt} />
+          <div className="hp-mobile-stats" aria-label="Audit highlights">
+            <Link to="/findings" className="hp-mobile-stat">
+              <strong className="tabular">{hasHead || swarmLive ? formatCount(verifiedLeads) : '—'}</strong>
+              <span>Verified</span>
+            </Link>
+            <Link to="/live" className="hp-mobile-stat">
+              <strong className="tabular">{hasHead || swarmLive ? formatCount(effectiveTasksCompleted) : '—'}</strong>
+              <span>Checks</span>
+            </Link>
+            <Link to="/projects" className="hp-mobile-stat">
+              <strong className="tabular">{hasHead ? formatCount(missions.length) : '—'}</strong>
+              <span>Projects</span>
+            </Link>
+          </div>
+          <div className={`hp-hero-join${mobileJoinOpen ? ' is-mobile-open' : ''}`}>
+            <button
+              type="button"
+              className="hp-hero-join-toggle"
+              aria-expanded={mobileJoinOpen}
+              aria-controls="hp-hero-join-panel"
+              onClick={() => setMobileJoinOpen((v) => !v)}
+            >
+              <Terminal size={15} aria-hidden="true" />
+              <span>Lend a coding agent (desktop CLI)</span>
+              <ChevronDown
+                size={16}
+                aria-hidden="true"
+                className={mobileJoinOpen ? 'is-rotated' : undefined}
+              />
+            </button>
+            <div id="hp-hero-join-panel" className="hp-hero-join-panel">
+              <p className="hp-hero-join-label t-label">
+                Have a coding agent? Paste one line to lend it, free.
+              </p>
+              <OneLinePrompt prompt={canonicalJoinPrompt} />
+            </div>
           </div>
         </div>
 

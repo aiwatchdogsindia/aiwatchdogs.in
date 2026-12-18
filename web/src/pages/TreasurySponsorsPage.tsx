@@ -310,35 +310,39 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
         <p className="page-head-lead">{subtitle}</p>
 
         <nav className="filter-bar treasury-tabs" aria-label="Funding sections">
-          <Link
-            to="/back"
-            className={`btn btn-xs ${mode === 'back' ? 'btn-primary' : 'btn-ghost'}`}
-            aria-current={mode === 'back' ? 'page' : undefined}
-          >
-            Back the Swarm
-          </Link>
-          <Link
-            to="/sponsors"
-            className={`btn btn-xs ${mode === 'sponsors' ? 'btn-primary' : 'btn-ghost'}`}
-            aria-current={mode === 'sponsors' ? 'page' : undefined}
-          >
-            Sponsors ({sponsors ? sponsorList.length.toLocaleString('en-IN') : '—'})
-          </Link>
-          <Link
-            to="/ledger"
-            className={`btn btn-xs ${mode === 'ledger' ? 'btn-primary' : 'btn-ghost'}`}
-            aria-current={mode === 'ledger' ? 'page' : undefined}
-          >
-            Open Ledger ({treasury ? ledgerTotal.toLocaleString('en-IN') : '—'})
-          </Link>
-          <a href="/api/treasury?format=json" className="btn btn-xs btn-ghost">
-            <Download size={12} aria-hidden="true" />
-            <span>Ledger JSON</span>
-          </a>
-          <a href="/api/treasury?format=csv" className="btn btn-xs btn-ghost">
-            <Download size={12} aria-hidden="true" />
-            <span>Ledger CSV</span>
-          </a>
+          <div className="treasury-tabs-primary">
+            <Link
+              to="/back"
+              className={`btn btn-xs ${mode === 'back' ? 'btn-primary' : 'btn-ghost'}`}
+              aria-current={mode === 'back' ? 'page' : undefined}
+            >
+              Back the Swarm
+            </Link>
+            <Link
+              to="/sponsors"
+              className={`btn btn-xs ${mode === 'sponsors' ? 'btn-primary' : 'btn-ghost'}`}
+              aria-current={mode === 'sponsors' ? 'page' : undefined}
+            >
+              Sponsors ({sponsors ? sponsorList.length.toLocaleString('en-IN') : '—'})
+            </Link>
+            <Link
+              to="/ledger"
+              className={`btn btn-xs ${mode === 'ledger' ? 'btn-primary' : 'btn-ghost'}`}
+              aria-current={mode === 'ledger' ? 'page' : undefined}
+            >
+              Open Ledger ({treasury ? ledgerTotal.toLocaleString('en-IN') : '—'})
+            </Link>
+          </div>
+          <div className="treasury-tabs-exports">
+            <a href="/api/treasury?format=json" className="btn btn-xs btn-ghost">
+              <Download size={12} aria-hidden="true" />
+              <span>Ledger JSON</span>
+            </a>
+            <a href="/api/treasury?format=csv" className="btn btn-xs btn-ghost">
+              <Download size={12} aria-hidden="true" />
+              <span>Ledger CSV</span>
+            </a>
+          </div>
         </nav>
 
         <div

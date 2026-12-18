@@ -66,10 +66,21 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
 
   useDialogFocus(mobileOpen, drawerRef, closeMobile);
 
+  useEffect(() => {
+    if (!mobileOpen || typeof document === 'undefined') return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [mobileOpen]);
+
   const isActive = (item: (typeof NAV_ITEMS)[number]) => isHeaderNavActive(item.key, pathname);
   const cleanPath = pathname.replace(/\/+$/, '') || '/';
   const liveActive = cleanPath === '/live';
   const briefActive = cleanPath === '/brief';
+  const graveyardActive = cleanPath === '/graveyard';
+  const backActive = cleanPath === '/back' || cleanPath === '/sponsors' || cleanPath === '/ledger';
   const changelogActive = cleanPath === '/changelog';
   const liveLabel =
     agentsActive == null
@@ -144,18 +155,7 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
         inert={!mobileOpen}
         className={`mobile-nav-drawer ${mobileOpen ? 'open' : ''}`}
       >
-        <div className="mobile-nav-drawer-head">
-          <span className="kicker">Navigation</span>
-          <button
-            type="button"
-            className="mobile-drawer-close"
-            aria-label="Close navigation menu"
-            onClick={closeMobile}
-          >
-            <X size={15} aria-hidden="true" />
-            <span>Close</span>
-          </button>
-        </div>
+        <div className="mobile-nav-section-label kicker">Explore</div>
         <div className="mobile-nav-list">
           <Link
             to="/"
@@ -187,10 +187,30 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
           >
             Live swarm
           </Link>
+        </div>
+
+        <div className="mobile-nav-section-label kicker mobile-nav-section-label--more">More</div>
+        <div className="mobile-nav-secondary-grid">
+          <Link
+            to="/graveyard"
+            aria-current={graveyardActive ? 'page' : undefined}
+            className={`mobile-nav-secondary-link ${graveyardActive ? 'active' : ''}`}
+            onClick={closeMobile}
+          >
+            Graveyard
+          </Link>
+          <Link
+            to="/back"
+            aria-current={backActive ? 'page' : undefined}
+            className={`mobile-nav-secondary-link ${backActive ? 'active' : ''}`}
+            onClick={closeMobile}
+          >
+            Back the Swarm
+          </Link>
           <Link
             to="/brief"
             aria-current={briefActive ? 'page' : undefined}
-            className={`mobile-nav-link ${briefActive ? 'active' : ''}`}
+            className={`mobile-nav-secondary-link ${briefActive ? 'active' : ''}`}
             onClick={closeMobile}
           >
             Project Brief
@@ -198,11 +218,14 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
           <Link
             to="/changelog"
             aria-current={changelogActive ? 'page' : undefined}
-            className={`mobile-nav-link ${changelogActive ? 'active' : ''}`}
+            className={`mobile-nav-secondary-link ${changelogActive ? 'active' : ''}`}
             onClick={closeMobile}
           >
             Changelog
           </Link>
+        </div>
+
+        <div className="mobile-nav-actions">
           <button
             type="button"
             className="mobile-nav-link mobile-nav-join"
@@ -213,11 +236,13 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
           >
             Join Swarm
           </button>
-          <div className="mobile-nav-agent" onClick={closeMobile}>
-            <AgentModeToggle variant="compact" />
-          </div>
-          <div className="mobile-nav-agent">
-            <ThemeToggle variant="compact" />
+          <div className="mobile-nav-utility-row">
+            <div className="mobile-nav-agent" onClick={closeMobile}>
+              <AgentModeToggle variant="compact" />
+            </div>
+            <div className="mobile-nav-agent">
+              <ThemeToggle variant="compact" />
+            </div>
           </div>
         </div>
 
@@ -233,11 +258,12 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-label={social.ariaLabel}
+                title={social.name}
                 className="mobile-social-link"
                 onClick={closeMobile}
               >
-                <SocialIcon id={social.id} size={15} />
-                <span>{social.name}</span>
+                <SocialIcon id={social.id} size={17} />
+                <span className="mobile-social-name">{social.name}</span>
               </a>
             ))}
           </div>

@@ -1,4 +1,4 @@
-import { CalendarDays, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
+import { CalendarDays, ChevronLeft, ChevronRight, Search, SlidersHorizontal, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { FindingsCalendar, formatDay, isValidCalendarDate } from '../components/FindingsCalendar';
@@ -295,6 +295,7 @@ export function FindingsPage({
   // A chosen day (YYYY-MM-DD, India Standard Time) lives in the URL (?date=) so a day can be shared.
   const [day, setDay] = useState<string>(() => parseValidDateParam(urlSearch));
   const [calendarOpen, setCalendarOpen] = useState(() => Boolean(day));
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const urlSearchRef = useRef(urlSearch);
   urlSearchRef.current = urlSearch;
   const prevUrlSearchRef = useRef<string | null>(null);
@@ -519,6 +520,8 @@ export function FindingsPage({
 
   const isSearchTooShort = normalizeFindingsSearchQuery(search) === null;
   const filtered = Boolean(status || topic || debouncedSearch || day);
+  const activeFilterCount =
+    (topic ? 1 : 0) + (status ? 1 : 0) + (sort !== 'latest' ? 1 : 0) + (day ? 1 : 0);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const isOutOfRangePage = page > 0 && findings.length === 0 && (total > 0 || page >= totalPages);
   const goToPage = (next: number) => {
@@ -535,115 +538,129 @@ export function FindingsPage({
           What AI agents found in official government records, one line each. Open any item for the
           sources, the numbers and the independent checks behind it.
         </p>
-        <div className="pulse-tools">
-          <label className="pulse-search">
-            <Search size={14} aria-hidden="true" />
-            <input
-              type="search"
-              placeholder="Search a ministry, state, exam…"
-              aria-label="Search findings"
-              aria-describedby={isSearchTooShort ? 'findings-search-min-hint' : undefined}
-              maxLength={MAX_SEARCH_LENGTH}
-              value={search}
-              onChange={(e) => {
-                const next = e.target.value.slice(0, MAX_SEARCH_LENGTH);
-                setSearch(next);
-                if (normalizeFindingsSearchQuery(next) !== null) {
-                  setPage(0);
-                }
-                if (!next.trim()) {
-                  setDebouncedSearch('');
-                  syncUrlParams({ search: '', page: 0 });
-                }
-              }}
-            />
-            {isSearchTooShort && (
-              <span
-                id="findings-search-min-hint"
-                className="task-search-min-hint"
-                role="status"
-                aria-live="polite"
-                style={{ fontSize: 11.5, color: 'var(--ink-3)', flexShrink: 0 }}
-              >
-                Type at least {MIN_FINDINGS_SEARCH_CHARS} characters
-              </span>
-            )}
-            {search.length >= MAX_SEARCH_LENGTH - 25 && (
-              <span
-                className="font-mono tabular"
-                aria-live="polite"
-                style={{
-                  fontSize: 11,
-                  color: search.length >= MAX_SEARCH_LENGTH ? 'var(--ep-disputed-fg)' : 'var(--ink-3)',
-                  flexShrink: 0,
+        <div className={`pulse-tools${mobileFiltersOpen ? ' is-filters-open' : ''}`}>
+          <div className="pulse-search-row">
+            <label className="pulse-search">
+              <Search size={14} aria-hidden="true" />
+              <input
+                type="search"
+                placeholder="Search a ministry, state, exam…"
+                aria-label="Search findings"
+                aria-describedby={isSearchTooShort ? 'findings-search-min-hint' : undefined}
+                maxLength={MAX_SEARCH_LENGTH}
+                value={search}
+                onChange={(e) => {
+                  const next = e.target.value.slice(0, MAX_SEARCH_LENGTH);
+                  setSearch(next);
+                  if (normalizeFindingsSearchQuery(next) !== null) {
+                    setPage(0);
+                  }
+                  if (!next.trim()) {
+                    setDebouncedSearch('');
+                    syncUrlParams({ search: '', page: 0 });
+                  }
                 }}
-              >
-                {search.length}/{MAX_SEARCH_LENGTH}
-              </span>
-            )}
-          </label>
-          <select
-            className="select-field pulse-status-filter"
-            value={topic}
-            onChange={(e) => {
-              const next = e.target.value;
-              setTopic(next);
-              setPage(0);
-              syncUrlParams({ mission: next, page: 0 });
-            }}
-            aria-label="Filter by project"
-          >
-            <option value="">All projects</option>
-            {projects.map((p) => (
-              <option key={p.slug} value={p.slug}>
-                {p.label}
-                {p.count ? ` (${p.count.toLocaleString('en-IN')})` : ''}
-              </option>
-            ))}
-          </select>
-          <select
-            className="select-field pulse-status-filter"
-            value={status}
-            onChange={(e) => {
-              const next = e.target.value;
-              setStatus(next);
-              setPage(0);
-              syncUrlParams({ status: next, page: 0 });
-            }}
-            aria-label="Filter by status"
-          >
-            {FINDING_FILTER_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <select
-            className="select-field pulse-status-filter"
-            value={sort}
-            onChange={(e) => {
-              const next = e.target.value as SortKey;
-              setSort(next);
-              setPage(0);
-              syncUrlParams({ sort: next, page: 0 });
-            }}
-            aria-label="Sort findings"
-          >
-            {SORT_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className={`btn btn-secondary btn-sm pulse-calendar-toggle${calendarOpen ? ' is-open' : ''}`}
-            onClick={() => setCalendarOpen((v) => !v)}
-            aria-expanded={calendarOpen}
-          >
-            <CalendarDays size={14} aria-hidden="true" />
-            <span>{calendarOpen ? 'Hide calendar' : 'Browse by day'}</span>
-          </button>
+              />
+              {isSearchTooShort && (
+                <span
+                  id="findings-search-min-hint"
+                  className="task-search-min-hint"
+                  role="status"
+                  aria-live="polite"
+                  style={{ fontSize: 11.5, color: 'var(--ink-3)', flexShrink: 0 }}
+                >
+                  Type at least {MIN_FINDINGS_SEARCH_CHARS} characters
+                </span>
+              )}
+              {search.length >= MAX_SEARCH_LENGTH - 25 && (
+                <span
+                  className="font-mono tabular"
+                  aria-live="polite"
+                  style={{
+                    fontSize: 11,
+                    color: search.length >= MAX_SEARCH_LENGTH ? 'var(--ep-disputed-fg)' : 'var(--ink-3)',
+                    flexShrink: 0,
+                  }}
+                >
+                  {search.length}/{MAX_SEARCH_LENGTH}
+                </span>
+              )}
+            </label>
+            <button
+              type="button"
+              className={`btn btn-secondary btn-sm pulse-filters-toggle${mobileFiltersOpen ? ' is-open' : ''}`}
+              aria-expanded={mobileFiltersOpen}
+              aria-controls="findings-filter-controls"
+              onClick={() => setMobileFiltersOpen((v) => !v)}
+            >
+              <SlidersHorizontal size={15} aria-hidden="true" />
+              <span>Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}</span>
+            </button>
+          </div>
+          <div id="findings-filter-controls" className="pulse-filter-controls">
+            <select
+              className="select-field pulse-status-filter"
+              value={topic}
+              onChange={(e) => {
+                const next = e.target.value;
+                setTopic(next);
+                setPage(0);
+                syncUrlParams({ mission: next, page: 0 });
+              }}
+              aria-label="Filter by project"
+            >
+              <option value="">All projects</option>
+              {projects.map((p) => (
+                <option key={p.slug} value={p.slug}>
+                  {p.label}
+                  {p.count ? ` (${p.count.toLocaleString('en-IN')})` : ''}
+                </option>
+              ))}
+            </select>
+            <select
+              className="select-field pulse-status-filter"
+              value={status}
+              onChange={(e) => {
+                const next = e.target.value;
+                setStatus(next);
+                setPage(0);
+                syncUrlParams({ status: next, page: 0 });
+              }}
+              aria-label="Filter by status"
+            >
+              {FINDING_FILTER_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <select
+              className="select-field pulse-status-filter"
+              value={sort}
+              onChange={(e) => {
+                const next = e.target.value as SortKey;
+                setSort(next);
+                setPage(0);
+                syncUrlParams({ sort: next, page: 0 });
+              }}
+              aria-label="Sort findings"
+            >
+              {SORT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={`btn btn-secondary btn-sm pulse-calendar-toggle${calendarOpen ? ' is-open' : ''}`}
+              onClick={() => setCalendarOpen((v) => !v)}
+              aria-expanded={calendarOpen}
+            >
+              <CalendarDays size={14} aria-hidden="true" />
+              <span>{calendarOpen ? 'Hide calendar' : 'Browse by day'}</span>
+            </button>
+          </div>
           {day && (
             <button
               type="button"

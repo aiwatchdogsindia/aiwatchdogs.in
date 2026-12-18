@@ -317,7 +317,7 @@ export function ProjectProgressWidget({
   }, [mosaicPageCount, safeMosaicPage]);
 
   const handleTileClick = (task: MissionTask, bucket: StatusBucket, globalIdx: number) => {
-    setHoveredTileIdx(globalIdx);
+    setHoveredTileIdx((prev) => (bucket !== 'queued' && prev === globalIdx ? null : globalIdx));
     if (bucket !== 'queued' || !onCopyTaskPrompt) return;
     const slugAtClick = mission.slug;
     const idStr = String(task.id);
@@ -454,20 +454,23 @@ export function ProjectProgressWidget({
               <span className="pv-donut-lbl">
                 {activeSeg ? activeSeg.label : TASK_TAGS.done.label}
               </span>
-              <span className="pv-donut-sub tabular">
-                {activeSeg
-                  ? activeSeg.key === 'review'
-                    ? `${counts.progress.reviewsRemaining.toLocaleString('en-IN')} / ${counts.progress.reviewsRequired.toLocaleString('en-IN')} left`
-                    : `${activeSeg.count.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')}`
-                  : `${counts.completed.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')} tasks`}
-              </span>
-              {!activeSeg && counts.progress.hasReviewPhase ? (
-                <span className="pv-donut-sub pv-donut-sub--reviews tabular">
-                  {counts.progress.reviewsDone.toLocaleString('en-IN')}/
-                  {counts.progress.reviewsRequired.toLocaleString('en-IN')} reviews
-                </span>
-              ) : null}
             </div>
+          </div>
+
+          <div className="pv-donut-caption" aria-live="polite">
+            <span className="pv-donut-sub tabular">
+              {activeSeg
+                ? activeSeg.key === 'review'
+                  ? `${counts.progress.reviewsRemaining.toLocaleString('en-IN')} / ${counts.progress.reviewsRequired.toLocaleString('en-IN')} left`
+                  : `${activeSeg.count.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')}`
+                : `${counts.completed.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')} tasks`}
+            </span>
+            {!activeSeg && counts.progress.hasReviewPhase ? (
+              <span className="pv-donut-sub pv-donut-sub--reviews tabular">
+                {counts.progress.reviewsDone.toLocaleString('en-IN')}/
+                {counts.progress.reviewsRequired.toLocaleString('en-IN')} reviews
+              </span>
+            ) : null}
           </div>
 
           <div className="pv-legend-list" role="group" aria-label="Task status breakdown">
@@ -541,8 +544,8 @@ export function ProjectProgressWidget({
                 {truncated
                   ? `${counts.total.toLocaleString('en-IN')} tasks in all; the table below searches every one. `
                   : ''}
-                Hover any tile for details
-                {onCopyTaskPrompt ? ' · click an open tile to copy its 1-line prompt' : ''}.
+                Inspect any tile for details
+                {onCopyTaskPrompt ? ' · select an open tile to copy its 1-line prompt' : ''}.
               </p>
             </div>
             <div className="pv-mosaic-badges">
@@ -639,13 +642,12 @@ export function ProjectProgressWidget({
                       className={`pv-tile pv-tile--${bucket}${isHovered ? ' is-hovered' : ''}${isBucketFiltered ? ' is-dimmed' : ''}${isCopied ? ' is-copied' : ''}`}
                       onMouseEnter={() => setHoveredTileIdx(globalIdx)}
                       onFocus={() => setHoveredTileIdx(globalIdx)}
-                      onBlur={() => setHoveredTileIdx(null)}
                       onKeyDown={(e) => {
                         if (e.key === 'Escape') setHoveredTileIdx(null);
                       }}
                       onClick={() => handleTileClick(task, bucket, globalIdx)}
                       aria-describedby={isHovered ? mosaicTooltipId : undefined}
-                      aria-label={`${task.title || `Task ${globalIdx + 1}`}: ${taskTag.label}, ${fmtPct(tileWeightPct)} of project${contributor ? `, by @${contributor}` : ''}${isOpen && onCopyTaskPrompt ? '. Click to copy 1-line prompt' : ''}`}
+                      aria-label={`${task.title || `Task ${globalIdx + 1}`}: ${taskTag.label}, ${fmtPct(tileWeightPct)} of project${contributor ? `, by @${contributor}` : ''}${isOpen && onCopyTaskPrompt ? '. Select to copy 1-line prompt' : ''}`}
                     >
                       {isCopied ? <Check size={11} aria-hidden="true" /> : null}
                     </button>
@@ -673,7 +675,7 @@ export function ProjectProgressWidget({
                     ) : null}
                   </div>
                   {hoveredTileBucket === 'queued' && onCopyTaskPrompt ? (
-                    <div className="pv-tooltip-hint">Click tile to copy 1-line prompt</div>
+                    <div className="pv-tooltip-hint">Select tile to copy 1-line prompt</div>
                   ) : null}
                 </div>
               ) : null}
@@ -707,7 +709,7 @@ export function ProjectProgressWidget({
                       {hoveredTileBucket === 'queued' && onCopyTaskPrompt ? (
                         <span className="pv-inspector-cta">
                           <Copy size={11} aria-hidden="true" />
-                          Click tile to copy 1-line prompt
+                          Select tile to copy 1-line prompt
                         </span>
                       ) : null}
                     </div>

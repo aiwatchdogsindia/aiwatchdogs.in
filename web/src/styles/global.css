@@ -1855,15 +1855,73 @@ code.font-mono {
   border-bottom: 1px solid var(--rule);
 }
 
+.drawer-topbar {
+  align-items: center;
+  padding: 12px 18px;
+  gap: 10px;
+}
+
+.drawer-topbar-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.drawer-topbar-id {
+  font-size: 12px;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.drawer-intro {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.drawer-intro-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.drawer-intro-badges:empty {
+  display: none;
+}
+
+.drawer-mobile-bar {
+  display: none;
+}
+
 .overlay-body {
   padding: 22px;
   overflow-y: auto;
+  overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   flex: 1;
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+.overlay-body p,
+.overlay-body code,
+.overlay-body a,
+.overlay-body li,
+.overlay-body dd {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.overlay-body > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .code-block {
@@ -2000,11 +2058,11 @@ code.font-mono {
   cursor: pointer;
   font-weight: 500;
   color: var(--ink);
-  list-style: disclosure-closed;
+  list-style: disclosure-closed inside;
 }
 
 .video-transcript[open] > summary {
-  list-style: disclosure-open;
+  list-style: disclosure-open inside;
   margin-bottom: 8px;
 }
 
@@ -3580,8 +3638,9 @@ code.font-mono {
     font-size: 17.5px;
     font-weight: 600;
     color: var(--ink);
-    overflow-wrap: break-word;
-    word-break: normal;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     min-width: 0;
   }
 
@@ -3617,6 +3676,7 @@ code.font-mono {
     font-size: 13.5px;
     color: var(--ink-4);
     white-space: nowrap;
+    margin-left: auto;
   }
 
   .contrib-mobile-stats {
@@ -3682,6 +3742,27 @@ code.font-mono {
   .overlay-header {
     padding: 14px 16px;
     gap: 10px;
+  }
+
+  .drawer-topbar {
+    padding: 8px 14px;
+    min-height: 54px;
+  }
+
+  .drawer-mobile-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px max(10px, var(--safe-bottom));
+    background: var(--raised);
+    border-top: 1px solid var(--rule-strong);
+    flex-shrink: 0;
+  }
+
+  .drawer-mobile-action {
+    flex: 1 1 0;
+    min-height: 44px;
+    justify-content: center;
   }
 
   .overlay-close-btn {
@@ -5071,12 +5152,16 @@ a.timeline-title:focus-visible,
   flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
-  padding: 0;
+  padding: 2px 28px 2px 0;
   background: none;
   border: 0;
   border-radius: 0;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
   scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
 }
 
 .filter-bar.project-pillar-filter::-webkit-scrollbar {
@@ -5084,8 +5169,130 @@ a.timeline-title:focus-visible,
 }
 
 .filter-bar.project-pillar-filter .btn {
-  flex: none;
+  width: auto;
+  flex: 0 0 auto;
   white-space: nowrap;
-  padding-left: 9px;
-  padding-right: 9px;
+  scroll-snap-align: start;
+  padding-left: 11px;
+  padding-right: 11px;
+}
+
+/* Global touch ergonomics: prevent double-tap zoom delay on interactive controls. */
+a,
+button,
+input,
+select,
+textarea,
+summary,
+[role="button"],
+[role="tab"] {
+  touch-action: manipulation;
+}
+
+/* Floating Back-to-Top affordance for long mobile pages */
+.back-to-top-btn {
+  position: fixed;
+  right: max(14px, var(--safe-right));
+  bottom: max(16px, var(--safe-bottom));
+  z-index: 90;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 13px;
+  border: 1.5px solid var(--line);
+  border-radius: var(--r-999, 999px);
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-code);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  cursor: pointer;
+}
+
+.back-to-top-btn:hover,
+.back-to-top-btn:focus-visible {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+/* Sticky horizontal section jump bar for long multi-section mobile pages */
+.mobile-jump-bar {
+  display: none;
+}
+
+.mobile-jump-target {
+  scroll-margin-top: 116px;
+}
+
+.load-more-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+@media (max-width: 760px) {
+  .filter-bar.project-pillar-filter .btn {
+    width: auto;
+    min-height: 44px;
+  }
+
+  .mobile-jump-bar {
+    position: sticky;
+    top: 63px;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 calc(var(--gutter) * -1) 8px;
+    padding: 8px calc(var(--gutter) + 24px) 8px var(--gutter);
+    background: var(--paper);
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x proximity;
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent);
+    mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent);
+  }
+
+  .mobile-jump-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobile-jump-bar a {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+    padding: 4px 11px;
+    border: 1px solid var(--rule-strong);
+    border-radius: var(--r-999, 999px);
+    background: var(--sheet);
+    color: var(--ink-2);
+    font-family: var(--font-code);
+    font-size: 13px;
+    white-space: nowrap;
+    text-decoration: none;
+    scroll-snap-align: start;
+  }
+
+  .mobile-jump-bar a:active,
+  .mobile-jump-bar a:focus-visible {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: var(--paper);
+  }
+
+  .load-more-bar .btn {
+    min-height: 44px;
+    width: 100%;
+    justify-content: center;
+  }
 }

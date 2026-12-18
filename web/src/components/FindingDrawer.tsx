@@ -11,6 +11,7 @@ import {
   Lock,
   MinusCircle,
   Scale,
+  Share2,
   ShieldCheck,
   X,
   XCircle,
@@ -712,6 +713,47 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const isUnresolvedRti = rtiJurisdictionKind === 'unresolved';
   const stateRtiLabel = rtiDraft?.state_name || rtiDraft?.jurisdiction || finding?.jurisdiction || 'State';
 
+  // Avoid showing a truncated headline followed immediately by the same full Record title.
+  const rawHeadline = (finding?.headline || '').trim();
+  const rawTitle = (finding?.title || '').trim();
+  const strippedHeadline = rawHeadline.replace(/(?:\.\.\.|…)+$/, '').trim();
+  const isTruncatedDuplicateHeadline = Boolean(
+    rawHeadline &&
+      rawTitle &&
+      rawHeadline !== rawTitle &&
+      strippedHeadline.length >= 20 &&
+      rawTitle.toLowerCase().startsWith(strippedHeadline.toLowerCase()),
+  );
+  const drawerHeading = loading
+    ? 'Loading evidence dossier…'
+    : isTruncatedDuplicateHeadline
+      ? rawTitle
+      : rawHeadline || rawTitle || 'Finding Dossier';
+  const showSeparateRecordTitle = Boolean(
+    !loading && rawHeadline && rawTitle && rawHeadline !== rawTitle && !isTruncatedDuplicateHeadline,
+  );
+
+  const handleShareFinding = async () => {
+    const shareUrl =
+      typeof window !== 'undefined'
+        ? `${window.location.origin}/findings/${encodeURIComponent(String(findingId))}`
+        : `https://aiwatchdogs.in/findings/${encodeURIComponent(String(findingId))}`;
+    const shareTitle = drawerHeading || `AI Watchdogs India Dossier #${String(findingId)}`;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title: shareTitle, url: shareUrl });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      }
+    }
+    await handleCopy('share', shareUrl, 'Copied dossier link');
+  };
+
+  const handleScrollToRti = () => {
+    document.getElementById('drawer-rti-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   return (
     <div
       className="overlay-backdrop"
@@ -727,17 +769,31 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
         aria-labelledby="finding-drawer-title"
         tabIndex={-1}
       >
-        <div className="overlay-header">
-          <div style={{ minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', marginBottom: 6 }}>
-              <span className="font-mono" style={{ fontSize: 12, color: 'var(--ink-3)' }}>
-                EVIDENCE DOSSIER #{String(findingId)}
+        <div className="overlay-header drawer-topbar">
+          <div className="drawer-topbar-meta">
+            <span className="font-mono drawer-topbar-id">
+              EVIDENCE DOSSIER #{String(findingId)}
+            </span>
+            {sm && (
+              <span className={sm.badgeClass} title={sm.description}>
+                {sm.label}
               </span>
-              {sm && (
-                <span className={sm.badgeClass} title={sm.description}>
-                  {sm.label}
-                </span>
-              )}
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm overlay-close-btn"
+            onClick={onClose}
+            aria-label="Close dossier"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="overlay-body">
+          <div className="drawer-intro">
+            <div className="drawer-intro-badges">
               {finding && workTag && (
                 <span
                   className={workTag.badgeClass}
@@ -768,10 +824,10 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
               id="finding-drawer-title"
               className="font-serif drawer-title"
             >
-              {loading ? 'Loading evidence dossier…' : finding?.headline || finding?.title || 'Finding Dossier'}
+              {drawerHeading}
             </h2>
-            {!loading && finding?.headline && finding.headline !== finding.title && (
-              <p className="drawer-record-title">Record title: {finding.title}</p>
+            {showSeparateRecordTitle && (
+              <p className="drawer-record-title">Record title: {finding?.title}</p>
             )}
             {!loading && finding && (
               <div className="drawer-votes">
@@ -786,17 +842,6 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
             )}
           </div>
 
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm overlay-close-btn"
-            onClick={onClose}
-            aria-label="Close dossier"
-          >
-            <X size={16} />
-          </button>
-        </div>
-
-        <div className="overlay-body">
           {loading && (
             <div className="state-banner">Loading deterministic metrics, provenance hashes, and peer quorum…</div>
           )}
@@ -2900,7 +2945,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                   </div>
 
                   {/* 1-Click RTI Act 2005 Sec 6(1) Draft Generator & Viewer */}
-                  <div className="card card-pad" style={{ borderColor: 'var(--ep-rti-bd)' }}>
+                  <div id="drawer-rti-section" className="card card-pad" style={{ borderColor: 'var(--ep-rti-bd)' }}>
                     <div
                       style={{
                         display: 'flex',
@@ -3196,6 +3241,40 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
             </>
           )}
         </div>
+
+        {!loading && finding && (
+          <div className="drawer-mobile-bar" role="region" aria-label="Dossier quick actions">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm drawer-mobile-action"
+              onClick={() => void handleShareFinding()}
+            >
+              {copiedKey === 'share' ? <Check size={15} aria-hidden="true" /> : <Share2 size={15} aria-hidden="true" />}
+              <span>{copiedKey === 'share' ? 'Link copied' : 'Share dossier'}</span>
+            </button>
+            {!isQuarantined && !isRtiOnEditorialHold && (
+              hasRtiDraftBody ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm drawer-mobile-action"
+                  onClick={handleCopyRti}
+                >
+                  {copiedKey === 'rti' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+                  <span>{copiedKey === 'rti' ? 'Copied RTI' : 'Copy RTI draft'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm drawer-mobile-action"
+                  onClick={handleScrollToRti}
+                >
+                  <FileText size={15} aria-hidden="true" />
+                  <span>RTI draft</span>
+                </button>
+              )
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

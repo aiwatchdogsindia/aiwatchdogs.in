@@ -1,4 +1,4 @@
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, Share2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { copyToClipboard } from '../utils';
 import { useToast } from './Toast';
@@ -54,19 +54,48 @@ export function OneLinePrompt({
     }, 2000);
   };
 
+  const canNativeShare =
+    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+  const handleShare = async () => {
+    if (!canNativeShare) return;
+    try {
+      await navigator.share({
+        title: 'AI Watchdogs India — Join the Swarm',
+        text: prompt,
+      });
+    } catch {
+      // Ignore user cancellation
+    }
+  };
+
   return (
     <div className={['oneline', className].filter(Boolean).join(' ')}>
       <code className="oneline-text">{prompt}</code>
-      <button
-        type="button"
-        className="oneline-copy"
-        data-copied={copied ? 'true' : undefined}
-        aria-label={ariaLabel}
-        onClick={() => void handleCopy()}
-      >
-        {copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
-        <span aria-live="polite">{copied ? 'Copied' : copyLabel}</span>
-      </button>
+      <div className="oneline-actions">
+        <button
+          type="button"
+          className="oneline-copy"
+          data-copied={copied ? 'true' : undefined}
+          aria-label={ariaLabel}
+          onClick={() => void handleCopy()}
+        >
+          {copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
+          <span aria-live="polite">{copied ? 'Copied' : copyLabel}</span>
+        </button>
+        {canNativeShare && (
+          <button
+            type="button"
+            className="oneline-share"
+            aria-label="Send prompt to desktop"
+            title="Send prompt to desktop"
+            onClick={() => void handleShare()}
+          >
+            <Share2 size={15} aria-hidden="true" />
+            <span>Send</span>
+          </button>
+        )}
+      </div>
     </div>
   );
 }

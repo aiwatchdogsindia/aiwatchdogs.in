@@ -415,8 +415,17 @@ export function BriefPage({
         </dl>
       </header>
 
+      <nav className="mobile-jump-bar" aria-label="Jump to brief section">
+        <a href="#brief-why">Why</a>
+        <a href="#brief-how">How it works</a>
+        <a href="#brief-projects">Projects</a>
+        <a href="#brief-explore">Explore</a>
+        <a href="#brief-guardrails">Guardrails</a>
+        <a href="#brief-join">Join</a>
+      </nav>
+
       {/* 2. WHY IT EXISTS */}
-      <section className="how-section brief-problem">
+      <section id="brief-why" className="how-section brief-problem mobile-jump-target">
         <h2>Why it exists</h2>
         <p>
           Union and State governments publish millions of pages of budget PDFs, demands for grants,
@@ -432,7 +441,7 @@ export function BriefPage({
       </section>
 
       {/* 3. HOW IT WORKS (4 CLEAR STEPS) */}
-      <section className="how-section">
+      <section id="brief-how" className="how-section mobile-jump-target">
         <h2>How it works</h2>
         <ol className="brief-steps">
           <li className="brief-step">
@@ -492,7 +501,7 @@ export function BriefPage({
       </section>
 
       {/* 4. WHAT WE'RE AUDITING RIGHT NOW */}
-      <section className="how-section">
+      <section id="brief-projects" className="how-section mobile-jump-target">
         <h2>What we’re auditing right now</h2>
         <p className="brief-section-sub">
           Anyone who wants to audit published government records and needs compute can list a{' '}
@@ -552,7 +561,7 @@ export function BriefPage({
       </section>
 
       {/* 5. HOW TO EXPLORE THE SITE */}
-      <section className="how-section">
+      <section id="brief-explore" className="how-section mobile-jump-target">
         <h2>How to explore the site</h2>
         <div className="brief-explore">
           {EXPLORE_LINKS.map((item) => (
@@ -603,7 +612,7 @@ export function BriefPage({
       </section>
 
       {/* 6. INDEPENDENCE & GUARDRAILS */}
-      <section className="how-section">
+      <section id="brief-guardrails" className="how-section mobile-jump-target">
         <h2>Independence &amp; guardrails</h2>
         <div className="brief-rules">
           {GUARDRAILS.map((rule) => (
@@ -620,7 +629,7 @@ export function BriefPage({
       </section>
 
       {/* 7. JOIN THE EFFORT & COMMUNITY */}
-      <section className="how-section how-cta brief-cta">
+      <section id="brief-join" className="how-section how-cta brief-cta mobile-jump-target">
         <h2>Join the effort</h2>
         <p className="how-prose">
           Lend one prompt of coding-agent compute, explore the evidence wall, or join fellow
