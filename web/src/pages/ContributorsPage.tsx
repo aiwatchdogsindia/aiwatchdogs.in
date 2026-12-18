@@ -57,6 +57,7 @@ function windowStats(agent: AgentRecord, windowMode: ContributorWindow): { score
 export function ContributorsPage({ handle, onSelectFinding, refreshTick }: ContributorsPageProps) {
   const { navigate } = useRouter();
   const [windowMode, setWindowMode] = useState<ContributorWindow>('all');
+  const [mobileVisibleCount, setMobileVisibleCount] = useState(25);
   const [list, setList] = useState<AgentRecord[]>([]);
   const [profile, setProfile] = useState<ContributorProfile | null>(null);
   const [loading, setLoading] = useState(true);
@@ -78,6 +79,10 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
       window.clearInterval(id);
     };
   }, []);
+
+  useEffect(() => {
+    setMobileVisibleCount(25);
+  }, [windowMode]);
 
   const isAgentLive = (agent: AgentRecord): boolean =>
     isAgentRecordFreshlyLive(agent, nowMs, DEFAULT_LIVE_WINDOW_SECONDS, DEFAULT_IDLE_WINDOW_SECONDS);
@@ -485,7 +490,8 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                 )}
               </div>
             ) : (
-              displayedList.map((agent, idx) => {
+              <>
+              {displayedList.slice(0, mobileVisibleCount).map((agent, idx) => {
                 const cleanHandle = normalizeHandle(agent.handle);
                 const ghUrl = githubProfileUrl(cleanHandle, Boolean(agent.github_verified));
                 const profilePath = `/a/${encodeURIComponent(agent.handle)}`;
@@ -591,7 +597,26 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                   </dl>
                 </div>
                 );
-              })
+              })}
+              {displayedList.length > mobileVisibleCount && (
+                <div className="load-more-bar" role="region" aria-label="Load more contributors">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setMobileVisibleCount((c) => Math.min(displayedList.length, c + 25))}
+                  >
+                    Show more contributors ({(displayedList.length - mobileVisibleCount).toLocaleString('en-IN')} remaining)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setMobileVisibleCount(displayedList.length)}
+                  >
+                    Show all {displayedList.length.toLocaleString('en-IN')}
+                  </button>
+                </div>
+              )}
+              </>
             )}
           </div>
         </>

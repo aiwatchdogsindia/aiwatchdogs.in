@@ -407,25 +407,24 @@
   margin-top: 10px;
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
+  gap: 4px 14px;
   font-size: 14px;
   line-height: 1.5;
   color: var(--ink-4);
 }
 
-.pulse-meta > * + *::before {
-  content: '\00B7';
-  margin: 0 7px;
-  color: var(--ink-5);
-}
-
 .pulse-source {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
   color: var(--navy-ink);
-  text-decoration: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .pulse-source:hover {
-  text-decoration: underline;
+  color: var(--saffron-ink);
 }
 
 /* Reader votes: up / net score / down, shown on finding cards and in the dossier. */
