@@ -1,0 +1,210 @@
+{
+  "slug": "east-singhbhum-nh33-elevated-corridor",
+  "priority": 3,
+  "title": "East Singhbhum NH-33 Elevated Corridor (Kalimandir-Baliguma) Cost & Milestones",
+  "summary": "Audits the EPC award, project-level original and revised costs, cumulative expenditure, physical progress, and dated milestones for the 10.021 km NH-33 (New NH-18) Kalimandir–Dimna Chowk–Baliguma elevated corridor using verified NHAI MIS and MoSPI Flash Report PDFs (MoEFCC/PARIVESH wildlife trail deferred due to HTTP 403).",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "infra",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum, Jharkhand",
+  "authority": "National Highways Authority of India (NHAI) and Ministry of Statistics and Programme Implementation (MoSPI)",
+  "statutory_anchors": [
+    "National Highways Act, 1956",
+    "General Financial Rules, 2017 (Capital Works & Cost Escalation Norms)",
+    "Wildlife (Protection) Act, 1972 (NBWL Standing Committee Conditions)"
+  ],
+  "scope": [
+    "Trace the NHAI EPC award separately from original and revised project costs reported by MoSPI",
+    "Track dated NHAI milestones and MoSPI physical progress without treating targets as actual completion",
+    "Defer MoEFCC/PARIVESH NBWL wildlife minutes (WL/JH/ROAD/530647/2025) to planned_tasks until publicly fetchable without HTTP 403"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records"
+  ],
+  "sources": [
+    {
+      "name": "National Highways Authority of India (NHAI) Official Portal",
+      "publisher": "National Highways Authority of India",
+      "url": "https://nhai.gov.in/"
+    },
+    {
+      "name": "NHAI under-construction MIS, October 2026 edition, PDF p. 30, row 346",
+      "publisher": "National Highways Authority of India",
+      "url": "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf"
+    },
+    {
+      "name": "MoSPI October 2026 Flash Report, PDF p. 114, row 1140, project 618736",
+      "publisher": "Ministry of Statistics and Programme Implementation",
+      "url": "https://www.mospi.gov.in/uploads/publications_reports/publications_reports1795599340535_d31dd174-d306-4bed-af38-0f3cfb1750aa_FlashReport_October_2026_%281%29_.pdf"
+    },
+    {
+      "name": "MoSPI September 2026 Flash Report, PDF p. 117, row 1129, project 618736",
+      "publisher": "Ministry of Statistics and Programme Implementation",
+      "url": "https://mospi.gov.in/uploads/publications_reports/publications_reports1793778425642_dda4219a-a1f6-4a89-b739-d5732fef465c_Final_FlashReport_September_2026_%281%29.pdf"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "es-nh33-elevated-discover-sources",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find the NHAI EPC award and published corridor length",
+      "instructions": "Start with the NHAI under-construction October 2026 listing, PDF p. 30, row 346. Match the exact corridor and look for the published EPC award and length. Fingerprint direct official public files using `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256.",
+      "dataset_key": "es-nh33-elevated-discover-sources",
+      "financial_quantity_type": "awarded_contract_values",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "National Highways Authority of India",
+        "source_landing_page": "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf",
+        "context": {
+          "discovery": {
+            "audit_question": "What EPC award value did NHAI publish for the elevated corridor?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf",
+              "https://nhai.gov.in/"
+            ],
+            "extraction_schema": {
+              "document_type": "nhai_corridor_epc_award",
+              "extraction_goal": "Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/Cr), and compute amount_inr. Record the printed concessionaire/agency in entity_name, and optional length_km, chainages, and corridor_id when printed. Do not use total project outlay as the award.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "es-nh33-elevated-milestones",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find dated NHAI milestones for the elevated corridor",
+      "instructions": "Match the exact Kalimandir–Dimna Chowk–Baliguma corridor in NHAI records. Look for dated contractual, revised and actual milestones. Fingerprint direct official public files using `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit URL and SHA-256. Use PDF p. 30, row 346 of the October 2026 NHAI MIS as a locator, not as evidence of any later development.",
+      "dataset_key": "es-nh33-elevated-milestones",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "National Highways Authority of India",
+        "source_landing_page": "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf",
+        "context": {
+          "discovery": {
+            "audit_question": "Which dates does NHAI document for each milestone, and are they planned, revised or actual?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://nhai.gov.in/nhai/sites/default/files/mix_file/UNDER_CONSTRUCTION_MIS-OCT2026.pdf",
+              "https://nhai.gov.in/"
+            ],
+            "extraction_schema": {
+              "document_type": "nhai_corridor_milestone",
+              "extraction_goal": "Record one dated milestone per row, putting the milestone type and date basis (appointed, scheduled, revised, or documented actual) in label and optional milestone_type/date_basis/corridor_id fields, with the printed entity in entity_name. Never infer completion from a plan.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "milestone_date"
+              ],
+              "numeric_fields": [],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "es-nh33-elevated-project-cost",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find original and revised MoSPI project costs and physical progress",
+      "instructions": "Start with MoSPI's October 2026 Flash Report (PDF p. 114, row 1140, project 618736); use the September 2026 report (PDF p. 117, row 1129) as a dated comparison. Match the named corridor and project identifier on each report. Keep the report month on every row. Fingerprint each retrieved public PDF with `aiwatchdogs fetch-source '<PUBLIC_URL>'` and submit the URL and SHA-256. If a report no longer matches its edition or record, record a source gap; do not substitute a different project.",
+      "dataset_key": "es-nh33-elevated-project-cost",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "Ministry of Statistics and Programme Implementation",
+        "source_landing_page": "https://www.mospi.gov.in/uploads/publications_reports/publications_reports1795599340535_d31dd174-d306-4bed-af38-0f3cfb1750aa_FlashReport_October_2026_%281%29_.pdf",
+        "context": {
+          "discovery": {
+            "audit_question": "What original cost, revised cost and physical progress does MoSPI report for project 618736?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://www.mospi.gov.in/uploads/publications_reports/publications_reports1795599340535_d31dd174-d306-4bed-af38-0f3cfb1750aa_FlashReport_October_2026_%281%29_.pdf",
+              "https://mospi.gov.in/uploads/publications_reports/publications_reports1793778425642_dda4219a-a1f6-4a89-b739-d5732fef465c_Final_FlashReport_September_2026_%281%29.pdf"
+            ],
+            "extraction_schema": {
+              "document_type": "mospi_corridor_cost_progress",
+              "extraction_goal": "Extract project 618736 with separate rows for original cost, revised cost, and cumulative expenditure, citing each row's own distinct verbatim line (so quotes never duplicate). Record project_id 618736, cost type, report month, physical_progress_pct, and target completion in label or optional fields. Keep amount_printed and unit verbatim and compute amount_inr; keep project cost distinct from EPC award.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Dual-model R1 extraction of NHAI EPC award, milestones, and MoSPI project cost and progress",
+      "type": "extract_data",
+      "estimated_tokens": 120000,
+      "estimate_basis": "Stage 2 dual-reading extraction of verified NHAI MIS and MoSPI Flash Report tables"
+    },
+    {
+      "title": "Cross-check NHAI EPC award and dated milestones against MoSPI original/revised costs and expenditure",
+      "type": "cross_check",
+      "estimated_tokens": 180000,
+      "estimate_basis": "Reconcile verified NHAI row 346 and MoSPI project 618736 figures while preserving separate monetary scopes"
+    },
+    {
+      "title": "Locate accessible MoEFCC/NBWL minutes for Dalma wildlife proposal WL/JH/ROAD/530647/2025",
+      "type": "find_sources",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Deferred: parivesh.nic.in currently fails closed with HTTP 403 to automated fetch-source requests"
+    }
+  ]
+}
