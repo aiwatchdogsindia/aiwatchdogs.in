@@ -1,0 +1,260 @@
+{
+  "slug": "jharkhand-nh-toll-and-cag-highways",
+  "priority": 3,
+  "title": "Jharkhand National Highway & Toll Corridor Audits (NH-18 / NH-33 / NH-2)",
+  "summary": "Collects CAG-reported costs, highway delays and toll observations alongside MoRTH progress records for Jharkhand corridors, including Mahulia–Baharagora and Ranchi–Jamshedpur. Reports CAG findings as published, without independently determining toll-rule compliance.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "audit",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Jharkhand (including East Singhbhum NH-18 / NH-33 corridor)",
+  "authority": "Comptroller and Auditor General of India (CAG), NHAI, and MoRTH",
+  "statutory_anchors": [
+    "National Highways Act, 1956",
+    "National Highways Fee (Determination of Rates and Collection) Rules, 2008",
+    "Comptroller and Auditor-General's (Duties, Powers and Conditions of Service) Act, 1971"
+  ],
+  "scope": [
+    "Locating CAG Jharkhand and National Highway audit PDFs covering NH-33/NH-18, NH-2, and state highway projects",
+    "Extracting CAG cost figures, dated delay evidence and dated toll observations as distinct records",
+    "Checking extracted toll amounts, periods and highway cost figures against the cited CAG audit paragraphs, not independently adjudicating toll-rule compliance"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records"
+  ],
+  "sources": [
+    {
+      "name": "CAG of India — Jharkhand Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=Jharkhand"
+    },
+    {
+      "name": "CAG of India — Highway Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=highway"
+    },
+    {
+      "name": "MoRTH — Annual Reports",
+      "publisher": "Ministry of Road Transport and Highways, Government of India",
+      "url": "https://morth.gov.in/annual-report"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "jh-nh-cag-discover-sources",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find CAG highway cost findings",
+      "instructions": "Find English CAG audit PDFs with quantified cost findings on Jharkhand NH-18/NH-33/NH-2 corridors. Fingerprint official URLs with `aiwatchdogs fetch-source '<PDF_URL>'`. Only for PDF links published by CAG on its exact CDN host, use `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`. Submit the URL and SHA-256; no login or CAPTCHA.",
+      "dataset_key": "jh-nh-cag-discover-sources",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (CAG)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=Jharkhand",
+        "context": {
+          "discovery": {
+            "audit_question": "What quantified cost measures does CAG publish for Jharkhand corridors?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=Jharkhand",
+              "https://cag.gov.in/en/audit-report?keywords=highway"
+            ],
+            "extraction_schema": {
+              "document_type": "jh_cag_highway_cost_observations",
+              "extraction_goal": "Record corridor/project, CAG paragraph ref, and cost measure (approved, awarded, revised, or excess) in label or optional fields. Keep amount_printed and unit verbatim and compute amount_inr using the source unit. Never infer an unprinted value or treat it as zero.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            },
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "jh-nh-cag-delay-findings",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find CAG highway delay findings with dated evidence",
+      "instructions": "Find English CAG audit PDFs with delay findings with scheduled and actual milestone dates on Jharkhand NH-18/NH-33/NH-2 corridors. Fingerprint official URLs with `aiwatchdogs fetch-source '<PDF_URL>'`. Only for PDF links published by CAG on its exact CDN host, use `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`. Submit the URL and SHA-256; no login or CAPTCHA.",
+      "dataset_key": "jh-nh-cag-delay-findings",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (CAG)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=Jharkhand",
+        "context": {
+          "discovery": {
+            "audit_question": "What highway milestone delays can be checked from CAG's dated records?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=Jharkhand",
+              "https://cag.gov.in/en/audit-report?keywords=highway"
+            ],
+            "extraction_schema": {
+              "document_type": "jh_cag_highway_delay_observations",
+              "extraction_goal": "Use only CAG paragraphs recording both scheduled_date and actual_date of the same milestone. Record corridor/project, CAG paragraph ref, and milestone in label or optional fields; keep printed dates verbatim and any reported delay separately. Never treat an expected or revised date as actual.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "scheduled_date",
+                "actual_date"
+              ],
+              "numeric_fields": [],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            },
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "jh-nh-cag-toll-findings",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find dated CAG toll collection observations",
+      "instructions": "Find official CAG audit PDFs with quantified Jharkhand toll observations. Fingerprint official URLs with `aiwatchdogs fetch-source '<PDF_URL>'`. Only for PDF links published by CAG on its exact CDN host, use `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`. Submit the URL and SHA-256; no login or CAPTCHA.",
+      "dataset_key": "jh-nh-cag-toll-findings",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (CAG)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=highway",
+        "context": {
+          "discovery": {
+            "audit_question": "What toll figures and observation periods did CAG report for Jharkhand corridors?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=highway",
+              "https://cag.gov.in/en/audit-report?keywords=Jharkhand"
+            ],
+            "extraction_schema": {
+              "document_type": "jh_cag_toll_compliance_observations",
+              "extraction_goal": "Record toll plaza/corridor, CAG paragraph ref, observation_period, and toll measure (excess collection, penalty, or shortfall) in label or optional fields. Keep amount_printed and unit verbatim and compute amount_inr. Require the figure's published observation period (not report date); skip if absent without fabricating dates. Report CAG observations neutrally without deciding compliance.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            },
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "jh-nh-morth-progress",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Find MoRTH highway construction and progress records",
+      "instructions": "Locate MoRTH annual reports or tables with identifiable Jharkhand corridors. Attribute only MoRTH records to this task. Use `aiwatchdogs fetch-source '<PUBLIC_URL>'` to fingerprint each official file and submit its URL and SHA-256. Do not log in or solve CAPTCHAs.",
+      "dataset_key": "jh-nh-morth-progress",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 source discovery and fingerprinting for this record type",
+      "payload": {
+        "official_publisher": "Ministry of Road Transport and Highways, Government of India",
+        "source_landing_page": "https://morth.gov.in/annual-report",
+        "context": {
+          "discovery": {
+            "audit_question": "What planned, awarded or completed corridor lengths does MoRTH report for each period?",
+            "preferred_formats": [
+              "pdf",
+              "csv",
+              "json"
+            ],
+            "max_sources": 3,
+            "seed_urls": [
+              "https://morth.gov.in/annual-report"
+            ],
+            "allowed_domains": [
+              "morth.gov.in",
+              "www.morth.gov.in",
+              "morth.nic.in"
+            ],
+            "extraction_schema": {
+              "document_type": "jh_morth_highway_progress_records",
+              "extraction_goal": "Extract published corridor length in reported_length_km, recording corridor name, reporting period, and progress measure (planned, awarded, or completed) in label or optional fields. Capture dated milestones or delays when published. Do not turn statewide totals into corridor figures.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "reported_length_km"
+              ],
+              "numeric_fields": [
+                "reported_length_km"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Extract Jharkhand highway costs, delay dates, toll observations and progress",
+      "type": "extract_data",
+      "estimated_tokens": 120000,
+      "estimate_basis": "Stage 2 dual-reading extraction of CAG and MoRTH highway audit tables"
+    },
+    {
+      "title": "Cross-check toll amounts, observation periods and delays against cited CAG paragraphs",
+      "type": "cross_check",
+      "estimated_tokens": 180000,
+      "estimate_basis": "Check published evidence against the original paragraphs; flag missing context rather than infer rule compliance"
+    }
+  ]
+}
