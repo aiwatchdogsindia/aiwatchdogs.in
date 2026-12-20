@@ -12,27 +12,27 @@
   "reports_excluded_state_mistag": 2,
   "reports_unreadable_or_dup": 3,
   "reports_skipped_hindi_dup": 1,
-  "pages_used": 7085,
-  "blocks": 17203,
+  "pages_used": 7055,
+  "blocks": 20087,
   "tasks": 10000,
   "by_year": {
     "2024": {
       "reports": 5,
       "pages": 749,
-      "blocks": 1676,
-      "tasks": 1030
+      "blocks": 2236,
+      "tasks": 1134
     },
     "2025": {
       "reports": 33,
-      "pages": 5473,
-      "blocks": 13471,
-      "tasks": 7676
+      "pages": 5450,
+      "blocks": 15631,
+      "tasks": 7581
     },
     "2026": {
       "reports": 6,
-      "pages": 863,
-      "blocks": 2056,
-      "tasks": 1294
+      "pages": 856,
+      "blocks": 2220,
+      "tasks": 1285
     }
   },
   "dry_run": {

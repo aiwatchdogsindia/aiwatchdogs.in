@@ -107,7 +107,10 @@ static FURNITURE_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .expect("valid"),
         Regex::new(r"^(?:Major|Head|Major\s+Head)$").expect("valid"),
         Regex::new(r"^Actual\s+\d{4}-\d{4}\W*\s+Budget\s+\d{4}-\d{4}").expect("valid"),
-        Regex::new(r"^(?:Plan\s+Non-Plan\s+Total|Revenue\s+Capital\s+Total)\b").expect("valid"),
+        Regex::new(
+            r"^(?:(?:Major\s+)?Head\s+)?(?:Plan\s+Non-Plan\s+Total|Revenue\s+Capital\s+Total)\b",
+        )
+        .expect("valid"),
         Regex::new(r"^\d{1,4}$").expect("valid"),
     ]
 });
@@ -255,6 +258,29 @@ const BENIGN_REVISED: &[&str] = &[
 
 fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn detect_subcolumns(line: &str) -> Option<[&'static str; 3]> {
+    let tokens: Vec<&str> = line.split_whitespace().take(5).collect();
+    let rest = if tokens.len() >= 2
+        && tokens[0].eq_ignore_ascii_case("major")
+        && tokens[1].eq_ignore_ascii_case("head")
+    {
+        &tokens[2..]
+    } else if !tokens.is_empty() && tokens[0].eq_ignore_ascii_case("head") {
+        &tokens[1..]
+    } else {
+        &tokens[..]
+    };
+    if rest.len() >= 3 {
+        if rest[..3] == SUBCOLUMNS_OLD {
+            return Some(SUBCOLUMNS_OLD);
+        }
+        if rest[..3] == SUBCOLUMNS_NEW {
+            return Some(SUBCOLUMNS_NEW);
+        }
+    }
+    None
 }
 
 fn is_page_furniture(text: &str) -> bool {
@@ -857,9 +883,7 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
             }
             if await_department {
                 let candidate_dept = collapse_ws(line);
-                let head3: Vec<&str> = candidate_dept.split_whitespace().take(3).collect();
-                let is_subcol =
-                    head3.as_slice() == SUBCOLUMNS_OLD || head3.as_slice() == SUBCOLUMNS_NEW;
+                let is_subcol = detect_subcolumns(&candidate_dept).is_some();
                 let has_seg_vals = split_segments(&candidate_dept)
                     .iter()
                     .any(|(_, vals)| vals.is_some());
@@ -883,12 +907,7 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
                 }
             }
             if doc.subcolumns.is_none() {
-                let head: Vec<&str> = line.split_whitespace().take(3).collect();
-                if head.as_slice() == SUBCOLUMNS_OLD {
-                    doc.subcolumns = Some(SUBCOLUMNS_OLD);
-                } else if head.as_slice() == SUBCOLUMNS_NEW {
-                    doc.subcolumns = Some(SUBCOLUMNS_NEW);
-                }
+                doc.subcolumns = detect_subcolumns(line);
             }
             let by_major_head = doc.subcolumns == Some(SUBCOLUMNS_OLD);
             for (seg_idx, (label_tokens, value_tokens)) in
@@ -3809,5 +3828,88 @@ mod tests {
             json!(false)
         );
         assert_eq!(out.leads[0].anomaly_metrics["actual_printed"], json!(true));
+    }
+
+    #[test]
+    fn ub1_detects_major_head_prefixed_plan_nonplan_subcolumns_from_pdftotext_layout() {
+        let est = [
+            "Notes on Demands for Grants, 2015-2016",
+            "MINISTRY OF AGRICULTURE",
+            "DEMAND NO. 2",
+            "Department of Agricultural Research and Education",
+            "(In crores of Rupees)",
+            "Actual 2013-2014 Budget 2014-2015 Revised 2014-2015 Budget 2015-2016",
+            "Major",
+            "Head Plan Non-Plan Total Plan Non-Plan Total Plan Non-Plan Total Plan Non-Plan Total",
+            "2. Crop Husbandry",
+            "2.02 Other Programmes of Crop Husbandry",
+            "2.02.01 Crop Science 2415 375.00 682.93 1057.93 458.00 737.04 1195.04 369.35 712.11 1081.46 556.00 778.59 1334.59",
+            "Grand Total 375.00 682.93 1057.93 458.00 737.04 1195.04 369.35 712.11 1081.46 556.00 778.59 1334.59",
+        ]
+        .join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2016-2017",
+            "MINISTRY OF AGRICULTURE AND FARMERS WELFARE",
+            "DEMAND NO. 2",
+            "Department of Agricultural Research and Education",
+            "(In crores of Rupees)",
+            "Actual 2014-2015 Budget 2015-2016 Revised 2015-2016 Budget 2016-2017",
+            "Major Head Plan Non-Plan Total Plan Non-Plan Total Plan Non-Plan Total Plan Non-Plan Total",
+            "8. Crop Husbandry",
+            "8.02 Other Programmes of Crop Husbandry",
+            "8.02.01 Crop Science 2415 380.10 712.11 1092.21 556.00 778.59 1334.59 485.00 778.05 1263.05 ... ... ...",
+            "Grand Total 380.10 712.11 1092.21 556.00 778.59 1334.59 485.00 778.05 1263.05 ... ... ...",
+        ]
+        .join("\n");
+        assert_eq!(
+            detect_subcolumns("Head Plan Non-Plan Total Plan Non-Plan Total"),
+            Some(SUBCOLUMNS_OLD)
+        );
+        assert_eq!(
+            detect_subcolumns("Major Head Plan Non-Plan Total"),
+            Some(SUBCOLUMNS_OLD)
+        );
+        assert!(is_page_furniture(
+            "Head      Plan            Non-Plan          Total"
+        ));
+
+        let est_sha = "a".repeat(64);
+        let sec_sha = "b".repeat(64);
+        let r1: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": est,
+            "document": "primary",
+            "observed_sha256": est_sha
+        }))
+        .expect("r1");
+        let r2: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": act,
+            "document": "secondary",
+            "secondary_sha256": sec_sha
+        }))
+        .expect("r2");
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://www.indiabudget.gov.in/budget2015-2016/ub2015-16/eb/sbe2.pdf",
+            "secondary_url": "https://www.indiabudget.gov.in/budget2016-2017/ub2016-17/eb/sbe2.pdf",
+            "expected_sha256": est_sha,
+            "secondary_expected_sha256": sec_sha,
+            "union_budget": {
+                "financial_year": "2014-15",
+                "estimates_document": {"budget": "2015-16", "demand_no": 2},
+                "actuals_document": {"budget": "2016-17", "demand_no": 2},
+                "lines": [{
+                    "key": "2.02.01",
+                    "estimates": [{"number": "2.02.01", "name": "Crop Husbandry > Other Programmes of Crop Husbandry > Crop Science"}],
+                    "actuals": [{"number": "8.02.01", "name": "Crop Husbandry > Other Programmes of Crop Husbandry > Crop Science"}],
+                    "link": "name+figure"
+                }]
+            }
+        }))
+        .expect("ub1 ctx");
+        let out = run_ub1(&[r1, r2], &ctx).expect("run_ub1");
+        assert_eq!(out.unevaluable_count, 0, "meta={:?}", out.engine_meta);
+        assert_eq!(out.cleared_count, 1, "unspent is 8.6% < 10% threshold");
+        assert!(out.leads.is_empty());
     }
 }

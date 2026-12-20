@@ -23,8 +23,8 @@ Implemented in [`crates/aiwatchdogs-engines/src/one_road_two_bills.rs`](../../cr
 ## Coverage
 
 - **Reports audited:** 44 of 53 Union listings
-- **Pages read:** 7,085
-- **Non-overlapping blocks:** 17,203
+- **Pages read:** 7,055
+- **Non-overlapping blocks:** 20,087
 - **Swarm tasks:** 10,000
 - **Document index:** [`documents.csv`](./documents.csv)
 - **Coverage JSON:** [`coverage.json`](./coverage.json)
