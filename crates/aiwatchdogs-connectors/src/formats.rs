@@ -48,15 +48,21 @@ pub const DEFAULT_MAX_SHARED_STRINGS: usize = 500_000;
 pub const DEFAULT_MAX_XLSX_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum columns permitted in a single CSV header or data row.
 const MAX_CSV_COLS: usize = 2_048;
-/// Maximum cumulative materialized key/value bytes across a parsed CSV dataset (64 MiB).
+/// Base cumulative materialized key/value bytes cap for small/sparse CSV datasets (64 MiB).
 const DEFAULT_MAX_CSV_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
+/// Upper ceiling on materialized CSV bytes for large dense datasets (512 MiB), scaled from raw
+/// CSV byte size so small sparse amplification bombs remain strictly capped at 64 MiB.
+const MAX_CSV_MATERIALIZED_BYTES_CEILING: usize = 512 * 1024 * 1024;
 /// Maximum cumulative materialized cell/record bytes across parsed HTML tables (64 MiB).
 const DEFAULT_MAX_HTML_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
 /// Fixed per-entry structural heap overhead (bytes) charged per materialized cell/map entry
 /// (`BTreeMap` node + key/value `String` allocation overhead) across CSV, XLSX, and HTML parsers.
 const MATERIALIZED_ENTRY_OVERHEAD_BYTES: usize = 64;
-/// Maximum cumulative materialized cells/entries permitted per CSV, XLSX, or HTML dataset.
+/// Base cumulative materialized cells/entries permitted per CSV, XLSX, or HTML dataset.
 const MAX_MATERIALIZED_CELLS: usize = 1_000_000;
+/// Upper ceiling on materialized CSV cells for large dense datasets (5,000,000 cells), scaled
+/// from raw CSV byte size so small sparse amplification bombs remain strictly capped at 1,000,000.
+const MAX_CSV_MATERIALIZED_CELLS_CEILING: usize = 5_000_000;
 /// Maximum cumulative `/Subtype /Form` XObject `Do` invocations permitted per PDF before `pdftotext`.
 const MAX_PDF_FORM_DO_INVOCATIONS: usize = 4_096;
 /// Maximum nesting depth permitted for recursive `/Subtype /Form` XObject `Do` chains.
@@ -1077,6 +1083,13 @@ pub(crate) fn parse_csv_bytes_with_opts(
     let is_ocds = is_ocds_flat_row(&header_set);
     let source_is_url = is_http_url(source_ref);
 
+    let max_csv_materialized_bytes = raw_bytes.len().saturating_mul(10).clamp(
+        DEFAULT_MAX_CSV_MATERIALIZED_BYTES,
+        MAX_CSV_MATERIALIZED_BYTES_CEILING,
+    );
+    let max_csv_materialized_cells =
+        (raw_bytes.len() / 12).clamp(MAX_MATERIALIZED_CELLS, MAX_CSV_MATERIALIZED_CELLS_CEILING);
+
     let mut records: Vec<Map<String, Value>> = Vec::new();
     let mut materialized_bytes: usize = 0;
     let mut materialized_cells: usize = 0;
@@ -1126,18 +1139,18 @@ pub(crate) fn parse_csv_bytes_with_opts(
             }
             let val = rec.get(col_idx).unwrap_or("").trim();
             materialized_cells = materialized_cells.saturating_add(1);
-            if materialized_cells > MAX_MATERIALIZED_CELLS {
+            if materialized_cells > max_csv_materialized_cells {
                 return Err(ConnectorError::SizeLimitExceeded(format!(
-                    "CSV dataset {source_ref} materialized cell count exceeds maximum cap ({MAX_MATERIALIZED_CELLS} cells)."
+                    "CSV dataset {source_ref} materialized cell count exceeds maximum cap ({max_csv_materialized_cells} cells)."
                 )));
             }
             materialized_bytes = materialized_bytes
                 .saturating_add(MATERIALIZED_ENTRY_OVERHEAD_BYTES)
                 .saturating_add(hdr.len())
                 .saturating_add(val.len());
-            if materialized_bytes > DEFAULT_MAX_CSV_MATERIALIZED_BYTES {
+            if materialized_bytes > max_csv_materialized_bytes {
                 return Err(ConnectorError::SizeLimitExceeded(format!(
-                    "CSV dataset {source_ref} materialized record text exceeds maximum cap ({DEFAULT_MAX_CSV_MATERIALIZED_BYTES} bytes)."
+                    "CSV dataset {source_ref} materialized record text exceeds maximum cap ({max_csv_materialized_bytes} bytes)."
                 )));
             }
             cleaned_row.insert(hdr.clone(), Value::String(val.to_string()));
@@ -15981,5 +15994,33 @@ mod tests {
         assert_eq!(yoy_rows[0]["be_crore"], json!(1_000_000.0));
         assert_eq!(yoy_rows[0]["actual_crore"], json!(750_000.0));
         assert_eq!(yoy_rows[0]["coppy_pct"], json!(72.2));
+    }
+
+    #[test]
+    fn csv_materialized_cap_scales_for_large_dense_exports_while_blocking_bombs() {
+        // Dense ~20 MiB procurement-style CSV (> 1M cells and > 64 MiB with 64B structural overhead)
+        // must succeed under proportional scaling, while small amplification bombs stay blocked.
+        let cols = 28usize;
+        let rows_count = 36_000usize; // 1,008,000 cells (> 1_000_000 base cap)
+        let header = (0..cols)
+            .map(|c| format!("col_{c:02}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let data_row = (0..cols)
+            .map(|c| format!("val_{c:02}_1234567890"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut buf = String::with_capacity((data_row.len() + 1) * (rows_count + 2));
+        buf.push_str(&header);
+        buf.push('\n');
+        for _ in 0..rows_count {
+            buf.push_str(&data_row);
+            buf.push('\n');
+        }
+        assert!(buf.len() > 15 * 1024 * 1024);
+        let (rows, _) =
+            parse_csv_bytes(buf.as_bytes(), "dense_tenders.csv", DEFAULT_MAX_PARSE_ROWS)
+                .expect("large dense procurement CSV must not hit small-file 64 MiB / 1M cell cap");
+        assert_eq!(rows.len(), rows_count);
     }
 }

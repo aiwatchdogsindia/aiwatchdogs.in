@@ -58,11 +58,27 @@ static LEGACY_PARA_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 
-// Real CAG numbered audit section heading format
+// Real CAG numbered audit section heading format (2-, 3-, or 4-level numbering, e.g. 3.4, 3.4.3, 3.4.3.3)
 static NUMBERED_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*(\d+\.\d+(?:\.\d+)?)[ \t]+([A-Z][^\n]{12,130})$")
+    Regex::new(r"(?m)^[ \t]*(\d+\.\d+(?:\.\d+){0,2})[ \t]+([A-Z][^\n]{12,130})$")
         .expect("valid static regex")
 });
+
+// Chapter header marking transition into a different chapter (must not match running same-chapter page headers).
+static CHAPTER_BOUNDARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[ \t]*Chapter[ \t]*(?:[-–:][ \t]*|[ \t]+)(\d{1,2})(?:[ \t]*[-–:][ \t]*|[ \t]{2,})[A-Z]")
+        .expect("valid static regex")
+});
+
+// Standalone Appendix / Annexure / Recommendations section boundary preventing cross-section bleed.
+static SECTION_END_BOUNDARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*(?:Appendix|Annexure)[ \t]*[-–:]?[ \t]*(?:\d+(?:\.\d+)*(?:\s*\([a-z0-9]+\))?|[IVX]+|[A-Z])[ \t]*$|^[ \t]*Recommendations[ \t]*:?[ \t]*$",
+    )
+    .expect("valid static regex")
+});
+
+const MAX_CAG_SECTION_SCAN_BYTES: usize = 16_000;
 
 // Prefer compound units before their shorter prefixes.
 static RUPEE_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -3036,6 +3052,12 @@ fn extract_paras_from_pages(
             if first_n <= 0 || first_n > 25 || second_n > 60 {
                 return None;
             }
+            for sub in parts {
+                let n = sub.parse::<i32>().ok()?;
+                if !(0..=60).contains(&n) {
+                    return None;
+                }
+            }
             if UNIT_FALSE_POS_RE.is_match(&heading) || TOC_LINE_RE.is_match(&heading) {
                 return None;
             }
@@ -3074,12 +3096,38 @@ fn extract_paras_from_pages(
             .get(i + 1)
             .map(|m| m.start)
             .unwrap_or(full_text.len());
-        let mut end = next_start.min(start + 3000);
+        let mut end = next_start.min(start.saturating_add(MAX_CAG_SECTION_SCAN_BYTES));
         while end < full_text.len() && !full_text.is_char_boundary(end) {
             end -= 1;
         }
-        let snippet = full_text[start..end].trim();
         let body_start = hm.end.min(end);
+        let section_chapter = hm
+            .sec_num
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<i32>().ok());
+        if body_start < end {
+            let tail = &full_text[body_start..end];
+            let mut boundary_rel = tail.len();
+            if let Some(m) = SECTION_END_BOUNDARY_RE.find(tail) {
+                boundary_rel = boundary_rel.min(m.start());
+            }
+            if let Some(ch) = section_chapter {
+                for caps in CHAPTER_BOUNDARY_RE.captures_iter(tail) {
+                    if let (Some(full_m), Some(num_m)) = (caps.get(0), caps.get(1)) {
+                        if full_m.start() >= boundary_rel {
+                            break;
+                        }
+                        if num_m.as_str().parse::<i32>().ok() != Some(ch) {
+                            boundary_rel = full_m.start();
+                            break;
+                        }
+                    }
+                }
+            }
+            end = body_start + boundary_rel;
+        }
+        let snippet = full_text[start..end].trim();
         let lower_snip = snippet.to_lowercase();
         let lower_heading = hm.heading.to_lowercase();
 
@@ -5676,6 +5724,57 @@ mod tests {
             out_dt.leads[0].summary.contains("2.33 yr(s) pending"),
             "summary: {}",
             out_dt.leads[0].summary
+        );
+    }
+
+    #[test]
+    fn m6_extracts_four_level_and_multipage_cag_sections_without_cross_chapter_bleed() {
+        let padding =
+            "Detailed audit scrutiny of procurement milestones and delivery records. ".repeat(60);
+        let raw_pages = vec![
+            rec(json!({
+                "page": 51,
+                "raw_text": format!(
+                    "3.4.3.3 Additional expenditure on procurement of PPE kits\n{padding}\n\
+                     Chapter - 3: Healthcare Services\n\
+                     In the instant case, the State Government met the additional cost of ₹1.54 crore, which resulted in undue benefit to the supplier.\n\
+                     KSMSCL paid IGST of ₹4.09 crore against ₹3.06 crore payable resulting in excess payment of IGST of ₹1.03 crore."
+                )
+            })),
+            rec(json!({
+                "page": 96,
+                "raw_text": format!(
+                    "4.5.6 Bio-Medical Equipment Maintenance Project\n{padding}\n\
+                     Recommendations\n\
+                     Chapter 5: Healthcare Infrastructure\n\
+                     Six constructed hospital buildings remained unused, resulting in unfruitful expenditure of ₹228.36 crore."
+                )
+            })),
+            rec(json!({
+                "page": 103,
+                "raw_text": format!(
+                    "5.6 Infrastructure not put to use appropriately in the health\n{padding}\n\
+                     The non-utilisation of the buildings resulted in unfruitful expenditure of ₹228.36 crore and non-availability of specialized services."
+                )
+            })),
+        ];
+        let out = run_m6(&raw_pages, &Context::new()).expect("m6 4-level & multi-page");
+        let para_ids: Vec<&str> = out
+            .leads
+            .iter()
+            .filter_map(|l| l.anomaly_metrics.get("para_id").and_then(Value::as_str))
+            .collect();
+        assert!(
+            para_ids.contains(&"Para 3.4.3.3"),
+            "4-level CAG sub-paragraph must be extracted: {para_ids:?}"
+        );
+        assert!(
+            para_ids.contains(&"Para 5.6"),
+            "long multi-page CAG section must be extracted: {para_ids:?}"
+        );
+        assert!(
+            !para_ids.contains(&"Para 4.5.6"),
+            "Chapter 5 overview must not bleed into Chapter 4 final section 4.5.6: {para_ids:?}"
         );
     }
 }
