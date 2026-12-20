@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod common;
+use common::EnvGuard;
+
 use aiwatchdogs_core::safety::{compute_sha256, compute_token_digest};
 use aiwatchdogs_hub::db::{utc_now_iso, DbValue};
 use aiwatchdogs_hub::{create_hub, HubConfig};
@@ -7,51 +10,8 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
-use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
 use tower::ServiceExt;
-
-/// B-TEST-4: RAII guard ensuring env mutations are serialized and always restored on drop/panic.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn lock() -> Self {
-        Self {
-            _lock: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
-            saved: Vec::new(),
-        }
-    }
-
-    fn set(&mut self, key: &str, val: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::set_var(key, val);
-    }
-
-    fn remove(&mut self, key: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::remove_var(key);
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (k, prev) in self.saved.drain(..).rev() {
-            match prev {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
-            }
-        }
-    }
-}
 
 async fn post_json_with_headers(
     app: &Router,
@@ -171,7 +131,7 @@ fn write_mini_project(dir: &std::path::Path, slug: &str) {
 
 #[tokio::test]
 async fn legacy_unsalted_token_authenticates_and_upgrades_on_reconnect() {
-    let mut env_guard = EnvGuard::lock();
+    let mut env_guard = EnvGuard::write().await;
     env_guard.set(
         "AIWATCHDOGS_TOKEN_PEPPER",
         "test-pepper-legacy-token-auth-0123456789abcdef",
@@ -435,7 +395,7 @@ fn write_mini_r1_project(dir: &std::path::Path, slug: &str, expected_sha: &str) 
 #[tokio::test]
 async fn strict_production_migration_mode_unblocks_legacy_uuid_tokens_and_r1_submit_without_usage()
 {
-    let mut env_guard = EnvGuard::lock();
+    let mut env_guard = EnvGuard::write().await;
     env_guard.set("VERCEL", "1");
     env_guard.set("VERCEL_ENV", "production");
     env_guard.set("AIWATCHDOGS_ALLOW_EPHEMERAL_SQLITE", "1");
@@ -700,7 +660,7 @@ async fn strict_production_migration_mode_unblocks_legacy_uuid_tokens_and_r1_sub
 
 #[tokio::test]
 async fn issue_192_bearer_routes_bodyless_rotate_recovery_and_admin_reset() {
-    let mut env_guard = EnvGuard::lock();
+    let mut env_guard = EnvGuard::write().await;
     let admin_secret = "test-admin-secret-issue-192-0123456789abcdef";
     env_guard.set(
         "AIWATCHDOGS_TOKEN_PEPPER",
@@ -1078,7 +1038,7 @@ async fn issue_192_bearer_routes_bodyless_rotate_recovery_and_admin_reset() {
 
 #[tokio::test]
 async fn issue_192_previous_pepper_fallback_authenticates_and_rehashes_in_place() {
-    let mut env_guard = EnvGuard::lock();
+    let mut env_guard = EnvGuard::write().await;
     let old_pepper = "old-rotated-pepper-issue-192-0123456789abcdef";
     let new_pepper = "new-current-pepper-issue-192-fedcba9876543210";
     env_guard.set("VERCEL", "1");
@@ -1209,4 +1169,12 @@ async fn issue_192_previous_pepper_fallback_authenticates_and_rehashes_in_place(
     );
 
     drop(env_guard);
+}
+
+#[test]
+fn meta_every_test_in_file_holds_env_lock() {
+    common::assert_every_test_holds_env_lock(
+        include_str!("legacy_token_auth.rs"),
+        "legacy_token_auth.rs",
+    );
 }

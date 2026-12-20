@@ -1672,6 +1672,7 @@ mod tests {
 
     #[test]
     fn maps_unknown_release_reasons_to_other() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         assert_eq!(
             map_protocol_release_reason("digest_mismatch"),
             "source_integrity_failed"
@@ -1686,6 +1687,7 @@ mod tests {
 
     #[test]
     fn docd_new_n7_n9_preserves_network_timeout_interrupted_and_budget_reasons() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         assert_eq!(
             map_protocol_release_reason("network_error"),
             "network_error"
@@ -1700,6 +1702,7 @@ mod tests {
 
     #[test]
     fn scrubs_local_prefixes_recursively() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let prefixes = vec![
             "/tmp/csc-work/inputs/primary-source".to_string(),
             "/tmp/csc-work/inputs".to_string(),
@@ -1718,6 +1721,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn staged_file_rejects_symlink() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = TempDir::new().expect("tmp");
         let secret = tmp.path().join("outside.txt");
         fs::write(&secret, b"secret-data").expect("write");
@@ -1734,6 +1738,7 @@ mod tests {
 
     #[test]
     fn cl22_scrub_local_path_pairs_maps_primary_and_secondary_independently() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let pairs = vec![
             (
                 "/tmp/csc/inputs/secondary-source".to_string(),
@@ -1855,6 +1860,7 @@ mod tests {
 
     #[test]
     fn audit_05_protocol_loader_context_enforces_cp11_and_ub1_gating() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         // 1. Foreign methodology blocks injected into an M1 payload MUST be stripped even when
         //    payload omits `methodology_code` (methodology comes from task/unit.stage = "M1").
         let m1_payload = json!({
@@ -1906,6 +1912,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn audit_23_protocol_exec_rejects_trailing_slash_symlink_inputs_dir() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         let tmp = TempDir::new().expect("tmp");
         let real_inputs = tmp.path().join("real_inputs");
         fs::create_dir_all(&real_inputs).expect("mkdir");
@@ -1957,6 +1964,7 @@ mod tests {
 
     #[test]
     fn protocol_task_binds_project_role_target_and_source_across_claim_representations() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let sha = "ab".repeat(32);
         let unit = json!({"id":"unit-1","project":"alpha","program":"M1","kind":"verify",
             "inputs":[{"name":"primary-source","sha256":sha,"url":"https://example.org/data.csv"}],
@@ -2154,6 +2162,7 @@ TND-2025-006,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,202
     #[cfg(unix)]
     #[tokio::test]
     async fn audit_44_staged_fifo_rejected_without_blocking_and_private_stage_scrubbed() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         let tmp = TempDir::new().expect("tmp");
         let inputs = tmp.path().join("inputs");
         fs::create_dir_all(&inputs).unwrap();
@@ -2239,6 +2248,7 @@ TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,202
 
     #[test]
     fn wave2_vb2_awd_l22_release_notes_scrub_local_paths_before_whisper_truncation() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         // 1. Local path straddling char 480 must be scrubbed cleanly instead of leaking a truncated prefix
         let local_prefix = "/tmp/aiw-staged-secret-dir/inputs/primary-source.pdf";
         let repl_url = "https://data.gov.in/official/very/long/canonical/path/document-2025.pdf";
@@ -2277,6 +2287,7 @@ TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,202
 
     #[test]
     fn protocol_task_preserves_unit_payload_context_inputs_and_rejects_conflicts() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let sha = "a".repeat(64);
         // 1. Blank task.payload retrieval_url must not clobber populated unit.payload URL;
         //    partial task.payload.context must merge with unit.payload.context;
@@ -2341,6 +2352,7 @@ TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,202
 
     #[tokio::test]
     async fn staged_only_secondary_source_fails_closed_when_missing_or_mismatched() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         let tmp = tempfile::tempdir().unwrap();
         let inputs = tmp.path().join("inputs");
         std::fs::create_dir_all(&inputs).unwrap();

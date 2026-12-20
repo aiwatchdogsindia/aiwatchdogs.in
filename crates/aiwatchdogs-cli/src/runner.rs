@@ -8870,6 +8870,7 @@ mod tests {
 
     #[tokio::test]
     async fn release_confirmation_requires_a_matching_terminal_result() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{http::StatusCode, response::IntoResponse, routing::post, Router};
         use tokio::net::TcpListener;
         let app = Router::new().route(
@@ -8970,6 +8971,7 @@ mod tests {
 
     #[test]
     fn usage_acknowledgement_differentiates_legacy_partial_and_unconfirmed() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let ack = |status, body: Value| {
             HubResponse {
                 status,
@@ -8998,6 +9000,7 @@ mod tests {
 
     #[tokio::test]
     async fn targeted_claim_checks_the_lease_and_returned_task_before_execution() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{http::StatusCode, routing::post, Json, Router};
 
         let releases = Arc::new(Mutex::new(Vec::new()));
@@ -9173,6 +9176,7 @@ mod tests {
 
     #[tokio::test]
     async fn lease_confirmation_submit_keeps_unacknowledged_task() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         let tmp = tempfile::TempDir::new().unwrap();
         let (runner, server) = confirmation_runner(tmp.path()).await;
         for id in UNCONFIRMED_SUBMIT_LEASES.into_iter().chain([
@@ -9248,6 +9252,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_defers_to_active_owners_across_duplicate_notes() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         for manual in [true, false] {
             let tmp = tempfile::TempDir::new().unwrap();
             let (runner, server) = confirmation_runner(tmp.path()).await;
@@ -9276,6 +9281,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_preserves_same_handle_foreign_hub_notes() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         let tmp = tempfile::TempDir::new().unwrap();
         let (runner, server) = confirmation_runner(tmp.path()).await;
         runner.note_lease("lse-same", Some("2099-12-01T00:00:00Z"));
@@ -9304,6 +9310,7 @@ mod tests {
 
     #[tokio::test]
     async fn lease_confirmation_heartbeat_preserves_previous_expiry_until_acknowledged() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         let tmp = tempfile::TempDir::new().unwrap();
         let (runner, server) = confirmation_runner(tmp.path()).await;
         // Valid RFC 3339 timestamps (even in the past under local clock skew) and explicit JSON
@@ -9343,6 +9350,7 @@ mod tests {
 
     #[tokio::test]
     async fn recover_interrupted_lease_prunes_expired_403_422_and_keeps_unexpired_or_404() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
         use tokio::net::TcpListener;
 
@@ -9447,6 +9455,7 @@ mod tests {
 
     #[tokio::test]
     async fn execute_task_with_cancel_retries_idempotent_submit_on_invalid_response() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{
             extract::State, http::HeaderMap, response::IntoResponse, routing::post, Json, Router,
         };
@@ -9602,6 +9611,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_loop_interrupt_disconnects_with_release_leases_false_when_release_confirmed() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{
             extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
         };
@@ -9729,6 +9739,7 @@ mod tests {
 
     #[test]
     fn reporting_cutoff_ist_window_accepts_late_utc_timestamps_and_rejects_future() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         // 2026-12-13T19:00:00Z is 2026-12-14 00:30:00 IST (18:30-23:59 UTC window).
         let now = DateTime::parse_from_rfc3339("2026-12-13T19:00:00Z")
             .unwrap()
@@ -9758,6 +9769,7 @@ mod tests {
 
     #[test]
     fn reporting_cutoff_matches_the_engine_and_honors_saved_task_dates() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         for bad in [
             "2025-01-01Tbad",
             "2025-01-01T34:65:00",
@@ -9804,6 +9816,7 @@ mod tests {
 
     #[test]
     fn build_task_context_strips_forbidden_keys_and_clamps_limits() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let payload = json!({
             "jurisdiction": "Kerala",
             "fiscal_year": "2025-26",
@@ -9837,6 +9850,7 @@ mod tests {
 
     #[test]
     fn nested_metric_cli_checks_both_sides_and_preserves_array_positions() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let lead = AuditLead {
             monetary_exposure_inr: 100.0,
             anomaly_metrics: json!({"total":100,"lots":[{"amount":80},{"amount":20}]})
@@ -9870,6 +9884,7 @@ mod tests {
 
     #[test]
     fn compare_complete_metric_set_catches_fabricated_extra_critical_key() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut lead = AuditLead {
             monetary_exposure_inr: 1_000_000.0,
             ..AuditLead::default()
@@ -9901,6 +9916,7 @@ mod tests {
 
     #[test]
     fn sanitize_whisper_scrubs_pii_and_clamps_length() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let long = format!("Call 9876543210 about {}", "a ".repeat(400));
         let clean = sanitize_whisper(Some(&long), "Fallback", MAX_WHISPER_CHARS);
         assert!(!clean.contains("9876543210"));
@@ -9916,6 +9932,7 @@ mod tests {
 
     #[test]
     fn pid_is_alive_checks_self_and_start_time_mismatch() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let own_pid = std::process::id();
         assert!(pid_is_alive(own_pid, None, None));
         if let Some(st) = pid_start_time(own_pid) {
@@ -9927,6 +9944,7 @@ mod tests {
 
     #[test]
     fn extract_target_ref_prefers_pdf_retrieval_url_over_landing_page_source_url() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let payload = json!({
             "finding": {
                 "source_url": "https://www.indiabudget.gov.in/",
@@ -9964,6 +9982,7 @@ mod tests {
 
     #[test]
     fn derive_fallback_urls_synthesizes_indiabudget_archive_rollover() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let payload = json!({
             "archive_url": "https://www.indiabudget.gov.in/budget2026-27/doc/eb/sbe87.pdf",
             "context": {
@@ -9996,6 +10015,7 @@ mod tests {
 
     #[test]
     fn b_bug_8_is_expired_iso_and_pid_is_alive_fail_safe() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         // Missing, empty, and unparsable timestamps fail safe as expired
         assert!(is_expired_iso(None));
         assert!(is_expired_iso(Some("")));
@@ -10047,6 +10067,7 @@ mod tests {
 
     #[test]
     fn b_bug_2_runner_retry_after_rejects_negative_and_parses_http_date() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut hdrs = HeaderMap::new();
         hdrs.insert("retry-after", HeaderValue::from_static("-10"));
         assert_eq!(parse_retry_after_header(&hdrs), None);
@@ -10067,6 +10088,7 @@ mod tests {
 
     #[test]
     fn d17_detect_inline_demo_sample_detects_badges_and_flags() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut p1 = Map::new();
         p1.insert("is_demo_sample".into(), json!(true));
         assert!(detect_inline_demo_sample(&p1, &[], "[]"));
@@ -10093,6 +10115,7 @@ mod tests {
 
     #[test]
     fn d49_env_only_runner_attaches_persistent_spend_ledger() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut cfg = AgentConfig::new("env_runner_test", "https://aiwatchdogs.in");
         cfg.api_token = "awd_env_only_test_token_12345".to_string();
         let runner = AgentRunner::new(
@@ -10112,6 +10135,7 @@ mod tests {
     #[tokio::test]
     async fn d15_d17_d74_anomaly_scan_refuses_partial_cleared_and_propagates_demo_and_plain_fields()
     {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::extract::State;
         use axum::routing::post;
         use axum::Router;
@@ -10255,6 +10279,7 @@ mod tests {
 
     #[test]
     fn peer_versions_consider_all_provenance_and_ignore_empty_placeholders() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let current = get_engine_script_hash("M1", &Map::new()).unwrap();
         let stale = "a".repeat(64);
         let ruleset = local_ruleset_version("M1").unwrap();
@@ -10283,6 +10308,7 @@ mod tests {
 
     #[test]
     fn peer_versions_strict_match_does_not_hide_conflicting_hash_aliases() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let lead = AuditLead {
             methodology_code: "M1".to_string(),
             entity_name: "Works".into(),
@@ -10315,6 +10341,7 @@ mod tests {
 
     #[test]
     fn fp2_fp4_user_agent_and_finding_version_mismatch_checks_script_hash() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.0");
         assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.8.0");
 
@@ -10363,6 +10390,7 @@ mod tests {
 
     #[test]
     fn f007_secondary_document_pages_ub1_only_and_citation_roles_preserved() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let non_ub1_payload: Map<String, Value> = serde_json::from_value(json!({
             "methodology_code": "P1",
             "secondary_url": "https://example.gov.in/secondary.pdf",
@@ -10454,6 +10482,7 @@ mod tests {
 
     #[test]
     fn f090_f095_f096_f145_unit_guards() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         // F090: rule-engine cannot claim R1 even when enable_document_reading=true
         let mut cfg = AgentConfig::new("r1_block_test", "https://aiwatchdogs.in");
         cfg.api_token = "awd_test_token_12345678".to_string();
@@ -10584,6 +10613,7 @@ mod tests {
 
     #[tokio::test]
     async fn f026_f089_f098_zero_record_refusal_404_retry_and_heartbeat_lease_refresh() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::extract::State;
         use axum::http::StatusCode;
         use axum::routing::{get, post};
@@ -10705,6 +10735,7 @@ mod tests {
 
     #[tokio::test]
     async fn docd_new_n9_and_l2_budget_exhausted_and_ai_tasks_waiting_in_run_loop() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::extract::State;
         use axum::http::header::HeaderMap;
         use axum::http::StatusCode;
@@ -10890,6 +10921,7 @@ mod tests {
 
     #[tokio::test]
     async fn cl06_watch_cancel_avoids_lost_wakeup_and_stops_keepalive_promptly() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::routing::post;
         use axum::Router;
         use tokio::net::TcpListener;
@@ -10939,6 +10971,7 @@ mod tests {
 
     #[tokio::test]
     async fn cl07_execute_task_with_cancel_interrupts_slow_fetch_and_releases_lease() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::extract::State;
         use axum::routing::{get, post};
         use axum::Router;
@@ -11024,6 +11057,7 @@ mod tests {
 
     #[test]
     fn cl08_can_run_document_reading_requires_explicit_enable_flag() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut cfg = AgentConfig::new("doc_optin", "https://aiwatchdogs.in");
         cfg.api_token = "awd_test_token_12345678".to_string();
         cfg.allow_paid_provider = true;
@@ -11067,6 +11101,7 @@ mod tests {
 
     #[tokio::test]
     async fn cl12_continuous_mode_keeps_polling_on_ai_tasks_waiting() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::extract::State;
         use axum::http::{HeaderMap, StatusCode};
         use axum::response::IntoResponse;
@@ -11137,6 +11172,7 @@ mod tests {
 
     #[tokio::test]
     async fn yield_to_ai_exits_continuous_loop_immediately_when_ai_tasks_waiting() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::http::{HeaderMap, StatusCode};
         use axum::response::IntoResponse;
         use axum::routing::post;
@@ -11189,6 +11225,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_swarm_rule_engine_emits_queue_hint_and_det_ready_on_ai_tasks_waiting() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::http::{HeaderMap, StatusCode};
         use axum::response::IntoResponse;
         use axum::routing::post;
@@ -11274,6 +11311,7 @@ mod tests {
 
     #[tokio::test]
     async fn cl14_register_no_save_rebinds_budget_tracker_to_token_ledger() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::routing::post;
         use axum::Router;
         use tokio::net::TcpListener;
@@ -11326,6 +11364,7 @@ mod tests {
 
     #[tokio::test]
     async fn cl15_peer_verify_zero_records_releases_unevaluable_source_instead_of_false_positive() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::extract::State;
         use axum::routing::{get, post};
         use axum::Router;
@@ -11435,12 +11474,14 @@ mod tests {
 
     #[test]
     fn cl24_pid_is_alive_self_and_zero() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         assert!(pid_is_alive(std::process::id(), None, None));
         assert!(!pid_is_alive(0, None, None));
     }
 
     #[test]
     fn peer_snapshot_reproduces_original_engine_hash_without_routing_fields() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let audit = json!({
             "jurisdiction":"Union of India",
             "max_rows":125,
@@ -11478,6 +11519,7 @@ mod tests {
 
     #[test]
     fn ve01_ec10_and_cp11_task_context_matches_canonical_fingerprint_and_filters_foreign_blocks() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut payload = Map::new();
         payload.insert("methodology_code".into(), json!("M1"));
         payload.insert(
@@ -11535,6 +11577,7 @@ mod tests {
 
     #[tokio::test]
     async fn cp09_fallback_fetch_combinations_capped_at_ten() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::extract::{OriginalUri, State};
         use axum::http::StatusCode;
         use axum::routing::get;
@@ -11630,6 +11673,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_agent_reconnect_preserves_saved_attribution_and_sends_instance_headers() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
         use tempfile::TempDir;
         use tokio::net::TcpListener;
@@ -11776,6 +11820,7 @@ mod tests {
 
     #[test]
     fn audit_05_module_level_enforce_secondary_document_gating_works() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut p1_ctx = Map::new();
         p1_ctx.insert("secondary_document".into(), json!("pages"));
         p1_ctx.insert("union_budget".into(), json!({"mode": "strict"}));
@@ -11797,6 +11842,7 @@ mod tests {
     #[tokio::test]
     async fn audit_07_and_12_peer_verify_short_circuits_flag_pii_or_legal_without_echoing_forbidden_terms(
     ) {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{
             extract::State,
             http::StatusCode,
@@ -11959,6 +12005,7 @@ mod tests {
 
     #[test]
     fn audit_08_and_29_release_reason_maps_hub_4xx_5xx_and_cancelled() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let err_422 = TaskExecError::Hub(HubError::HttpStatus {
             status: 422,
             url: "/api/desk/submit".to_string(),
@@ -12006,6 +12053,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_09_is_lease_cap_429_detects_hub_response_with_retry_after() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{
             extract::State,
             http::{header::RETRY_AFTER, HeaderMap as AxumHeaders, StatusCode},
@@ -12088,6 +12136,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_10_interrupt_during_inflight_claim_and_early_errors_disconnect_cleanly() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
         use tokio::net::TcpListener;
 
@@ -12303,7 +12352,7 @@ mod tests {
             })
         });
 
-        let _env = crate::test_env::EnvGuard::set(&[("OPENAI_API_KEY", None)]);
+        let _env = crate::test_env::EnvGuard::set_async(&[("OPENAI_API_KEY", None)]).await;
         let mut cfg = AgentConfig::new("r1_17", format!("http://{addr}"));
         cfg.api_token = "awd_tok_17".to_string();
         cfg.allow_paid_provider = true;
@@ -12349,6 +12398,7 @@ mod tests {
 
     #[test]
     fn worker_streaks_count_only_adjacent_matching_results() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut streaks = FailureStreaks::default();
         for _ in 0..4 {
             streaks.record("error", "network_error");
@@ -12374,6 +12424,7 @@ mod tests {
 
     #[test]
     fn worker_finding_totals_prefer_confirmed_ids_and_keep_explicit_zero() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         for (response, expected) in [
             (
                 json!({"finding_ids":["f1","f1","f2"], "findings_created":3}),
@@ -12392,6 +12443,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_30_repeated_aborted_410_backoff_and_fatal_stopped_reason() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
         use std::sync::atomic::AtomicUsize;
         use tokio::net::TcpListener;
@@ -12507,6 +12559,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_31_cancel_rx_aborts_streaming_body_heartbeat_cleared_and_peer_verify() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{
             body::Body,
             extract::State,
@@ -12727,6 +12780,7 @@ mod tests {
 
     #[test]
     fn peer_targets_resolve_legacy_ids_and_reject_contradictions() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let task = json!({"target_finding_id":null,"payload":{"finding_id":" f-1 ","finding":{"id":"f-1"}}});
         let fields = task.as_object().unwrap();
         assert_eq!(peer_target_id(fields, None).unwrap(), "f-1");
@@ -12748,6 +12802,7 @@ mod tests {
 
     #[test]
     fn peer_review_respects_hub_holds_and_still_allows_adjudication() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         for status in [
             "under_review",
             "under_editorial_review",
@@ -12776,6 +12831,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_32_fetch_finding_errors_and_peer_verify_skips_quarantined_retracted() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{
             extract::{Path as AxumPath, State},
             http::StatusCode,
@@ -12936,6 +12992,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_46_keepalive_410_and_aborted_410_unlink_both_lease_notes() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{http::StatusCode, routing::post, Json, Router};
         use tempfile::TempDir;
         use tokio::net::TcpListener;
@@ -12997,6 +13054,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_47_empty_ip_dns_maps_to_network_error_and_access_denied_retries_fallback() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{http::StatusCode, routing::get, Router};
         use tokio::net::TcpListener;
 
@@ -13068,6 +13126,7 @@ mod tests {
 
     #[tokio::test]
     async fn aw014_non_finite_timeouts_never_panic_in_hub_client_or_runner() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let client = HubClient::new("https://aiwatchdogs.in", "awd_tok_test", bad, false)
                 .expect("non-finite timeout must sanitize cleanly instead of panicking");
@@ -13101,6 +13160,7 @@ mod tests {
 
     #[test]
     fn vb_l49_sort_leads_for_submission_handles_non_finite_and_ties_deterministically() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         use aiwatchdogs_core::models::Severity;
 
         let make = |entity: &str, rule: &str, loc: &str, sev: Severity, exp: f64| AuditLead {
@@ -13134,6 +13194,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wave2_vb2_awd_c04_pid_is_alive_via_kill_probe_compiles_and_works() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let my_pid = std::process::id();
         assert!(
             pid_is_alive_via_kill_probe(my_pid, Some("2099-01-01T00:00:00Z")),
@@ -13151,6 +13212,7 @@ mod tests {
 
     #[test]
     fn wave2_vb2_awd_m49_peer_verify_safety_probe_catches_structured_pii_and_bns() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let finding = json!({
             "title": "Routine procurement variance observation",
             "summary": "Public records show a variance in unit pricing.",

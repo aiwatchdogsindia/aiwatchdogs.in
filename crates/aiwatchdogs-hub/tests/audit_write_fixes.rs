@@ -19,46 +19,14 @@ use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
 
 const TEST_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn lock() -> Self {
-        Self {
-            _lock: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
-            saved: Vec::new(),
-        }
-    }
-
-    fn set(&mut self, key: &str, val: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::set_var(key, val);
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (k, prev) in self.saved.drain(..).rev() {
-            match prev {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
-            }
-        }
-    }
-}
+mod common;
+use common::EnvGuard;
 
 async fn make_desk(tmp: &TempDir) -> (DeskService, std::path::PathBuf) {
     let db_path = tmp.path().join("hub.db");
@@ -205,6 +173,7 @@ async fn send_req(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn vb_c01_vb_h13_vb_m24_submit_nul_urls_cleared_usage_and_output_whitelist() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
     write_manifest(
@@ -480,6 +449,7 @@ async fn vb_c01_vb_h13_vb_m24_submit_nul_urls_cleared_usage_and_output_whitelist
 
 #[tokio::test]
 async fn vf_h02_vb_h19_vb_h20_vb_h21_vb_m27_vb_m32_vb_l20_vb_l21_editorial_hardening() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
     write_manifest(
@@ -1009,6 +979,7 @@ async fn vf_h02_vb_h19_vb_h20_vb_h21_vb_m27_vb_m32_vb_l20_vb_l21_editorial_harde
 
 #[tokio::test]
 async fn vb_h14_vb_h15_vb_h17_vb_h18_vb_l17_vb_l19_leases_and_unsupported_engine_guards() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
     write_manifest(
@@ -1406,6 +1377,7 @@ async fn vb_h14_vb_h15_vb_h17_vb_h18_vb_l17_vb_l19_leases_and_unsupported_engine
 
 #[tokio::test]
 async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, _pdir) = make_desk(&tmp).await;
 
@@ -1543,6 +1515,7 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
 
 #[tokio::test]
 async fn vb_m19_vb_m20_vb_m21_vb_l16_vb_l23_agents_and_quorum() {
+    let mut guard = EnvGuard::write().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
     write_manifest(
@@ -1746,13 +1719,13 @@ async fn vb_m19_vb_m20_vb_m21_vb_l16_vb_l23_agents_and_quorum() {
     );
 
     {
-        let mut guard = EnvGuard::lock();
         guard.set("AIWATCHDOGS_REQUIRE_POSTGRES", "1");
         guard.set("AIWATCHDOGS_REQUIRE_ATTRIBUTION", "0");
         assert!(
             is_attribution_required(),
             "VB-L23: AIWATCHDOGS_REQUIRE_POSTGRES=1 must fail closed even when AIWATCHDOGS_REQUIRE_ATTRIBUTION=0"
         );
+        guard.restore();
     }
 
     // Verify check_pairwise_verifier_independence still works cleanly
@@ -1791,6 +1764,7 @@ async fn vb_m19_vb_m20_vb_m21_vb_l16_vb_l23_agents_and_quorum() {
 
 #[tokio::test]
 async fn vb_m28_vb_m29_vb_m30_vb_m31_vb_m59_catalog_sync_hardening() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
 
@@ -1999,6 +1973,7 @@ async fn vb_m28_vb_m29_vb_m30_vb_m31_vb_m59_catalog_sync_hardening() {
 
 #[tokio::test]
 async fn vb_l15_vb_l16_vb_l18_vb_m22_vb_m31_quarantine_hygiene_ub1_retire_and_r1_preload() {
+    let mut guard = EnvGuard::write().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
 
@@ -2104,7 +2079,6 @@ async fn vb_l15_vb_l16_vb_l18_vb_m22_vb_m31_quarantine_hygiene_ub1_retire_and_r1
     let (_a2, t2) = register_agent(&desk, "pp_u2", "Codex", "gpt-5.4", "10.88.0.2", None).await;
     let (_a3, t3) = register_agent(&desk, "pp_u3", "Cursor", "sonnet-4", "10.88.0.3", None).await;
     {
-        let mut guard = EnvGuard::lock();
         guard.set("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "1");
         for tok in [&t1, &t2, &t3] {
             let cl = desk
@@ -2131,6 +2105,7 @@ async fn vb_l15_vb_l16_vb_l18_vb_m22_vb_m31_quarantine_hygiene_ub1_retire_and_r1
                 "VB-L15: unverified IP-only accounts must NOT poison-pill quarantine when GitHub quorum is enabled"
             );
         }
+        guard.restore();
     }
 
     // Now with 3 GitHub-verified accounts, ub-u1 quarantines, while distinct-dataset_key UB1 sibling ub-u2 MUST stay queued!
@@ -2337,6 +2312,7 @@ async fn vb_l15_vb_l16_vb_l18_vb_m22_vb_m31_quarantine_hygiene_ub1_retire_and_r1
 
 #[tokio::test]
 async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
+    let _env = EnvGuard::read().await;
     // Every v44 DDL statement must translate cleanly for PostgreSQL as well as SQLite.
     for stmt in V44_INDEX_STMTS {
         assert!(
@@ -2753,6 +2729,7 @@ async fn w2_vb2_awd_c01_schema_v44_covering_indexes_and_explain_query_plan() {
 
 #[tokio::test]
 async fn w2_vb2_awd_c02_catalog_sync_retires_removed_completed_tasks_and_syncs_metadata() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
 
@@ -3004,6 +2981,7 @@ async fn w2_vb2_awd_c02_catalog_sync_retires_removed_completed_tasks_and_syncs_m
 
 #[tokio::test]
 async fn w2_vb2_awd_h08_h09_h10_h40_sybil_reclaim_disconnect_and_golden_strip() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
 
@@ -3383,6 +3361,7 @@ async fn w2_vb2_awd_h08_h09_h10_h40_sybil_reclaim_disconnect_and_golden_strip() 
 
 #[tokio::test]
 async fn w2_la04_la05_la06_la07_la09_la10_editorial_rti_hold_and_quarantined_sse() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
 
@@ -3998,6 +3977,7 @@ async fn w2_la04_la05_la06_la07_la09_la10_editorial_rti_hold_and_quarantined_sse
 
 #[tokio::test]
 async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
+    let _env = EnvGuard::read().await;
     // 1. Every v45 DDL statement and optimized SQL filter constant must translate for PostgreSQL.
     for stmt in V45_INDEX_STMTS {
         assert!(
@@ -4568,7 +4548,7 @@ async fn w3_awd_c01_c02_schema_v45_migration_eqp_and_bloom_filters() {
 
 #[tokio::test]
 async fn w3_awd_h03_h04_reclaim_nonblocking_and_revoked_verifier_quorum_and_participants() {
-    let mut env_guard = EnvGuard::lock();
+    let mut env_guard = EnvGuard::write().await;
     env_guard.set("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "0");
 
     // W3-AWD-H03 structural regression check: `reclaim_expired_for_agent_on_tx` must NEVER call
@@ -4895,6 +4875,7 @@ async fn claim_before_catalog_update(
 
 #[tokio::test]
 async fn lease_input_claim_replay_keeps_original_instructions_and_estimate() {
+    let _env = EnvGuard::read().await;
     let dir = TempDir::new().unwrap();
     let mut task = sample_task("leased", "Replacement", "M5", json!({"cohort":"A"}));
     task["instructions"] = json!("Review page four only.");
@@ -4974,6 +4955,7 @@ async fn expect_revised_task_to_requeue(task: Value, moved: bool) {
 
 #[tokio::test]
 async fn lease_input_deferred_retirement_updates_counts_across_lease_endings() {
+    let _env = EnvGuard::read().await;
     for path in ["release", "expiry", "disconnect", "revoke"] {
         let dir = TempDir::new().unwrap();
         let (desk, token, original) = claim_before_catalog_update(
@@ -5024,6 +5006,7 @@ async fn lease_input_deferred_retirement_updates_counts_across_lease_endings() {
 
 #[tokio::test]
 async fn lease_input_simultaneous_transfers_refresh_the_same_two_totals() {
+    let _env = EnvGuard::read().await;
     let dir = TempDir::new().unwrap();
     let (desk, pdir) = make_desk(&dir).await;
     let manifest = |slug, ids: &[&str]| {
@@ -5080,6 +5063,7 @@ async fn lease_input_simultaneous_transfers_refresh_the_same_two_totals() {
 
 #[tokio::test]
 async fn lease_input_changes_in_context_and_source_selection_requeue() {
+    let _env = EnvGuard::read().await;
     for extra in [
         json!({"context": {"field_mapping": {"price": "amount_inr"}}}),
         json!({"context": {"as_of_date": "2026-10-31"}}),
@@ -5093,6 +5077,7 @@ async fn lease_input_changes_in_context_and_source_selection_requeue() {
 
 #[tokio::test]
 async fn lease_input_changed_instructions_requeue_even_if_url_is_identical() {
+    let _env = EnvGuard::read().await;
     let mut task = sample_task("leased", "Original", "M5", json!({}));
     task["instructions"] = json!("Review the second table only.");
     expect_revised_task_to_requeue(task, false).await;
@@ -5100,11 +5085,13 @@ async fn lease_input_changed_instructions_requeue_even_if_url_is_identical() {
 
 #[tokio::test]
 async fn lease_input_moving_a_task_does_not_credit_the_new_mission() {
+    let _env = EnvGuard::read().await;
     expect_revised_task_to_requeue(sample_task("leased", "Original", "M5", json!({})), true).await;
 }
 
 #[tokio::test]
 async fn retry_history_repaired_source_is_eligible_without_releasing_quarantine() {
+    let _env = EnvGuard::read().await;
     let dir = TempDir::new().unwrap();
     let (desk, pdir) = make_desk(&dir).await;
     let build = |fixed: bool| {
@@ -5199,6 +5186,7 @@ async fn retry_history_repaired_source_is_eligible_without_releasing_quarantine(
 
 #[tokio::test]
 async fn retry_history_title_update_keeps_failure_reports_and_cooldown() {
+    let _env = EnvGuard::read().await;
     let dir = TempDir::new().unwrap();
     let (desk, token, claim) = claim_before_catalog_update(
         &dir,
@@ -5233,6 +5221,7 @@ async fn retry_history_title_update_keeps_failure_reports_and_cooldown() {
 
 #[tokio::test]
 async fn retry_history_title_edit_does_not_prevent_source_review() {
+    let _env = EnvGuard::read().await;
     let dir = TempDir::new().unwrap();
     let (desk, token, claim) = claim_before_catalog_update(
         &dir,
@@ -5285,6 +5274,7 @@ async fn retry_history_title_edit_does_not_prevent_source_review() {
 
 #[tokio::test]
 async fn w3_awd_h05_submit_honors_pending_sync_retire_and_update() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
     write_manifest(
@@ -5484,6 +5474,7 @@ async fn w3_awd_h05_submit_honors_pending_sync_retire_and_update() {
 
 #[tokio::test]
 async fn w3_awd_h06_catalog_retire_preserves_cleared_refreshes_counters_and_handles_races() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
     write_manifest(
@@ -5752,6 +5743,7 @@ async fn w3_awd_h06_catalog_retire_preserves_cleared_refreshes_counters_and_hand
 
 #[tokio::test]
 async fn w3_awd_h07_canonical_pg_lock_order_editorial_and_catalog() {
+    let _env = EnvGuard::read().await;
     // Structural lock-order verification on editorial.rs & catalog.rs:
     let editorial_src = include_str!("../src/desk/editorial.rs");
     let rec_start = editorial_src
@@ -5816,6 +5808,7 @@ async fn w3_awd_h07_canonical_pg_lock_order_editorial_and_catalog() {
 
 #[tokio::test]
 async fn w3_awd_m01_public_coding_agent_model_and_new_handle_guardrails() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_desk(&tmp).await;
     write_manifest(
@@ -6004,6 +5997,7 @@ async fn revise_completed_assignment(changes: Value, transfer: bool) {
 
 #[tokio::test]
 async fn completed_assignment_keeps_pinned_document() {
+    let _env = EnvGuard::read().await;
     revise_completed_assignment(
         json!({
             "retrieval_url":"https://www.indiabudget.gov.in/doc/eb/sbe2.pdf",
@@ -6016,16 +6010,19 @@ async fn completed_assignment_keeps_pinned_document() {
 
 #[tokio::test]
 async fn completed_assignment_keeps_source_selection_on_same_document() {
+    let _env = EnvGuard::read().await;
     revise_completed_assignment(json!({"context":{"pages":[2]}}), false).await;
 }
 
 #[tokio::test]
 async fn completed_assignment_stays_with_original_project_on_id_reuse() {
+    let _env = EnvGuard::read().await;
     revise_completed_assignment(json!({}), true).await;
 }
 
 #[tokio::test]
 async fn completed_assignment_accepts_nested_exam_dashboard_corrections() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, pdir) = make_desk(&tmp).await;
     let path =
@@ -6120,6 +6117,7 @@ async fn claim_dual_document_task(tmp: &TempDir) -> (DeskService, String, Value)
 
 #[tokio::test]
 async fn evidence_digest_nested_secondary_pin_blocks_wrong_finding() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     let mut finding = valid_finding_obj();
@@ -6138,6 +6136,7 @@ async fn evidence_digest_nested_secondary_pin_blocks_wrong_finding() {
 
 #[tokio::test]
 async fn evidence_digest_rejects_contradictory_provenance() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     let mut finding = valid_finding_obj();
@@ -6195,6 +6194,7 @@ async fn claim_dual_document_review(tmp: &TempDir) -> (DeskService, String, Valu
 
 #[tokio::test]
 async fn evidence_digest_defaults_and_enforces_context_pin_during_review() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, reviewer, id, mut submit) = claim_dual_document_review(&tmp).await;
     let detail = desk.get_finding_detail(id.as_str().unwrap()).await.unwrap();
@@ -6212,6 +6212,7 @@ async fn evidence_digest_defaults_and_enforces_context_pin_during_review() {
 
 #[tokio::test]
 async fn evidence_digest_checks_every_peer_alias_and_keeps_observation() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, reviewer, id, mut submit) = claim_dual_document_review(&tmp).await;
     for key in [
@@ -6252,6 +6253,7 @@ async fn evidence_digest_checks_every_peer_alias_and_keeps_observation() {
 
 #[tokio::test]
 async fn evidence_digest_clearance_checks_and_persists_both_sources() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     let mut clear = json!({"lease_id":lease,"outcome":"cleared",
@@ -6283,6 +6285,7 @@ async fn evidence_digest_clearance_checks_and_persists_both_sources() {
 
 #[tokio::test]
 async fn evidence_digest_changed_document_can_be_disputed() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, reviewer, _, mut submit) = claim_dual_document_review(&tmp).await;
     let ver = &mut submit["verification"];
@@ -6320,6 +6323,7 @@ async fn expect_invalid_clearance(mut body: Value) {
 
 #[tokio::test]
 async fn clearance_stats_reject_fractional_or_out_of_range_record_counts() {
+    let _env = EnvGuard::read().await;
     for metrics in [
         json!({"records_scanned":0.25}),
         json!({"records_checked":"1.0000000000000001"}),
@@ -6332,6 +6336,7 @@ async fn clearance_stats_reject_fractional_or_out_of_range_record_counts() {
 
 #[tokio::test]
 async fn clearance_stats_reject_conflicting_top_level_duplicates() {
+    let _env = EnvGuard::read().await;
     for data in [
         json!({"metrics":{"unevaluable_count":0},"unevaluable_count":1}),
         json!({"metrics":{"records_scanned":"5"},"records_scanned":0}),
@@ -6344,6 +6349,7 @@ async fn clearance_stats_reject_conflicting_top_level_duplicates() {
 
 #[tokio::test]
 async fn clearance_stats_survive_catalog_refresh_after_null_metrics() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     desk.submit_task(
@@ -6394,6 +6400,7 @@ async fn cleared_project(tmp: &TempDir) -> DeskService {
 
 #[tokio::test]
 async fn mission_totals_distinguish_tasks_findings_and_records() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let desk = cleared_project(&tmp).await;
     let detail = desk
@@ -6420,6 +6427,7 @@ async fn mission_totals_distinguish_tasks_findings_and_records() {
 
 #[tokio::test]
 async fn mission_totals_visuals_do_not_count_records_as_tasks_or_restore_held_results() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let desk = cleared_project(&tmp).await;
     for (method, key, field) in [
@@ -6460,6 +6468,7 @@ async fn mission_totals_visuals_do_not_count_records_as_tasks_or_restore_held_re
 
 #[tokio::test]
 async fn mission_totals_recount_visible_records_on_partial_editorial_hold() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, pdir) = make_desk(&tmp).await;
     write_manifest(
@@ -6533,6 +6542,7 @@ async fn mission_totals_recount_visible_records_on_partial_editorial_hold() {
 
 #[tokio::test]
 async fn audited_amount_counts_a_scan_once_across_multiple_leads() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     let mut second = valid_finding_obj();
@@ -6573,6 +6583,7 @@ async fn audited_amount_counts_a_scan_once_across_multiple_leads() {
 
 #[tokio::test]
 async fn audited_amount_rejects_invalid_or_conflicting_finding_coverage() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     for value in [
@@ -6610,6 +6621,7 @@ async fn audited_amount_rejects_invalid_or_conflicting_finding_coverage() {
 
 #[tokio::test]
 async fn audited_amount_does_not_turn_exposure_or_samples_into_coverage() {
+    let _env = EnvGuard::read().await;
     for demo in [false, true] {
         let tmp = TempDir::new().unwrap();
         let (desk, author, lease) = claim_dual_document_task(&tmp).await;
@@ -6630,6 +6642,7 @@ async fn audited_amount_does_not_turn_exposure_or_samples_into_coverage() {
 
 #[tokio::test]
 async fn audited_amount_excludes_demo_clearances_with_conflicting_flags() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     let result=desk.submit_task(&json!({"lease_id":lease,"outcome":"cleared","is_demo_sample":false,
@@ -6649,6 +6662,7 @@ async fn audited_amount_excludes_demo_clearances_with_conflicting_flags() {
 
 #[tokio::test]
 async fn visible_coverage_uses_only_publishable_scans_after_editorial_changes() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let desk = cleared_project(&tmp).await;
     // Simulate an older, already credited clearance, then update its visibility
@@ -6700,6 +6714,7 @@ async fn visible_coverage_uses_only_publishable_scans_after_editorial_changes() 
 
 #[tokio::test]
 async fn dataset_coverage_distinguishes_native_script_and_missing_keys() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, pdir) = make_desk(&tmp).await;
     let names = [
@@ -6735,6 +6750,7 @@ async fn dataset_coverage_distinguishes_native_script_and_missing_keys() {
 
 #[tokio::test]
 async fn settlement_replay_matches_evidence_and_returns_only_original_result() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     let key = "read-retry";
@@ -6774,6 +6790,7 @@ async fn settlement_replay_matches_evidence_and_returns_only_original_result() {
 
 #[tokio::test]
 async fn settlement_replay_conflicting_concurrent_requests_only_acknowledge_one() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     let key = Some("competing-clearances");
@@ -6801,6 +6818,7 @@ async fn settlement_replay_conflicting_concurrent_requests_only_acknowledge_one(
 
 #[tokio::test]
 async fn settlement_replay_rejects_ambiguous_keys_before_writing() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, author, lease) = claim_dual_document_task(&tmp).await;
     let mut body = json!({"lease_id":lease,"outcome":"finding","finding":valid_finding_obj()});
@@ -6849,6 +6867,7 @@ async fn fill_review_history(desk: &DeskService, id: &Value, total: usize, retir
 
 #[tokio::test]
 async fn review_limit_holds_only_exhausted_unresolved_findings() {
+    let _env = EnvGuard::read().await;
     for (total, retire, remaining, expected) in [
         (15, true, 0, "needs_adjudication"),
         (15, false, 2, "peer_review"),
@@ -6882,6 +6901,7 @@ async fn review_limit_holds_only_exhausted_unresolved_findings() {
 
 #[tokio::test]
 async fn review_limit_quorum_audit_does_not_reopen_into_an_empty_queue() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let (desk, _, id, _) = claim_dual_document_review(&tmp).await;
     fill_review_history(&desk, &id, 15, true).await;
@@ -6933,6 +6953,7 @@ async fn review_limit_quorum_audit_does_not_reopen_into_an_empty_queue() {
 
 #[tokio::test]
 async fn budget_editorial_updates_refresh_exposure_and_keep_canonical_inputs() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().unwrap();
     let desk = cleared_project(&tmp).await;
     let mut tx = desk.db.tx().await.unwrap();
@@ -7014,4 +7035,12 @@ async fn budget_editorial_updates_refresh_exposure_and_keep_canonical_inputs() {
     assert_eq!(summary["leads"], 1);
     assert_eq!(summary["below_estimate_cr"], 0.0);
     assert_eq!(summary["top_leads"], json!([]));
+}
+
+#[test]
+fn meta_every_test_in_file_holds_env_lock() {
+    common::assert_every_test_holds_env_lock(
+        include_str!("audit_write_fixes.rs"),
+        "audit_write_fixes.rs",
+    );
 }

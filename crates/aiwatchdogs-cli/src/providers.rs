@@ -3947,6 +3947,7 @@ mod tests {
 
     #[test]
     fn ollama_and_openai_compatible_never_use_openai_api_key() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let ollama_local = resolve_provider_config(
             Some("ollama"),
             Some("llama3.2"),
@@ -3995,6 +3996,7 @@ mod tests {
 
     #[test]
     fn d54_incompatible_saved_model_resets_when_switching_providers() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         // Switching from rule-engine to any cloud/local provider drops deterministic-rust-v1
         let gem = resolve_provider_config(Some("gemini"), Some(RULE_ENGINE_MODEL), None, true);
         assert_eq!(gem.provider, "gemini");
@@ -4030,6 +4032,7 @@ mod tests {
 
     #[test]
     fn b_bug_2_parse_retry_after_handles_numbers_negatives_and_http_dates() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let now = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
             .expect("now")
             .with_timezone(&Utc);
@@ -4057,6 +4060,7 @@ mod tests {
 
     #[test]
     fn d45_daily_budget_hard_stop_resets_on_utc_day_rollover_while_session_cap_persists() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let ledger = tmp.path().join("rollover_ledger.json");
         let clock = Arc::new(Mutex::new("2026-12-01".to_string()));
@@ -4139,6 +4143,7 @@ mod tests {
 
     #[tokio::test]
     async fn d43_billed_http_200_parse_error_records_fallback_cost() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::routing::post;
         use axum::Router;
         use tokio::net::TcpListener;
@@ -4200,6 +4205,7 @@ mod tests {
 
     #[tokio::test]
     async fn f028_timeout_is_not_retried_and_bills_worst_case_spend() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::routing::post;
         use axum::Router;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4270,6 +4276,7 @@ mod tests {
 
     #[test]
     fn f029_reconcile_disk_failure_retains_dirty_ledger_and_hard_stops() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let ledger = tmp.path().join("f029_ledger.json");
         let clock = Arc::new(Mutex::new("2026-12-01".to_string()));
@@ -4339,6 +4346,7 @@ mod tests {
 
     #[test]
     fn token_usage_rejects_fractions_and_malformed_grouping_without_truncation() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let limit = aiwatchdogs_core::usage::MAX_TOKENS;
         for bad in [
             json!(0.9),
@@ -4369,6 +4377,7 @@ mod tests {
 
     #[test]
     fn token_usage_keeps_known_gemini_counts_without_treating_partial_usage_as_complete() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let gem = resolve_provider_config(Some("gemini"), Some("gemini-2.5-flash"), None, true);
         for (meta, known) in [
             (json!({"promptTokenCount":50,"thoughtsTokenCount":30}), 30),
@@ -4413,6 +4422,7 @@ mod tests {
 
     #[test]
     fn f031_gemini_thinking_budget_included_in_estimate_enrichment_cost() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let gem = resolve_provider_config(Some("gemini"), Some("gemini-2.5-flash"), None, true);
         assert_eq!(
             gemini_thinking_budget_tokens("gemini-2.5-flash", 8192),
@@ -4434,6 +4444,7 @@ mod tests {
 
     #[test]
     fn f145_rejects_unknown_provider_names_instead_of_rule_engine_fallback() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         assert!(!is_supported_provider_name("claude"));
         assert!(!is_supported_provider_name("mistral"));
         assert!(is_supported_provider_name("auto"));
@@ -4460,6 +4471,7 @@ mod tests {
 
     #[tokio::test]
     async fn f147_propagates_non_200_http_status_and_truncated_error_body() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::routing::post;
         use axum::Router;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4541,6 +4553,7 @@ mod tests {
 
     #[tokio::test]
     async fn cl03_redact_error_secrets_and_never_leak_keys_in_fallback_reason() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::routing::post;
         use axum::Router;
         use tokio::net::TcpListener;
@@ -4610,6 +4623,7 @@ mod tests {
 
     #[test]
     fn cl07_spend_reservation_guard_reconciles_on_drop_after_dispatch_and_releases_before() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let ledger = tmp.path().join("cl07_ledger.json");
         let tracker = BudgetTracker::new(
@@ -4661,6 +4675,7 @@ mod tests {
 
     #[test]
     fn cl10_currency_claim_regex_catches_spaced_rupee_symbol() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let lead = json!({
             "monetary_exposure_inr": 10_000_000.0,
             "summary": "Observed exposure of INR 1.00 crore."
@@ -4687,6 +4702,7 @@ mod tests {
 
     #[test]
     fn cl19_modern_model_pricing_vendor_prefix_and_json_extraction_edge_cases() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mk = |provider: &str, model: &str| ProviderInfo {
             provider: provider.to_string(),
             model: model.to_string(),
@@ -4734,10 +4750,11 @@ mod tests {
         use tokio::net::TcpListener;
 
         {
-            let _guard = crate::test_env::EnvGuard::set(&[
+            let _guard = crate::test_env::EnvGuard::set_async(&[
                 ("OLLAMA_HOST", Some("127.0.0.1:11434")),
                 ("OLLAMA_API_KEY", None),
-            ]);
+            ])
+            .await;
             let ollama = resolve_provider_config(Some("ollama"), Some("llama3.2"), None, false);
             assert!(
                 ollama.is_local && ollama.zero_cost,
@@ -4785,6 +4802,7 @@ mod tests {
 
     #[test]
     fn audit_03_describe_outbound_destinations_fails_closed_on_invalid_daily_max_usd() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let paid = resolve_provider_config(Some("openai"), Some("gpt-4o-mini"), None, true);
         for bad in [-1.0, f64::NAN, f64::INFINITY] {
             let desc = describe_outbound_destinations(
@@ -4810,6 +4828,7 @@ mod tests {
 
     #[test]
     fn audit_06_budget_tracker_cross_midnight_reservation_and_idempotent_retry() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let ledger = tmp.path().join("audit06_ledger.json");
         let clock = Arc::new(Mutex::new("2026-12-01".to_string()));
@@ -4874,6 +4893,7 @@ mod tests {
 
     #[test]
     fn audit_24_transient_reservation_contention_does_not_latch_hard_stopped() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let ledger = tmp.path().join("audit24_ledger.json");
         let tracker = BudgetTracker::new(
@@ -4936,6 +4956,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_25_query_fragment_rejected_and_reqwest_errors_redacted() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         // 1. validate_provider_endpoint_url rejects query strings and fragments
         assert!(validate_provider_endpoint_url(
             "https://api.openai.com/v1?api_key=sk-proj-secret12345678",
@@ -4991,6 +5012,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_26_post_send_transport_error_is_not_retried_and_bills_conservatively() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
@@ -5080,6 +5102,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_27_dns_resolution_blocks_non_public_ips_and_preserves_local_loopback() {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         // 1. Private / loopback / cloud-metadata resolved IPs MUST be rejected for non-loopback endpoints
         for disallowed in [
             "127.0.0.1:443",
@@ -5142,6 +5165,7 @@ mod tests {
 
     #[test]
     fn audit_28_currency_claim_regex_anchors_units_against_prose_words() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         // "INR 500 credited" must parse as INR 500 (NOT 500 crore!) and "Rs. 100 lacking" as Rs. 100 (NOT 100 lakh!)
         let lead = json!({
             "monetary_exposure_inr": 500.0,
@@ -5183,6 +5207,7 @@ mod tests {
 
     #[test]
     fn audit_41_45_effective_max_output_tokens_sub_microdollar_reported_cost_and_prompt_pii() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         // Finding #41: round6 overflow guard + sub-microdollar reported_cost_usd floor >= 1e-6
         assert_eq!(round6(f64::NAN), 0.0);
         assert_eq!(round6(f64::INFINITY), 0.0);
@@ -5231,6 +5256,7 @@ mod tests {
 
     #[test]
     fn vb_l62_l65_scrub_before_truncate_openai_array_content_and_corrupt_ledger_fail_closed() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         // VB-L62: PII straddling the truncation boundary in entity_name/summary is scrubbed
         // BEFORE truncation and redaction tokens are never bisected.
         let prefix = "A".repeat(145);
@@ -5284,6 +5310,7 @@ mod tests {
     #[tokio::test]
     async fn wave2_vb2_awd_h39_m46_m47_http_500_502_transient_billed_cancel_rollback_and_monotonic_day(
     ) {
+        let _env = crate::test_env::EnvGuard::read_async().await;
         use axum::{routing::post, Router};
         use std::future::Future;
 

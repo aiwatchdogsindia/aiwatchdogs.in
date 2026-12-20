@@ -6353,8 +6353,65 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// Process-global read/write env guard for `aiwatchdogs` binary unit tests.
+    /// Non-mutating tests take a shared read lock (parallel), while env-mutating tests take an
+    /// exclusive write lock and always restore modified variables on drop/panic.
+    static MAIN_ENV_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+    struct MainEnvGuard {
+        saved: Vec<(String, Option<String>)>,
+        _lock: tokio::sync::RwLockWriteGuard<'static, ()>,
+    }
+
+    impl MainEnvGuard {
+        fn read_blocking() -> tokio::sync::RwLockReadGuard<'static, ()> {
+            MAIN_ENV_LOCK.blocking_read()
+        }
+
+        async fn read() -> tokio::sync::RwLockReadGuard<'static, ()> {
+            MAIN_ENV_LOCK.read().await
+        }
+
+        fn write_blocking() -> Self {
+            Self {
+                saved: Vec::new(),
+                _lock: MAIN_ENV_LOCK.blocking_write(),
+            }
+        }
+
+        fn set(&mut self, key: &str, val: impl AsRef<std::ffi::OsStr>) {
+            if !self.saved.iter().any(|(k, _)| k == key) {
+                self.saved.push((key.to_string(), std::env::var(key).ok()));
+            }
+            std::env::set_var(key, val);
+        }
+
+        fn remove(&mut self, key: &str) {
+            if !self.saved.iter().any(|(k, _)| k == key) {
+                self.saved.push((key.to_string(), std::env::var(key).ok()));
+            }
+            std::env::remove_var(key);
+        }
+
+        fn restore(&mut self) {
+            for (k, prev) in self.saved.drain(..).rev() {
+                match prev {
+                    Some(v) => std::env::set_var(&k, v),
+                    None => std::env::remove_var(&k),
+                }
+            }
+        }
+    }
+
+    impl Drop for MainEnvGuard {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+
     #[test]
     fn fetch_source_does_not_quote_binary_data_templates_or_corrupted_text() {
+        let _env = MainEnvGuard::read_blocking();
         for (data, ctype) in [
             (
                 &b"PK\x03\x04\x00\x00binary report archive contents"[..],
@@ -6384,6 +6441,7 @@ mod tests {
 
     #[test]
     fn fetch_source_uses_visible_text_and_omits_redacted_passages() {
+        let _env = MainEnvGuard::read_blocking();
         let page=br#"<html><head><script>hidden script text should not become evidence</script></head><body>
             <p>Budget &amp; accounts for district schools</p></body></html>"#;
         let url = "https://cag.gov.in/report";
@@ -6402,6 +6460,7 @@ mod tests {
 
     #[test]
     fn discovery_excerpt_scopes_checks_to_selected_snippet_window() {
+        let _env = MainEnvGuard::read_blocking();
         let clean_lead = "Comptroller and Auditor General report on state public works expenditure and district audit findings for the financial year. ".repeat(3);
         assert!(clean_lead.chars().count() > 300);
 
@@ -6446,6 +6505,7 @@ mod tests {
 
     #[test]
     fn fetch_source_can_round_trip_scoped_mirror_through_discovery() {
+        let _env = MainEnvGuard::read_blocking();
         let url = format!(
             "https://raw.githubusercontent.com/orgA/repoA/{}/reports/data.csv",
             "a".repeat(40)
@@ -6479,6 +6539,7 @@ mod tests {
 
     #[test]
     fn f118_hub_read_only_parses_flexible_bool_variants() {
+        let _env = MainEnvGuard::read_blocking();
         for (raw, expected) in [
             ("1", true),
             ("true", true),
@@ -6506,6 +6567,7 @@ mod tests {
 
     #[test]
     fn empty_queue_after_a_lost_lease_is_not_a_clean_empty_run() {
+        let _env = MainEnvGuard::read_blocking();
         let mut summary = RunSummary::new(
             "alice",
             "https://aiwatchdogs.in",
@@ -6523,6 +6585,7 @@ mod tests {
 
     #[test]
     fn targeted_claim_exit_code_requires_the_requested_completion() {
+        let _env = MainEnvGuard::read_blocking();
         let mut summary = RunSummary::new(
             "alice",
             "https://aiwatchdogs.in",
@@ -6542,6 +6605,7 @@ mod tests {
 
     #[test]
     fn f099_and_docd_new_n11_run_summary_exit_code_and_nudge() {
+        let _env = MainEnvGuard::read_blocking();
         let mut ok_summary = RunSummary::new(
             "alice",
             "https://aiwatchdogs.in",
@@ -6588,8 +6652,7 @@ mod tests {
 
     #[test]
     fn resolve_coding_agent_pair_prefers_explicit_then_live_env_then_saved_fallback() {
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_cfg = std::env::var(ENV_CONFIG_PATH).ok();
+        let mut env_guard = MainEnvGuard::write_blocking();
 
         // Explicit CLI flags always win over both env and saved file
         let (ca, cm) = resolve_coding_agent_pair(
@@ -6609,20 +6672,16 @@ mod tests {
         assert_ne!(cm2, "Gemini 4 Neon");
 
         // Dedicated AIWATCHDOGS_CONFIG_PATH preserves its saved harness/model even inside an outer IDE shell.
-        std::env::set_var(ENV_CONFIG_PATH, "/tmp/dedicated-codex-agent.json");
+        env_guard.set(ENV_CONFIG_PATH, "/tmp/dedicated-codex-agent.json");
         let (ca3, cm3) = resolve_coding_agent_pair(None, None, "Codex", "gpt-5.3-codex");
         assert_eq!(ca3, "Codex");
         assert_eq!(cm3, "gpt-5.3-codex");
-
-        match prev_cfg {
-            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
-            None => std::env::remove_var(ENV_CONFIG_PATH),
-        }
+        env_guard.restore();
     }
 
     #[test]
     fn live_swarm_cli_warnings_preserve_queue_hint_and_guard_sticky_instance_and_attribution() {
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
 
         // 1. queue_empty preserves x-aiw-queue-hint EVEN when open_ai_tasks > 0 AND warns rule-engine!
         let qe_msg = format_queue_empty_message(&json!({
@@ -6650,10 +6709,8 @@ mod tests {
         assert!(wait_msg.contains("AIWATCHDOGS_INSTANCE_ID"));
 
         // 2. Sticky instance ID warning fires for inst-sess-* and ephemeral inst-*, silent when explicit/env set
-        let saved_inst = std::env::var(ENV_INSTANCE_ID).ok();
-        let saved_csc_inst = std::env::var("CSC_INSTANCE_ID").ok();
-        std::env::remove_var(ENV_INSTANCE_ID);
-        std::env::remove_var("CSC_INSTANCE_ID");
+        env_guard.remove(ENV_INSTANCE_ID);
+        env_guard.remove("CSC_INSTANCE_ID");
 
         let w_sess =
             diagnose_instance_id_warning("swarm-claim", None, "inst-sess-0123456789abcdef")
@@ -6669,23 +6726,18 @@ mod tests {
             diagnose_instance_id_warning("swarm-claim", Some("hermes-1"), "hermes-1").is_none(),
             "explicit --instance-id must not warn"
         );
-        std::env::set_var(ENV_INSTANCE_ID, "hermes-sticky-1");
+        env_guard.set(ENV_INSTANCE_ID, "hermes-sticky-1");
         assert!(
             diagnose_instance_id_warning("swarm-claim", None, "hermes-sticky-1").is_none(),
             "env AIWATCHDOGS_INSTANCE_ID must not warn"
         );
 
         // 3. Coding agent attribution warnings catch missing model and unattributed fallback
-        let saved_cfg = std::env::var(ENV_CONFIG_PATH).ok();
-        let saved_ca = std::env::var("AIWATCHDOGS_CODING_AGENT").ok();
-        let saved_cm = std::env::var("AIWATCHDOGS_CODING_AGENT_MODEL").ok();
-        let saved_csc_h = std::env::var("CSC_HARNESS").ok();
-        let saved_csc_m = std::env::var("CSC_MODEL").ok();
-        std::env::remove_var(ENV_CONFIG_PATH);
-        std::env::remove_var("AIWATCHDOGS_CODING_AGENT");
-        std::env::remove_var("AIWATCHDOGS_CODING_AGENT_MODEL");
-        std::env::remove_var("CSC_HARNESS");
-        std::env::remove_var("CSC_MODEL");
+        env_guard.remove(ENV_CONFIG_PATH);
+        env_guard.remove("AIWATCHDOGS_CODING_AGENT");
+        env_guard.remove("AIWATCHDOGS_CODING_AGENT_MODEL");
+        env_guard.remove("CSC_HARNESS");
+        env_guard.remove("CSC_MODEL");
 
         let w_no_model = diagnose_coding_agent_attribution_warnings(
             "swarm-claim",
@@ -6725,26 +6777,12 @@ mod tests {
             w_explicit.is_empty(),
             "explicit --coding-agent + --coding-agent-model must produce 0 warnings: {w_explicit:?}"
         );
-
-        // Restore env
-        for (k, v) in [
-            (ENV_INSTANCE_ID, saved_inst),
-            ("CSC_INSTANCE_ID", saved_csc_inst),
-            (ENV_CONFIG_PATH, saved_cfg),
-            ("AIWATCHDOGS_CODING_AGENT", saved_ca),
-            ("AIWATCHDOGS_CODING_AGENT_MODEL", saved_cm),
-            ("CSC_HARNESS", saved_csc_h),
-            ("CSC_MODEL", saved_csc_m),
-        ] {
-            match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
-            }
-        }
+        env_guard.restore();
     }
 
     #[test]
     fn f097_evaluate_live_replay_rejects_unevaluable_live_run() {
+        let _env = MainEnvGuard::read_blocking();
         let uneval = aiwatchdogs_core::models::EngineRunResult {
             records_scanned: 2,
             cleared_count: 0,
@@ -6764,23 +6802,13 @@ mod tests {
         assert!(evaluate_live_replay_result("proj", "t1", "M7", Ok(cleared)).is_ok());
     }
 
-    static MAIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn cl16_and_cl18_cli_env_overrides_read_only_whoami_and_reconcile_postgres() {
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved: Vec<(&str, Option<String>)> = [
-            "AIWATCHDOGS_READ_ONLY",
-            "AIWATCHDOGS_HUB_URL",
-            "AIWATCHDOGS_POSTGRES_URL",
-        ]
-        .into_iter()
-        .map(|k| (k, std::env::var(k).ok()))
-        .collect();
+        let mut env_guard = MainEnvGuard::write_blocking();
 
-        std::env::set_var("AIWATCHDOGS_READ_ONLY", "1");
-        std::env::set_var("AIWATCHDOGS_HUB_URL", "https://hub-env.example.org");
-        std::env::set_var(
+        env_guard.set("AIWATCHDOGS_READ_ONLY", "1");
+        env_guard.set("AIWATCHDOGS_HUB_URL", "https://hub-env.example.org");
+        env_guard.set(
             "AIWATCHDOGS_POSTGRES_URL",
             "postgres://postgres:pw@127.0.0.1:5432/hub",
         );
@@ -6834,17 +6862,12 @@ mod tests {
             usage_args.work_type,
             aiwatchdogs_core::usage::DEFAULT_WORK_TYPE
         );
-
-        for (k, v) in saved {
-            match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
-            }
-        }
+        env_guard.restore();
     }
 
     #[test]
     fn cl21_collect_forbidden_term_hits_skips_verbatim_quotes_and_catches_editorial() {
+        let _env = MainEnvGuard::read_blocking();
         let quoted_only = json!({
             "summary": "Observed procurement award divergence from benchmark.",
             "citations": [{
@@ -6874,6 +6897,7 @@ mod tests {
 
     #[tokio::test]
     async fn cl21_protocol_exec_verifier_fallback_works_with_artifact_path_only() {
+        let _env = MainEnvGuard::read().await;
         let tmp = tempfile::TempDir::new().expect("tmp");
         let art = tmp.path().join("artifact.json");
         fs::write(
@@ -6915,7 +6939,7 @@ mod tests {
         use std::sync::Arc;
         use tokio::net::TcpListener;
 
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -6961,9 +6985,7 @@ mod tests {
             .expect("json"),
         )
         .expect("write obs");
-
-        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
-        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+        env_guard.set(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
 
         let code = rt.block_on(cmd_swarm_submit(SwarmSubmitArgs {
             lease_id: "lse-obs-1".to_string(),
@@ -6974,11 +6996,7 @@ mod tests {
             hub: Some(format!("http://{addr}")),
             allow_insecure_http: true,
         }));
-
-        match prev_cfg_env {
-            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
-            None => std::env::remove_var(ENV_CONFIG_PATH),
-        }
+        env_guard.restore();
         srv.abort();
 
         assert_eq!(
@@ -6994,7 +7012,7 @@ mod tests {
 
     #[test]
     fn cl20_load_pdf_bytes_reuses_verified_cache_and_rejects_local_symlink() {
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -7008,9 +7026,7 @@ mod tests {
         let url = "https://data.gov.in/nonexistent-should-not-hit-network.pdf";
         let url_hash = compute_sha256(url.as_bytes());
         fs::write(cache_dir.join(format!("{url_hash}.bin")), &fake_pdf).expect("write cache bin");
-
-        let prev_cache = std::env::var("AIWATCHDOGS_CACHE_DIR").ok();
-        std::env::set_var(
+        env_guard.set(
             "AIWATCHDOGS_CACHE_DIR",
             cache_dir.to_string_lossy().as_ref(),
         );
@@ -7025,10 +7041,7 @@ mod tests {
                 false,
             ))
             .expect("CL-20: must reuse SHA-256 verified cached PDF without HTTP refetch");
-        match prev_cache {
-            Some(v) => std::env::set_var("AIWATCHDOGS_CACHE_DIR", v),
-            None => std::env::remove_var("AIWATCHDOGS_CACHE_DIR"),
-        }
+        env_guard.restore();
         assert_eq!(loaded, fake_pdf);
 
         #[cfg(unix)]
@@ -7055,6 +7068,7 @@ mod tests {
 
     #[test]
     fn clearance_checks_every_declared_counter_before_accepting() {
+        let _env = MainEnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().unwrap();
         let art = tmp.path().join("artifact.json");
         let sub = tmp.path().join("submission.json");
@@ -7121,6 +7135,7 @@ mod tests {
 
     #[test]
     fn audit18_verify_submission_rejects_nested_zero_records_scanned() {
+        let _env = MainEnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
 
         let art_nested_zero = tmp.path().join("art_nested_zero.json");
@@ -7204,6 +7219,7 @@ mod tests {
 
     #[test]
     fn audit21_select_pages_to_render_scans_precedence_and_table_range_expansion() {
+        let _env = MainEnvGuard::read_blocking();
         let empty = BTreeMap::new();
 
         // target_pages takes precedence over table_pages
@@ -7233,6 +7249,7 @@ mod tests {
 
     #[test]
     fn audit37_evaluate_live_replay_result_fails_when_records_scanned_is_zero() {
+        let _env = MainEnvGuard::read_blocking();
         let zero_res = aiwatchdogs_core::models::EngineRunResult {
             leads: Vec::new(),
             records_scanned: 0,
@@ -7262,6 +7279,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn audit36_verify_reading_rejects_symlink_pdf() {
+        let _env = MainEnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let sub_path = tmp.path().join("sub.json");
         fs::write(
@@ -7297,21 +7315,17 @@ mod tests {
     fn audit22_load_authenticated_config_honors_env_token_override_over_saved_token() {
         use aiwatchdogs_cli::config::{save_config, ENV_API_TOKEN, ENV_CONFIG_PATH};
 
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let cfg_path = tmp.path().join("saved_override.json");
         let mut cfg = AgentConfig::new("env_override_user", "http://127.0.0.1:9999");
         cfg.api_token = "awd_stale_saved_token_1111".to_string();
         save_config(&cfg, Some(&cfg_path)).expect("save cfg");
 
-        let keys = [ENV_CONFIG_PATH, ENV_API_TOKEN, ENV_HUB_URL, ENV_HANDLE];
-        let saved: Vec<(&str, Option<String>)> =
-            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
-
-        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
-        std::env::set_var(ENV_API_TOKEN, "awd_rotated_env_token_9999");
-        std::env::set_var(ENV_HUB_URL, "http://127.0.0.1:9999");
-        std::env::set_var(ENV_HANDLE, "env_override_user");
+        env_guard.set(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+        env_guard.set(ENV_API_TOKEN, "awd_rotated_env_token_9999");
+        env_guard.set(ENV_HUB_URL, "http://127.0.0.1:9999");
+        env_guard.set(ENV_HANDLE, "env_override_user");
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -7322,13 +7336,7 @@ mod tests {
             Some("http://127.0.0.1:9999"),
             true,
         ));
-
-        for (k, v) in saved {
-            match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
-            }
-        }
+        env_guard.restore();
 
         let (loaded, _) = res.expect("load_authenticated_config");
         assert_eq!(
@@ -7346,7 +7354,7 @@ mod tests {
         use std::sync::Arc;
         use tokio::net::TcpListener;
 
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -7381,9 +7389,7 @@ mod tests {
         let mut cfg = AgentConfig::new("null_tester", format!("http://{addr}"));
         cfg.api_token = "awd_null_tok_12345678".to_string();
         save_config(&cfg, Some(&cfg_path)).expect("save cfg");
-
-        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
-        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+        env_guard.set(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
 
         // 1. Cleared with `"metrics": null` and top-level `records_scanned: 0` MUST be rejected
         let p_cleared = tmp.path().join("cleared_null_metrics.json");
@@ -7484,11 +7490,7 @@ mod tests {
             "metrics":{"monetary_audited_inr":5},"monetary_audited_inr":6})),
             ExitCode::from(2)
         );
-
-        match prev_cfg_env {
-            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
-            None => std::env::remove_var(ENV_CONFIG_PATH),
-        }
+        env_guard.restore();
         srv.abort();
 
         let subs = submitted.lock();
@@ -7530,7 +7532,7 @@ mod tests {
             slow_fetch_entered: Arc<tokio::sync::Notify>,
         }
 
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -7643,9 +7645,7 @@ mod tests {
         let mut cfg = AgentConfig::new("claim_tester", format!("http://{addr}"));
         cfg.api_token = "awd_claim_tok_12345678".to_string();
         save_config(&cfg, Some(&cfg_path)).expect("save cfg");
-
-        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
-        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+        env_guard.set(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
 
         // Scenario A: read-claim post-claim error (missing URL) MUST call release + disconnect(false)
         let (_tx_a, rx_a) = watch::channel(false);
@@ -7857,17 +7857,14 @@ mod tests {
             json!(true),
             "unconfirmed interrupt release must pass release_leases=true to disconnect"
         );
-
-        match prev_cfg_env {
-            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
-            None => std::env::remove_var(ENV_CONFIG_PATH),
-        }
+        env_guard.restore();
         srv.abort();
     }
 
     #[test]
     fn audit17_30_run_summary_exit_code_treats_repeated_lease_gone_and_provider_config_error_as_fatal(
     ) {
+        let _env = MainEnvGuard::read_blocking();
         for reason in ["repeated_lease_gone", "provider_config_error"] {
             let mut summary = RunSummary::new("tester", "http://127.0.0.1:8000", "");
             summary.aborted_410 = 5;
@@ -7900,7 +7897,7 @@ mod tests {
             claim_entered: Arc<tokio::sync::Notify>,
         }
 
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -7977,9 +7974,7 @@ mod tests {
         let mut cfg = AgentConfig::new("wait_tester", format!("http://{addr}"));
         cfg.api_token = "awd_wait_tok_12345678".to_string();
         save_config(&cfg, Some(&cfg_path)).expect("save cfg");
-
-        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
-        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+        env_guard.set(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
 
         // 1. Clean `--wait --wait-timeout 1` empty-queue timeout -> ExitCode::SUCCESS and 0 disconnect calls
         state.claims.store(0, Ordering::SeqCst);
@@ -8139,16 +8134,13 @@ mod tests {
             1,
             "one-shot swarm-claim without --wait should still disconnect cleanly"
         );
-
-        match prev_cfg_env {
-            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
-            None => std::env::remove_var(ENV_CONFIG_PATH),
-        }
+        env_guard.restore();
         srv.abort();
     }
 
     #[test]
     fn w1_coverage_reads_protocol_url_and_honors_its_pin() {
+        let _env = MainEnvGuard::read_blocking();
         let dir = tempfile::TempDir::new().unwrap();
         let csv = b"domain\nalpha.gov.in\n";
         std::fs::write(dir.path().join("batch.csv"), csv).unwrap();
@@ -8165,6 +8157,7 @@ mod tests {
 
     #[test]
     fn w1_coverage_falls_back_from_empty_pins_and_skips_inline_guidance() {
+        let _env = MainEnvGuard::read_blocking();
         let dir = tempfile::TempDir::new().unwrap();
         let csv = b"domain\nalpha.gov.in\nbeta.nic.in\n";
         let csv_sha = compute_sha256(csv);
@@ -8258,6 +8251,7 @@ mod tests {
 
     #[test]
     fn w1_coverage_checks_explicit_host_lists_as_a_complete_assignment() {
+        let _env = MainEnvGuard::read_blocking();
         let csv = "domain\nalpha.gov.in\nbeta.nic.in\n";
         let pin = compute_sha256(csv.as_bytes());
         let primary = json!({"name":"primary-source","inline_text":csv,"sha256":pin});
@@ -8295,6 +8289,7 @@ mod tests {
 
     #[test]
     fn w1_coverage_checks_inline_bytes_before_the_host_list() {
+        let _env = MainEnvGuard::read_blocking();
         let csv = "domain\nalpha.gov.in\n";
         let mut unit = json!({"inputs":[{"name":"primary-source","inline_text":csv,"sha256":compute_sha256(csv.as_bytes())}]});
         assert!(resolve_w1_expected_domains(&unit, None, None, None).is_ok());
@@ -8306,6 +8301,7 @@ mod tests {
 
     #[test]
     fn w1_coverage_uses_the_host_column_instead_of_physical_lines() {
+        let _env = MainEnvGuard::read_blocking();
         let unit = json!({"payload":{"methodology_code":"W1"},"inputs":[{"inline_text":
             "\u{feff}\n  \nstate,\"Domain\",url\n\"Union,\nIndia\",ALPHA.GOV.IN.,https://alpha.gov.in/\nState,beta.gov.in,https://beta.gov.in/\n"
         }]});
@@ -8318,6 +8314,7 @@ mod tests {
 
     #[test]
     fn w1_coverage_rejects_missing_and_repeated_assignments() {
+        let _env = MainEnvGuard::read_blocking();
         for input in [
             "domain,url\nalpha.gov.in,https://alpha.gov.in/\n,https://beta.gov.in/",
             "domain\nalpha.gov.in\nALPHA.GOV.IN.",
@@ -8335,6 +8332,7 @@ mod tests {
 
     #[test]
     fn aw006_parse_domains_csv_strips_bom_and_leading_blank_lines() {
+        let _env = MainEnvGuard::read_blocking();
         let csv = "\u{feff}\n   \n\"Domain\",status\nExample.GOV.IN,ok\nportal.nic.in,ok\n";
         let out = website_batch_domains(csv.as_bytes()).unwrap();
         assert!(!out.contains("domain"));
@@ -8355,6 +8353,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn aw005_w1_expected_domains_rejects_symlink_and_oversized_csv() {
+        let _env = MainEnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let proj_dir = tmp.path().join("projects").join("gov-pages");
         fs::create_dir_all(&proj_dir).expect("mkdir");
@@ -8391,16 +8390,12 @@ mod tests {
     fn aw007_resolve_connectors_cache_dir_empty_home_uses_uid_scoped_0700_and_pdf_header_check() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
 
-        let prev_cache = std::env::var("AIWATCHDOGS_CACHE_DIR").ok();
-        let prev_xdg = std::env::var("XDG_CACHE_HOME").ok();
-        let prev_home = std::env::var("HOME").ok();
-
-        std::env::remove_var("AIWATCHDOGS_CACHE_DIR");
-        std::env::remove_var("XDG_CACHE_HOME");
-        std::env::set_var("HOME", "");
+        env_guard.remove("AIWATCHDOGS_CACHE_DIR");
+        env_guard.remove("XDG_CACHE_HOME");
+        env_guard.set("HOME", "");
 
         let uid = current_process_uid().expect("uid");
         let resolved_empty = resolve_connectors_cache_dir_in(tmp.path());
@@ -8413,7 +8408,7 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o700);
 
-        std::env::remove_var("HOME");
+        env_guard.remove("HOME");
         let resolved_unset = resolve_connectors_cache_dir_in(tmp.path());
         assert_eq!(resolved_unset, expected);
 
@@ -8422,19 +8417,7 @@ mod tests {
             resolve_connectors_cache_dir(),
             std::env::temp_dir().join(format!("aiwatchdogs-cache-{uid}"))
         );
-
-        match prev_cache {
-            Some(v) => std::env::set_var("AIWATCHDOGS_CACHE_DIR", v),
-            None => std::env::remove_var("AIWATCHDOGS_CACHE_DIR"),
-        }
-        match prev_xdg {
-            Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
-            None => std::env::remove_var("XDG_CACHE_HOME"),
-        }
-        match prev_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
+        env_guard.restore();
 
         assert!(looks_like_pdf_bytes(b"%PDF-1.7\n"));
         assert!(looks_like_pdf_bytes(b"\xEF\xBB\xBF  \n%PDF-1.4\n"));
@@ -8463,7 +8446,7 @@ mod tests {
             block_claim: Arc<AtomicBool>,
         }
 
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -8574,9 +8557,7 @@ mod tests {
         let mut cfg = AgentConfig::new("m88_tester", format!("http://{addr}"));
         cfg.api_token = "awd_m88_tok_12345678".to_string();
         save_config(&cfg, Some(&cfg_path)).expect("save cfg");
-
-        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
-        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+        env_guard.set(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
 
         // Missing, failed, quarantined, wrong target (inline or fetched), or held.
         for mode in 0usize..=5 {
@@ -8669,17 +8650,14 @@ mod tests {
             1,
             "VB-L54: cancelled in-flight claim must disconnect exactly once"
         );
-
-        match prev_cfg_env {
-            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
-            None => std::env::remove_var(ENV_CONFIG_PATH),
-        }
+        env_guard.restore();
         srv.abort();
     }
 
     #[cfg(unix)]
     #[test]
     fn vb_l56_w1_expected_domains_symlink_fails_closed_without_fallback() {
+        let _env = MainEnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let hi_root = tmp.path().join("hi");
         let lo_dir = tmp.path().join("lo_unit_dir");
@@ -8719,7 +8697,7 @@ mod tests {
         use std::sync::Arc;
         use tokio::net::TcpListener;
 
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -8754,9 +8732,7 @@ mod tests {
         let mut cfg = AgentConfig::new("i16_tester", format!("http://{addr}"));
         cfg.api_token = "awd_i16_tok_12345678".to_string();
         save_config(&cfg, Some(&cfg_path)).expect("save cfg");
-
-        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
-        std::env::set_var(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
+        env_guard.set(ENV_CONFIG_PATH, cfg_path.to_string_lossy().as_ref());
 
         // 1. cmd_read_submit falls back to top-level JSON `"whisper"` when --whisper is omitted
         let ext_path = tmp.path().join("ext.json");
@@ -8820,11 +8796,7 @@ mod tests {
             "VB-I16: payload with `finding` + `verdict` must infer outcome='finding': {}",
             subs[1]
         );
-
-        match prev_cfg_env {
-            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
-            None => std::env::remove_var(ENV_CONFIG_PATH),
-        }
+        env_guard.restore();
         srv.abort();
     }
 
@@ -8852,14 +8824,13 @@ mod tests {
 
         // VB2-AWD-L20: cmd_run --dry-run must reject negative / NaN --max-usd with exit code 2
         use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let cfg_path = tmp.path().join("agent.json");
         let mut cfg = AgentConfig::new("dryrun_tester", "https://aiwatchdogs.in");
         cfg.api_token = "awd_tok_dryrun_test_12345".to_string();
         save_config(&cfg, Some(&cfg_path)).expect("save cfg");
-        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
-        std::env::set_var(ENV_CONFIG_PATH, &cfg_path);
+        env_guard.set(ENV_CONFIG_PATH, &cfg_path);
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -8926,10 +8897,7 @@ mod tests {
             allow_legacy_ruleset: false,
         }));
         assert_eq!(rc_ok, ExitCode::SUCCESS);
-        match prev_cfg_env {
-            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
-            None => std::env::remove_var(ENV_CONFIG_PATH),
-        }
+        env_guard.restore();
     }
 
     #[test]
@@ -8977,14 +8945,13 @@ mod tests {
         // in cmd_join, cmd_run, and AgentRunner::new.
         use aiwatchdogs_cli::config::{save_config, ENV_CONFIG_PATH};
         use aiwatchdogs_cli::runner::{AgentRunner, AgentRunnerOptions};
-        let _lock = MAIN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = MainEnvGuard::write_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let cfg_path = tmp.path().join("agent.json");
         let mut cfg = AgentConfig::new("daily_tester", "https://aiwatchdogs.in");
         cfg.api_token = "awd_tok_daily_test_12345".to_string();
         save_config(&cfg, Some(&cfg_path)).expect("save cfg");
-        let prev_cfg_env = std::env::var(ENV_CONFIG_PATH).ok();
-        std::env::set_var(ENV_CONFIG_PATH, &cfg_path);
+        env_guard.set(ENV_CONFIG_PATH, &cfg_path);
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -9069,15 +9036,12 @@ mod tests {
                 "W3-AWD-M11: AgentRunner::new must reject daily_max_usd={bad_daily}"
             );
         }
-
-        match prev_cfg_env {
-            Some(v) => std::env::set_var(ENV_CONFIG_PATH, v),
-            None => std::env::remove_var(ENV_CONFIG_PATH),
-        }
+        env_guard.restore();
     }
 
     #[test]
     fn cli_parses_heartbeat_command_and_beat_alias() {
+        let _env = MainEnvGuard::read_blocking();
         let parsed = Cli::try_parse_from([
             "aiwatchdogs",
             "heartbeat",
@@ -9109,5 +9073,68 @@ mod tests {
         let bad_pct =
             Cli::try_parse_from(["aiwatchdogs", "heartbeat", "lse-xyz", "--progress", "101"]);
         assert!(bad_pct.is_err(), "progress > 100 must be rejected");
+    }
+
+    #[test]
+    fn meta_every_test_in_main_holds_env_lock() {
+        let src = include_str!("main.rs");
+        let tests_mod = src
+            .split("#[cfg(test)]\nmod tests {")
+            .nth(1)
+            .expect("main.rs has mod tests");
+        // Verify zero raw std::env::set_var / remove_var outside MainEnvGuard impl and this meta test
+        let after_guard_full = tests_mod
+            .split_once("impl Drop for MainEnvGuard {")
+            .and_then(|(_, s)| s.split_once("\n    }\n"))
+            .map(|(_, rest)| rest)
+            .expect("MainEnvGuard Drop impl");
+        let after_guard = after_guard_full
+            .split("\n    #[test]\n    fn meta_every_test_in_main_holds_env_lock")
+            .next()
+            .expect("split before meta test");
+        assert!(
+            !after_guard.contains("set_var(") && !after_guard.contains("remove_var("),
+            "main.rs tests must mutate env vars only via MainEnvGuard"
+        );
+        let mut checked = 0usize;
+        for chunk in after_guard.split("#[test]").skip(1) {
+            let body = chunk.split("#[tokio::test").next().unwrap_or(chunk);
+            let fn_name = body
+                .split("fn ")
+                .nth(1)
+                .and_then(|s| s.split('(').next())
+                .unwrap_or("<unknown>")
+                .trim();
+            let has_read = body.contains("MainEnvGuard::read_blocking()");
+            let has_write = body.contains("MainEnvGuard::write_blocking()");
+            assert!(
+                has_read || has_write,
+                "main.rs test `{fn_name}` must acquire MainEnvGuard::read_blocking() or write_blocking()"
+            );
+            assert!(
+                !(has_read && has_write),
+                "main.rs test `{fn_name}` must not acquire both read and write locks"
+            );
+            checked += 1;
+        }
+        for chunk in after_guard.split("#[tokio::test").skip(1) {
+            let body = chunk.split("#[test]").next().unwrap_or(chunk);
+            let fn_name = body
+                .split("fn ")
+                .nth(1)
+                .and_then(|s| s.split('(').next())
+                .unwrap_or("<unknown>")
+                .trim();
+            let has_read = body.contains("MainEnvGuard::read().await");
+            assert!(
+                has_read,
+                "main.rs async test `{fn_name}` must acquire MainEnvGuard::read().await"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 40,
+            "expected >= 40 tests in main.rs, checked {checked}"
+        );
     }
 }

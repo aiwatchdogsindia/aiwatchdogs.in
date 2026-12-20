@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aiwatchdogs_cli::config::{
@@ -45,46 +45,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn lock() -> Self {
-        Self {
-            _lock: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
-            saved: Vec::new(),
-        }
-    }
-
-    fn set(&mut self, key: &str, val: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::set_var(key, val);
-    }
-
-    fn remove(&mut self, key: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::remove_var(key);
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (k, prev) in self.saved.drain(..).rev() {
-            match prev {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
-            }
-        }
-    }
-}
+mod common;
+use common::EnvGuard;
 
 fn cli_bin() -> &'static str {
     env!("CARGO_BIN_EXE_aiwatchdogs")
@@ -96,6 +58,7 @@ fn cli_bin() -> &'static str {
 
 #[test]
 fn vb_h45_extract_as_of_date_prefers_server_pinned_and_rejects_future_dates() {
+    let _env = EnvGuard::read_blocking();
     let payload_val = json!({
         "as_of_date": "2026-03-15",
         "context": {
@@ -158,7 +121,7 @@ fn vb_h45_extract_as_of_date_prefers_server_pinned_and_rejects_future_dates() {
 #[tokio::test]
 async fn vb_h46_h47_l64_reconcile_enforces_dispute_hold_preserves_editorially_verified_and_composite_handle(
 ) {
-    let mut env = EnvGuard::lock();
+    let mut env = EnvGuard::write().await;
     env.set("AIWATCHDOGS_ALLOW_DESTRUCTIVE", "1");
     let tmp = TempDir::new().expect("tmp");
     let db_path = tmp.path().join("reconcile_vb.db");
@@ -428,6 +391,7 @@ async fn vb_h46_h47_l64_reconcile_enforces_dispute_hold_preserves_editorially_ve
 
 #[tokio::test]
 async fn vb_h48_allow_local_files_requires_sandbox_and_keeps_ssrf_https_blocked() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let sandbox = tmp.path().join("sandbox");
     let outside = tmp.path().join("outside");
@@ -560,7 +524,7 @@ async fn vb_h48_allow_local_files_requires_sandbox_and_keeps_ssrf_https_blocked(
 fn vb_h49_m95_l63_config_discovery_security_size_caps_and_mask_token() {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut env = EnvGuard::lock();
+    let mut env = EnvGuard::write_blocking();
     let tmp = TempDir::new().expect("tmp");
     let xdg_root = tmp.path().join("xdg");
     fs::create_dir_all(xdg_root.join("aiwatchdogs")).expect("mkdir");
@@ -635,6 +599,7 @@ fn vb_h49_m95_l63_config_discovery_security_size_caps_and_mask_token() {
 
 #[test]
 fn vb_h50_huge_table_pages_range_fails_fast_without_oom() {
+    let _env = EnvGuard::read_blocking();
     let mut rec = Map::new();
     rec.insert("page".into(), json!(1));
     rec.insert("raw_text".into(), json!("Sample page 1 budget content."));
@@ -659,6 +624,7 @@ fn vb_h50_huge_table_pages_range_fails_fast_without_oom() {
 
 #[tokio::test]
 async fn vb_h51_timed_file_lock_and_async_budget_tracker() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let target = tmp.path().join("ledger.json");
     let lock_path = tmp.path().join(".ledger.json.lock");
@@ -724,6 +690,7 @@ async fn vb_h51_timed_file_lock_and_async_budget_tracker() {
 
 #[tokio::test]
 async fn vb_h52_m93_cancelable_scan_render_and_trailing_slash_symlink_refusal() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let out_dir = tmp.path().join("scans_cancel");
     let cancel_flag = Arc::new(AtomicBool::new(true));
@@ -780,7 +747,7 @@ async fn vb_h52_m93_cancelable_scan_render_and_trailing_slash_symlink_refusal() 
 
 #[tokio::test]
 async fn vb_m76_l50_l59_hub_client_no_proxy_relative_url_and_token_validation() {
-    let mut env = EnvGuard::lock();
+    let mut env = EnvGuard::write().await;
 
     // Trap proxy listener
     let trap_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind trap");
@@ -861,6 +828,7 @@ async fn vb_m76_l50_l59_hub_client_no_proxy_relative_url_and_token_validation() 
 
 #[test]
 fn vb_m83_l58_disconnect_fails_closed_and_cli_flag_validation() {
+    let _env = EnvGuard::read_blocking();
     let tmp = TempDir::new().expect("tmp");
     let fake_home = tmp.path().join("home");
     let fake_xdg = tmp.path().join("xdg");
@@ -919,6 +887,7 @@ fn vb_m83_l58_disconnect_fails_closed_and_cli_flag_validation() {
 
 #[test]
 fn vb_m85_secondary_extraction_and_context_gating_parity() {
+    let _env = EnvGuard::read_blocking();
     let payload_val = json!({
         "retrieval_url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf",
         "expected_sha256": "a".repeat(64),
@@ -963,6 +932,7 @@ fn vb_m85_secondary_extraction_and_context_gating_parity() {
 
 #[tokio::test]
 async fn vb_m86_peer_verify_catches_plain_field_pii_and_bns_and_scan_scrubs_metadata() {
+    let _env = EnvGuard::read().await;
     let submits = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
     let app =
         Router::new()
@@ -1108,6 +1078,7 @@ async fn vb_m86_peer_verify_catches_plain_field_pii_and_bns_and_scan_scrubs_meta
 
 #[tokio::test]
 async fn vb_m87_l53_heartbeat_and_keepalive_instance_id_and_transient_retry() {
+    let _env = EnvGuard::read().await;
     #[derive(Default)]
     struct BeatState {
         calls: AtomicUsize,
@@ -1208,6 +1179,7 @@ async fn vb_m87_l53_heartbeat_and_keepalive_instance_id_and_transient_retry() {
 
 #[tokio::test]
 async fn vb_m89_archival_fallback_interleaves_secondary_without_starvation() {
+    let _env = EnvGuard::read().await;
     let pri_fbs: Vec<String> = (1..=15)
         .map(|i| format!("https://example.gov.in/p{i}.pdf"))
         .collect();
@@ -1246,6 +1218,7 @@ async fn vb_m89_archival_fallback_interleaves_secondary_without_starvation() {
 
 #[tokio::test]
 async fn vb_m90_large_batch_omits_duplicate_finding_and_trims_under_576kib() {
+    let _env = EnvGuard::read().await;
     let captured_raw = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
     let app = Router::new()
         .route(
@@ -1359,7 +1332,7 @@ async fn vb_m90_large_batch_omits_duplicate_finding_and_trims_under_576kib() {
 
 #[tokio::test]
 async fn vb_m91_l61_paid_llm_504_not_retried_and_potentially_billed_and_bad_key_fails_fast() {
-    let mut env = EnvGuard::lock();
+    let mut env = EnvGuard::write().await;
     let hits = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route(
@@ -1434,6 +1407,7 @@ async fn vb_m91_l61_paid_llm_504_not_retried_and_potentially_billed_and_bad_key_
 
 #[test]
 fn vb_m92_s1_and_r1_prompt_injection_fencing_and_expected_grand_total_sanitization() {
+    let _env = EnvGuard::read_blocking();
     // 1. S1 bundle fences title, instructions, publisher, landing_page inside untrusted_source_metadata
     let s1_lease = json!({
         "lease_id": "lse-s1-fence",
@@ -1550,6 +1524,7 @@ fn vb_m92_s1_and_r1_prompt_injection_fencing_and_expected_grand_total_sanitizati
 
 #[tokio::test]
 async fn vb_m84_engine_and_lease_note_offloading_complete_cleanly_on_tokio_runtime() {
+    let _env = EnvGuard::read().await;
     type M84State = (Arc<parking_lot::Mutex<Vec<Value>>>, Arc<AtomicUsize>);
     let released = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
     let submitted = Arc::new(AtomicUsize::new(0));
@@ -1661,6 +1636,7 @@ async fn vb_m84_engine_and_lease_note_offloading_complete_cleanly_on_tokio_runti
 #[cfg(unix)]
 #[tokio::test]
 async fn vb_m96_protocol_exec_early_scrub_and_atomic_write_parent_hardening() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let real_inputs = tmp.path().join("real_inputs");
     fs::create_dir_all(&real_inputs).expect("mkdir");
@@ -1717,6 +1693,7 @@ async fn vb_m96_protocol_exec_early_scrub_and_atomic_write_parent_hardening() {
 
 #[test]
 fn vb_m97_editorial_numeric_validator_blocks_suffix_foreign_and_non_monetary_keys() {
+    let _env = EnvGuard::read_blocking();
     let lead = json!({
         "monetary_exposure_inr": 200_000.0,
         "anomaly_metrics": {
@@ -1779,7 +1756,7 @@ fn vb_m97_editorial_numeric_validator_blocks_suffix_foreign_and_non_monetary_key
 
 #[tokio::test]
 async fn vb_m98_repo_local_git_config_cannot_hijack_github_handle() {
-    let mut env = EnvGuard::lock();
+    let mut env = EnvGuard::write().await;
     let tmp = TempDir::new().expect("tmp");
     let repo_dir = tmp.path().join("untrusted_repo");
     fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
@@ -1804,10 +1781,9 @@ async fn vb_m98_repo_local_git_config_cannot_hijack_github_handle() {
     env.remove("GITHUB_ACTOR");
     env.set("PATH", "/nonexistent_empty_path_for_test");
 
-    let prev_cwd = std::env::current_dir().expect("cwd");
-    std::env::set_current_dir(&repo_dir).expect("chdir");
+    env.set_current_dir(&repo_dir).expect("chdir");
     let detected = detect_authoritative_github_handle_async().await;
-    std::env::set_current_dir(&prev_cwd).expect("restore cwd");
+    env.restore();
 
     assert!(
         detected
@@ -1823,6 +1799,7 @@ async fn vb_m98_repo_local_git_config_cannot_hijack_github_handle() {
 
 #[tokio::test]
 async fn vb_l57_l60_l67_reconnect_merge_whisper_clamp_fallback_digits_and_changelog_validation() {
+    let _env = EnvGuard::read().await;
     // VB-L60: sanitize_whisper never overruns small max_len (< 19)
     let short = sanitize_whisper(Some("alpha beta gamma delta epsilon"), "fb", 10);
     assert!(short.chars().count() <= 10, "got '{short}'");
@@ -1935,6 +1912,7 @@ async fn vb_l57_l60_l67_reconnect_merge_whisper_clamp_fallback_digits_and_change
 
 #[tokio::test]
 async fn heartbeat_once_detailed_and_release_detailed_preserve_hub_errors_and_instance_semantics() {
+    let _env = EnvGuard::read().await;
     const {
         assert!(aiwatchdogs_cli::runner::LEASE_KEEPALIVE_INTERVAL_SECONDS <= 60.0);
     }
@@ -2053,5 +2031,13 @@ async fn heartbeat_once_detailed_and_release_detailed_preserve_hub_errors_and_in
         bodies[1].get("instance_id").is_none(),
         "omitted instance_id must not send ephemeral body instance_id: {:?}",
         bodies[1]
+    );
+}
+
+#[test]
+fn meta_every_test_in_file_holds_env_lock() {
+    common::assert_every_test_holds_env_lock(
+        include_str!("verified_backend_fixes.rs"),
+        "verified_backend_fixes.rs",
     );
 }
