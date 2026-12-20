@@ -4050,6 +4050,7 @@ mod tests {
 
     #[test]
     fn debug_redacts_api_token_and_mask_token_short_values() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         assert_eq!(mask_token(""), "(not registered)");
         assert_eq!(mask_token("short12chars"), "***");
         assert_eq!(mask_token("awd_1234567890abcdef"), "awd_12...cdef");
@@ -4066,6 +4067,7 @@ mod tests {
 
     #[test]
     fn validate_hub_url_enforces_rules() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         assert!(validate_hub_url("https://aiwatchdogs.in").is_ok());
         assert!(validate_hub_url("http://127.0.0.1:8000").is_ok());
         assert!(validate_hub_url("http://localhost:8000/").is_ok());
@@ -4078,6 +4080,7 @@ mod tests {
 
     #[test]
     fn does_not_chmod_existing_non_app_dir_when_writing_config() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = TempDir::new().expect("tempdir");
         #[cfg(unix)]
         {
@@ -4106,6 +4109,7 @@ mod tests {
 
     #[test]
     fn d58_does_not_chmod_shared_repo_checkout_named_aiwatchdogs() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = TempDir::new().expect("tempdir");
         for dir_name in ["aiwatchdogs", "aiwatchdogs-shared"] {
             let repo_dir = tmp.path().join(dir_name);
@@ -4135,6 +4139,7 @@ mod tests {
 
     #[test]
     fn d47_effective_parent_dir_handles_bare_filename() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let parent = effective_parent_dir(Path::new("bundle.json")).expect("parent");
         assert_eq!(parent, Path::new("."));
         let nested = effective_parent_dir(Path::new("sub/bundle.json")).expect("nested");
@@ -4143,6 +4148,7 @@ mod tests {
 
     #[test]
     fn d44_b_bug_5_b_bug_6_spend_ledger_fails_closed_on_corrupt_json_unreadable_and_bad_floats() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = TempDir::new().expect("tempdir");
 
         // 1. Corrupt JSON fails closed and does NOT overwrite the corrupt ledger file!
@@ -4349,6 +4355,7 @@ mod tests {
 
     #[test]
     fn f027_hub_scoped_paths_preserve_multi_hub_credentials_and_refuse_cross_hub_overwrite() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = TempDir::new().expect("tmp");
         let agents_dir = tmp.path().join("agents");
         fs::create_dir_all(&agents_dir).expect("mkdir agents");
@@ -4428,6 +4435,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cl04_portable_uid_and_temp_dir_never_collide_on_uid_zero_for_non_root() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let uid = current_process_uid().expect("portable Unix UID must resolve");
         let fb = fallback_temp_agents_dir();
         let parent_name = fb
@@ -4440,6 +4448,7 @@ mod tests {
 
     #[test]
     fn cl13_private_dir_0700_nofollow_symlink_and_fail_closed_cross_hub_guard() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = TempDir::new().expect("tmp");
 
         // 1. ensure_private_dir creates new directories directly with 0700 on Unix.
@@ -4482,6 +4491,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cl14_writable_config_path_or_fallback_probes_actual_writability() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         use std::os::unix::fs::PermissionsExt;
         if current_process_uid() == Some(0) {
             return; // root bypasses 0500 mode bits
@@ -4650,7 +4660,7 @@ mod tests {
         let _temp_root_guard = TestTempRootGuard::set(&tmp_env);
         let hub = "https://aiwatchdogs.in";
 
-        let _guard = crate::test_env::EnvGuard::set(&[
+        let mut guard = crate::test_env::EnvGuard::set(&[
             ("XDG_CONFIG_HOME", Some(&xdg_str)),
             ("HOME", Some(&home_str)),
             (ENV_CONFIG_PATH, None),
@@ -4703,12 +4713,12 @@ mod tests {
         }
 
         // 5. Explicit AIWATCHDOGS_API_TOKEN env var MUST take precedence over saved token!
-        env::set_var(ENV_API_TOKEN, "awd_env_rotated_token");
+        guard.set_var(ENV_API_TOKEN, "awd_env_rotated_token");
         assert_eq!(
             resolve_reusable_token(Some(&p_bob), hub, "bob"),
             "awd_env_rotated_token"
         );
-        env::remove_var(ENV_API_TOKEN);
+        guard.remove_var(ENV_API_TOKEN);
 
         // 6. Secure cross-CLI crowdsourcecompute token import (0600 + nofollow + hub-origin check)
         let _ = fs::remove_dir_all(get_agents_dir());
@@ -4817,6 +4827,7 @@ mod tests {
 
     #[test]
     fn audit_03_invalid_or_negative_daily_max_usd_fails_closed_to_zero() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = TempDir::new().expect("tmp");
         let cfg_path = tmp.path().join("neg_daily.json");
         fs::write(
@@ -5039,6 +5050,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn audit_23_trailing_slash_symlink_directory_rejected_and_fchmod_used() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().expect("tmp");
@@ -5229,6 +5241,7 @@ mod tests {
 
     #[test]
     fn audit_06_24_41_spend_ledger_cross_midnight_committed_split_and_sub_microdollar() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = TempDir::new().expect("tmp");
         let ledger = tmp.path().join("spend_ledger.json");
 
@@ -5480,6 +5493,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wave3_w3_awd_l02_and_m11_legacy_node_symlink_readonly_and_save_config_budget() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().expect("tmp");

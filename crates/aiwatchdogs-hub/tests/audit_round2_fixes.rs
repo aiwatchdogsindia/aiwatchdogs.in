@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod common;
+use common::EnvGuard;
+
 use aiwatchdogs_hub::db::Database;
 use aiwatchdogs_hub::sse::SSEBroker;
 use aiwatchdogs_hub::templates::normalize_base_url;
@@ -9,52 +12,10 @@ use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use crowdsourcecompute::models::LiveSnapshot;
 use serde_json::{json, Value};
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn lock() -> Self {
-        Self {
-            _lock: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
-            saved: Vec::new(),
-        }
-    }
-
-    fn set(&mut self, key: &str, val: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::set_var(key, val);
-    }
-
-    fn remove(&mut self, key: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::remove_var(key);
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (k, prev) in self.saved.drain(..).rev() {
-            match prev {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
-            }
-        }
-    }
-}
 
 async fn send_req(app: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
     let resp = app.clone().oneshot(req).await.expect("oneshot");
@@ -147,7 +108,7 @@ fn write_test_project(dir: &std::path::Path, slug: &str, retrieval_url: &str) {
 
 #[tokio::test]
 async fn aw001_well_known_discovery_and_v1_live_separate_working_vs_waiting_without_null_breaks() {
-    let _env = EnvGuard::lock();
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
@@ -279,7 +240,7 @@ async fn aw001_well_known_discovery_and_v1_live_separate_working_vs_waiting_with
 
 #[tokio::test]
 async fn aw002_ipv6_loopback_cors_origin_and_protocol_url_normalization() {
-    let mut env = EnvGuard::lock();
+    let mut env = EnvGuard::write().await;
     env.remove("VERCEL");
     env.remove("AIWATCHDOGS_ENV");
     env.remove("AIWATCHDOGS_STRICT_PRODUCTION");
@@ -372,6 +333,7 @@ async fn aw002_ipv6_loopback_cors_origin_and_protocol_url_normalization() {
 
 #[tokio::test]
 async fn aw003_sse_stream_endpoint_and_broker_handle_non_finite_and_max_durations() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let (app, _state) = create_hub(HubConfig {
         db_path: Some(tmp.path().join("aw003.db")),
@@ -426,4 +388,12 @@ async fn aw003_sse_stream_endpoint_and_broker_handle_non_finite_and_max_duration
             .expect("infallible event");
         assert!(format!("{first:?}").contains("connected"));
     }
+}
+
+#[test]
+fn meta_every_test_in_file_holds_env_lock() {
+    common::assert_every_test_holds_env_lock(
+        include_str!("audit_round2_fixes.rs"),
+        "audit_round2_fixes.rs",
+    );
 }

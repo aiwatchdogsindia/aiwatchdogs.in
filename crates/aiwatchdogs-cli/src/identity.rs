@@ -746,6 +746,7 @@ mod tests {
 
     #[test]
     fn sanitize_handle_is_idempotent_and_rejects_reserved_and_generic() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         assert_eq!(
             sanitize_handle("@Piyush_Boda"),
             Some("piyush-boda".to_string())
@@ -782,6 +783,7 @@ mod tests {
 
     #[test]
     fn parses_gh_auth_status_and_git_config() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let gh_out = "github.com\n  ✓ Logged in to github.com account alice-dev (keyring)\n  - Active account: false\n  ✓ Logged in to github.com account bob-civic (keyring)\n  - Active account: true\n";
         assert_eq!(
             parse_gh_auth_status_user(gh_out).as_deref(),
@@ -799,6 +801,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cl17_run_command_with_timeout_kills_hanging_child_and_captures_short_output() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut ok_cmd = Command::new("sh");
         ok_cmd.args(["-c", "printf hello-id"]);
         let (st, out, _err) =
@@ -824,6 +827,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn audit20_run_command_with_timeout_drains_over_64kib_without_sigpipe() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut noisy_cmd = Command::new("sh");
         noisy_cmd.args([
             "-c",
@@ -873,6 +877,7 @@ mod tests {
 
     #[test]
     fn fallback_handle_never_embeds_ai_agent_product_names() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         for agent in [
             Some("Claude Code"),
             Some("Codex"),
@@ -899,6 +904,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vb_m94_grandchild_pipe_inheritance_does_not_hang_past_timeout() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 25 & echo parent_done"]);
         let t0 = Instant::now();
@@ -913,6 +919,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wave2_vb2_awd_m50_kills_grandchild_process_group_on_reader_deadline_and_timeout() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let tmp = tempfile::TempDir::new().expect("tmp");
         let pid_file = tmp.path().join("grandchild.pid");
         let script = format!(
@@ -954,6 +961,7 @@ mod tests {
 
     #[test]
     fn wave3_w3_awd_m12_kill_group_args_bsd_macos_vs_linux() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         assert_eq!(
             kill_group_args_for_platform(4242, true),
             vec!["-KILL".to_string(), "-4242".to_string()],

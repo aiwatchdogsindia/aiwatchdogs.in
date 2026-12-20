@@ -3,7 +3,7 @@
 use std::fs;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aiwatchdogs_cli::config::AgentConfig;
@@ -16,46 +16,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn lock() -> Self {
-        Self {
-            _lock: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
-            saved: Vec::new(),
-        }
-    }
-
-    fn set(&mut self, key: &str, val: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::set_var(key, val);
-    }
-
-    fn remove(&mut self, key: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::remove_var(key);
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (k, prev) in self.saved.drain(..).rev() {
-            match prev {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
-            }
-        }
-    }
-}
+mod common;
+use common::EnvGuard;
 
 fn cli_bin() -> &'static str {
     env!("CARGO_BIN_EXE_aiwatchdogs")
@@ -90,7 +52,7 @@ fn valid_w1_artifact(domains: &[&str]) -> Value {
 
 #[tokio::test]
 async fn aw004_provider_client_ignores_ambient_http_proxy_env() {
-    let mut env = EnvGuard::lock();
+    let mut env = EnvGuard::write().await;
 
     // Trap proxy listener: if reqwest routes through HTTP_PROXY/ALL_PROXY, this counter increments.
     let trap_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind trap");
@@ -168,6 +130,7 @@ async fn aw004_provider_client_ignores_ambient_http_proxy_env() {
 
 #[test]
 fn aw005_aw006_verify_submission_handles_w1_csv_bom_blank_lines_and_rejects_symlinks() {
+    let _env = EnvGuard::read_blocking();
     let tmp = TempDir::new().expect("tmp");
     let slug = "gov-pages";
     let batch_dir = tmp.path().join("projects").join(slug);
@@ -262,6 +225,7 @@ fn aw005_aw006_verify_submission_handles_w1_csv_bom_blank_lines_and_rejects_syml
 
 #[test]
 fn aw014_hub_client_and_agent_runner_accept_non_finite_timeouts_without_panic() {
+    let _env = EnvGuard::read_blocking();
     for bad_timeout in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
         let client = HubClient::new("https://aiwatchdogs.in", "tok_test", bad_timeout, false)
             .expect("HubClient::new must sanitize non-finite timeouts instead of panicking");
@@ -287,6 +251,7 @@ fn aw014_hub_client_and_agent_runner_accept_non_finite_timeouts_without_panic() 
 
 #[test]
 fn aw007_cli_subcommand_help_smoke() {
+    let _env = EnvGuard::read_blocking();
     for args in [
         vec!["--help"],
         vec!["read-claim", "--help"],
@@ -306,4 +271,12 @@ fn aw007_cli_subcommand_help_smoke() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn meta_every_test_in_file_holds_env_lock() {
+    common::assert_every_test_holds_env_lock(
+        include_str!("audit_round2_fixes.rs"),
+        "audit_round2_fixes.rs",
+    );
 }

@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use aiwatchdogs_connectors::{
@@ -19,46 +18,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn lock() -> Self {
-        Self {
-            _lock: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
-            saved: Vec::new(),
-        }
-    }
-
-    fn set(&mut self, key: &str, val: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::set_var(key, val);
-    }
-
-    fn remove(&mut self, key: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::remove_var(key);
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (k, prev) in self.saved.drain(..).rev() {
-            match prev {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
-            }
-        }
-    }
-}
+mod common;
+use common::EnvGuard;
 
 fn build_repeated_compressed_pdf(payload: &str, pages: usize) -> Vec<u8> {
     let mut doc = PdfDocument::with_version("1.5");
@@ -142,6 +103,7 @@ fn build_minimal_pdf(text: &str) -> Vec<u8> {
 
 #[test]
 fn aw008_multipage_pdf_bomb_returns_pdf_limit_exceeded_while_single_page_within_128mib_succeeds() {
+    let _env = EnvGuard::read_blocking();
     // Single page decompressing to ~70 MiB (within 128 MiB cap; would exceed 128 MiB if double-decompressed).
     let single_payload = format!("AW008_OK{}", " ".repeat(70 * 1024 * 1024));
     let single_pdf = build_repeated_compressed_pdf(&single_payload, 1);
@@ -345,6 +307,7 @@ fn build_shared_tounicode_fonts_pdf(distinct_fonts: usize, cmap_pad_bytes: usize
 
 #[test]
 fn aw008_multi_objstm_cumulative_bomb_returns_pdf_limit_exceeded() {
+    let _env = EnvGuard::read_blocking();
     // Positive control: single compressed /ObjStm (~70 MiB < 128 MiB cap) succeeds cleanly.
     let single_objstm_pdf = build_objstm_pdf(1, 70 * 1024 * 1024, 64);
     let ok_pages =
@@ -367,6 +330,7 @@ fn aw008_multi_objstm_cumulative_bomb_returns_pdf_limit_exceeded() {
 
 #[test]
 fn aw008_base_encoding_identity_h_and_shared_tounicode_bombs_return_pdf_limit_exceeded() {
+    let _env = EnvGuard::read_blocking();
     // 1a. Positive control: /Encoding << /Type /Encoding /BaseEncoding /Identity-H /Differences [65 /A] >>
     // with a ~70 MiB compressed /ToUnicode stream and small content stays within 128 MiB.
     let enc_dict_ok = build_base_encoding_identity_h_tounicode_pdf(70 * 1024 * 1024, 64);
@@ -527,6 +491,7 @@ fn build_hybrid_xref_objstm_pdf(
 
 #[test]
 fn aw008_hybrid_xrefstm_objstm_bypass_variants_return_pdf_limit_exceeded() {
+    let _env = EnvGuard::read_blocking();
     // ~75 MiB decompressed /Type /XRef stream + ~70 MiB /ObjStm = ~145 MiB > 128 MiB default cap.
     let xref_75mib_bytes = 75 * 1024 * 1024;
     let objstm_70mib_pad = 70 * 1024 * 1024;
@@ -599,6 +564,7 @@ fn aw008_hybrid_xrefstm_objstm_bypass_variants_return_pdf_limit_exceeded() {
 
 #[test]
 fn aw009_pdf_with_bom_and_whitespace_preamble_detected_while_html_csv_json_not_misclassified() {
+    let _env = EnvGuard::read_blocking();
     let base_pdf = build_minimal_pdf("Budget Statement 2025");
     let mut preambled = Vec::from(b"\xEF\xBB\xBF  \r\n\t".as_slice());
     preambled.extend_from_slice(&base_pdf);
@@ -642,7 +608,7 @@ fn aw009_pdf_with_bom_and_whitespace_preamble_detected_while_html_csv_json_not_m
 
 #[tokio::test]
 async fn aw010_empty_home_uses_uid_scoped_cache_and_bad_lock_fails_closed() {
-    let mut env = EnvGuard::lock();
+    let mut env = EnvGuard::write().await;
     let csv_body = b"department,amount\nhealth,12345\n";
     let csv_sha = compute_sha256(csv_body);
 
@@ -803,6 +769,7 @@ async fn aw010_empty_home_uses_uid_scoped_cache_and_bad_lock_fails_closed() {
 
 #[tokio::test]
 async fn aw011_polite_wait_duration_max_does_not_panic() {
+    let _env = EnvGuard::read().await;
     let host = "aw011-round2-test.example.gov.in";
     // First call initializes entry at `now` without panic
     polite_wait(host, Duration::MAX).await;
@@ -813,5 +780,13 @@ async fn aw011_polite_wait_duration_max_does_not_panic() {
     assert!(
         res.is_err(),
         "second polite_wait with Duration::MAX should safely wait via bounded fallback and time out cleanly"
+    );
+}
+
+#[test]
+fn meta_every_test_in_file_holds_env_lock() {
+    common::assert_every_test_holds_env_lock(
+        include_str!("audit_round2_fixes.rs"),
+        "audit_round2_fixes.rs",
     );
 }

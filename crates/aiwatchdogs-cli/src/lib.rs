@@ -277,36 +277,79 @@ pub fn apportion_usage_batches(
 
 #[cfg(test)]
 pub(crate) mod test_env {
-    use std::sync::{Mutex, MutexGuard};
+    use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// Process-global read/write lock protecting environment variable mutations across all
+    /// `aiwatchdogs-cli` library unit tests.
+    ///
+    /// Non-mutating tests take a shared read lock (`read_blocking()` / `read_async().await`) so
+    /// they continue running in parallel, while env-mutating tests take an exclusive write lock
+    /// (`set(...)` / `set_async(...).await`) and always restore modified variables on drop/panic.
+    pub(crate) static ENV_LOCK: RwLock<()> = RwLock::const_new(());
 
     pub(crate) struct EnvGuard {
         saved: Vec<(String, Option<String>)>,
-        _lock: MutexGuard<'static, ()>,
+        // Declared last so `Drop::drop` restores env vars before releasing the write lock.
+        _lock: RwLockWriteGuard<'static, ()>,
     }
 
     impl EnvGuard {
-        pub(crate) fn set(pairs: &[(&str, Option<&str>)]) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut saved = Vec::with_capacity(pairs.len());
+        fn apply_pairs(
+            lock: RwLockWriteGuard<'static, ()>,
+            pairs: &[(&str, Option<&str>)],
+        ) -> Self {
+            let mut guard = Self {
+                saved: Vec::with_capacity(pairs.len()),
+                _lock: lock,
+            };
             for &(k, v) in pairs {
-                saved.push((k.to_string(), std::env::var(k).ok()));
                 match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
+                    Some(val) => guard.set_var(k, val),
+                    None => guard.remove_var(k),
                 }
             }
-            Self { saved, _lock: lock }
+            guard
+        }
+
+        pub(crate) fn set(pairs: &[(&str, Option<&str>)]) -> Self {
+            Self::apply_pairs(ENV_LOCK.blocking_write(), pairs)
+        }
+
+        pub(crate) async fn set_async(pairs: &[(&str, Option<&str>)]) -> Self {
+            Self::apply_pairs(ENV_LOCK.write().await, pairs)
+        }
+
+        pub(crate) fn read_blocking() -> RwLockReadGuard<'static, ()> {
+            ENV_LOCK.blocking_read()
+        }
+
+        pub(crate) async fn read_async() -> RwLockReadGuard<'static, ()> {
+            ENV_LOCK.read().await
+        }
+
+        fn save_once(&mut self, key: &str) {
+            if !self.saved.iter().any(|(k, _)| k == key) {
+                self.saved.push((key.to_string(), std::env::var(key).ok()));
+            }
+        }
+
+        pub(crate) fn set_var(&mut self, key: &str, val: &str) {
+            self.save_once(key);
+            std::env::set_var(key, val);
+        }
+
+        pub(crate) fn remove_var(&mut self, key: &str) {
+            self.save_once(key);
+            std::env::remove_var(key);
         }
     }
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            for (k, orig) in self.saved.iter().rev() {
+            for (k, orig) in self.saved.drain(..).rev() {
                 match orig {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
+                    Some(v) => std::env::set_var(&k, v),
+                    None => std::env::remove_var(&k),
                 }
             }
         }
@@ -319,6 +362,7 @@ mod tests {
 
     #[test]
     fn apportion_usage_preserves_exact_totals() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let mut totals = BTreeMap::new();
         totals.insert("input_tokens".to_string(), 1001);
         totals.insert("output_tokens".to_string(), 503);
@@ -336,6 +380,7 @@ mod tests {
 
     #[test]
     fn validate_changelog_accepts_pr_and_commit_entries_and_rejects_bad_refs() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("changelog.json");
 
@@ -414,6 +459,116 @@ mod tests {
         assert!(
             errs.iter().any(|e| e.contains("not both")),
             "expected both-refs error, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn meta_every_cli_lib_test_holds_env_lock() {
+        let sources: [(&str, &str); 8] = [
+            ("config.rs", include_str!("config.rs")),
+            ("identity.rs", include_str!("identity.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+            ("protocol_exec.rs", include_str!("protocol_exec.rs")),
+            ("providers.rs", include_str!("providers.rs")),
+            ("reading.rs", include_str!("reading.rs")),
+            ("reconcile.rs", include_str!("reconcile.rs")),
+            ("runner.rs", include_str!("runner.rs")),
+        ];
+
+        let mut total_checked = 0usize;
+        for (label, raw_src) in sources {
+            let src = if label == "lib.rs" {
+                raw_src
+                    .split("\n    #[test]\n    fn meta_every_cli_lib_test_holds_env_lock")
+                    .next()
+                    .unwrap_or(raw_src)
+            } else {
+                raw_src
+            };
+            // Check raw env mutations outside `mod test_env` in `lib.rs`
+            let scan_for_raw = if label == "lib.rs" {
+                src.split("#[cfg(test)]\nmod tests {").nth(1).unwrap_or("")
+            } else {
+                src
+            };
+            assert!(
+                !scan_for_raw.contains("env::set_var(")
+                    && !scan_for_raw.contains("env::remove_var(")
+                    && !scan_for_raw.contains("env::set_current_dir("),
+                "{label}: raw env::set_var/remove_var/set_current_dir found; use crate::test_env::EnvGuard"
+            );
+
+            // Parse every #[test] / #[tokio::test] in the file
+            let bytes = src.as_bytes();
+            let len = bytes.len();
+            let mut pos = 0usize;
+            while pos < len {
+                let rest = &src[pos..];
+                let next_sync = rest.find("#[test]");
+                let next_async = rest.find("#[tokio::test");
+                let rel = match (next_sync, next_async) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => break,
+                };
+                let attr_start = pos + rel;
+                let is_async = src[attr_start..].starts_with("#[tokio::test");
+                let Some(fn_rel) = src[attr_start..].find("fn ") else {
+                    break;
+                };
+                let name_start = attr_start + fn_rel + 3;
+                let name_end = src[name_start..]
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .map(|o| name_start + o)
+                    .unwrap_or(len);
+                let fn_name = &src[name_start..name_end];
+                let Some(brace_rel) = src[name_end..].find('{') else {
+                    break;
+                };
+                let body_start = name_end + brace_rel;
+                // Find the next test attribute (or end of file) as an upper bound for this test body
+                let next_sync2 = src[body_start..].find("#[test]");
+                let next_async2 = src[body_start..].find("#[tokio::test");
+                let body_end = match (next_sync2, next_async2) {
+                    (Some(a), Some(b)) => body_start + a.min(b),
+                    (Some(a), None) => body_start + a,
+                    (None, Some(b)) => body_start + b,
+                    (None, None) => len,
+                };
+                let body = &src[body_start..body_end];
+                pos = body_end;
+
+                if fn_name == "meta_every_cli_lib_test_holds_env_lock" {
+                    continue;
+                }
+                total_checked += 1;
+
+                let has_read = body.contains("test_env::EnvGuard::read_blocking()")
+                    || body.contains("test_env::EnvGuard::read_async()");
+                let has_write = body.contains("test_env::EnvGuard::set(")
+                    || body.contains("test_env::EnvGuard::set_async(")
+                    || body.contains("open_test_sqlite_db(");
+                assert!(
+                    has_read || has_write,
+                    "{label}: test `{fn_name}` does not acquire crate::test_env::EnvGuard"
+                );
+                assert!(
+                    !(has_read && has_write),
+                    "{label}: test `{fn_name}` acquires BOTH read and write EnvGuard locks"
+                );
+                if is_async {
+                    assert!(
+                        !body.contains("test_env::EnvGuard::read_blocking()")
+                            && !body.contains("test_env::EnvGuard::set("),
+                        "{label}: async test `{fn_name}` must use read_async().await / set_async().await"
+                    );
+                }
+            }
+        }
+        assert!(
+            total_checked >= 180,
+            "expected >= 180 cli lib tests checked, got {total_checked}"
         );
     }
 }

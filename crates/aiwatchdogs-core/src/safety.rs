@@ -4094,7 +4094,7 @@ mod tests {
     use sha2::Sha256;
     use std::env;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard};
 
     fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
         let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).expect("HMAC key");
@@ -4112,24 +4112,71 @@ mod tests {
         )
     }
 
-    /// Serialize env-mutating crypto tests so parallel test threads never race on process env vars.
+    /// Serialize env-mutating crypto tests so parallel test threads never race on process env vars,
+    /// and always restore original env values on drop/panic.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    fn clear_crypto_env() {
-        for k in [
-            "VERCEL",
-            "VERCEL_ENV",
-            "AIWATCHDOGS_ENV",
-            "AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS",
-            "AIWATCHDOGS_ENFORCE_PROD_SECRETS",
-            "AIWATCHDOGS_TOKEN_PEPPER",
-            "AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS",
-            "AIWATCHDOGS_IP_HASH_SECRET",
-            "AIWATCHDOGS_VOTE_SALT",
-            "AIWATCHDOGS_REJECT_UNSALTED_TOKENS",
-            "AIWATCHDOGS_ALLOW_UNSALTED_TOKENS",
-        ] {
-            env::remove_var(k);
+    const CRYPTO_ENV_KEYS: [&str; 11] = [
+        "VERCEL",
+        "VERCEL_ENV",
+        "AIWATCHDOGS_ENV",
+        "AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS",
+        "AIWATCHDOGS_ENFORCE_PROD_SECRETS",
+        "AIWATCHDOGS_TOKEN_PEPPER",
+        "AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS",
+        "AIWATCHDOGS_IP_HASH_SECRET",
+        "AIWATCHDOGS_VOTE_SALT",
+        "AIWATCHDOGS_REJECT_UNSALTED_TOKENS",
+        "AIWATCHDOGS_ALLOW_UNSALTED_TOKENS",
+    ];
+
+    struct CryptoEnvGuard {
+        saved: Vec<(String, Option<String>)>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl CryptoEnvGuard {
+        fn lock_and_clear() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = Self {
+                saved: Vec::with_capacity(CRYPTO_ENV_KEYS.len()),
+                _lock: lock,
+            };
+            guard.clear_all();
+            guard
+        }
+
+        fn save_once(&mut self, key: &str) {
+            if !self.saved.iter().any(|(k, _)| k == key) {
+                self.saved.push((key.to_string(), env::var(key).ok()));
+            }
+        }
+
+        fn set(&mut self, key: &str, val: &str) {
+            self.save_once(key);
+            env::set_var(key, val);
+        }
+
+        fn remove(&mut self, key: &str) {
+            self.save_once(key);
+            env::remove_var(key);
+        }
+
+        fn clear_all(&mut self) {
+            for k in CRYPTO_ENV_KEYS {
+                self.remove(k);
+            }
+        }
+    }
+
+    impl Drop for CryptoEnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in self.saved.drain(..).rev() {
+                match prev {
+                    Some(v) => env::set_var(&k, v),
+                    None => env::remove_var(&k),
+                }
+            }
         }
     }
 
@@ -4488,14 +4535,13 @@ mod tests {
 
     #[test]
     fn crypto_fail_closed_domain_separation_and_aes_gcm_seal() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_crypto_env();
+        let mut guard = CryptoEnvGuard::lock_and_clear();
 
         // Dev mode succeeds without secrets
         assert!(validate_production_crypto_secrets().is_ok());
 
         // Strict production fails closed
-        env::set_var("AIWATCHDOGS_ENV", "production");
+        guard.set("AIWATCHDOGS_ENV", "production");
         assert!(is_strict_production_env());
         assert!(validate_production_crypto_secrets().is_err());
         assert!(compute_token_digest("tok-secret").is_err());
@@ -4504,9 +4550,9 @@ mod tests {
         assert!(seal_registration_token("agent-1", "raw-token").is_err());
 
         // Short secrets (< 16 chars) still fail closed
-        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", "short");
-        env::set_var("AIWATCHDOGS_IP_HASH_SECRET", "short");
-        env::set_var("AIWATCHDOGS_VOTE_SALT", "short");
+        guard.set("AIWATCHDOGS_TOKEN_PEPPER", "short");
+        guard.set("AIWATCHDOGS_IP_HASH_SECRET", "short");
+        guard.set("AIWATCHDOGS_VOTE_SALT", "short");
         assert!(validate_production_crypto_secrets().is_err());
         assert!(compute_token_digest("tok-secret").is_err());
         assert!(compute_client_ip_hash("203.0.113.10").is_err());
@@ -4517,9 +4563,9 @@ mod tests {
         let pepper = "a".repeat(24);
         let ip_secret = "b".repeat(24);
         let vote_salt = "c".repeat(24);
-        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", &pepper);
-        env::set_var("AIWATCHDOGS_IP_HASH_SECRET", &ip_secret);
-        env::set_var("AIWATCHDOGS_VOTE_SALT", &vote_salt);
+        guard.set("AIWATCHDOGS_TOKEN_PEPPER", &pepper);
+        guard.set("AIWATCHDOGS_IP_HASH_SECRET", &ip_secret);
+        guard.set("AIWATCHDOGS_VOTE_SALT", &vote_salt);
 
         assert!(validate_production_crypto_secrets().is_ok());
         let salted = compute_token_digest("my-token").expect("salted digest");
@@ -4531,10 +4577,10 @@ mod tests {
         // In strict production, unsalted legacy SHA-256 digests are rejected by default.
         assert!(!verify_token_digest("my-token", &legacy));
         // Explicit migration opt-in allows legacy verification while peppered tokens keep working.
-        env::set_var("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS", "1");
+        guard.set("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS", "1");
         assert!(verify_token_digest("my-token", &legacy));
-        env::remove_var("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS");
-        env::set_var("AIWATCHDOGS_REJECT_UNSALTED_TOKENS", "1");
+        guard.remove("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS");
+        guard.set("AIWATCHDOGS_REJECT_UNSALTED_TOKENS", "1");
         assert!(!verify_token_digest("my-token", &legacy));
         assert!(verify_token_digest("my-token", &salted));
 
@@ -4563,19 +4609,17 @@ mod tests {
         assert!(unseal_registration_token("agent-42", &tampered).is_err());
 
         // Domain separation between token pepper and client IP hash
-        env::remove_var("AIWATCHDOGS_ENV");
-        env::remove_var("AIWATCHDOGS_IP_HASH_SECRET");
+        guard.remove("AIWATCHDOGS_ENV");
+        guard.remove("AIWATCHDOGS_IP_HASH_SECRET");
         let fallback_ip_hash = compute_client_ip_hash("203.0.113.10").expect("fallback ip hash");
         let raw_pepper_mac = hex::encode(hmac_sha256_bytes(
             pepper.as_bytes(),
             b"awd-ip-v1:203.0.113.10",
         ));
         assert_ne!(fallback_ip_hash, &raw_pepper_mac[..32]);
-        env::set_var("AIWATCHDOGS_IP_HASH_SECRET", &pepper);
+        guard.set("AIWATCHDOGS_IP_HASH_SECRET", &pepper);
         let explicit_ip_hash = compute_client_ip_hash("203.0.113.10").expect("explicit ip hash");
         assert_ne!(explicit_ip_hash, fallback_ip_hash);
-
-        clear_crypto_env();
     }
 
     #[test]
@@ -4713,15 +4757,14 @@ mod tests {
 
     #[test]
     fn f039_rejects_placeholder_and_duplicate_production_secrets() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_crypto_env();
+        let mut guard = CryptoEnvGuard::lock_and_clear();
 
         // Reject .env.example placeholders even though len >= 16
-        env::set_var(
+        guard.set(
             "AIWATCHDOGS_TOKEN_PEPPER",
             "replace-with-64-hex-char-token-pepper",
         );
-        env::set_var(
+        guard.set(
             "AIWATCHDOGS_IP_HASH_SECRET",
             "replace-with-64-hex-char-ip-hash-secret",
         );
@@ -4730,17 +4773,17 @@ mod tests {
 
         // Reject identical values across pepper and ip_hash_secret
         let reused = "0123456789abcdef0123456789abcdef";
-        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", reused);
-        env::set_var("AIWATCHDOGS_IP_HASH_SECRET", reused);
+        guard.set("AIWATCHDOGS_TOKEN_PEPPER", reused);
+        guard.set("AIWATCHDOGS_IP_HASH_SECRET", reused);
         let dup_err = validate_production_crypto_secrets_opts(true).unwrap_err();
         assert!(dup_err.contains("distinct"), "dup_err={dup_err}");
 
         // Reject identical vote salt when set
-        env::set_var(
+        guard.set(
             "AIWATCHDOGS_IP_HASH_SECRET",
             "fedcba9876543210fedcba9876543210",
         );
-        env::set_var("AIWATCHDOGS_VOTE_SALT", reused);
+        guard.set("AIWATCHDOGS_VOTE_SALT", reused);
         let vote_dup_err = validate_production_crypto_secrets_opts(true).unwrap_err();
         assert!(
             vote_dup_err.contains("distinct"),
@@ -4748,28 +4791,28 @@ mod tests {
         );
 
         // Distinct non-placeholder secrets succeed
-        env::set_var("AIWATCHDOGS_VOTE_SALT", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        guard.set("AIWATCHDOGS_VOTE_SALT", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert!(validate_production_crypto_secrets_opts(true).is_ok());
 
         // CO-16: short AIWATCHDOGS_VOTE_SALT rejected by validator, and placeholder secrets
         // rejected at runtime across all strict-production cryptographic functions.
-        env::set_var("AIWATCHDOGS_VOTE_SALT", "tiny");
+        guard.set("AIWATCHDOGS_VOTE_SALT", "tiny");
         let short_vote_err = validate_production_crypto_secrets_opts(true).unwrap_err();
         assert!(
             short_vote_err.contains("AIWATCHDOGS_VOTE_SALT"),
             "{short_vote_err}"
         );
 
-        env::set_var("AIWATCHDOGS_ENV", "production");
-        env::set_var(
+        guard.set("AIWATCHDOGS_ENV", "production");
+        guard.set(
             "AIWATCHDOGS_TOKEN_PEPPER",
             "replace-with-64-hex-char-token-pepper",
         );
-        env::set_var(
+        guard.set(
             "AIWATCHDOGS_IP_HASH_SECRET",
             "replace-with-64-hex-char-ip-hash-secret",
         );
-        env::set_var(
+        guard.set(
             "AIWATCHDOGS_VOTE_SALT",
             "replace-with-64-hex-char-vote-salt-value",
         );
@@ -4778,8 +4821,6 @@ mod tests {
         assert!(compute_client_ip_hash("203.0.113.10").is_err());
         assert!(finding_voter_key("f-1", "ip").is_err());
         assert!(seal_registration_token("agent-1", "raw-token").is_err());
-
-        clear_crypto_env();
     }
 
     #[test]
@@ -4990,8 +5031,7 @@ mod tests {
 
     #[test]
     fn issue192_previous_pepper_fallback_and_rehash_detection() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_crypto_env();
+        let mut guard = CryptoEnvGuard::lock_and_clear();
 
         let token = "awd_test_agent_token_0123456789abcdef";
         let old_pepper_1 = "old-pepper-one-0123456789abcdef";
@@ -4999,17 +5039,17 @@ mod tests {
         let cur_pepper = "new-pepper-cur-aaaaaaaaaaaaaaaa";
 
         // Hash token under old_pepper_1 and old_pepper_2 before rotation
-        env::set_var("AIWATCHDOGS_ENV", "production");
-        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", old_pepper_1);
+        guard.set("AIWATCHDOGS_ENV", "production");
+        guard.set("AIWATCHDOGS_TOKEN_PEPPER", old_pepper_1);
         let old_digest_1 = compute_token_digest(token).expect("old digest 1");
-        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", old_pepper_2);
+        guard.set("AIWATCHDOGS_TOKEN_PEPPER", old_pepper_2);
         let old_digest_2 = compute_token_digest(token).expect("old digest 2");
 
         // Rotate to cur_pepper with comma-separated previous peppers (including whitespace & blanks)
-        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", cur_pepper);
-        env::set_var(
+        guard.set("AIWATCHDOGS_TOKEN_PEPPER", cur_pepper);
+        guard.set(
             "AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS",
-            format!(" , {old_pepper_1} , , {old_pepper_2} , {cur_pepper} "),
+            &format!(" , {old_pepper_1} , , {old_pepper_2} , {cur_pepper} "),
         );
         let cur_digest = compute_token_digest(token).expect("current digest");
         assert_ne!(cur_digest, old_digest_1);
@@ -5049,11 +5089,11 @@ mod tests {
         // and flagged by validate_production_crypto_secrets_opts
         let placeholder = "replace-with-64-hex-char-old-pepper";
         let placeholder_digest = hmac_token_digest(placeholder, token);
-        env::set_var(
+        guard.set(
             "AIWATCHDOGS_IP_HASH_SECRET",
             "ip-secret-value-1234567890abcdef",
         );
-        env::set_var("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS", placeholder);
+        guard.set("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS", placeholder);
         assert!(!verify_token_digest(token, &placeholder_digest));
         assert!(compute_previous_token_digests(token).is_empty());
         let err = validate_production_crypto_secrets_opts(true).unwrap_err();
@@ -5061,17 +5101,17 @@ mod tests {
             err.contains("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS"),
             "err={err}"
         );
-        env::remove_var("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS");
+        guard.remove("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS");
 
         // Unsalted legacy SHA-256 match when migration mode allows it -> verify == true, needs_rehash == true
         let legacy_sha = compute_sha256(token.as_bytes());
         assert!(!verify_token_digest(token, &legacy_sha)); // rejected by default in strict prod
-        env::set_var("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS", "1");
+        guard.set("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS", "1");
         assert!(verify_token_digest(token, &legacy_sha));
         assert!(token_digest_needs_rehash(&legacy_sha, token));
 
         // Without current pepper configured (dev mode), needs_rehash returns false
-        clear_crypto_env();
+        guard.clear_all();
         assert!(verify_token_digest(token, &legacy_sha));
         assert!(!token_digest_needs_rehash(&legacy_sha, token));
     }

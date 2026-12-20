@@ -6,45 +6,11 @@ use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-/// B-TEST-4: Serialize and restore process-global environment mutations across hub integration tests.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn lock() -> Self {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Self {
-            _lock: lock,
-            saved: Vec::new(),
-        }
-    }
-
-    fn set(&mut self, key: &str, val: &str) {
-        if !self.saved.iter().any(|(k, _)| k == key) {
-            self.saved.push((key.to_string(), std::env::var(key).ok()));
-        }
-        std::env::set_var(key, val);
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (k, prev) in self.saved.drain(..).rev() {
-            match prev {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
-            }
-        }
-    }
-}
+mod common;
+use common::EnvGuard;
 
 fn repo_projects_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -186,6 +152,7 @@ fn write_mini_project(dir: &std::path::Path, slug: &str) {
 
 #[tokio::test]
 async fn health_security_headers_and_cors() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
@@ -248,6 +215,7 @@ async fn health_security_headers_and_cors() {
 
 #[tokio::test]
 async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
+    let _env = EnvGuard::read().await;
     let pdir = repo_projects_dir();
     assert!(pdir.is_dir(), "expected real projects/ dir");
     // B-TEST-5: Derive expected active project count dynamically from disk rather than hardcoding 29.
@@ -412,6 +380,7 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
 
 #[tokio::test]
 async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
@@ -648,7 +617,7 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
 
 #[tokio::test]
 async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_clawback() {
-    let mut _env = EnvGuard::lock();
+    let mut _env = EnvGuard::write().await;
     _env.set(
         "AIWATCHDOGS_ADMIN_SECRET",
         "test-admin-secret-1234567890abcdef",
@@ -958,6 +927,7 @@ async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_
 
 #[tokio::test]
 async fn treasury_pagination_streaming_csv_and_formula_sanitization() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
@@ -1035,6 +1005,7 @@ async fn treasury_pagination_streaming_csv_and_formula_sanitization() {
 
 #[tokio::test]
 async fn mcp_jsonrpc_spa_og_html_escape_body_limit_and_readonly_mode() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     let dist = tmp.path().join("web_dist");
@@ -1204,6 +1175,7 @@ async fn mcp_jsonrpc_spa_og_html_escape_body_limit_and_readonly_mode() {
 
 #[tokio::test]
 async fn desk_write_rate_limit_enforces_429_with_retry_after() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
@@ -1244,6 +1216,7 @@ async fn desk_write_rate_limit_enforces_429_with_retry_after() {
 
 #[tokio::test]
 async fn axum_08_wildcard_routes_and_optional_json_compat() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     let dist = tmp.path().join("web_dist");
@@ -1350,6 +1323,7 @@ async fn axum_08_wildcard_routes_and_optional_json_compat() {
 
 #[tokio::test]
 async fn graveyard_postgres_order_by_compat() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pg_url = std::env::var("TEST_POSTGRES_URL")
         .ok()
@@ -1402,12 +1376,12 @@ async fn graveyard_postgres_order_by_compat() {
 
 #[tokio::test]
 async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
+    let mut guard = EnvGuard::write().await;
     use aiwatchdogs_hub::db::DbValue;
     use aiwatchdogs_hub::validate_hub_production_secrets;
 
     // 1. F039: validate_hub_production_secrets rejects .env.example vote salt placeholder & duplicates.
     {
-        let mut guard = EnvGuard::lock();
         guard.set(
             "AIWATCHDOGS_TOKEN_PEPPER",
             "prod-pepper-distinct-secret-0001",
@@ -1442,6 +1416,7 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
             "prod-vote-salt-distinct-secret-0003",
         );
         validate_hub_production_secrets(true).expect("F039: 3 distinct secrets must pass");
+        guard.restore();
     }
 
     // 2. F014: Hub with 0 active projects returns 503 on /health.
@@ -1793,6 +1768,7 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
 
 #[tokio::test]
 async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
@@ -2539,6 +2515,7 @@ async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
 
 #[tokio::test]
 async fn v1_register_unified_identity_empty_reconnect_stale_401_and_legacy_ai_handle() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let cfg = HubConfig {
         db_path: Some(tmp.path().join("unified_v1.db")),
@@ -2671,6 +2648,7 @@ async fn v1_register_unified_identity_empty_reconnect_stale_401_and_legacy_ai_ha
 
 #[tokio::test]
 async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_disconnect() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
@@ -3030,6 +3008,7 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
 
 #[tokio::test]
 async fn live_swarm_does_not_resurrect_orphaned_lease_on_same_instance_id() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
@@ -3191,5 +3170,13 @@ async fn live_swarm_does_not_resurrect_orphaned_lease_on_same_instance_id() {
         st_rel,
         StatusCode::OK,
         "technical OCR corruption note must be accepted by release: {rel}"
+    );
+}
+
+#[test]
+fn meta_every_test_in_file_holds_env_lock() {
+    common::assert_every_test_holds_env_lock(
+        include_str!("hub_integration.rs"),
+        "hub_integration.rs",
     );
 }
