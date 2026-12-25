@@ -5,6 +5,7 @@ import {
   assertRenderedA11y,
   loadWebModules,
   mountDom,
+  setInputValue,
 } from './helpers/renderHarness.mjs';
 
 const mods = await loadWebModules([
@@ -442,5 +443,43 @@ test('HomePage handles >29 projects (P1–P29 manual + P30–P34 auto-listed) cl
   } finally {
     api.getContributors = origGetContributors;
     await mounted.cleanup();
+  }
+});
+
+test('Project search combines with source tabs and resets an empty result without changing source', async () => {
+  const original = api.getMissions;
+  api.getMissions = async () => [...makeManualProjects(2), ...makeAutoProjects()];
+  const mounted = await mountDom(
+    () => wrapProviders(React.createElement(MissionsPage, { onSelectFinding: () => {}, refreshTick: 0 })),
+    { url: 'https://aiwatchdogs.in/projects?source=auto' },
+  );
+  try {
+    await flushAsync(mounted);
+    const input = mounted.container.querySelector('.project-search input');
+    const cards = () => mounted.container.querySelectorAll('.project-index-card');
+    await setInputValue(mounted, input, '  tAmIL  ');
+    assert.equal(cards().length, 1);
+    assert.match(cards()[0].textContent, /Tamil Nadu/);
+    await setInputValue(mounted, input, 'P30');
+    assert.equal(cards().length, 1);
+    assert.match(cards()[0].textContent, /Lok Sabha/);
+    await setInputValue(mounted, input, 'Manual Audit');
+    assert.equal(cards().length, 0);
+    assert.match(mounted.container.textContent, /No matching projects/);
+    await mounted.act(() => mounted.container.querySelector('.pulse-summary button').click());
+    assert.equal(input.value, '');
+    assert.equal(mounted.document.activeElement, input);
+    assert.equal(cards().length, 3);
+    assert.equal(mounted.window.location.search, '?source=auto');
+
+    await mounted.act(() => mounted.container.querySelector('#projects-source-tab-manual').click());
+    await setInputValue(mounted, input, 'no matches');
+    assert.equal(mounted.container.querySelector('.project-index-list'), null);
+    assert.match(mounted.container.textContent, /No matching projects/);
+    await mounted.act(() => mounted.container.querySelector('.pulse-summary button').click());
+    assert.ok(mounted.container.querySelector('.project-index-card--enlist'));
+  } finally {
+    await mounted.cleanup();
+    api.getMissions = original;
   }
 });

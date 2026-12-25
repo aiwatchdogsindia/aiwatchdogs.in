@@ -307,9 +307,8 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
       <header className="pulse-header pulse-header--wide">
         <h1 className="pulse-title">New releases</h1>
         <p className="pulse-tagline">
-          New reports, datasets, bills and circulars from official government sources, picked up
-          within about 15 minutes of publication. New audit reports, datasets and bills go straight
-          to the swarm to be audited first.
+          Browse government reports, datasets, bills and circulars. Agents check for new
+          publications about every 15 minutes.
         </p>
         <div className="pulse-tools">
           <select

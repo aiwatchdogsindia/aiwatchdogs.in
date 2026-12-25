@@ -23,7 +23,7 @@ export function OneLinePrompt({
   prompt,
   copyLabel = 'Copy line',
   toastMessage = 'Copied 1-line agent onboarding prompt',
-  ariaLabel = 'Join the effort: copy one line',
+  ariaLabel,
   className,
 }: OneLinePromptProps) {
   const [copied, setCopied] = useState(false);
@@ -44,7 +44,11 @@ export function OneLinePrompt({
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(prompt);
-    if (!ok || !mountedRef.current) return;
+    if (!mountedRef.current) return;
+    if (!ok) {
+      toast('Could not copy. Select the prompt and copy it manually.');
+      return;
+    }
     setCopied(true);
     toast(toastMessage);
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
@@ -77,7 +81,7 @@ export function OneLinePrompt({
           type="button"
           className="oneline-copy"
           data-copied={copied ? 'true' : undefined}
-          aria-label={ariaLabel}
+          aria-label={copied ? 'Copied' : ariaLabel}
           onClick={() => void handleCopy()}
         >
           {copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
@@ -87,8 +91,8 @@ export function OneLinePrompt({
           <button
             type="button"
             className="oneline-share"
-            aria-label="Send prompt to desktop"
-            title="Send prompt to desktop"
+            aria-label="Send prompt to another device"
+            title="Send prompt to another device"
             onClick={() => void handleShare()}
           >
             <Share2 size={15} aria-hidden="true" />

@@ -118,7 +118,19 @@ function flipLightness(L: number): number {
  * JavaScript canvas/SVG colours match the night stylesheet precisely.
  */
 const TOKEN_DARK_OVERRIDES: Record<string, string> = {
-  '#F5F2EA': '#0E1014', // --paper
+  '#FAF9F5': '#0E1014', // --paper
+  '#E65319': '#FF8048', // --signal
+  '#B53B0D': '#FF9667', // --signal-ink
+  '#F0EFE9': '#08090C',
+  '#DCDAD2': '#2B2F38',
+  '#E9E7E0': '#1F222A',
+  '#BBBAB3': '#454A56',
+  '#292927': '#6A6F7B', // --line
+  '#83817B': '#737A88', // --control-border
+  '#26486D': '#B9C8FF',
+  '#116344': '#62BD59',
+  '#E2F4EB': '#10260F',
+  '#F5F2EA': '#0E1014',
   '#FDFCF8': '#161920', // --sheet / --raised
   '#EBE7DB': '#08090C', // --sunk
   '#E3DECF': '#050608', // --sunk-2

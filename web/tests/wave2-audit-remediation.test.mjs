@@ -20,6 +20,7 @@ import {
   assertWcagContrast,
   loadWebModules,
   mountDom,
+  setInputValue,
   parseCssThemeVars,
   renderHtml,
   resolveCssColor,
@@ -83,19 +84,6 @@ const readWeb = (rel) => fs.readFileSync(path.join(webDir, rel), 'utf8');
 
 async function flushTicks(ms = 30) {
   await new Promise((r) => setTimeout(r, ms));
-}
-
-async function setInputValue(mounted, input, val) {
-  await mounted.act(async () => {
-    input.value = val;
-    const propsKey = Object.keys(input).find((k) => k.startsWith('__reactProps$'));
-    if (propsKey && typeof input[propsKey]?.onChange === 'function') {
-      input[propsKey].onChange({ target: input, currentTarget: input });
-    } else {
-      input.dispatchEvent(new mounted.window.Event('input', { bubbles: true }));
-      input.dispatchEvent(new mounted.window.Event('change', { bubbles: true }));
-    }
-  });
 }
 
 async function mountedClick(mounted, el) {

@@ -650,7 +650,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
             </div>
           )}
 
-          <form onSubmit={(e) => void handlePledgeSubmit(e)} style={{ display: 'grid', gap: 12 }}>
+          <form onSubmit={(e) => void handlePledgeSubmit(e)} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12 }}>
             <div className="grid-2" style={{ gap: 12 }}>
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>
                 <span>Name or Organisation *</span>

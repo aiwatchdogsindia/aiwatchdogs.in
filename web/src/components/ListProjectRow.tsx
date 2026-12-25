@@ -16,7 +16,7 @@ export function ListProjectRow({
   nextCode,
   variant = 'paper',
   title = 'Your project here',
-  helperText = 'Need compute to audit or scrutinise the government? Paste one line into any coding agent — it drafts your project and gives you one GitHub link to submit it.',
+  helperText = 'Paste the prompt into a coding agent to draft your audit and submit it on GitHub.',
   buttonLabel = 'List your project: copy one line',
   className = '',
 }: ListProjectRowProps) {

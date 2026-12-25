@@ -253,8 +253,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
       <header className="pulse-header">
         <h1 className="pulse-title">Graveyard</h1>
         <p className="pulse-tagline">
-          Leads that did not survive a check, one line each, with the reason. They stay on the
-          record so nobody repeats them.
+          See why reviewers set each lead aside and follow the evidence behind their decision.
         </p>
         <div className="pulse-tools">
           <select

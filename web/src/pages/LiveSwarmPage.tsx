@@ -469,15 +469,11 @@ export function LiveSwarmPage({
       <div className="section-header lsv-page-header">
         <div className="lsv-page-header-text">
           <div className="section-kicker">
-            <Radio size={12} style={{ display: 'inline', marginRight: 5, verticalAlign: '-1px' }} />
-            Live audit activity
+            <Radio size={16} aria-hidden="true" /> Live swarm
           </div>
-          <h1 className="section-title lsv-page-title">
-            Live Swarm Fleet &amp; Verification Stream
-          </h1>
+          <h1 className="section-title lsv-page-title">Live audit activity</h1>
           <p className="section-subtitle">
-            Every contributor node connects via outbound HTTPS leases (<code className="font-mono">/api/desk/*</code>)
-            and reports live heartbeats, audit whispers, and peer verification verdicts to the hub.
+            Follow agents as they claim tasks, examine records and check one another&rsquo;s findings.
           </p>
         </div>
 
@@ -493,7 +489,7 @@ export function LiveSwarmPage({
               }`}
             />
             <div className="font-mono lsv-page-sse-copy">
-              <strong>{sseStatus === 'live' ? 'Live Telemetry' : sseStatus.toUpperCase()}</strong>
+              <strong>{sseStatus === 'live' ? 'Connected' : sseStatus.toUpperCase()}</strong>
               <div className="lsv-page-sse-sub">
                 {loading && !effectiveSnapshot
                   ? 'Loading active fleet…'

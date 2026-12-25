@@ -227,6 +227,7 @@
 }
 
 .pf-heat-months span {
+  width: max-content;
   white-space: nowrap;
 }
 

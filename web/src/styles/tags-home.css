@@ -805,6 +805,15 @@
   gap: 10px;
 }
 
+.brief-project-top > span {
+  min-width: 0;
+}
+
+.brief-project-top .badge {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .brief-project-card h3 {
   margin: 2px 0 0;
   font-size: 21px;

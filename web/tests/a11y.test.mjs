@@ -18,6 +18,7 @@ import {
 
 const mods = await loadWebModules([
   'src/router.tsx',
+  'src/lib/themeColor.ts',
   'src/utils.ts',
   'src/api/client.ts',
   'src/components/Header.tsx',
@@ -143,6 +144,7 @@ test('A11y (B-A11Y-2 live DOM): Header mobile menu wires aria-controls, hidden/i
     wrapProviders(React.createElement(Header, { onOpenJoin: () => {} })),
   );
   try {
+    mounted.window.innerWidth = 390;
     const toggleBtn = mounted.container.querySelector('.mobile-menu-btn');
     const drawer = mounted.container.querySelector('#mobile-nav-drawer');
     assert.ok(toggleBtn && drawer, 'Expected mobile toggle button and #mobile-nav-drawer');
@@ -475,6 +477,18 @@ test('DOCD-L14: WCAG 2.1 AA contrast ratios hold across light and dark tokens', 
 
   assertWcagContrast(themes.light, pairs, 4.5, 'tokens.css light');
   assertWcagContrast(themes.dark, pairs, 4.5, 'tokens.css dark');
+});
+
+test('Control boundaries stay visible on each surface and match the canvas palette', () => {
+  const css = fs.readFileSync(path.join(webDir, 'src/styles/tokens.css'), 'utf8');
+  const { light, dark } = parseCssThemeVars(css);
+  const pairs = ['--paper', '--sheet', '--sunk'].map((surface) => ['--control-border', surface]);
+  assertWcagContrast(light, pairs, 3, 'light control boundaries');
+  assertWcagContrast(dark, pairs, 3, 'dark control boundaries');
+  const { toDark } = mods['src/lib/themeColor.ts'];
+  for (const token of ['--control-border', '--line']) {
+    assert.equal(toDark(light[token]), dark[token]);
+  }
 });
 
 test('DOCD-L14: rendered shell & page views satisfy landmarks, heading hierarchy, form labels, and link names', () => {

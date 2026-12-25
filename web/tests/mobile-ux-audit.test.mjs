@@ -91,6 +91,7 @@ test('Mobile UX #6: Header drawer removes duplicate close button, locks body scr
     wrapProviders(React.createElement(Header, { onOpenJoin: () => {} })),
   );
   try {
+    mounted.window.innerWidth = 390;
     const toggleBtn = mounted.container.querySelector('.mobile-menu-btn');
     const drawer = mounted.container.querySelector('#mobile-nav-drawer');
     assert.ok(toggleBtn && drawer);
@@ -199,4 +200,80 @@ test('Mobile UX #2: FindingDrawer renders compact topbar and deduplicates trunca
   );
   assert.match(html, /drawer-topbar/, 'FindingDrawer must render compact .drawer-topbar');
   assert.match(html, /drawer-intro/, 'FindingDrawer must place heading inside scrollable .drawer-intro');
+});
+
+test('Switching to desktop closes the mobile menu and restores the prior scroll setting', async () => {
+  const mounted = await mountDom(() =>
+    wrapProviders(React.createElement(Header, { onOpenJoin: () => {} })),
+  );
+  try {
+    let onResize;
+    const desktop = {
+      matches: false,
+      addEventListener: (_, fn) => { onResize = fn; },
+      removeEventListener: () => { onResize = undefined; },
+    };
+    mounted.window.matchMedia = () => desktop;
+    mounted.document.body.style.overflow = 'auto';
+    const toggle = mounted.container.querySelector('.mobile-menu-btn');
+    await mounted.act(() => toggle.click());
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    desktop.matches = true;
+    await mounted.act(() => onResize());
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(mounted.document.body.style.overflow, 'auto');
+    assert.equal(onResize, undefined);
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('A delayed menu open at the desktop breakpoint never locks scrolling', async () => {
+  const mounted = await mountDom(() =>
+    wrapProviders(React.createElement(Header, { onOpenJoin: () => {} })),
+  );
+  try {
+    mounted.window.innerWidth = 1140;
+    const toggle = mounted.container.querySelector('.mobile-menu-btn');
+    const writes = [];
+    Object.defineProperty(mounted.document.body.style, 'overflow', {
+      get: () => 'auto',
+      set: (value) => writes.push(value),
+      configurable: true,
+    });
+    await mounted.act(() => toggle.click());
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(mounted.container.querySelector('.mobile-nav-backdrop'), null);
+    assert.deepEqual(writes, []);
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('Home links to filtered findings and shows only the latest public record for each ID', () => {
+  const html = renderHtml(wrapProviders(React.createElement(HomePage, {
+    head: {
+      recent_findings: [
+        { id: 'one', title: 'Older version', status: 'peer_review', created_at: '2026-01-01' },
+        { id: 'two', title: 'Pending record', status: 'quarantined', created_at: '2026-01-02' },
+        { id: 'one', title: 'Latest version', status: 'cleared', is_demo_sample: true, created_at: '2026-01-03' },
+        { id: 'three', title: 'Hidden record', quarantined: true, created_at: '2026-01-04' },
+        { id: 'four', title: 'Prior public copy', status: 'verified', created_at: '2026-01-05' },
+        { id: 'four', title: 'Editorial hold', status: 'verified', editorial_status: ' Withheld ', created_at: '2026-01-06' },
+        { id: 'five', title: 'Withheld entry', status: 'withheld', created_at: '2026-01-06' },
+        { id: 'six', title: 'Editorial quarantine', status: 'cleared', editorial_status: 'quarantined', created_at: '2026-01-06' },
+      ],
+    },
+    swarmLive: null,
+    loading: false,
+    sseStatus: 'connecting',
+    onOpenJoin: () => {},
+    onSelectFinding: () => {},
+  })));
+  assert.match(html, /href="\/findings\?status=verified"/);
+  assert.match(html, /href="\/findings\?status=in_review"/);
+  assert.match(html, /href="\/findings\/one"/);
+  assert.match(html, /Latest version/);
+  assert.match(html, /title="Sample demonstration data [^"]*"/);
+  assert.doesNotMatch(html, /Older version|Pending record|Hidden record|Prior public copy|Editorial hold|Withheld entry|Editorial quarantine/);
 });

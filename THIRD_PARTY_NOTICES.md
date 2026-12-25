@@ -12,26 +12,28 @@ third-party open-source software and font assets listed below.
 |---|---:|---|---|
 | **Rust (`Cargo.lock`)** | 364 external crates (+ 7 workspace crates) | MIT, Apache-2.0, MPL-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0, Zlib | [`Cargo.lock`](./Cargo.lock) |
 | **Web / npm (`web/package-lock.json`)** | 78 packages (3 direct runtime, 6 direct dev) | MIT, MPL-2.0, Apache-2.0, ISC, BSD-3-Clause | [`web/package-lock.json`](./web/package-lock.json) |
-| **Bundled Web Fonts (`web/public/fonts/`)** | 6 `.woff2` font files (3 families) | SIL Open Font License 1.1 (`OFL-1.1`) | [`web/public/fonts/OFL-*.txt`](./web/public/fonts/) |
+| **Bundled Web Fonts (`web/public/fonts/`)** | 7 `.woff2` font files (4 families) | SIL Open Font License 1.1 (`OFL-1.1`) | [`web/public/fonts/OFL-*.txt`](./web/public/fonts/) |
 
 ---
 
 ## 1. Bundled Fonts (SIL Open Font License 1.1)
 
-The web dashboard bundles three open typefaces in `web/public/fonts/` (and distributes them in `web/dist/fonts/` along with each family's licence file). All three are subset to the Latin range; the `*-Rupee` files carry only the Indian rupee sign (U+20B9).
+The web dashboard bundles four open typefaces in `web/public/fonts/` (and distributes them in `web/dist/fonts/` along with each family's licence file). The files use Latin subsets. The `*-Rupee` files carry only the Indian rupee sign (U+20B9).
 
 | Typeface | Used for | Files | Copyright | Licence file |
 |---|---|---|---|---|
+| **Newsreader Italic** | Homepage accent (Latin, static weight 510) | `Newsreader-Italic.woff2` | Copyright 2020 The Newsreader Project Authors (http://github.com/productiontype/Newsreader) | [`OFL-Newsreader.txt`](./web/public/fonts/OFL-Newsreader.txt) |
 | **Eczar** | Headlines and figures | `Eczar-Latin.woff2`, `Eczar-Rupee.woff2` | Copyright 2014 The Eczar Project Authors (https://github.com/rosettatype/eczar) | [`OFL-Eczar.txt`](./web/public/fonts/OFL-Eczar.txt) |
 | **Anek Latin** | Running text and interface | `AnekLatin-Latin.woff2`, `AnekLatin-Rupee.woff2` | Copyright 2021 The Anek Project Authors (https://github.com/EkType/Anek) | [`OFL-AnekLatin.txt`](./web/public/fonts/OFL-AnekLatin.txt) |
 | **IBM Plex Mono** | Data, labels and code | `IBMPlexMono-Regular.woff2`, `IBMPlexMono-Medium.woff2` | Copyright 2017 IBM Corp. All rights reserved. | [`OFL-IBMPlexMono.txt`](./web/public/fonts/OFL-IBMPlexMono.txt) |
 
-Each family is licensed under the **SIL Open Font License, Version 1.1**. The full licence text, with that family's own copyright notice, is shipped verbatim in the three files above. The licence body is identical for all three:
+Each family is licensed under the **SIL Open Font License, Version 1.1**. The full licence text, with that family's own copyright notice, is shipped verbatim in the files above.
 
 <details>
 <summary>SIL Open Font License Version 1.1 (full text)</summary>
 
 ```text
+Copyright 2020 The Newsreader Project Authors (http://github.com/productiontype/Newsreader)
 Copyright 2014 The Eczar Project Authors (https://github.com/rosettatype/eczar)
 Copyright 2021 The Anek Project Authors (https://github.com/EkType/Anek)
 Copyright 2017 IBM Corp. All rights reserved.

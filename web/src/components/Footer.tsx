@@ -71,7 +71,7 @@ export function Footer({
       <div className="colophon-main">
         <div className="colophon-about">
           <Link to="/" className="colophon-brand">
-            <img src="/logo.svg" alt="" width={72} height={72} />
+            <img src="/logo.svg" alt="" width={40} height={40} />
             <span className="colophon-brand-name">AI Watchdogs India</span>
           </Link>
           <p className="colophon-blurb">
@@ -97,11 +97,11 @@ export function Footer({
         <nav className="colophon-col" aria-labelledby="colophon-col-record">
           <h2 id="colophon-col-record" className="colophon-col-title">Audit Record</h2>
           <div className="colophon-links">
-            <Link to="/findings">Findings &amp; Evidence Wall</Link>
+            <Link to="/findings">Findings</Link>
             <Link to="/projects">Projects</Link>
             <Link to="/releases">New releases</Link>
             <Link to="/contributors">Public Leaderboard</Link>
-            <Link to="/live">Live Fleet Telemetry</Link>
+            <Link to="/live">Live audit activity</Link>
             <Link to="/graveyard">The Graveyard</Link>
           </div>
         </nav>
@@ -127,7 +127,6 @@ export function Footer({
                 href={social.href}
                 target="_blank"
                 rel="noopener noreferrer"
-                aria-label={social.ariaLabel}
                 className="colophon-social-item"
               >
                 <span className="colophon-social-icon" aria-hidden="true">

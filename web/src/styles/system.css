@@ -10,6 +10,7 @@ html {
   font-size: 100%;
   font-synthesis-weight: none;
   scroll-behavior: smooth;
+  scrollbar-gutter: stable;
   scroll-padding-top: 96px;
   background-color: var(--paper);
 }
@@ -43,7 +44,7 @@ h1, h2, h3, h4, h5, h6 {
   font-family: var(--font-display);
   font-weight: var(--display-weight);
   line-height: 1.08;
-  letter-spacing: -0.012em;
+  letter-spacing: -0.027em;
   text-wrap: balance;
   margin: 0;
 }
@@ -211,8 +212,7 @@ code, pre, kbd, samp {
   font-size: var(--t-small);
   color: var(--ink);
   text-decoration: none;
-  border-bottom: 1.5px solid var(--line);
-  padding-bottom: 2px;
+  padding: 4px 0;
   transition: color 0.12s ease, border-color 0.12s ease, gap 0.12s ease;
 }
 
@@ -243,8 +243,8 @@ code, pre, kbd, samp {
   align-items: end;
   column-gap: 32px;
   row-gap: 12px;
-  border-top: 2px solid var(--line);
-  padding-top: 16px;
+  border-top: 1px solid var(--rule-strong);
+  padding-top: 24px;
   margin-bottom: clamp(22px, 3vw, 40px);
 }
 
@@ -256,13 +256,15 @@ code, pre, kbd, samp {
   font-family: var(--font-code);
   font-size: var(--t-meta);
   font-weight: 400;
-  letter-spacing: 0;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
   color: var(--ink-3);
+  margin: 0;
 }
 
 .reg-head-index b {
   font-weight: 500;
-  color: var(--ink);
+  color: var(--signal-ink);
 }
 
 .reg-head-title {
@@ -336,17 +338,17 @@ code, pre, kbd, samp {
   gap: 9px;
   min-height: 46px;
   padding: 11px 20px;
-  border: 1.5px solid var(--line);
-  border-radius: var(--r-tag);
+  border: 1px solid var(--control-border);
+  border-radius: var(--r-8);
   background: transparent;
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 1rem;
   font-weight: 600;
-  letter-spacing: 0.002em;
+  letter-spacing: -0.01em;
   line-height: 1.15;
   text-decoration: none;
-  white-space: nowrap;
+  text-align: center;
   cursor: pointer;
   transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease,
     box-shadow 0.12s ease, transform 0.12s ease;
@@ -374,7 +376,6 @@ code, pre, kbd, samp {
   gap: 6px;
 }
 
-/* Primary: solid ink. Lifts onto a hard shadow, the way a stamp leaves the pad. */
 .btn-primary {
   background: var(--ink);
   border-color: var(--ink);
@@ -382,50 +383,39 @@ code, pre, kbd, samp {
 }
 
 .btn-primary:hover {
-  background: var(--flag-saffron);
-  border-color: var(--ink);
-  color: #15171C;
-  transform: translate(-2px, -2px);
-  box-shadow: 4px 4px 0 var(--ink);
+  background: var(--ink-2);
+  border-color: var(--ink-2);
 }
 
-.btn-primary:active {
-  transform: translate(0, 0);
-  box-shadow: none;
-}
-
-/* Accent: saffron, for the one action a page most wants. */
 .btn-accent {
   background: var(--flag-saffron);
-  border-color: var(--ink);
+  border-color: var(--flag-saffron);
   color: #15171C;
 }
 
 .btn-accent:hover {
-  transform: translate(-2px, -2px);
-  box-shadow: 4px 4px 0 var(--ink);
+  background: #FFB25C;
 }
 
+.btn-primary:active,
 .btn-accent:active {
-  transform: translate(0, 0);
-  box-shadow: none;
+  transform: translateY(1px);
 }
 
 .btn-secondary {
   background: transparent;
-  border-color: var(--line);
+  border-color: var(--control-border);
   color: var(--ink);
 }
 
 .btn-secondary:hover {
-  background: var(--ink);
   border-color: var(--ink);
-  color: var(--paper);
+  background: var(--sheet);
 }
 
 .btn-ghost {
   background: transparent;
-  border-color: var(--rule-strong);
+  border-color: var(--control-border);
   color: var(--ink-2);
 }
 
@@ -472,7 +462,7 @@ code, pre, kbd, samp {
   place-items: center;
   width: 42px;
   height: 42px;
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--r-tag);
   background: transparent;
   color: var(--ink-2);
@@ -509,7 +499,8 @@ code, pre, kbd, samp {
   letter-spacing: 0.04em;
   line-height: 1.25;
   text-transform: uppercase;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .badge-verified,
@@ -538,8 +529,7 @@ code, pre, kbd, samp {
   font-weight: 500;
 }
 
-/* The project's epistemic grammar: a lead still in peer review is dashed AND italic.
-   Italic means "not yet verified" and is used for nothing else. */
+/* Make pending review distinguishable without colour. */
 .badge-review,
 .chip-review {
   font-style: italic;
