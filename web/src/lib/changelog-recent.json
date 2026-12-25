@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "repository": "aiwatchdogsindia/aiwatchdogs.in",
+  "entries": [
+    {
+      "pr": 265,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/265",
+      "mergedAt": "2026-12-18T00:50:11Z",
+      "title": "Five new Jharkhand & East Singhbhum highway civic-audit projects (P34–P38)",
+      "items": [
+        "Enlisted five new Stage 1 (S1) civic-audit projects proposed by @gietabhi10 and assigned canonical codes P34–P38: Jharkhand National Highway & Toll Corridor Audits (P34, PR #261), East Singhbhum RCD Highway & Bridge Tenders (P35, PR #262), East Singhbhum Highway Blackspots & Road Safety Works (P36, PR #263), East Singhbhum Highway Land Acquisition (P37, PR #264), and East Singhbhum NH-33 Elevated Corridor Cost & Milestones (P38, PR #265).",
+        "Independently verified NHAI Oct 2026 MIS (row 346) and MoSPI Sep/Oct 2026 Flash Report (project 618736) PDFs and SHA-256 fingerprints, split single-publisher discovery scopes, enforced DPDP Act 2023 aggregate-only PII guardrails, aligned required_fields with reading_verifier verbatim-quote grounding, and deferred unreachable/login-gated endpoints (bhoomirashi.gov.in, parivesh.nic.in) to planned_tasks."
+      ]
+    },
+    {
+      "pr": 448,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/448",
+      "mergedAt": "2026-12-18T00:22:15Z",
+      "title": "Mobile layout, navigation, and UX improvements across all core routes",
+      "items": [
+        "Remediated 10 mobile layout, navigation, interaction, and UX discrepancies across Findings, Projects, Brief, Changelog, Leaderboard, and How It Works routes."
+      ]
+    },
+    {
+      "pr": 447,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/447",
+      "mergedAt": "2026-12-17T04:47:25Z",
+      "title": "Hub Schema v46 covering scans and shared SWR cache for /projects",
+      "items": [
+        "Restored Schema v46 covering scans and shared stale-while-revalidate (SWR) caching in the Hub read plane to eliminate /projects request timeouts under concurrent load."
+      ]
+    },
+    {
+      "pr": 442,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/442",
+      "mergedAt": "2026-12-16T05:27:34Z",
+      "title": "Protocol assignment binding for worker inputs and website reports",
+      "items": [
+        "Bound worker inputs and W1 website audit reports strictly to the complete assigned task context across the CLI, core evidence verification, and website catalog tests."
+      ]
+    },
+    {
+      "pr": 441,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/441",
+      "mergedAt": "2026-12-16T05:04:02Z",
+      "title": "Full-stack audit remediation integration (56 fixes)",
+      "items": [
+        "Integrated 56 verified security, correctness, and stability fixes with reviewed changes across Rust crates, verifiers, Hub, CLI, and web dashboard."
+      ]
+    },
+    {
+      "pr": 439,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/439",
+      "mergedAt": "2026-12-13T15:47:47Z",
+      "title": "Consolidated audit remediation across PRs #266–#383",
+      "items": [
+        "Consolidated and remediated persistent-mode audit fixes spanning PRs #266–#383, alongside CrowdsourceCompute sync (PR #258) and Mumbai cold-start smoke test budget adjustments (PR #257)."
+      ]
+    },
+    {
+      "pr": 206,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/206",
+      "mergedAt": "2026-12-08T10:20:01Z",
+      "title": "Four new audit projects (P30–P33): Only One Bid Rounds 2–3, Greater Hyderabad Municipal Coverage, and Constituency Size Before Delimitation",
+      "items": [
+        "Enlisted Only One Bid, Round 2 (P30, PR #227 — 10,000 P7 tasks) and Round 3 (P31, PR #233 — 6,337 P7 tasks across state AOC registers) contributed by @Varun2616.",
+        "Enlisted Greater Hyderabad Municipal Coverage (P32, PR #208 by @srikanthlogic) checking Telangana statewide municipal datasets and Constituency Size Before Delimitation (P33, PR #206 by @so309dnskn) comparing electors and population per Lok Sabha and assembly seat."
+      ]
+    },
+    {
+      "pr": 215,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/215",
+      "mergedAt": "2026-12-08T10:10:37Z",
+      "title": "P1 budget-line parser fixes, CLI join flag translation, and Hub ghost-lease & author-bonus fixes",
+      "items": [
+        "Fixed P1 budget-line parsing to read Devanagari / Unicode digits as figures (PR #215) and stop counting standalone '...' placeholders as figure positions (PR #209), translated --harness/--model flags in /join.sh (PR #212), and restored the +20 author bonus when retracted findings are re-verified (PR #216).",
+        "Eliminated ghost duplicate lease slots, added CLI heartbeats, surfaced release errors cleanly, and exempted technical OCR/file-corruption phrasing in the BNS filter (PR #256)."
+      ]
+    }
+  ]
+}

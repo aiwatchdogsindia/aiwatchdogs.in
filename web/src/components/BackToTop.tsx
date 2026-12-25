@@ -44,13 +44,13 @@ export function BackToTop({ hidden = false }: BackToTopProps) {
   return (
     <button
       type="button"
-      className="to-top"
+      className="back-to-top-btn"
       aria-label="Back to top"
       title="Back to top"
       onClick={handleClick}
     >
       <ArrowUp size={18} aria-hidden="true" />
-      <span>Top</span>
+      <span className="back-to-top-label">Top</span>
     </button>
   );
 }

@@ -192,10 +192,10 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
           scrollToHashWhenMounted(nextHash);
         }
       } else if (!(opts?.replace && nextPathname === prevPathname)) {
-        // The keyboard goes where the reader's eyes go. Without this, "Next" at the foot of a list
-        // would show the top of the next page and leave the keyboard at the bottom of it.
         cancelPendingHashScroll();
         window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      }
+      if (nextPathname !== prevPathname && !opts?.preserveScroll && !nextHash) {
         focusMainLandmark();
       }
     },

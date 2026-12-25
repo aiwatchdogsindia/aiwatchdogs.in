@@ -777,7 +777,6 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
         source_landing_page: c.source_landing_page ? String(c.source_landing_page) : undefined,
         mirror_name: c.mirror_name ? String(c.mirror_name) : undefined,
         title,
-        ...(docName ? { document: docName } : {}),
         sha256: optStr(c.sha256 ?? c.source_sha256) ?? undefined,
         page: (c.page ?? null) as string | number | null,
         para: (c.para ?? c.para_ref ?? null) as string | null,
@@ -1903,11 +1902,10 @@ export const api = {
     };
   },
 
-  /** The people list with what each kind of work earns. */
-  async getContributorBoard(
+  async getContributors(
     window: 'all' | 'week' | 'today' | 'hour' = 'all',
     options?: { signal?: AbortSignal },
-  ): Promise<{ people: AgentRecord[]; weights: Record<string, number> }> {
+  ): Promise<AgentRecord[]> {
     const raw = await fetchJson<unknown>(`/api/contributors?window=${window}`, {
       signal: options?.signal,
     });
@@ -1916,17 +1914,7 @@ export const api = {
       : asArray<Record<string, unknown>>(
           asRecord(raw).contributors ?? asRecord(raw).agents ?? asRecord(raw).items,
         );
-    const weights = Object.entries(Array.isArray(raw) ? {} : asRecord(asRecord(raw).score_weights)).filter(
-      (entry): entry is [string, number] => typeof entry[1] === 'number',
-    );
-    return { people: list.map((a) => normalizeAgent(asRecord(a))), weights: Object.fromEntries(weights) };
-  },
-
-  async getContributors(
-    window: 'all' | 'week' | 'today' | 'hour' = 'all',
-    options?: { signal?: AbortSignal },
-  ): Promise<AgentRecord[]> {
-    return (await api.getContributorBoard(window, options)).people;
+    return list.map((a) => normalizeAgent(asRecord(a)));
   },
 
   async getContributorProfile(

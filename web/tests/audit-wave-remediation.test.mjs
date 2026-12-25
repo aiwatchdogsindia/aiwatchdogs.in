@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { loadWebModule, loadWebModules, webDir } from './helpers/renderHarness.mjs';
+import {
+  contrastRatio,
+  loadWebModule,
+  loadWebModules,
+  webDir,
+} from './helpers/renderHarness.mjs';
 
 function readWeb(relPath) {
   return fs.readFileSync(path.join(webDir, relPath), 'utf8');
@@ -15,10 +20,18 @@ const bundleTargets = [
   ['votes', 'src/lib/votes.ts'],
   ['visitors', 'src/lib/visitors.ts'],
   ['theme', 'src/lib/theme.ts'],
+  ['progress', 'src/lib/progress.ts'],
   ['webmcp', 'src/lib/webmcp.ts'],
   ['router', 'src/router.tsx'],
-  ['hubStatus', 'src/lib/hubStatus.ts'],
-  ['releases', 'src/lib/releases.ts'],
+  ['FindingDrawer', 'src/components/FindingDrawer.tsx'],
+  ['ContributorProfileView', 'src/components/ContributorProfileView.tsx'],
+  ['ReleasesPage', 'src/pages/ReleasesPage.tsx'],
+  ['p6Helpers', 'src/components/visuals/p6Helpers.ts'],
+  ['p7Helpers', 'src/components/visuals/p7Helpers.ts'],
+  ['p8Helpers', 'src/components/visuals/p8Helpers.ts'],
+  ['p9Helpers', 'src/components/visuals/p9Helpers.ts'],
+  ['p10Helpers', 'src/components/visuals/p10Helpers.ts'],
+  ['App', 'src/App.tsx'],
 ];
 
 const loadedMods = await loadWebModules(bundleTargets.map(([, entry]) => entry));
@@ -64,7 +77,7 @@ test('G1-G2: vite.config.ts scopes /.well-known proxies (never shadows security.
    ============================================================================ */
 
 test('G3: mergeWhispersNewestFirst satisfies strict weak ordering across mixed event_id / non-event_id items', () => {
-  const { mergeWhispersNewestFirst } = mods.hubStatus;
+  const { mergeWhispersNewestFirst } = mods.App;
   const a = { event_id: 10, agent_handle: 'a', created_at: '2026-04-01T10:00:00Z', message: 'A' };
   const b = { agent_handle: 'b', created_at: '2026-04-01T10:00:00Z', message: 'B' }; // no event_id, same timestamp
   const c = { event_id: 9, agent_handle: 'c', created_at: '2026-04-01T10:00:00Z', message: 'C' };
@@ -85,35 +98,208 @@ test('G3: mergeWhispersNewestFirst satisfies strict weak ordering across mixed e
   assert.equal(p1[3].message, 'B');
 });
 
+test('G3: computePollLiveStatus & isSwarmSnapshotFresher enforce honest live status and newest-snapshot counts (no Math.max resurrection)', () => {
+  const { computePollLiveStatus, isSwarmSnapshotFresher } = mods.App;
+  const now = 1_750_000_000_000;
+
+  assert.equal(
+    computePollLiveStatus({
+      needsLiveUpdates: true,
+      headError: null,
+      swarmError: null,
+      headLoading: false,
+      swarmLiveLoading: false,
+      nowMs: now,
+      lastSwarmSuccessAt: now - 5_000,
+      lastHeadSuccessAt: now - 5_000,
+    }),
+    'live',
+  );
+  // Stale swarm snapshot (>120s) must NOT claim 'live'
+  assert.equal(
+    computePollLiveStatus({
+      needsLiveUpdates: true,
+      headError: null,
+      swarmError: null,
+      headLoading: false,
+      swarmLiveLoading: false,
+      nowMs: now,
+      lastSwarmSuccessAt: now - 130_000,
+      lastHeadSuccessAt: now - 5_000,
+    }),
+    'reconnecting',
+  );
+  // Both stale/failing -> offline
+  assert.equal(
+    computePollLiveStatus({
+      needsLiveUpdates: true,
+      headError: 'HTTP 503',
+      swarmError: 'HTTP 503',
+      headLoading: false,
+      swarmLiveLoading: false,
+      nowMs: now,
+      lastSwarmSuccessAt: now - 350_000,
+      lastHeadSuccessAt: now - 350_000,
+    }),
+    'offline',
+  );
+  // Swarm error while head is fresh -> reconnecting (degraded), NOT live
+  assert.equal(
+    computePollLiveStatus({
+      needsLiveUpdates: true,
+      headError: null,
+      swarmError: 'HTTP 502',
+      headLoading: false,
+      swarmLiveLoading: false,
+      nowMs: now,
+      lastSwarmSuccessAt: now - 10_000,
+      lastHeadSuccessAt: now - 5_000,
+    }),
+    'reconnecting',
+  );
+
+  assert.equal(
+    isSwarmSnapshotFresher('2026-04-02T12:00:00Z', '2026-04-02T12:00:10Z', 1000, 1000),
+    true,
+  );
+  assert.equal(
+    isSwarmSnapshotFresher('2026-04-02T12:00:00Z', '2026-04-02T11:59:00Z', 2000, 1000),
+    false,
+  );
+
+  const appSrc = readWeb('src/App.tsx');
+  const homeSrc = readWeb('src/pages/HomePage.tsx');
+  // Request-id sequencing on head and swarm polls
+  assert.match(appSrc, /headSeqRef/);
+  assert.match(appSrc, /swarmSeqRef/);
+  // Unknown SPA paths render NotFoundPage, /ledger /sponsors /back render TreasurySponsorsPage
+  assert.match(appSrc, /NotFoundPage/);
+  assert.match(appSrc, /TreasurySponsorsPage/);
+  assert.match(appSrc, /cleanPath === '\/ledger'/);
+  assert.match(appSrc, /cleanPath === '\/sponsors'/);
+  assert.match(appSrc, /cleanPath === '\/back'/);
+  // No Math.max resurrecting retracted verified counts
+  assert.doesNotMatch(appSrc, /Math\.max\(\s*headVerified/);
+  assert.doesNotMatch(homeSrc, /Math\.max\(\s*head\.verified_findings/);
+
+  const treasurySrc = readWeb('src/pages/TreasurySponsorsPage.tsx');
+  assert.match(treasurySrc, /committed_compute_usd/);
+  assert.match(treasurySrc, /fulfilled_compute_usd/);
+  assert.match(treasurySrc, /api\.getTreasury/);
+  assert.match(treasurySrc, /api\.getSponsors/);
+});
+
+/* ============================================================================
+   GROUP 4: ProjectVisuals (S1, P9, P10, payload safety, P6), tags.ts, BriefPage,
+   FindingsPage, MissionsPage
+   ============================================================================ */
+
+test('G4: ProjectVisuals routes P1 explicitly to BudgetAuditVisualizer and S1/R1/X1 to SourceDiscoveryVisualizer without P1 Police copy', () => {
+  const visualsSrc = readWeb('src/components/ProjectVisuals.tsx');
+  // Explicit lazy P1 dispatch and dedicated SourceDiscoveryVisualizer
+  assert.match(visualsSrc, /code === 'P1'/);
+  assert.match(visualsSrc, /LazyBudgetAuditVisualizer/);
+  assert.match(visualsSrc, /LazySourceDiscoveryVisualizer/);
+  const s1Body = readWeb('src/components/visuals/SourceDiscoveryVisualizer.tsx');
+  assert.doesNotMatch(s1Body, /MH 2055|Coverage by force category|20% variance threshold/i);
+
+  // P9 scorecard explicitly notes share of selected checks, not exam-wide national rate
+  const p9Src = readWeb('src/components/visuals/AuditingGovernmentExamsVisualiser.tsx');
+  assert.match(p9Src, /Selected Checks/);
+  assert.match(p9Src, /not an exam-wide national disruption rate/i);
+
+  // P6 empty state avoids empty smart quotes when ministryQuery is empty
+  const p6Src = readWeb('src/components/visuals/ParliamentsToDoListVisualizer.tsx');
+  assert.match(p6Src, /ministryQuery\.trim\(\)/);
+  assert.match(p6Src, /No ministries match the selected status filter\./);
+});
+
+test('G4: P10 state/Union cross-filter matches prefixed state:/ut: and Union rows, and W1/P6-P10 helpers tolerate malformed visual_summary payloads', () => {
+  const pv = {
+    ...mods.p6Helpers,
+    ...mods.p7Helpers,
+    ...mods.p8Helpers,
+    ...mods.p9Helpers,
+    ...mods.p10Helpers,
+  };
+
+  const courts = [
+    { court_name: 'Allahabad HC', court_tier: 'high_court', state_ut: 'state:Uttar Pradesh', tasks: 10 },
+    { court_name: 'Delhi HC', court_tier: 'high_court', state_ut: 'ut:Delhi', tasks: 8 },
+    { court_name: 'Supreme Court', court_tier: 'supreme_court', state_ut: 'Union', tasks: 12 },
+  ];
+  assert.equal(pv.p10FilterCourts(courts, '', 'all', 'Uttar Pradesh').length, 1);
+  assert.equal(pv.p10FilterCourts(courts, '', 'all', 'State:Uttar Pradesh').length, 1);
+  assert.equal(pv.p10FilterCourts(courts, '', 'all', 'Delhi').length, 1);
+  assert.equal(pv.p10FilterCourts(courts, '', 'all', 'Union of India').length, 1);
+  assert.equal(pv.p10FilterCourts(courts, '', 'all', 'Union').length, 1);
+
+  const leads = [
+    { case_key: '1', title: 'UP case', year: 2024, state_ut: 'Uttar Pradesh', jurisdiction: 'state:Uttar Pradesh', court_tier: 'high_court', portal_category: 'ecourts', overrun_mechanism: 'bail_delay', chain_status: 'complete', status: 'verified' },
+    { case_key: '2', title: 'SC case', year: 2024, state_ut: null, jurisdiction: 'Union', court_tier: 'supreme_court', portal_category: 'sci', overrun_mechanism: 'bail_delay', chain_status: 'complete', status: 'verified' },
+  ];
+  assert.equal(pv.p10FilterLeads(leads, 'all', 'State:Uttar Pradesh').length, 1);
+  assert.equal(pv.p10FilterLeads(leads, 'all', 'Union of India').length, 1);
+
+  // Malformed / unnormalized payloads must never throw TypeError or produce NaN
+  assert.doesNotThrow(() => {
+    const p6s = pv.p6NormalizeRecordedStatuses({ pending: 'not-a-num', fulfilled: null });
+    assert.equal(Number.isNaN(p6s.total), false);
+    pv.p6FilterMinistries([null, { ministry: null, tasks: 'bad' }], 'health', 'all');
+    pv.p7NormalizeCohorts({ single_bid: { tasks: 'x', leads: null } });
+    pv.p7FilterAuthorities([null, { authority: undefined, tasks: NaN }], 'rail');
+    pv.p8NormalizeTiers({ union: { tasks: 'nan' } });
+    pv.p8FilterLeads([null, { title: null, jurisdiction: 42 }], 'sgb', 'all', 'all', 'all', 'all');
+    const p9h = pv.p9NormalizeHeadline({ headline_counts: { total_audited: 'bad', not_flawless_rate_pct: NaN } });
+    assert.equal(Number.isNaN(p9h.notFlawlessRatePct), false);
+    pv.p9FilterLeads([null, { exam_name: 123 }], 'upsc', 'all');
+    pv.p10NormalizePortals({ sci: { tasks: 'bad' } });
+    pv.p10FilterLeads([null, { title: undefined, state_ut: 99 }], 'all', 'all', 'all', 'all', 'all', 'all');
+  });
+});
+
 test('G4: tags.ts prioritizes explicit task types over S1/R1 methodology fallbacks, prioritizes rti_filed/official_reply, and aligns FINDING_FILTER_OPTIONS', () => {
-  const { getWorkTypeTag, getFindingTag, FINDING_FILTER_OPTIONS } = mods.tags;
+  const { getWorkTypeTag, getRecordEventTag, FINDING_FILTER_OPTIONS, WORK_TYPE_TAGS, ACTION_TAGS } = mods.tags;
 
-  for (const [type, method, id] of [
-    ['peer_verify', 'S1', 'peer_check'],
-    ['peer_verify', 'R1', 'peer_check'],
-    ['cross_check', 'S1', 'cross_check'],
-    ['summarise', 'R1', 'summary'],
-    ['extract_data', 'R1', 'ai_document_read'],
-    ['extract_data', 'P1', 'data_check'],
-    [undefined, 'S1', 'find_sources'],
-    [undefined, 'R1', 'ai_document_read'],
-    ['run_check', 'R1', 'audit'],
-    ['needs_data', undefined, 'proposal'],
-    ['anything_new', 'ZZ9', 'audit'],
-  ]) {
-    assert.equal(getWorkTypeTag(type, method).id, id, `${type} on ${method}`);
-  }
+  assert.equal(getWorkTypeTag('peer_verify', 'S1'), WORK_TYPE_TAGS.peer_check);
+  assert.equal(getWorkTypeTag('peer_verify', 'R1'), WORK_TYPE_TAGS.peer_check);
+  assert.equal(getWorkTypeTag('cross_check', 'S1'), WORK_TYPE_TAGS.cross_check);
+  assert.equal(getWorkTypeTag('summarise', 'R1'), WORK_TYPE_TAGS.summary);
+  assert.equal(getWorkTypeTag('extract_data', 'R1'), WORK_TYPE_TAGS.ai_document_read);
+  assert.equal(getWorkTypeTag('extract_data', 'P1'), WORK_TYPE_TAGS.data_check);
+  assert.equal(getWorkTypeTag(undefined, 'S1'), WORK_TYPE_TAGS.find_sources);
+  assert.equal(getWorkTypeTag(undefined, 'R1'), WORK_TYPE_TAGS.ai_document_read);
 
-  assert.equal(getFindingTag('rti_filed').id, 'rti_filed');
-  assert.equal(getFindingTag('official_reply').id, 'official_reply');
-  assert.equal(getFindingTag('official_response_logged').id, 'official_reply');
-  assert.equal(getFindingTag('rti_draft').id, 'rti_draft');
-  assert.equal(getFindingTag('a status added later').id, 'in_review', 'An unknown status is never shown as verified');
+  assert.equal(getRecordEventTag('rti', 'rti_filed'), ACTION_TAGS.rti_filed);
+  assert.equal(getRecordEventTag('rti', 'official_reply'), ACTION_TAGS.official_reply);
+  assert.equal(getRecordEventTag('rti', 'official_response_logged'), ACTION_TAGS.official_reply);
+  assert.equal(getRecordEventTag('rti', 'rti draft'), ACTION_TAGS.rti_draft);
 
   const filterValues = FINDING_FILTER_OPTIONS.map((o) => o.value);
   assert.ok(filterValues.includes('in_review'), 'FINDING_FILTER_OPTIONS should filter via in_review');
   assert.ok(filterValues.includes('cleared'));
   assert.ok(filterValues.includes('disputed'));
+});
+
+test('G4: BriefPage, FindingsPage, MissionsPage enforce P1-P29 coverage, 120-char search limit, pagination Previous on 0 rows, slug redirects, and refreshTick preservation', () => {
+  const briefSrc = readWeb('src/pages/BriefPage.tsx');
+  assert.match(briefSrc, /api\s*\.getMissions\(/);
+  assert.match(briefSrc, /2024, 2025, 2026/);
+  assert.match(briefSrc, /P29/);
+
+  const findingsSrc = readWeb('src/pages/FindingsPage.tsx');
+  assert.match(findingsSrc, /MAX_SEARCH_LENGTH\s*=\s*120/);
+  assert.match(findingsSrc, /maxLength=\{MAX_SEARCH_LENGTH\}/);
+  // Pagination must still allow Previous when page > 0 even if findings.length === 0
+  assert.match(findingsSrc, /!error && \(total > PAGE_SIZE \|\| page > 0 \|\| hasMore\)/);
+  assert.doesNotMatch(findingsSrc, /code:\s*'UB1'/);
+
+  const missionsSrc = readWeb('src/pages/MissionsPage.tsx');
+  assert.match(missionsSrc, /MAX_TASK_SEARCH_LENGTH\s*=\s*120/);
+  assert.match(missionsSrc, /maxLength=\{MAX_TASK_SEARCH_LENGTH\}/);
+  assert.match(missionsSrc, /navigate\([^\n]*\{\s*replace:\s*true\s*\}/);
+  assert.match(missionsSrc, /resolvedForSlug/);
+  assert.match(missionsSrc, /\/findings\?mission=/);
 });
 
 /* ============================================================================
@@ -319,6 +505,34 @@ test('G5: client.ts keeps abort signal active through response body read', async
   }
 });
 
+test('G5: FindingDrawer.resolveIsStateRti distinguishes rtionline.gov.in (Central) vs state .gov.in portals and Union of India, and utils.resolveFindingDrawerMetric avoids ₹0', () => {
+  const { resolveIsStateRti } = mods.FindingDrawer;
+  // Central RTI portal
+  assert.equal(resolveIsStateRti({ rti_portal_url: 'https://rtionline.gov.in/', jurisdiction: 'Union of India' }, null), false);
+  // State RTI portal ending in .gov.in MUST be classified as State, not Central!
+  assert.equal(resolveIsStateRti({ rti_portal_url: 'https://rtionline.maharashtra.gov.in/' }, null), true);
+  assert.equal(resolveIsStateRti({ rti_portal_url: 'https://rtionline.karnataka.gov.in/' }, null), true);
+  assert.equal(resolveIsStateRti({ state_name: 'Tamil Nadu', rti_portal_url: 'https://rtionline.gov.in/' }, null), true);
+  assert.equal(resolveIsStateRti({ jurisdiction: 'Union of India' }, null), false);
+
+  const drawerSrc = readWeb('src/components/FindingDrawer.tsx');
+  assert.match(drawerSrc, /rtiAuthorityEdited/);
+  assert.match(drawerSrc, /inFlightFindingViews/);
+  assert.match(drawerSrc, /central_portal_warning/);
+
+  const { resolveFindingDrawerMetric } = mods.utils;
+  for (const code of ['P1', 'P5', 'S1', 'W1', 'X1']) {
+    const metric = resolveFindingDrawerMetric({
+      methodology_code: code,
+      monetary_exposure_inr: 0,
+      amount_label: null,
+      anomaly_metrics: {},
+    });
+    assert.notEqual(metric.value, '₹0', `Expected ${code} with 0 exposure not to render ₹0`);
+    assert.equal(metric.value, 'Disclosure Lead');
+  }
+});
+
 /* ============================================================================
    GROUP 6: votes.ts & theme.ts
    ============================================================================ */
@@ -486,6 +700,67 @@ test('G7: routeToMarkdownPath resolves /findings?finding=ID and aliases, prompt 
 });
 
 /* ============================================================================
+   GROUP 8: Accessibility & WCAG Contrast (uses shared WCAG 2.1 0.04045 contrastRatio)
+   ============================================================================ */
+
+test('G8: Accessibility fixes (LiveSwarmViewer, JoinModal, no nested interactive controls, FindingsCalendar, ProjectVisuals) and WCAG >= 4.5:1 .lsv-hub-count contrast', () => {
+  const lsvSrc = readWeb('src/components/LiveSwarmViewer.tsx');
+  // Must NOT have aria-live="polite" on ticking freshness span
+  assert.doesNotMatch(lsvSrc, /lsv-freshness[^>]*aria-live="polite"|aria-live="polite"[^>]*lsv-freshness/);
+  // Must pause 1s timer when !inView
+  assert.match(lsvSrc, /if \(!tabVisible \|\| !inView\) return;/);
+  // Legend must not be aria-hidden="true"
+  assert.doesNotMatch(lsvSrc, /className="lsv-legend"[^>]*aria-hidden="true"/);
+  // Arrow-key tab navigation
+  assert.match(lsvSrc, /ArrowRight/);
+
+  const joinSrc = readWeb('src/components/JoinModal.tsx');
+  assert.match(joinSrc, /aria-describedby="join-modal-desc"/);
+
+  const lbSrc = readWeb('src/components/PublicLeaderboard.tsx');
+  assert.doesNotMatch(lbSrc, /role="link"\s*\n?\s*tabIndex=\{0\}/);
+  assert.match(lbSrc, /coding_agent_model \|\| agent\.model/);
+
+  const contribSrc = readWeb('src/pages/ContributorsPage.tsx');
+  assert.doesNotMatch(contribSrc, /role="link"\s*\n?\s*tabIndex=\{0\}/);
+
+  const cardSrc = readWeb('src/components/FindingCard.tsx');
+  assert.doesNotMatch(cardSrc, /<article[\s\S]{0,200}role="button"/);
+
+  const calSrc = readWeb('src/components/FindingsCalendar.tsx');
+  assert.doesNotMatch(calSrc, /role="grid"/);
+
+  const visualsFiles = [
+    'src/components/ProjectVisuals.tsx',
+    ...fs
+      .readdirSync(path.join(webDir, 'src/components/visuals'))
+      .filter((f) => f.endsWith('.tsx'))
+      .map((f) => `src/components/visuals/${f}`),
+  ];
+  for (const rel of visualsFiles) {
+    const visualsSrc = readWeb(rel);
+    assert.doesNotMatch(visualsSrc, /<button[\s\S]{0,200}role="listitem"/, `Found button role=listitem in ${rel}`);
+    assert.doesNotMatch(visualsSrc, /role="grid"/, `Found role=grid in ${rel}`);
+  }
+
+  // Verify WCAG AA contrast (>= 4.5:1) for .lsv-hub-count (--x-7ee081 on --x-181715) in light and dark mode
+  const tokensCss = readWeb('src/styles/tokens.css');
+  const darkSplit = tokensCss.indexOf('[data-theme="dark"]');
+  assert.ok(darkSplit > 0);
+  const lightBlock = tokensCss.slice(0, darkSplit);
+  const darkBlock = tokensCss.slice(darkSplit);
+
+  const lightBg = lightBlock.match(/--x-181715:\s*(#[0-9a-fA-F]{6})/)?.[1];
+  const lightFg = lightBlock.match(/--x-7ee081:\s*(#[0-9a-fA-F]{6})/)?.[1];
+  const darkBg = darkBlock.match(/--x-181715:\s*(#[0-9a-fA-F]{6})/)?.[1];
+  const darkFg = darkBlock.match(/--x-7ee081:\s*(#[0-9a-fA-F]{6})/)?.[1];
+
+  assert.ok(lightBg && lightFg && darkBg && darkFg);
+  assert.ok(contrastRatio(lightFg, lightBg) >= 4.5, `Light .lsv-hub-count contrast too low: ${contrastRatio(lightFg, lightBg)}`);
+  assert.ok(contrastRatio(darkFg, darkBg) >= 4.5, `Dark .lsv-hub-count contrast too low: ${contrastRatio(darkFg, darkBg)}`);
+});
+
+/* ============================================================================
    GROUP 9: Analytics, Router, Visitors, Stale Chunks, DialogFocus, SSE,
    Formatters, Progress, Streak, Releases, Timers
    ============================================================================ */
@@ -552,17 +827,22 @@ test('G9: analytics.ts drops pinned page_location; router.tsx resolves relative 
   }
 });
 
-test('G9: utils.ts formatters handle UTC date-only, empty dates, negatives, Infinity/NaN, 1000K boundary; releases distinguish task_status', () => {
+test('G9: utils.ts formatters handle UTC date-only, empty dates, negatives, Infinity/NaN, 1000K boundary; progress.ts guards NaN and 0/0 reviews; streak sorts dates; releases distinguish task_status', () => {
   const {
     formatDateShort,
+    formatInrCr,
     formatInr,
     formatInrExact,
     formatTokens,
+    formatSeconds,
   } = mods.utils;
 
   assert.equal(formatDateShort(null), '—');
   assert.equal(formatDateShort(''), '—');
   assert.equal(formatDateShort('2026-03-01'), '1 Mar 2026');
+  assert.equal(formatInrCr(NaN), '—');
+  assert.equal(formatInrCr(Infinity), '—');
+  assert.equal(formatInrCr(-12.5), '-₹12.5 Cr');
   assert.equal(formatInr(-50_000_000), '-₹5 Cr');
   assert.equal(formatInr(NaN), '—');
   assert.equal(formatInrExact(-125000), '-₹1,25,000');
@@ -571,14 +851,84 @@ test('G9: utils.ts formatters handle UTC date-only, empty dates, negatives, Infi
   assert.equal(formatTokens(-10), '-10');
   assert.equal(formatTokens(-1_500), '-1.5K');
   assert.equal(formatTokens(NaN), '—');
+  assert.equal(formatSeconds(NaN), '0s');
+  assert.equal(formatSeconds(-5), '0s');
 
-  // A release says how far its audit has got, and says nothing when it has no task.
-  const { releaseStage } = mods.releases;
-  const stage = (task_status, task_id = 't1', status = 'queued') => releaseStage({ task_id, task_status, status });
-  assert.equal(stage('queued'), 'Waiting for an agent');
-  assert.equal(stage('claimed'), 'An agent is reading it');
-  assert.equal(stage('completed'), 'Read by an agent');
-  assert.equal(stage('retired'), 'Closed without a result');
-  assert.equal(stage('failed'), 'Closed without a result');
-  assert.equal(stage(null, null, 'seen'), null);
+  const { computeProjectProgress } = mods.progress;
+  const pNan = computeProjectProgress({
+    completed: NaN,
+    total: 10,
+    reviewsRequired: NaN,
+    reviewsDone: Infinity,
+  });
+  assert.equal(Number.isNaN(pNan.progressPct), false);
+  assert.equal(Number.isNaN(pNan.pctComplete), false);
+
+  // Guard against "0 / 0 independent reviews left": whenever hasReviewsRemaining is true,
+  // reviewsRequired and reviewsRemaining must both be positive.
+  const pOpenOnly = computeProjectProgress({
+    completed: 10,
+    total: 10,
+    peerChecksOpen: 2,
+    reviewsRequired: 0,
+    reviewsDone: 0,
+    reviewsRemaining: 0,
+  });
+  assert.equal(pOpenOnly.hasReviewsRemaining, true);
+  assert.ok(pOpenOnly.reviewsRequired >= 2);
+  assert.ok(pOpenOnly.reviewsRemaining >= 2);
+
+  // ContributorProfileView longestStreak sorts unsorted / duplicate dates
+  const { longestStreak } = mods.ContributorProfileView;
+  assert.equal(
+    longestStreak({
+      daily: [
+        { date: '2026-04-05', checks: 1 },
+        { date: '2026-04-03', checks: 2 },
+        { date: '2026-04-04', checks: 1 },
+        { date: '2026-04-04', checks: 3 }, // duplicate date
+        { date: '2026-04-01', checks: 1 },
+      ],
+    }),
+    3,
+  );
+
+  // ReleasesPage resolveReleaseAuditStage renders distinct stages
+  const { resolveReleaseAuditStage } = mods.ReleasesPage;
+  assert.equal(resolveReleaseAuditStage({ task_id: 't1', task_status: 'queued' }).label, 'Queued for audit');
+  assert.equal(resolveReleaseAuditStage({ task_id: 't1', task_status: 'claimed' }).label, 'Being audited');
+  assert.equal(resolveReleaseAuditStage({ task_id: 't1', task_status: 'completed' }).label, 'Audited');
+  assert.equal(resolveReleaseAuditStage({ task_id: 't1', task_status: 'retired' }).label, 'Closed');
+  assert.equal(resolveReleaseAuditStage({ task_id: 't1', task_status: 'failed' }).label, 'Closed');
+  assert.equal(resolveReleaseAuditStage({ task_id: null, task_status: null }), null);
+});
+
+test('G9: theme-init.js handles stale chunk errors; useDialogFocus handles position:fixed; dead useSwarmStream removed (C-L5)', () => {
+  const themeInit = readWeb('public/theme-init.js');
+  assert.match(themeInit, /vite:preloadError/);
+  assert.match(themeInit, /unhandledrejection/);
+
+  const dialogSrc = readWeb('src/hooks/useDialogFocus.ts');
+  assert.match(dialogSrc, /style\.position === 'fixed'/);
+  assert.match(dialogSrc, /dialogPanels/);
+
+  assert.equal(fs.existsSync(path.join(webDir, 'src/hooks/useSwarmStream.ts')), false);
+
+  // Verify deferred URL.revokeObjectURL in utils.ts
+  const utilsSrc = readWeb('src/utils.ts');
+  assert.match(utilsSrc, /setTimeout\([\s\S]{0,80}revokeObjectURL/);
+
+  // Verify timer cleanup on unmount across UI components (EyebrowBar removed in VF-L15)
+  for (const file of [
+    // The footer's copy timer lives in the shared one-line prompt it renders.
+    'src/components/OneLinePrompt.tsx',
+    'src/components/JoinModal.tsx',
+    'src/components/LiveAgentStrip.tsx',
+    'src/components/LiveSwarmViewer.tsx',
+    'src/pages/HowItWorksPage.tsx',
+    'src/pages/MissionsPage.tsx',
+  ]) {
+    const src = readWeb(file);
+    assert.match(src, /clearTimeout/, `Expected clearTimeout cleanup in ${file}`);
+  }
 });

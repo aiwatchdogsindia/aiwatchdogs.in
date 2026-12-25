@@ -1,4 +1,5 @@
-import type { SocialId } from '../lib/socials';
+import { ArrowUpRight } from 'lucide-react';
+import { OFFICIAL_SOCIALS, type SocialId } from '../lib/socials';
 
 interface SocialIconProps {
   id: SocialId;
@@ -89,4 +90,59 @@ export function SocialIcon({ id, size = 16, className }: SocialIconProps) {
         </svg>
       );
   }
+}
+
+interface SocialIconRowProps {
+  className?: string;
+  linkClassName?: string;
+  iconSize?: number;
+}
+
+export function SocialIconRow({
+  className = 'header-socials',
+  linkClassName = 'header-social-link',
+  iconSize = 15,
+}: SocialIconRowProps) {
+  return (
+    <div className={className} role="group" aria-label="Official AI Watchdogs India socials">
+      {OFFICIAL_SOCIALS.map((social) => (
+        <a
+          key={social.id}
+          href={social.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={social.ariaLabel}
+          title={`${social.name}, ${social.footerSub}`}
+          className={linkClassName}
+        >
+          <SocialIcon id={social.id} size={iconSize} />
+        </a>
+      ))}
+    </div>
+  );
+}
+
+interface SocialPillListProps {
+  className?: string;
+}
+
+export function SocialPillList({ className = 'social-pills' }: SocialPillListProps) {
+  return (
+    <div className={className} role="group" aria-label="Official socials">
+      {OFFICIAL_SOCIALS.map((social) => (
+        <a
+          key={social.id}
+          href={social.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={social.ariaLabel}
+          className="social-pill"
+        >
+          <SocialIcon id={social.id} size={14} />
+          <span>{social.shortName}</span>
+          <ArrowUpRight size={12} aria-hidden="true" className="social-pill-arrow" />
+        </a>
+      ))}
+    </div>
+  );
 }

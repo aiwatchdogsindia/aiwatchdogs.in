@@ -87,7 +87,7 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
   }, [id]);
 
   const cast = async (e: MouseEvent<HTMLButtonElement>, pressed: 1 | -1) => {
-    // The buttons can sit inside a row that is itself a link: do not follow it.
+    // The buttons sit inside clickable cards: do not open the dossier.
     e.preventDefault();
     e.stopPropagation();
     const targetId = id;
@@ -158,7 +158,7 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
         disabled={disabled}
         onClick={(e) => void cast(e, 1)}
       >
-        <ThumbsUp size={17} aria-hidden="true" />
+        <ThumbsUp size={13} aria-hidden="true" />
       </button>
       <span className="vote-score tabular" aria-hidden="true">
         {score.toLocaleString('en-IN')}
@@ -175,7 +175,7 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
         disabled={disabled}
         onClick={(e) => void cast(e, -1)}
       >
-        <ThumbsDown size={17} aria-hidden="true" />
+        <ThumbsDown size={13} aria-hidden="true" />
       </button>
       {error && (
         <span className="vote-error" role="alert" aria-live="polite">

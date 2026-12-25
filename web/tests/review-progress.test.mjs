@@ -2,8 +2,98 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadWebModules } from './helpers/renderHarness.mjs';
 
-const mods = await loadWebModules(['src/api/client.ts']);
+const mods = await loadWebModules(['src/lib/progress.ts', 'src/api/client.ts']);
+const progressMod = mods['src/lib/progress.ts'];
 const clientMod = mods['src/api/client.ts'];
+
+test('3 independent reviews: all tasks done starts at 70% and adds 10% per review', () => {
+  const steps = [
+    [0, 70, 30],
+    [10, 80, 20],
+    [20, 90, 10],
+    [30, 100, 0],
+  ];
+  for (const [doneReviews, expectedPct, expectedRemainingPct] of steps) {
+    const res = progressMod.computeProjectProgress({
+      completed: 100,
+      total: 100,
+      peerReview: doneReviews < 30 ? 10 : 0,
+      reviewsRequired: 30,
+      reviewsDone: doneReviews,
+      requiredReviews: 3,
+    });
+    assert.equal(res.perReviewPct, 10);
+    assert.equal(res.progressPct, expectedPct);
+    assert.equal(res.pctComplete, expectedPct);
+    assert.equal(res.reviewRemainingPct, expectedRemainingPct);
+    assert.equal(
+      progressMod.formatProgressPct(res.progressPct, res.hasIncompleteWork),
+      `${expectedPct.toFixed(1)}%`,
+    );
+  }
+});
+
+test('5 independent reviews: all tasks done starts at 70% and adds 6% per review', () => {
+  const steps = [
+    [0, 70, 30],
+    [10, 76, 24],
+    [20, 82, 18],
+    [30, 88, 12],
+    [40, 94, 6],
+    [50, 100, 0],
+  ];
+  for (const [doneReviews, expectedPct, expectedRemainingPct] of steps) {
+    const res = progressMod.computeProjectProgress({
+      completed: 100,
+      total: 100,
+      peerReview: doneReviews < 50 ? 10 : 0,
+      reviewsRequired: 50,
+      reviewsDone: doneReviews,
+      requiredReviews: 5,
+    });
+    assert.equal(res.perReviewPct, 6);
+    assert.equal(progressMod.formatPerReviewPct(res.perReviewPct), '6%');
+    assert.equal(res.progressPct, expectedPct);
+    assert.equal(res.pctComplete, expectedPct);
+    assert.equal(res.reviewRemainingPct, expectedRemainingPct);
+  }
+});
+
+test('never reports 100.0% while any review or task remains', () => {
+  const almostDone = progressMod.computeProjectProgress({
+    completed: 10000,
+    total: 10000,
+    peerReview: 1,
+    reviewsRequired: 2974 * 3,
+    reviewsDone: 2973 * 3 + 2,
+    requiredReviews: 3,
+  });
+  assert.equal(almostDone.hasReviewsRemaining, true);
+  assert.equal(almostDone.progressPct, 99.9);
+  assert.equal(progressMod.formatProgressPct(almostDone.progressPct, almostDone.hasIncompleteWork), '99.9%');
+  assert.equal(almostDone.reviewRemainingPct, 0.1);
+
+  // Minimal fallback with only verified + peerReview counts still stays below 100%
+  const fallback = progressMod.computeProjectProgress({
+    completed: 100,
+    total: 100,
+    verified: 30,
+    peerReview: 18,
+  });
+  assert.equal(fallback.hasReviewsRemaining, true);
+  assert.ok(fallback.progressPct < 100);
+  assert.equal(fallback.progressPct, 88.8);
+});
+
+test('projects with zero reviews remaining (e.g. website checks) reach 100.0%', () => {
+  const webDone = progressMod.computeProjectProgress({
+    completed: 1000,
+    total: 1000,
+  });
+  assert.equal(webDone.progressPct, 100);
+  assert.equal(webDone.hasReviewsRemaining, false);
+  assert.equal(progressMod.formatProgressPct(webDone.progressPct, webDone.hasIncompleteWork), '100.0%');
+});
 
 test('normalizeMission preserves server review-weighted progress fields', () => {
   const m = clientMod.normalizeMission({

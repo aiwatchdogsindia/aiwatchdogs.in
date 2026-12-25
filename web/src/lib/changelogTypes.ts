@@ -24,8 +24,3 @@ export interface ChangelogDocument {
   repository: string;
   entries: readonly ChangelogEntry[];
 }
-
-/** The id of an entry on the changelog page, so a link can point at one change. */
-export function changelogAnchor(entry: ChangelogEntry): string {
-  return entry.pr ? `pr-${entry.pr}` : `commit-${entry.commit || entry.mergedAt}`;
-}
