@@ -511,6 +511,13 @@ export function assertRenderedA11y(
   return tree;
 }
 
+export async function setInputValue(mounted, input, value) {
+  await mounted.act(() => {
+    input.value = value;
+    input.dispatchEvent(new mounted.window.Event('input', { bubbles: true }));
+  });
+}
+
 /**
  * Mounts a real React 19 component tree into MiniDOM using `react-dom/client` `createRoot` + `act`.
  */

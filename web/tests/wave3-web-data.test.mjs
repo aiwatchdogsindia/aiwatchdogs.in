@@ -19,6 +19,7 @@ import {
   assertWcagContrast,
   loadWebModules,
   mountDom,
+  setInputValue,
   parseCssThemeVars,
   webDir,
 } from './helpers/renderHarness.mjs';
@@ -65,19 +66,6 @@ function jsonResponse(body, status = 200) {
 
 async function flushTicks(ms = 40) {
   await new Promise((r) => setTimeout(r, ms));
-}
-
-async function setInputValue(mounted, input, val) {
-  await mounted.act(async () => {
-    input.value = val;
-    const propsKey = Object.keys(input).find((k) => k.startsWith('__reactProps$'));
-    if (propsKey && typeof input[propsKey]?.onChange === 'function') {
-      input[propsKey].onChange({ target: input, currentTarget: input });
-    } else {
-      input.dispatchEvent(new mounted.window.Event('input', { bubbles: true }));
-      input.dispatchEvent(new mounted.window.Event('change', { bubbles: true }));
-    }
-  });
 }
 
 /* ============================================================================
@@ -652,7 +640,7 @@ test('W3-AWD-H08 (live DOM): FindingsPage blocks 1-char search requests, shows h
           refreshTick: 0,
         }),
       ),
-    { url: 'https://aiwatchdogs.in/findings' },
+    { url: 'https://aiwatchdogs.in/findings?ref=homepage&status=verified' },
   );
   try {
     await mounted.act(async () => {
@@ -692,6 +680,15 @@ test('W3-AWD-H08 (live DOM): FindingsPage blocks 1-char search requests, shows h
       seenFindingUrls.some((u) => u.includes('search=ca')),
       `>=2 char search must trigger /api/findings?search=ca: ${JSON.stringify(seenFindingUrls)}`,
     );
+
+    const clear = mounted.container.querySelector('.pulse-summary button');
+    assert.ok(clear);
+    assert.match(clear.textContent, /Clear all/);
+    await mounted.act(() => clear.click());
+    assert.equal(input.value, '');
+    assert.equal(mounted.document.activeElement, input);
+    assert.equal(mounted.window.location.search, '?ref=homepage');
+    assert.equal(mounted.container.querySelector('.pulse-summary button'), null);
   } finally {
     await mounted.cleanup();
     globalThis.fetch = origFetch;

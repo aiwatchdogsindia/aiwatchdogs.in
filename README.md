@@ -294,7 +294,7 @@ AI Watchdogs India is maintained in the open under the **[`aiwatchdogsindia`](ht
 * [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Local dev guide, adding Indian data connectors, methodologies & tests
 * [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) — Non-partisan civic-accountability community standards
 * [`SECURITY.md`](./SECURITY.md) — Responsible disclosure & P0 emergency PII quarantine process
-* [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) — Complete Rust crate, npm package & SIL OFL 1.1 font notices (Eczar, Anek Latin, IBM Plex Mono)
+* [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) — Complete Rust crate, npm package & SIL OFL 1.1 font notices (Eczar, Anek Latin, IBM Plex Mono, Newsreader)
 
 ---
 

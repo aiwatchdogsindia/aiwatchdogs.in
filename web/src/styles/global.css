@@ -96,9 +96,7 @@ html {
 }
 
 html {
-  /* Never fake a bold: a synthesised bold smears and glows on dark, and IBM Plex Mono ships
-     here in two weights only. Italic synthesis stays on, since none of the bundled faces
-     ships an italic. */
+  /* Avoid synthetic bold on the two-weight IBM Plex Mono subset. */
   font-synthesis-weight: none;
 }
 
@@ -304,41 +302,6 @@ code.font-mono {
 
 .mobile-nav-drawer[hidden] {
   display: none;
-}
-
-.mobile-nav-drawer-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.mobile-drawer-close {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 36px;
-  padding: 6px 10px;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--r-6);
-  background: var(--raised);
-  color: var(--ink);
-  font-family: inherit;
-  font-size: 14.5px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.mobile-drawer-close:hover,
-.mobile-drawer-close:focus-visible {
-  background: var(--sunk);
-  border-color: var(--ink);
-}
-
-.mobile-drawer-close:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: 2px;
 }
 
 .mobile-nav-socials-kicker {
@@ -1449,7 +1412,7 @@ code.font-mono {
   padding: 5px 10px;
   border-radius: var(--r-999);
   background: var(--raised);
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--control-border);
   font-size: 13.5px;
   font-weight: 500;
   color: var(--ink-2);
@@ -1711,7 +1674,7 @@ code.font-mono {
 .input-field,
 .select-field {
   background: var(--paper);
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--r-6);
   padding: 8px 12px;
   font-size: 15px;
@@ -1747,7 +1710,11 @@ code.font-mono {
   color: var(--paper);
 }
 
-/* Drawers & Modals */
+/* Keep the underlying list in place when a drawer or modal is open. */
+html:has(.overlay-backdrop) {
+  overflow: hidden;
+}
+
 .overlay-backdrop {
   position: fixed;
   inset: 0;
@@ -1790,10 +1757,63 @@ code.font-mono {
   overflow: hidden;
 }
 
+.join-modal-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
 .modal-logo {
-  width: 64px;
-  height: 64px;
   flex-shrink: 0;
+}
+
+.join-modal-body {
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.join-modal-body > * {
+  flex-shrink: 0;
+}
+
+.join-modal-body p {
+  margin: 0;
+}
+
+.join-modal-body .code-block-text {
+  user-select: all;
+}
+
+.join-instructions {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.join-privacy {
+  border-top: 1px solid var(--rule);
+  padding-top: 14px;
+}
+
+.join-privacy summary {
+  color: var(--ink);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.join-privacy ul {
+  margin: 12px 0 0;
+  padding-left: 20px;
+}
+
+.join-privacy li + li {
+  margin-top: 8px;
 }
 
 .modal-title {
@@ -2307,12 +2327,6 @@ code.font-mono {
 
 .agent-product-pills.compact .agent-product-pill--logo {
   padding: 4px 7px;
-}
-
-.join-help-note {
-  font-family: var(--font-sans);
-  font-size: 14px;
-  color: var(--ink-3);
 }
 
 .dossier-quarantine {
@@ -3039,6 +3053,8 @@ code.font-mono {
 /* Harness / model badges: the harness's logo, then the model's name */
 .agent-badge {
   display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
   align-items: center;
   gap: 5px;
   vertical-align: middle;
@@ -3779,8 +3795,8 @@ code.font-mono {
   }
 
   .modal-logo {
-    width: 44px;
-    height: 44px;
+    width: 32px;
+    height: 32px;
   }
 
   .modal-title {
@@ -4173,9 +4189,8 @@ code.font-mono {
 }
 
 .lb-peq-handle--link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  display: inline-block;
+  overflow-wrap: anywhere;
   color: var(--ink);
   text-decoration: none;
 }
@@ -5146,35 +5161,20 @@ a.timeline-title:focus-visible,
   border: 1px solid var(--rule);
 }
 
-/* Projects page area filter: one plain row of labels, no box. Scrolls sideways on narrow screens. */
+/* Show all project areas on desktop, with a native select on small screens. */
 .filter-bar.project-pillar-filter {
-  flex-direction: row;
-  flex-wrap: nowrap;
+  flex-flow: row wrap;
   align-items: center;
-  gap: 6px;
-  padding: 2px 28px 2px 0;
-  background: none;
+  gap: 8px;
+  padding: 0;
   border: 0;
-  border-radius: 0;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  scroll-snap-type: x proximity;
-  scrollbar-width: none;
-  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
-  mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
-}
-
-.filter-bar.project-pillar-filter::-webkit-scrollbar {
-  display: none;
 }
 
 .filter-bar.project-pillar-filter .btn {
   width: auto;
-  flex: 0 0 auto;
-  white-space: nowrap;
-  scroll-snap-align: start;
-  padding-left: 11px;
-  padding-right: 11px;
+  min-height: 36px;
+  font-size: 0.8125rem;
+  font-weight: 500;
 }
 
 /* Global touch ergonomics: prevent double-tap zoom delay on interactive controls. */
@@ -5194,7 +5194,7 @@ summary,
   position: fixed;
   right: max(14px, var(--safe-right));
   bottom: max(16px, var(--safe-bottom));
-  z-index: 90;
+  z-index: 70;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -5210,6 +5210,10 @@ summary,
   font-weight: 600;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
   cursor: pointer;
+}
+
+.masthead:has(.mobile-nav-backdrop) ~ .back-to-top-btn {
+  display: none;
 }
 
 .back-to-top-btn:hover,
@@ -5244,7 +5248,7 @@ summary,
 
   .mobile-jump-bar {
     position: sticky;
-    top: 63px;
+    top: var(--masthead-height);
     z-index: 40;
     display: flex;
     align-items: center;
@@ -5272,7 +5276,7 @@ summary,
     align-items: center;
     min-height: 36px;
     padding: 4px 11px;
-    border: 1px solid var(--rule-strong);
+    border: 1px solid var(--control-border);
     border-radius: var(--r-999, 999px);
     background: var(--sheet);
     color: var(--ink-2);

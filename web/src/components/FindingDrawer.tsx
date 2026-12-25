@@ -2415,7 +2415,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           </span>
                         )}
                       </div>
-                      <div className="table-wrap drawer-metrics-table">
+                      <div className="table-wrap drawer-metrics-table" role="region" aria-label="Finding metrics" tabIndex={0}>
                         <table className="ledger-table">
                           <thead>
                             <tr>

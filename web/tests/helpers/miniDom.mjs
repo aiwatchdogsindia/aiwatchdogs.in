@@ -1062,6 +1062,8 @@ export class MiniDocument extends MiniNode {
     super(9, '#document', null);
     this.defaultView = win;
     this.visibilityState = 'visible';
+    // React tests for oninput on the document before choosing its input focus handler.
+    this.oninput = null;
     this.documentElement = new MiniHTMLElement('html', this);
     this.head = new MiniHTMLElement('head', this);
     this.body = new MiniHTMLElement('body', this);

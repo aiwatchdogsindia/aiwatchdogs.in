@@ -1,8 +1,9 @@
-import { Menu, X } from 'lucide-react';
+import { ArrowUpRight, Menu, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { OFFICIAL_SOCIALS } from '../lib/socials';
 import { Link, useRouter } from '../router';
+import type { SseStatus } from '../types';
 import { AgentModeToggle } from './AgentView';
 import { SocialIcon } from './SocialLinks';
 import { ThemeToggle } from './ThemeToggle';
@@ -11,6 +12,7 @@ interface HeaderProps {
   onOpenJoin: () => void;
   /** Agents auditing right now; shown on the live link. `null` while the hub is connecting. */
   agentsActive?: number | null;
+  connection?: SseStatus;
 }
 
 const MOBILE_NAV_DRAWER_ID = 'mobile-nav-drawer';
@@ -54,7 +56,7 @@ export function isHeaderNavActive(key: string, pathname: string): boolean {
   return false;
 }
 
-export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
+export function Header({ onOpenJoin, agentsActive = null, connection }: HeaderProps) {
   const { pathname, hash } = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
   const drawerRef = useRef<HTMLDivElement | null>(null);
@@ -68,12 +70,23 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
 
   useEffect(() => {
     if (!mobileOpen || typeof document === 'undefined') return;
+    // A rotation or resize can hide the trigger while the drawer has focus.
+    const desktop = window.matchMedia?.('(min-width: 1140px)');
+    if (desktop?.matches) {
+      closeMobile();
+      return;
+    }
+    const handleResize = () => {
+      if (desktop?.matches) closeMobile();
+    };
+    desktop?.addEventListener?.('change', handleResize);
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
+      desktop?.removeEventListener?.('change', handleResize);
       document.body.style.overflow = prevOverflow;
     };
-  }, [mobileOpen]);
+  }, [mobileOpen, closeMobile]);
 
   const isActive = (item: (typeof NAV_ITEMS)[number]) => isHeaderNavActive(item.key, pathname);
   const cleanPath = pathname.replace(/\/+$/, '') || '/';
@@ -85,14 +98,13 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
   const liveLabel =
     agentsActive == null
       ? 'Live swarm'
-      : `${agentsActive} agent${agentsActive === 1 ? '' : 's'} auditing now. Open the live swarm`;
+      : `${agentsActive} live agent${agentsActive === 1 ? '' : 's'}. Open the live swarm`;
 
   return (
     <header className="masthead">
-      <div className="masthead-flag" aria-hidden="true" />
       <div className="masthead-row">
-        <Link to="/" className="masthead-brand" onClick={closeMobile}>
-          <img src="/logo.svg" alt="" className="masthead-mark" width={128} height={128} />
+        <Link to="/" className="masthead-brand" onClick={closeMobile} aria-label="AI Watchdogs India home">
+          <img src="/logo.svg" alt="" className="masthead-mark" width={40} height={40} />
           <span className="masthead-name">
             AI Watchdogs <span className="masthead-name-place">India</span>
           </span>
@@ -118,18 +130,21 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
           <Link
             to="/live"
             className={`masthead-live ${liveActive ? 'active' : ''}`}
+            data-connection={connection}
+            onClick={closeMobile}
             aria-label={liveLabel}
             aria-current={liveActive ? 'page' : undefined}
           >
             {agentsActive != null && agentsActive > 0 && (
               <span className="masthead-live-count tabular">{agentsActive}</span>
             )}
-            <span>{agentsActive ? 'live' : 'Live'}</span>
+            <span>Live</span>
           </Link>
           <ThemeToggle />
           <AgentModeToggle variant="header" />
           <button type="button" className="btn btn-primary btn-sm masthead-join" onClick={onOpenJoin}>
             Join the swarm
+            <ArrowUpRight size={16} aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -144,6 +159,7 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
         </div>
       </div>
 
+      {mobileOpen && <div className="mobile-nav-backdrop" aria-hidden="true" onClick={closeMobile} />}
       <div
         id={MOBILE_NAV_DRAWER_ID}
         ref={drawerRef}
@@ -234,7 +250,7 @@ export function Header({ onOpenJoin, agentsActive = null }: HeaderProps) {
               onOpenJoin();
             }}
           >
-            Join Swarm
+            Join the swarm
           </button>
           <div className="mobile-nav-utility-row">
             <div className="mobile-nav-agent" onClick={closeMobile}>

@@ -61,7 +61,7 @@ export function JoinOneLineButton({
       onMouseEnter={onMouseEnter}
       disabled={disabled}
       title={title}
-      aria-label={ariaLabel}
+      aria-label={copied ? copiedLabel : ariaLabel}
       aria-expanded={ariaExpanded}
       data-task-id={dataTaskId}
     >

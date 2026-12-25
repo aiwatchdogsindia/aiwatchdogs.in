@@ -36,7 +36,7 @@ export function ThemeToggle({ variant = 'header' }: { variant?: 'header' | 'comp
     preference === 'system' ? `${name} (${resolvedTheme})` : name;
   const compactLabel =
     preference === 'system' ? `Theme: Auto (${resolvedTheme})` : `Theme: ${name}`;
-  const ariaLabel = `Theme: ${currentSummary}. Switch to ${nextHint}`;
+  const ariaLabel = `${variant === 'compact' ? compactLabel : `Theme: ${currentSummary}`}. Switch to ${nextHint}`;
 
   return (
     <button
@@ -47,7 +47,7 @@ export function ThemeToggle({ variant = 'header' }: { variant?: 'header' | 'comp
       title={variant === 'header' ? `${currentSummary} — click for ${nextHint}` : undefined}
       onClick={() => setThemePreference(nextPref)}
     >
-      <Icon size={variant === 'compact' ? 15 : 16} aria-hidden="true" />
+      <Icon size={variant === 'compact' ? 16 : 19} aria-hidden="true" />
       {variant === 'compact' ? <span>{compactLabel}</span> : null}
     </button>
   );

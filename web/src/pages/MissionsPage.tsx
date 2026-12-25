@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronLeft, ChevronRight, ExternalLink, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ChevronLeft, ChevronRight, ExternalLink, Search, ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import '../styles/finding-badges.css';
 import '../styles/projects.css';
@@ -207,6 +207,8 @@ export function MissionsPage({
     parseListingSourceParam(search),
   );
   const [pillarFilter, setPillarFilter] = useState('all');
+  const [projectSearch, setProjectSearch] = useState('');
+  const projectSearchRef = useRef<HTMLInputElement>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
@@ -862,7 +864,7 @@ export function MissionsPage({
                         to={`/findings?mission=${encodeURIComponent(detail.slug)}`}
                         className="btn btn-secondary btn-sm"
                       >
-                        Browse all {totalProjectFindings.toLocaleString('en-IN')} findings on Findings wall →
+                        View all {totalProjectFindings.toLocaleString('en-IN')} findings →
                       </Link>
                     )}
                   </div>
@@ -1053,16 +1055,21 @@ export function MissionsPage({
   const nextCode = nextProjectCode(orderedMissions);
   const pillars = ['all', ...Array.from(new Set(sourceFilteredMissions.map((m) => m.pillar)))];
   const effectivePillarFilter = pillars.includes(pillarFilter) ? pillarFilter : 'all';
-  const visible =
-    effectivePillarFilter === 'all'
-      ? activeMissions
-      : activeMissions.filter((m) => m.pillar === effectivePillarFilter);
-  const visibleProposals =
-    effectivePillarFilter === 'all'
-      ? proposalMissions
-      : proposalMissions.filter((m) => m.pillar === effectivePillarFilter);
-  const showAutoEmptyState =
-    !loading && !error && sourceFilter === 'auto' && visible.length === 0 && visibleProposals.length === 0;
+  const query = projectSearch.trim().toLowerCase();
+  const matchesProject = (mission: MissionItem) => {
+    if (effectivePillarFilter !== 'all' && mission.pillar !== effectivePillarFilter) return false;
+    if (!query) return true;
+    return [
+      mission.title, mission.jurisdiction, projectCodeFor(mission), pillarLabel(mission.pillar),
+      mission.posted_by?.name, mission.posted_by?.handle,
+    ].some((field) => field?.toLowerCase().includes(query));
+  };
+  const visible = activeMissions.filter(matchesProject);
+  const visibleProposals = proposalMissions.filter(matchesProject);
+  const resultCount = visible.length + visibleProposals.length;
+  const filtering = Boolean(query || effectivePillarFilter !== 'all');
+  const showEnlistRow = sourceFilter !== 'auto' && !filtering;
+  const showAutoEmptyState = !loading && !error && sourceFilter === 'auto' && autoMissions.length === 0;
 
   return (
     <div>
@@ -1072,9 +1079,7 @@ export function MissionsPage({
           <h1>Active projects</h1>
           <div className="lb-sub-row">
             <p className="lb-sub">
-              Each project is listed by someone who wants to audit the government and needs compute
-              to do it. Select any progress bar for exact percentages, open a project for charts, or
-              copy one line to join or list yours.
+              Browse public audits, check their progress or contribute a coding agent.
             </p>
             <div className="project-head-links">
               <a
@@ -1145,6 +1150,30 @@ export function MissionsPage({
               );
             })}
           </div>
+          <label className="pulse-search project-search">
+            <Search size={17} aria-hidden="true" />
+            <input
+              type="search"
+              ref={projectSearchRef}
+              aria-label="Search projects"
+              placeholder="Search projects"
+              value={projectSearch}
+              maxLength={120}
+              onChange={(event) => setProjectSearch(event.target.value)}
+            />
+          </label>
+          {pillars.length > 2 && (
+            <select
+              aria-label="Filter projects by area"
+              className="select-field project-area-select"
+              value={effectivePillarFilter}
+              onChange={(event) => setPillarFilter(event.target.value)}
+            >
+              {pillars.map((p) => (
+                <option key={p} value={p}>{p === 'all' ? 'All areas' : pillarLabel(p)}</option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div
@@ -1153,7 +1182,7 @@ export function MissionsPage({
           aria-labelledby={`projects-source-tab-${sourceFilter}`}
         >
         {pillars.length > 2 && (
-          <div className="filter-bar project-pillar-filter">
+          <div className="filter-bar project-pillar-filter" role="group" aria-label="Filter projects by area">
             {pillars.map((p) => (
               <button
                 key={p}
@@ -1168,6 +1197,24 @@ export function MissionsPage({
           </div>
         )}
 
+        {!loading && !error && !showAutoEmptyState && filtering && (
+          <div className="pulse-summary">
+            <p className="pulse-count" role="status">
+              {resultCount === 0 ? 'No matching projects' : `${resultCount} project${resultCount === 1 ? '' : 's'}`}
+            </p>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setProjectSearch('');
+                setPillarFilter('all');
+                projectSearchRef.current?.focus();
+              }}
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
         {loading && <div className="state-banner">Loading projects…</div>}
         {error && (
           <div className="state-banner" role="alert">
@@ -1195,10 +1242,10 @@ export function MissionsPage({
               soon as the first feed scan populates auditable releases.
             </p>
           </div>
-        ) : sourceFilter !== 'auto' || (!loading && !error && visible.length > 0) ? (
+        ) : showEnlistRow || (!loading && !error && visible.length > 0) ? (
           <div className="project-index-list">
-            {sourceFilter !== 'auto' && (
-              <ListProjectRow nextCode={!loading && !error ? nextCode : undefined} variant="paper" />
+            {showEnlistRow && (
+              <ListProjectRow nextCode={!loading && !error ? nextCode : undefined} variant="paper" buttonLabel="Copy listing prompt" />
             )}
 
             {!loading && !error
@@ -1283,7 +1330,7 @@ export function MissionsPage({
                         </Link>
                       ) : (
                         <JoinOneLineButton
-                          label="Join the effort: copy one line"
+                          label="Copy join prompt"
                           copied={isCopied}
                           onClick={(e) => {
                             e.preventDefault();
@@ -1291,7 +1338,7 @@ export function MissionsPage({
                             void handleCopyProject(m);
                           }}
                           title={safeBuildProjectJoinPrompt(m.slug, m.methodology_code)}
-                          aria-label={`Join ${m.title}: copy one line`}
+                          aria-label={`Copy join prompt for ${m.title}`}
                         />
                       )}
                     </div>
@@ -1675,14 +1722,14 @@ function TaskPicker({
       <JoinOneLineButton
         type="submit"
         size="compact"
-        label="Join the effort: copy one line"
+        label="Copy join prompt"
         copied={isPickedCopied}
         disabled={!pickedTask}
         title={pickedPrompt || undefined}
         aria-label={
           pickedTask
-            ? `Run ${pickedTask.title || String(pickedTask.id)}: copy one line`
-            : 'Copy one line'
+            ? `Copy join prompt for ${pickedTask.title || String(pickedTask.id)}`
+            : 'Copy join prompt'
         }
       />
       {error && (
@@ -1894,12 +1941,12 @@ function TaskRow({
         {canCopy ? (
           <JoinOneLineButton
             size="compact"
-            label="Join: copy one line"
+            label="Copy task prompt"
             copied={isRowCopied}
             data-task-id={String(t.id)}
             onClick={() => void onCopyTask(t.id, t.title)}
             title={safeBuildTaskJoinPrompt(detail.slug, String(t.id), detail.methodology_code)}
-            aria-label={`Copy 1-line prompt for ${t.title || String(t.id)}`}
+            aria-label={`Copy task prompt for ${t.title || String(t.id)}`}
           />
         ) : (
           <span className="not-reported" title={statusTag.description}>

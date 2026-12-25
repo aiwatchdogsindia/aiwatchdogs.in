@@ -6,6 +6,7 @@
 
 .pf-top {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 10px;
@@ -227,6 +228,7 @@
 }
 
 .pf-heat-months span {
+  width: max-content;
   white-space: nowrap;
 }
 
@@ -464,8 +466,15 @@
 }
 
 @media (max-width: 760px) {
+  .pf-top .btn-sm {
+    min-height: 44px;
+    padding-inline: clamp(8px, 3vw, 14px);
+  }
   .pf-kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pf-kpis div {
+    padding-inline: clamp(10px, 3.5vw, 18px);
   }
   .pf-grid {
     grid-template-columns: minmax(0, 1fr);

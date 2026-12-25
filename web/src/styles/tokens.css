@@ -7,9 +7,16 @@
      saffron = action / in progress      green = verified / live
      navy    = links and references      red   = disputed / retracted
 
-   Type: Eczar for display (headlines, big figures), Anek Latin for reading and controls,
-   IBM Plex Mono for data (codes, hashes, dates). Eczar covers Devanagari and Anek has
-   sibling families for nine Indian scripts, so the identity survives translation. */
+   Type: Eczar for display, Anek Latin for reading and controls, IBM Plex Mono
+   for data and Newsreader Italic for the short homepage accent. */
+
+@font-face {
+  font-family: 'Newsreader';
+  src: url('/fonts/Newsreader-Italic.woff2') format('woff2');
+  font-weight: 510;
+  font-style: italic;
+  font-display: swap;
+}
 
 @font-face {
   font-family: 'Eczar';
@@ -75,32 +82,35 @@
   --flag-white: #FFFFFF;
   --flag-green: #138808;
   --flag-navy: #000080;
-  --flag-green-deep: #0E6B06;   /* India green deep enough for AA text on paper */
+  --flag-green-deep: #116344;   /* India green deep enough for AA text on paper */
   --flag-green-card: #0C6305;
   --tricolor-band: linear-gradient(90deg,
     var(--flag-saffron) 0 33.333%,
     var(--flag-white) 33.333% 66.666%,
     var(--flag-green) 66.666% 100%);
   --saffron-ink: #A84B06;       /* text-safe saffron */
-  --navy-ink: #1A2A80;          /* text-safe navy: links, references */
+  --navy-ink: #26486D;          /* text-safe navy: links, references */
   --saffron-wash: #FBE8CF;
-  --green-wash: #E2F0DE;
+  --green-wash: #E2F4EB;
   --navy-wash: #E4E8F6;
 
   /* ===== Paper ===== */
-  --paper: #F5F2EA;
-  --sheet: #FDFCF8;
-  --raised: #FDFCF8;
-  --sunk: #EBE7DB;
+  --paper: #FAF9F5;
+  --signal: #E65319;
+  --signal-ink: #B53B0D;
+  --sheet: #FFFFFF;
+  --raised: #FFFFFF;
+  --sunk: #F0EFE9;
   --sunk-2: #E3DECF;
   --plain: #EBE7DB;
   --warm: #FDFCF8;
 
   /* ===== Rules ===== */
-  --line: #15171C;              /* the heavy rule: section heads, control frames */
-  --rule: #D8D2C3;
-  --rule-soft: #E6E1D5;
-  --rule-strong: #B5AE9C;
+  --line: #292927;              /* the heavy rule: section heads, control frames */
+  --rule: #DCDAD2;
+  --rule-soft: #E9E7E0;
+  --rule-strong: #BBBAB3;
+  --control-border: #83817B;
   --rule-verify: #BFDDB9;
 
   /* ===== Ink (each step is AA on paper and on sunk down to ink-3; ink-4 on paper) ===== */
@@ -176,21 +186,22 @@
   --font-mono: var(--font-sans);    /* small labels and tabular figures */
   --font-code: 'IBM Plex Mono', 'Anek Latin', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --font-data: var(--font-code);
-  --display-weight: 600;
+  --display-weight: 550;
 
-  --t-hero: clamp(2.75rem, 1.2rem + 5.6vw, 5.9rem);
-  --t-h1: clamp(2.25rem, 1.35rem + 3vw, 3.75rem);
-  --t-h2: clamp(1.75rem, 1.3rem + 1.6vw, 2.5rem);
+  --t-hero: clamp(3.25rem, 6.15vw, 5.5rem);
+  --t-h1: clamp(2.25rem, 1.35rem + 2.5vw, 3.5rem);
+  --t-h2: clamp(1.75rem, 1.3rem + 1.5vw, 2.375rem);
   --t-h3: clamp(1.3rem, 1.15rem + 0.6vw, 1.6rem);
-  --t-lead: clamp(1.125rem, 1.02rem + 0.45vw, 1.375rem);
+  --t-lead: clamp(1.0625rem, 0.94rem + 0.33vw, 1.25rem);
   --t-body: 1.0625rem;
   --t-small: 0.9375rem;
   --t-meta: 0.8125rem;
   --t-label: 0.71875rem;
 
   /* ===== Geometry ===== */
-  --page: 1320px;
-  --gutter: max(28px, calc((100% - var(--page)) / 2));
+  --page: 1248px;
+  --masthead-height: 77px; /* Includes the bottom border. */
+  --gutter: max(5vw, calc((100% - var(--page)) / 2));
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -202,7 +213,7 @@
   --s40: 40px;
   --s64: 64px;
   --s96: 96px;
-  --section: clamp(56px, 7vw, 104px);
+  --section: clamp(44px, 5vw, 72px);
   --measure: 64ch;
 
   /* Corners are square: this is a register, not an app. Only dots and avatars are round. */
@@ -513,6 +524,8 @@
   --green-wash: #10260F;
   --navy-wash: #1B2240;
   --paper: #0E1014;
+  --signal: #FF8048;
+  --signal-ink: #FF9667;
   --sheet: #161920;
   --raised: #161920;
   --sunk: #08090C;
@@ -523,6 +536,7 @@
   --rule: #2B2F38;
   --rule-soft: #1F222A;
   --rule-strong: #454A56;
+  --control-border: #737A88;
   --rule-verify: #1B3B1C;
   --ink: #EFECE4;
   --ink-2: #C9C6BD;
@@ -825,5 +839,6 @@
 @media (max-width: 760px) {
   :root {
     --gutter: 18px;
+    --masthead-height: 59px;
   }
 }

@@ -1202,7 +1202,6 @@ export function LiveSwarmViewer({
                     ['--lsv-role-rgb' as string]: themedTriplet(visual.rgb, theme),
                   }}
                   aria-pressed={selected}
-                  aria-label={`@${cleanHandle}${slotIndex != null ? ` agent #${slotIndex}` : ''}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
                   onClick={() => handleSelectNode(node)}
                 >
                   <div className="lsv-card-head">
@@ -1470,7 +1469,6 @@ export function LiveSwarmViewer({
                     ['--lsv-role-rgb' as string]: themedTriplet(visual.rgb, theme),
                   }}
                   aria-pressed={selected}
-                  aria-label={`@${cleanHandle}${slotIndex != null ? ` agent #${slotIndex}` : ''}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
                   onClick={() => handleSelectNode(node)}
                 >
                   <div className="lsv-card-head">

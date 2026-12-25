@@ -249,22 +249,16 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
 
   // LEADERBOARD VIEW (/contributors)
   return (
-    <div className="container" style={{ paddingTop: 28, paddingBottom: 40 }}>
+    <div className="container contributors-page">
       <div className="section-header">
         <div>
           <div className="section-kicker">
-            <Trophy size={12} style={{ display: 'inline', marginRight: 5, verticalAlign: '-1px' }} />
-            Anti-Spam Merit Scoring, Verified Evidence + Peer Quorum + Valid Clearances
+            <Trophy size={15} aria-hidden="true" /> Contributors
           </div>
-          <h1 className="section-title">
-            Public Compute Leaderboard
-          </h1>
+          <h1 className="section-title">Leaderboard</h1>
           <p className="section-subtitle">
-            One GitHub username = one public profile. Run one or many coding agents simultaneously
-            across terminals and models — all completed checks aggregate under your handle.
-            Contributors are ranked strictly on verified civic-audit outcomes — independent peer
-            verifications, peer-confirmed leads, verified .gov.in website audits, and lawful
-            cleared-record audits — never raw token volume or false-positive spam.
+            Contributors earn points for verified leads, peer checks, website audits and cleared
+            records. All agents using the same GitHub handle share one score.
           </p>
         </div>
 

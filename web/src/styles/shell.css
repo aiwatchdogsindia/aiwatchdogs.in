@@ -11,11 +11,10 @@
      backdrop sits at 100: an open dialog must cover the bar, not slide under it. */
   z-index: 80;
   background: var(--paper);
-  border-bottom: 2px solid var(--line);
+  border-bottom: 1px solid var(--rule);
 }
 
 /* The flag, once, as a hairline: equal thirds. */
-.masthead-flag,
 .colophon-flag {
   height: 4px;
   background: linear-gradient(
@@ -27,10 +26,11 @@
 }
 
 .masthead-row {
+  background: var(--paper);
   display: flex;
   align-items: stretch;
-  gap: clamp(14px, 2vw, 30px);
-  min-height: 64px;
+  gap: clamp(12px, 1.6vw, 24px);
+  min-height: calc(var(--masthead-height) - 1px);
   padding: 0 calc(var(--gutter) + var(--safe-right)) 0 calc(var(--gutter) + var(--safe-left));
 }
 
@@ -48,78 +48,81 @@
   outline-offset: -3px;
 }
 
-.masthead-mark {
+.masthead-mark,
+.colophon-brand img {
   width: 40px;
   height: 40px;
   flex-shrink: 0;
 }
 
+.masthead-name,
+.colophon-brand-name {
+  font-family: var(--font-sans);
+  font-weight: 720;
+  font-size: 1.45rem;
+  line-height: 1.1;
+  letter-spacing: -0.033em;
+}
+
 .masthead-name {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 1.34rem;
-  line-height: 1;
-  letter-spacing: -0.016em;
+  display: flex;
+  align-items: center;
+  gap: 9px;
   white-space: nowrap;
-  /* Eczar sits low in its box; lift the optical centre onto the mark's. */
-  padding-top: 3px;
 }
 
 .masthead-name-place {
-  color: var(--saffron-ink);
+  font-family: var(--font-code);
+  font-weight: 500;
+  font-size: 0.6875rem;
+  line-height: 1;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--signal-ink);
+  border: 1px solid color-mix(in srgb, var(--signal) 55%, transparent);
+  border-radius: 4px;
+  padding: 4px 5px 3px;
 }
 
 .masthead-nav {
   display: flex;
+  justify-content: center;
   align-items: stretch;
-  flex: 1 1 auto;
+  flex: 1;
   min-width: 0;
-  margin-left: clamp(0px, 1vw, 14px);
 }
 
 .masthead-link {
   position: relative;
   display: inline-flex;
   align-items: center;
-  padding: 0 clamp(8px, 0.9vw, 14px);
+  padding: 0 clamp(8px, 1vw, 16px);
   color: var(--ink-2);
-  font-size: 0.98rem;
+  font-size: 1rem;
   font-weight: 500;
-  letter-spacing: 0.002em;
+  letter-spacing: -0.015em;
   white-space: nowrap;
   text-decoration: none;
   transition: color 0.12s ease;
 }
 
-/* The marker rides on the masthead's own bottom rule. */
 .masthead-link::after {
   content: '';
   position: absolute;
-  left: clamp(8px, 0.9vw, 14px);
-  right: clamp(8px, 0.9vw, 14px);
-  bottom: -2px;
-  height: 4px;
-  background: var(--ink);
+  inset: auto clamp(8px, 1vw, 16px) -1px;
+  height: 3px;
+  background: var(--signal);
   transform: scaleX(0);
-  transform-origin: left center;
   transition: transform 0.16s ease;
 }
 
-.masthead-link:hover {
-  color: var(--ink);
-}
-
-.masthead-link:hover::after {
-  transform: scaleX(1);
-}
-
+.masthead-link:hover,
 .masthead-link.active {
   color: var(--ink);
-  font-weight: 650;
 }
 
+.masthead-link:hover::after,
 .masthead-link.active::after {
-  background: var(--flag-saffron);
   transform: scaleX(1);
 }
 
@@ -131,7 +134,7 @@
 .masthead-tools {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 2px;
   margin-left: auto;
   flex-shrink: 0;
 }
@@ -139,58 +142,62 @@
 .masthead-live {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 38px;
-  padding: 0 11px;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--r-tag);
-  color: var(--ink-2);
-  font-family: var(--font-code);
-  font-size: var(--t-meta);
-  font-weight: 400;
-  letter-spacing: 0;
-  line-height: 1;
-  text-decoration: none;
+  justify-content: center;
+  gap: 5px;
+  min-height: 44px;
+  padding: 0 12px;
+  margin-right: 4px;
+  font-size: 1rem;
+  font-weight: 550;
+  letter-spacing: -0.01em;
   white-space: nowrap;
-  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
-.masthead-live-count {
-  color: var(--ink);
-  font-weight: 500;
-  letter-spacing: 0.02em;
+.masthead-live::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  background: var(--ink-4);
+  border-radius: 50%;
+  margin-right: 4px;
+}
+
+.masthead-live[data-connection="live"]::before {
+  background: #16a36a;
+  box-shadow: 0 0 0 4px rgba(22, 163, 106, 0.12);
 }
 
 .masthead-live:hover,
 .masthead-live.active {
-  border-color: var(--line);
-  background: var(--sheet);
-  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 4px;
 }
 
-.masthead-join {
-  margin-left: 4px;
+.masthead-join.btn {
+  margin-left: 12px;
+  min-height: 42px;
+  font-size: 1rem;
+  padding-inline: 16px;
+  gap: 10px;
 }
 
-/* Shared small controls: theme toggle, agent-view toggle, menu button. */
 .masthead .theme-toggle--header,
 .masthead .av-toggle--header,
 .mobile-menu-btn {
   width: 38px;
-  height: 38px;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--r-tag);
+  height: 42px;
+  border: 0;
+  border-radius: var(--r-6);
   background: transparent;
-  color: var(--ink-2);
-  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  color: var(--ink);
+  transition: background-color 0.12s ease;
 }
 
 .masthead .theme-toggle--header:hover,
 .masthead .av-toggle--header:hover,
 .mobile-menu-btn:hover {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--paper);
+  background: var(--sunk);
+  color: var(--ink);
 }
 
 .mobile-menu-btn {
@@ -211,20 +218,31 @@
   min-height: 46px;
   justify-content: flex-start;
   padding: 10px 14px;
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--control-border);
   font-size: 1rem;
   font-weight: 500;
   color: var(--ink);
 }
 
-/* Mobile drawer: a second sheet that unfolds under the masthead row. */
+/* Keep the menu outside document flow so the current page stays in place. */
+.mobile-nav-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgb(15 17 20 / 32%);
+  z-index: -1;
+}
+
 .mobile-nav-drawer {
+  position: absolute;
+  inset: var(--masthead-height) 0 auto auto;
+  width: min(100%, 460px);
+  box-shadow: var(--shadow-pop);
   display: none;
   margin: 0;
-  padding: 16px calc(var(--gutter) + var(--safe-right)) 24px calc(var(--gutter) + var(--safe-left));
-  border-top: 1px solid var(--rule);
+  padding: 20px calc(22px + var(--safe-right)) 24px calc(22px + var(--safe-left));
+  border-top: 0;
   background: var(--paper);
-  max-height: calc(100dvh - 70px);
+  max-height: calc(100dvh - var(--masthead-height));
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -235,35 +253,6 @@
 
 .mobile-nav-drawer[hidden] {
   display: none;
-}
-
-.mobile-nav-drawer-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.mobile-drawer-close {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 40px;
-  padding: 6px 12px;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--r-tag);
-  background: transparent;
-  color: var(--ink);
-  font-size: 0.9375rem;
-  font-weight: 500;
-}
-
-.mobile-drawer-close:hover,
-.mobile-drawer-close:focus-visible {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--paper);
 }
 
 .mobile-nav-section-label {
@@ -312,7 +301,7 @@
   justify-content: center;
   min-height: 44px;
   padding: 8px 10px;
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--r-tag);
   background: var(--sheet);
   color: var(--ink);
@@ -375,7 +364,7 @@
   min-height: 44px;
   justify-content: center;
   padding: 8px 10px;
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--r-tag);
   background: transparent;
   color: var(--ink);
@@ -414,7 +403,7 @@
   gap: 6px;
   min-height: 44px;
   padding: 8px;
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--r-tag);
   background: transparent;
   color: var(--ink-2);
@@ -450,6 +439,7 @@
 }
 
 @media (min-width: 1140px) {
+  .mobile-nav-backdrop,
   .mobile-nav-drawer,
   .mobile-nav-drawer.open {
     display: none;
@@ -458,7 +448,6 @@
 
 @media (max-width: 760px) {
   .masthead-row {
-    min-height: 58px;
     gap: 10px;
   }
 
@@ -468,7 +457,7 @@
   }
 
   .masthead-name {
-    font-size: 1.16rem;
+    font-size: 1.25rem;
   }
 
   .masthead .av-toggle-wrap--header,
@@ -493,13 +482,46 @@
   }
 
   .mobile-nav-drawer {
-    max-height: calc(100dvh - 64px);
     padding-bottom: max(20px, var(--safe-bottom));
   }
 }
 
-@media (max-width: 400px) {
+@media (min-width: 1140px) and (max-width: 1249px) {
+  .masthead-row {
+    padding-inline: 28px;
+    gap: 8px;
+  }
+
+  .masthead-link {
+    padding-inline: 9px;
+  }
+
   .masthead-name-place {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .masthead-name-place,
+  .masthead-live-count {
+    display: none;
+  }
+
+  .masthead-brand {
+    gap: 6px;
+  }
+
+  .masthead-live {
+    padding: 0 5px;
+  }
+
+  .mobile-nav-drawer {
+    padding-inline: calc(var(--gutter) + var(--safe-left)) calc(var(--gutter) + var(--safe-right));
+  }
+}
+
+@media (max-width: 370px) {
+  .masthead .theme-toggle--header {
     display: none;
   }
 }
@@ -646,20 +668,6 @@
   text-decoration: none;
 }
 
-.colophon-brand img {
-  width: 52px;
-  height: 52px;
-}
-
-.colophon-brand-name {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 1.5rem;
-  letter-spacing: -0.016em;
-  line-height: 1;
-  padding-top: 4px;
-}
-
 .colophon-blurb {
   margin: 0;
   max-width: 34ch;
@@ -769,7 +777,7 @@
   width: 32px;
   height: 32px;
   flex-shrink: 0;
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--r-tag);
   color: var(--ink-2);
   transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
@@ -827,7 +835,7 @@
 .theme-switcher {
   gap: 0;
   padding: 0;
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--r-tag);
   background: transparent;
   overflow: hidden;
@@ -842,12 +850,12 @@
 }
 
 .theme-switcher-option + .theme-switcher-option {
-  border-left: 1px solid var(--rule-strong);
+  border-left: 1px solid var(--control-border);
 }
 
 .theme-switcher-option.is-active {
   background: var(--ink);
-  border-color: var(--rule-strong);
+  border-color: var(--control-border);
   color: var(--paper);
 }
 

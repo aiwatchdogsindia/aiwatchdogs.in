@@ -1,4 +1,4 @@
-import { CalendarDays, ChevronLeft, ChevronRight, Search, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Search, SlidersHorizontal, ThumbsUp, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { FindingsCalendar, formatDay, isValidCalendarDate } from '../components/FindingsCalendar';
@@ -123,7 +123,7 @@ function shortEntity(name?: string | null): string {
   const clean = (name || '').replace(/\|\|/g, ', ').replace(/\s+/g, ' ').trim();
   const abbr = clean.match(/\(([A-Z][A-Za-z&.]{1,11}(?:\s[A-Z][A-Za-z&.]{1,11})?)\)$/);
   if (abbr && clean.length > 28) return abbr[1];
-  return clip(clean, 48);
+  return clip(clean, 90);
 }
 
 interface ProjectTrend {
@@ -243,23 +243,25 @@ function PulseItem({
           {formatRelativeTime(finding.verified_at || finding.created_at)}
         </span>
       </div>
-      <a
-        className="pulse-headline"
-        href={`/findings/${encodeURIComponent(String(finding.id))}`}
-        onClick={(e) => {
-          if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-          e.preventDefault();
-          onSelect(finding.id);
-        }}
-      >
-        {headline}
-      </a>
-      {brief && <p className="pulse-brief">{brief}</p>}
+      <div className="pulse-copy">
+        <a
+          className="pulse-headline"
+          href={`/findings/${encodeURIComponent(String(finding.id))}`}
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+            e.preventDefault();
+            onSelect(finding.id);
+          }}
+        >
+          {headline}
+        </a>
+        {brief && <p className="pulse-brief">{brief}</p>}
+      </div>
       <div className="pulse-meta">
-        {entity && <span className="pulse-entity">{entity}</span>}
+        {entity && <span className="pulse-entity" title={finding.entity_name || undefined}>{entity}</span>}
         {source && (
           <a href={source} target="_blank" rel="noopener noreferrer" className="pulse-source">
-            {sourceLabel}
+            {sourceLabel} <ArrowUpRight size={14} aria-hidden="true" />
           </a>
         )}
       </div>
@@ -285,6 +287,7 @@ export function FindingsPage({
   const [topic, setTopic] = useState(() => parseMissionParam(urlSearch));
   const [sort, setSort] = useState<SortKey>(() => parseSortParam(urlSearch));
   const [search, setSearch] = useState(() => parseSearchParam(urlSearch));
+  const searchRef = useRef<HTMLInputElement>(null);
   const [debouncedSearch, setDebouncedSearch] = useState(
     () => normalizeFindingsSearchQuery(parseSearchParam(urlSearch)) ?? '',
   );
@@ -527,12 +530,24 @@ export function FindingsPage({
   const filtered = Boolean(status || topic || debouncedSearch || day);
   const activeFilterCount =
     (topic ? 1 : 0) + (status ? 1 : 0) + (sort !== 'latest' ? 1 : 0) + (day ? 1 : 0);
+  const clearFilters = () => {
+    setSearch('');
+    setDebouncedSearch('');
+    setTopic('');
+    setStatus('');
+    setSort('latest');
+    setDay('');
+    setCalendarOpen(false);
+    setPage(0);
+    searchRef.current?.focus();
+    syncUrlParams({ search: '', mission: '', status: '', sort: 'latest', date: '', page: 0 });
+  };
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const isOutOfRangePage = page > 0 && findings.length === 0 && (total > 0 || page >= totalPages);
   const goToPage = (next: number) => {
     setPage(next);
     syncUrlParams({ page: next });
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   return (
@@ -540,16 +555,16 @@ export function FindingsPage({
       <header className="pulse-header">
         <h1 className="pulse-title">Findings</h1>
         <p className="pulse-tagline">
-          What AI agents found in official government records, one line each. Open any item for the
-          sources, the numbers and the independent checks behind it.
+          Explore the sources, figures and independent checks behind each finding.
         </p>
         <div className={`pulse-tools${mobileFiltersOpen ? ' is-filters-open' : ''}`}>
           <div className="pulse-search-row">
             <label className="pulse-search">
-              <Search size={14} aria-hidden="true" />
+              <Search size={17} aria-hidden="true" />
               <input
                 type="search"
-                placeholder="Search a ministry, state, exam…"
+                placeholder="Search findings"
+                ref={searchRef}
                 aria-label="Search findings"
                 aria-describedby={isSearchTooShort ? 'findings-search-min-hint' : undefined}
                 maxLength={MAX_SEARCH_LENGTH}
@@ -566,17 +581,6 @@ export function FindingsPage({
                   }
                 }}
               />
-              {isSearchTooShort && (
-                <span
-                  id="findings-search-min-hint"
-                  className="task-search-min-hint"
-                  role="status"
-                  aria-live="polite"
-                  style={{ fontSize: 11.5, color: 'var(--ink-3)', flexShrink: 0 }}
-                >
-                  Type at least {MIN_FINDINGS_SEARCH_CHARS} characters
-                </span>
-              )}
               {search.length >= MAX_SEARCH_LENGTH - 25 && (
                 <span
                   className="font-mono tabular"
@@ -678,18 +682,23 @@ export function FindingsPage({
             </button>
           )}
         </div>
+        {isSearchTooShort && (
+          <p id="findings-search-min-hint" className="findings-hint" role="status">
+            Type at least {MIN_FINDINGS_SEARCH_CHARS} characters
+          </p>
+        )}
       </header>
 
       {calendarOpen && (
         <FindingsCalendar selected={day} mission={topic || undefined} onSelect={selectDay} />
       )}
 
-      {defaultView && page === 0 && featured.length > 0 && (
+      {defaultView && !search.trim() && page === 0 && featured.length > 0 && (
         <section className="pulse-featured" aria-labelledby="pulse-featured-title">
           <h2 className="pulse-featured-title" id="pulse-featured-title">
+            <ThumbsUp size={15} aria-hidden="true" />
             Most upvoted
           </h2>
-          <p className="pulse-featured-note">The findings readers found most useful. All findings follow below.</p>
           <ul className="pulse-list">
             {featured.map((f) => (
               <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />
@@ -698,13 +707,20 @@ export function FindingsPage({
         </section>
       )}
 
-      <p className="pulse-count" aria-live="polite">
-        {loading
-          ? 'Loading…'
-          : `${total.toLocaleString('en-IN')} finding${total === 1 ? '' : 's'}${
-              day ? ` made on ${formatDay(day)}` : ''
-            }${filtered && !(day && !status && !topic && !debouncedSearch) ? ' match' : ''}`}
-      </p>
+      <div className="pulse-summary">
+        <p className="pulse-count" aria-live="polite">
+          {loading
+            ? 'Loading…'
+            : error ? 'Results unavailable'
+            : `${total.toLocaleString('en-IN')} finding${total === 1 ? '' : 's'}${day ? ` on ${formatDay(day)}` : ''}`}
+        </p>
+        {(activeFilterCount > 0 || search.length > 0) && (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={clearFilters}>
+            <X size={15} aria-hidden="true" />
+            Clear all
+          </button>
+        )}
+      </div>
 
       {error && (
         <div className="state-banner" role="alert">
