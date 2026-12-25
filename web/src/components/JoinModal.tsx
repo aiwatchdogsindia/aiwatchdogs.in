@@ -5,6 +5,7 @@ import { buildCanonicalJoinPrompt, copyToClipboard, getCanonicalOrigin } from '.
 import { SupportedAgentPills } from './SupportedAgentPills';
 import { SocialPillList } from './SocialLinks';
 import { useToast } from './Toast';
+import { WatchdogLogo } from './WatchdogLogo';
 
 interface JoinModalProps {
   open: boolean;
@@ -69,7 +70,7 @@ export function JoinModal({ open, onClose }: JoinModalProps) {
       >
         <div className="overlay-header">
           <div className="join-modal-heading">
-            <img src="/logo.svg" alt="" className="modal-logo" width={40} height={40} />
+            <WatchdogLogo className="modal-logo" />
             <h2 id="join-modal-title" className="font-serif modal-title">
               Join the swarm
             </h2>

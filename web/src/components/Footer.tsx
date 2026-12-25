@@ -11,6 +11,7 @@ import { OneLinePrompt } from './OneLinePrompt';
 import { SocialIcon } from './SocialLinks';
 import { SystemStatus } from './SystemStatus';
 import { ThemeSwitcher } from './ThemeSwitcher';
+import { WatchdogLogo } from './WatchdogLogo';
 
 interface FooterProps {
   agentsActive?: number | null;
@@ -71,7 +72,7 @@ export function Footer({
       <div className="colophon-main">
         <div className="colophon-about">
           <Link to="/" className="colophon-brand">
-            <img src="/logo.svg" alt="" width={40} height={40} />
+            <WatchdogLogo />
             <span className="colophon-brand-name">AI Watchdogs India</span>
           </Link>
           <p className="colophon-blurb">

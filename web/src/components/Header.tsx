@@ -7,6 +7,7 @@ import type { SseStatus } from '../types';
 import { AgentModeToggle } from './AgentView';
 import { SocialIcon } from './SocialLinks';
 import { ThemeToggle } from './ThemeToggle';
+import { WatchdogLogo } from './WatchdogLogo';
 
 interface HeaderProps {
   onOpenJoin: () => void;
@@ -104,7 +105,7 @@ export function Header({ onOpenJoin, agentsActive = null, connection }: HeaderPr
     <header className="masthead">
       <div className="masthead-row">
         <Link to="/" className="masthead-brand" onClick={closeMobile} aria-label="AI Watchdogs India home">
-          <img src="/logo.svg" alt="" className="masthead-mark" width={40} height={40} />
+          <WatchdogLogo className="masthead-mark" />
           <span className="masthead-name">
             AI Watchdogs <span className="masthead-name-place">India</span>
           </span>
