@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadWebModules } from './helpers/renderHarness.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadWebModules, webDir } from './helpers/renderHarness.mjs';
 
 const mods = await loadWebModules(['src/utils.ts', 'src/lib/tags.ts'], { env: { DEV: false } });
 const utils = mods['src/utils.ts'];
@@ -16,6 +18,40 @@ test('pillarLabel formats infra cleanly and never shows raw lowercase infra', ()
 test('getWorkTypeTag returns Proposal instead of Budget check for dataset-less proposals', () => {
   assert.equal(tags.getWorkTypeTag('proposal').label, 'Proposal');
   assert.equal(tags.getWorkTypeTag('needs_data', '').label, 'Proposal');
+});
+
+test('splitActiveAndProposalProjects keeps needs_data 0-task proposals separate and below active audits', () => {
+  const mixed = [
+    { slug: 'police-finances', project_code: 'P1', status: 'active', total_tasks: 100 },
+    { slug: 'innocent-but-locked-up', project_code: 'P10', status: 'active', total_tasks: 1000 },
+    { slug: 'cg-road-proposal', project_code: 'P11', status: 'needs_data', total_tasks: 0 },
+    { slug: 'cg-icds-proposal', status: 'needs_data', total_tasks: 0 },
+  ];
+
+  const { active, proposals } = utils.splitActiveAndProposalProjects(mixed);
+  assert.deepEqual(active.map((m) => m.slug), ['innocent-but-locked-up', 'police-finances']);
+  assert.deepEqual(proposals.map((m) => m.slug), ['cg-icds-proposal', 'cg-road-proposal']);
+
+  // Even plain sortProjectsDescending puts needs_data proposals after active projects.
+  const sorted = utils.sortProjectsDescending(mixed);
+  assert.deepEqual(sorted.map((m) => m.slug), [
+    'innocent-but-locked-up',
+    'police-finances',
+    'cg-icds-proposal',
+    'cg-road-proposal',
+  ]);
+});
+
+test('HomePage filters out needs_data proposals and MissionsPage renders separate intake lane without bogus Budget check badge', () => {
+  const homeSrc = fs.readFileSync(path.join(webDir, 'src/pages/HomePage.tsx'), 'utf8');
+  assert.match(homeSrc, /isProposalMission/);
+
+  const missionsSrc = fs.readFileSync(path.join(webDir, 'src/pages/MissionsPage.tsx'), 'utf8');
+  assert.match(missionsSrc, /splitActiveAndProposalProjects/);
+  assert.match(missionsSrc, /id="proposals"/);
+  assert.match(missionsSrc, /Community proposals · Needs datasets/);
+  assert.match(missionsSrc, /\(m\.methodology_code \|\| m\.status !== 'needs_data'\)/);
+  assert.match(missionsSrc, /Verified extraction \(JSON\)/);
 });
 
 test('R1 document reading tasks display AI document read work badge', () => {

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { toDark, toDarkTriplet } from './themeColor';
 
 /**
  * Light / dark theme.
@@ -13,7 +14,7 @@ export type Theme = 'light' | 'dark';
 export type ThemePreference = 'system' | Theme;
 
 const STORAGE_KEY = 'aw.theme';
-const THEME_COLOR: Record<Theme, string> = { light: '#DDEAD6', dark: '#12201A' };
+const THEME_COLOR: Record<Theme, string> = { light: '#FAF9F5', dark: '#0E1014' };
 const listeners = new Set<() => void>();
 /** The choice made on this page, for browsers that refuse to store it. */
 let pagePreference: ThemePreference | null = null;
@@ -70,6 +71,14 @@ export function setThemePreference(preference: ThemePreference) {
   apply(resolve(preference));
 }
 
+export function setTheme(theme: Theme) {
+  setThemePreference(theme);
+}
+
+export function toggleTheme() {
+  setTheme(getTheme() === 'dark' ? 'light' : 'dark');
+}
+
 if (typeof window !== 'undefined') {
   apply(resolve(savedPreference()));
   if (typeof window.matchMedia === 'function') {
@@ -113,4 +122,17 @@ export function useThemePreference(): ThemePreference {
     };
   }, []);
   return preference;
+}
+
+/**
+ * A light-mode colour as it should be drawn right now. For colours CSS can't
+ * reach: canvas strokes and fills, and SVG attributes built in JavaScript.
+ */
+export function themed(color: string, theme: Theme = getTheme()): string {
+  return theme === 'dark' ? toDark(color) : color;
+}
+
+/** Same, for an `"r, g, b"` triplet used inside `rgba(...)`. */
+export function themedTriplet(triplet: string, theme: Theme = getTheme()): string {
+  return theme === 'dark' ? toDarkTriplet(triplet) : triplet;
 }

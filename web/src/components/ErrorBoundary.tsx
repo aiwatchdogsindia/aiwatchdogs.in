@@ -2,15 +2,15 @@ import React from 'react';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
-  /** Resets error state automatically when this key changes (e.g. route pathname or project slug). */
+  /** Resets error state automatically when this key changes (e.g. route pathname or mission slug). */
   resetKey?: string | number | null;
-  /** Compact fallback for one section, leaving the rest of the page in place. */
+  /** Compact inline fallback for route/visualiser isolation without taking over the full viewport. */
   inline?: boolean;
-  /** Dialog fallback, for a crashed dialog, so it stays visible and can be closed. */
+  /** Centered modal overlay fallback for crashed drawers/modals so they stay visible and dismissible. */
   overlay?: boolean;
-  /** Noun phrase used in the message (e.g. "this page", "the join dialog"). */
+  /** Contextual noun phrase shown in fallback copy (e.g. "this view", "the finding dossier"). */
   label?: string;
-  /** Closes the crashed dialog; also clears the error. */
+  /** Optional dismiss handler (e.g. close a crashed drawer/modal) that also resets error state. */
   onDismiss?: () => void;
 }
 
@@ -62,29 +62,53 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       return this.props.children;
     }
 
-    const target = this.props.label?.trim() || (this.props.overlay ? 'this dialog' : 'this section');
-
     if (this.props.overlay) {
+      const target = this.props.label?.trim() || 'this dialog';
       return (
         <div
-          className="scrim"
+          className="overlay-backdrop centered"
           onClick={(e) => {
-            if (e.target === e.currentTarget && this.props.onDismiss) this.handleDismiss();
+            if (e.target === e.currentTarget && this.props.onDismiss) {
+              this.handleDismiss();
+            }
           }}
         >
-          <div className="dialog crash" role="alertdialog" aria-modal="true" aria-labelledby="crash-title">
-            <h2 id="crash-title">We could not show {target}</h2>
-            <p>The rest of the site still works. Try again, or reload the page.</p>
-            <div className="crash-actions">
-              <button type="button" className="btn is-small" onClick={this.handleRetry}>
+          <div
+            className="card card-pad"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="error-boundary-overlay-title"
+            style={{
+              maxWidth: 480,
+              width: '100%',
+              borderLeft: '3px solid var(--red)',
+              boxShadow: 'var(--shadow-pop)',
+            }}
+          >
+            <div className="section-kicker" style={{ color: 'var(--red)', marginBottom: 6 }}>
+              AI Watchdogs India
+            </div>
+            <h2
+              id="error-boundary-overlay-title"
+              className="font-serif"
+              style={{ margin: '0 0 8px', fontSize: 20, lineHeight: 1.3 }}
+            >
+              Something went wrong while rendering {target}
+            </h2>
+            <p style={{ margin: '0 0 14px', fontSize: 14, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+              The rest of the page is unaffected. Try rendering {target} again
+              {this.props.onDismiss ? ', close this dialog,' : ''} or reload the page.
+            </p>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-primary btn-sm" onClick={this.handleRetry}>
                 Try again
               </button>
               {this.props.onDismiss && (
-                <button type="button" className="btn is-small is-line" onClick={this.handleDismiss}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={this.handleDismiss}>
                   Close
                 </button>
               )}
-              <button type="button" className="btn is-small is-line" onClick={this.handleReload}>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={this.handleReload}>
                 Reload page
               </button>
             </div>
@@ -94,20 +118,36 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     }
 
     if (this.props.inline) {
+      const target = this.props.label?.trim() || 'this section';
       return (
-        <div className="crash wrap" role="alert">
-          <h2>We could not show {target}</h2>
-          <p>The rest of the site still works. Try again, or reload the page.</p>
-          <div className="crash-actions">
-            <button type="button" className="btn is-small" onClick={this.handleRetry}>
+        <div
+          className="card card-pad"
+          role="alert"
+          style={{
+            margin: '16px 0',
+            borderLeft: '3px solid var(--red)',
+          }}
+        >
+          <div className="section-kicker" style={{ color: 'var(--red)', marginBottom: 6 }}>
+            AI Watchdogs India
+          </div>
+          <h2 className="font-serif" style={{ margin: '0 0 8px', fontSize: 20, lineHeight: 1.3 }}>
+            Something went wrong while rendering {target}
+          </h2>
+          <p style={{ margin: '0 0 14px', fontSize: 14, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+            The rest of the page is unaffected. Try rendering {target} again
+            {this.props.onDismiss ? ', dismiss this panel,' : ''} or reload the page.
+          </p>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={this.handleRetry}>
               Try again
             </button>
             {this.props.onDismiss && (
-              <button type="button" className="btn is-small is-line" onClick={this.handleDismiss}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={this.handleDismiss}>
                 Close
               </button>
             )}
-            <button type="button" className="btn is-small is-line" onClick={this.handleReload}>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={this.handleReload}>
               Reload page
             </button>
           </div>
@@ -116,16 +156,44 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     }
 
     return (
-      <div className="crash wrap" role="alert">
-        <h1>We could not show this page</h1>
-        <p>Something broke while drawing it. Reload the page, or go back to the home page.</p>
-        <div className="crash-actions">
-          <button type="button" className="btn is-small" onClick={this.handleReload}>
-            Reload page
-          </button>
-          <button type="button" className="btn is-small is-line" onClick={this.handleHome}>
-            Go to the home page
-          </button>
+      <div
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          backgroundColor: 'var(--paper)',
+          color: 'var(--ink)',
+          padding: 24,
+        }}
+      >
+        <div
+          className="card card-pad"
+          role="alert"
+          style={{
+            maxWidth: 520,
+            width: '100%',
+            borderLeft: '3px solid var(--red)',
+          }}
+        >
+          <div className="section-kicker" style={{ color: 'var(--red)', marginBottom: 6 }}>
+            AI Watchdogs India
+          </div>
+          <h1 className="font-serif" style={{ margin: '0 0 10px', fontSize: 26, lineHeight: 1.25 }}>
+            Something went wrong while rendering this view
+          </h1>
+          <p style={{ margin: '0 0 18px', fontSize: 14.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+            An unexpected display error occurred. Reload the page or return to the home view to
+            continue inspecting the public audit record.
+          </p>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={this.handleReload}>
+              Reload page
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={this.handleHome}>
+              Return to home
+            </button>
+          </div>
         </div>
       </div>
     );

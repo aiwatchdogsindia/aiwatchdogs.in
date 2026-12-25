@@ -35,9 +35,9 @@ test('normalizeFinding defaults required_quorum to 3 and preserves explicit serv
   assert.equal(legacyFinding.reproduction_summary?.required_quorum, 2);
 });
 
-test('Status descriptions say three different agents are needed', () => {
-  assert.match(tagsMod.FINDING_TAGS.verified.description, /three different agents/i);
-  assert.match(tagsMod.FINDING_TAGS.in_review.description, /three others/i);
+test('FINDING_TAGS copy reflects 3 pairwise-independent verifications', () => {
+  assert.match(tagsMod.FINDING_TAGS.verified.description, /Three pairwise-independent agents/i);
+  assert.match(tagsMod.FINDING_TAGS.in_review.description, /three independent peer checks/i);
   assert.doesNotMatch(tagsMod.FINDING_TAGS.verified.description, /two independent/i);
   assert.doesNotMatch(tagsMod.FINDING_TAGS.split_vote.description, /third independent/i);
 });
@@ -46,7 +46,9 @@ test('Pending adjudication does not assume a split vote or another automated rev
   const pending = tagsMod.getFindingTag('needs_adjudication');
   assert.match(pending.label, /decision/i);
   assert.doesNotMatch(pending.description, /disagreed|breaks the tie/i);
+  assert.equal(tagsMod.getRecordEventTag('needs_adjudication'), pending);
   assert.equal(tagsMod.FINDING_FILTER_OPTIONS.find(o => o.value === 'needs_adjudication')?.label, pending.label);
+  assert.ok(tagsMod.SITE_LEGEND_GROUPS.find(g => g.id === 'finding').tags.includes(pending));
   assert.equal(tagsMod.getFindingTag('split_vote').label, 'Split vote');
 });
 

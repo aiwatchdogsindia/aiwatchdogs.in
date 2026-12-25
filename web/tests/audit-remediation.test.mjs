@@ -10,7 +10,7 @@ const loaded = await loadWebModules([
   'src/api/client.ts',
   'src/lib/votes.ts',
   'src/lib/visitors.ts',
-  'src/lib/days.ts',
+  'src/components/FindingsCalendar.tsx',
 ]);
 
 const utils = loaded['src/utils.ts'];
@@ -18,7 +18,7 @@ const webmcp = loaded['src/lib/webmcp.ts'];
 const client = loaded['src/api/client.ts'];
 const votes = loaded['src/lib/votes.ts'];
 const visitors = loaded['src/lib/visitors.ts'];
-const days = loaded['src/lib/days.ts'];
+const calendar = loaded['src/components/FindingsCalendar.tsx'];
 
 const readWeb = (relPath) => fs.readFileSync(path.join(webDir, relPath), 'utf8');
 const readSrc = (relPath) => fs.readFileSync(path.join(webDir, 'src', relPath), 'utf8');
@@ -236,28 +236,36 @@ test('M20: client.getHead and deriveLiveSwarmSnapshot preserve github_verified a
     globalThis.fetch = origFetch;
   }
 
+  const homeSrc = readSrc('pages/HomePage.tsx');
+  assert.match(homeSrc, /github_verified:\s*Boolean\(node\.github_verified\)/);
+  assert.match(homeSrc, /coding_agent:\s*node\.coding_agent/);
+  assert.match(homeSrc, /coding_agent_model:\s*node\.coding_agent_model/);
+
+  const liveSrc = readSrc('pages/LiveSwarmPage.tsx');
+  assert.match(liveSrc, /github_verified:\s*Boolean\(a\.github_verified\)/);
+  assert.match(liveSrc, /github_verified:\s*Boolean\(n\.github_verified\)/);
 });
 
 // ---------------------------------------------------------------------------
 // M21: Strict calendar date validation, vote in-flight lock, AbortSignal, UI races
 // ---------------------------------------------------------------------------
 
-test('M21: isValidCalendarDate enforces strict Gregorian round-trip validation', () => {
-  assert.equal(days.isValidCalendarDate('2026-11-30'), true);
-  assert.equal(days.isValidCalendarDate('2024-02-29'), true); // leap year
-  assert.equal(days.isValidCalendarDate('2026-02-28'), true);
+test('M21: FindingsCalendar.isValidCalendarDate enforces strict Gregorian round-trip validation', () => {
+  assert.equal(calendar.isValidCalendarDate('2026-11-30'), true);
+  assert.equal(calendar.isValidCalendarDate('2024-02-29'), true); // leap year
+  assert.equal(calendar.isValidCalendarDate('2026-02-28'), true);
 
-  assert.equal(days.isValidCalendarDate('2026-02-29'), false); // non-leap year
-  assert.equal(days.isValidCalendarDate('2026-02-30'), false);
-  assert.equal(days.isValidCalendarDate('2026-04-31'), false);
-  assert.equal(days.isValidCalendarDate('2026-99-99'), false);
-  assert.equal(days.isValidCalendarDate('2026-00-01'), false);
-  assert.equal(days.isValidCalendarDate('2026-13-01'), false);
-  assert.equal(days.isValidCalendarDate(''), false);
-  assert.equal(days.isValidCalendarDate('not-a-date'), false);
+  assert.equal(calendar.isValidCalendarDate('2026-02-29'), false); // non-leap year
+  assert.equal(calendar.isValidCalendarDate('2026-02-30'), false);
+  assert.equal(calendar.isValidCalendarDate('2026-04-31'), false);
+  assert.equal(calendar.isValidCalendarDate('2026-99-99'), false);
+  assert.equal(calendar.isValidCalendarDate('2026-00-01'), false);
+  assert.equal(calendar.isValidCalendarDate('2026-13-01'), false);
+  assert.equal(calendar.isValidCalendarDate(''), false);
+  assert.equal(calendar.isValidCalendarDate('not-a-date'), false);
 
-  assert.equal(days.formatDay('2026-99-99'), '2026-99-99');
-  assert.match(days.formatDay('2026-11-30'), /30\s+Nov\s+2026/);
+  assert.equal(calendar.formatDay('2026-99-99'), '2026-99-99');
+  assert.match(calendar.formatDay('2026-11-30'), /30\s+Nov\s+2026/);
 });
 
 test('M21: votes.ts coordinates per-finding in-flight lock and emits VOTE_BUSY_EVENT across duplicate VoteButtons', async () => {
@@ -355,4 +363,114 @@ test('L8: visitors.loadVisitorCount resets pending on failure so subsequent call
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Source regression assertions across H19, M21, M26, L8
+// ---------------------------------------------------------------------------
+
+test('H19: ContributorsPage, MissionsPage, App, and FindingDrawer clear stale state & protect navigation history', () => {
+  const contributorsSrc = readSrc('pages/ContributorsPage.tsx');
+  assert.match(contributorsSrc, /setProfile\(null\)/);
+  assert.match(contributorsSrc, /if \(error\)[\s\S]{0,260}Could not find contributor/);
+  assert.match(contributorsSrc, /profileMatchesHandle/);
+
+  const missionsSrc = readSrc('pages/MissionsPage.tsx');
+  assert.match(missionsSrc, /setDetail\(null\)/);
+  assert.match(missionsSrc, /detail\.slug\.toLowerCase\(\) === slug\.toLowerCase\(\)/);
+  assert.match(missionsSrc, /\{detail && activeDetail && \(/);
+
+  const appSrc = readSrc('App.tsx');
+  assert.match(appSrc, /setSelectedFindingId\(null\);\s*\}, \[search, cleanPath\]\)/);
+  assert.match(appSrc, /sp\.delete\('finding'\)/);
+  assert.match(appSrc, /replace:\s*true/);
+  assert.match(appSrc, /onDismiss=\{\(\) => setSelectedFindingId\(null\)\}/);
+
+  const drawerSrc = readSrc('components/FindingDrawer.tsx');
+  assert.match(drawerSrc, /onDismiss\?:\s*\(\) => void/);
+  assert.match(drawerSrc, /onClick=\{handleInternalLinkClick\}/);
+});
+
+test('M21 & M26: async race guards, pagination error preservation, calendar guard, and verdict/work aggregation', () => {
+  const drawerSrc = readSrc('components/FindingDrawer.tsx');
+  assert.match(drawerSrc, /activeFindingIdRef/);
+  assert.match(drawerSrc, /mountedRef/);
+  assert.match(drawerSrc, /copyTimerRef/);
+  assert.match(drawerSrc, /findingReview\(finding\)/);
+
+  const voteBtnSrc = readSrc('components/VoteButtons.tsx');
+  assert.match(voteBtnSrc, /activeIdRef/);
+  assert.match(voteBtnSrc, /mountedRef/);
+  assert.match(voteBtnSrc, /beginVote\(targetId\)/);
+  assert.match(voteBtnSrc, /endVote\(targetId\)/);
+
+  const findingsSrc = readSrc('pages/FindingsPage.tsx');
+  assert.match(findingsSrc, /ACTIVE_REVIEW_STATUSES/);
+  assert.match(findingsSrc, /isValidCalendarDate/);
+  assert.match(findingsSrc, /navigate\([^)]*replace:\s*true/);
+  assert.doesNotMatch(findingsSrc, /window\.history\.replaceState/);
+
+  const calSrc = readSrc('components/FindingsCalendar.tsx');
+  assert.match(calSrc, /loaded\.mission === missionKey && loaded\.data\.month === month/);
+
+  const releasesSrc = readSrc('pages/ReleasesPage.tsx');
+  assert.match(releasesSrc, /AbortController/);
+  assert.match(releasesSrc, /loadMoreError/);
+  assert.match(releasesSrc, /new Set\(prev\.map\(\(x\) => x\.id\)\)/);
+  assert.match(releasesSrc, /setNextOffset\(offset \+ res\.items\.length\)/);
+  assert.match(releasesSrc, /!exhausted && nextOffset < total/);
+  assert.match(releasesSrc, /hasMore && !loading && !error/);
+  assert.match(releasesSrc, /load\(nextOffset, true\)/);
+
+  const graveyardSrc = readSrc('pages/GraveyardPage.tsx');
+  assert.match(graveyardSrc, /loadMoreError/);
+  assert.match(graveyardSrc, /new Set\(prev\.map\(\(x\) => x\.id\)\)/);
+  assert.match(graveyardSrc, /setNextOffset\(offset \+ res\.entries\.length\)/);
+  assert.match(graveyardSrc, /hasMore && !loading && !error/);
+  assert.match(graveyardSrc, /loadPage\(nextOffset, true\)/);
+
+  const profileViewSrc = readSrc('components/ContributorProfileView.tsx');
+  assert.match(profileViewSrc, /getVerdictTag\(v\.verdict\)/);
+  assert.match(profileViewSrc, /workByLabel/);
+});
+
+test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog stack, visibilitycheck, header active routes, nowMs gate, and SSE 503 stop', () => {
+  const missionsSrc = readSrc('pages/MissionsPage.tsx');
+  assert.match(missionsSrc, /safeInternalPath\(detail\.visual_summary\?\.website_audit\?\.matrix_endpoint\)/);
+  assert.match(missionsSrc, /safeInternalPath\(detail\.visual_summary\?\.only_one_bid\?\.documents_url\)/);
+  assert.match(missionsSrc, /safeInternalPath\(detail\.visual_summary\?\.innocent_but_locked_up\?\.coverage_url\)/);
+  assert.match(missionsSrc, /\{retrievalUrl && <span aria-hidden="true">·<\/span>\}/);
+
+  const websiteVisSrc = readSrc('components/visuals/WebsiteAuditVisualizer.tsx');
+  const unionBudgetVisSrc = readSrc('components/visuals/UnionBudgetVisualizer.tsx');
+  const p10VisSrc = readSrc('components/visuals/InnocentButLockedUpVisualiser.tsx');
+  assert.match(websiteVisSrc, /safeInternalPath\(rawEndpoint\)/);
+  assert.match(websiteVisSrc, /resolveMatrixEndpoint\(web\?\.matrix_endpoint/);
+  assert.match(unionBudgetVisSrc, /safeInternalPath\(ub\?\.documents_url\)/);
+  assert.match(p10VisSrc, /safeInternalPath\(p10\?\.coverage_url\)/);
+
+  const agentViewSrc = readSrc('components/AgentView.tsx');
+  assert.match(agentViewSrc, /new URL\(path, origin\)/);
+  assert.match(agentViewSrc, /parsed\.pathname\}\$\{parsed\.search\}\$\{parsed\.hash\}/);
+
+  const dialogSrc = readSrc('hooks/useDialogFocus.ts');
+  assert.match(dialogSrc, /const dialogStack:\s*symbol\[\]/);
+  assert.match(dialogSrc, /e\.stopImmediatePropagation\(\)/);
+
+  const statusSrc = readSrc('components/SystemStatus.tsx');
+  assert.match(statusSrc, /addEventListener\('visibilitychange'/);
+  assert.match(statusSrc, /new AbortController\(\)/);
+  assert.match(statusSrc, /reqId > appliedSeq/);
+  assert.match(statusSrc, /window\.setTimeout\(/);
+  assert.doesNotMatch(statusSrc, /window\.setInterval\(/);
+
+  const headerSrc = readSrc('components/Header.tsx');
+  assert.match(headerSrc, /cleanPath === '\/missions'/);
+  assert.match(headerSrc, /cleanPath === '\/leaderboard'/);
+
+  const appSrc = readSrc('App.tsx');
+  assert.match(appSrc, /if \(!tabVisible \|\| !needsLiveUpdates\) return;/);
+
+  // C-L5: dead unwired SSE hook removed cleanly
+  assert.equal(fs.existsSync(path.join(webDir, 'src/hooks/useSwarmStream.ts')), false);
 });

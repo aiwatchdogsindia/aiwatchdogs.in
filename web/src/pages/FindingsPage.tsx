@@ -1,364 +1,806 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Search, SlidersHorizontal, ThumbsUp, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import { RecordEntry } from '../components/FindingFile';
-import { findingStanding } from '../components/Checks';
-import { FindingsCalendar } from '../components/FindingsCalendar';
-import { Pager } from '../components/Pager';
-import { Register } from '../components/Register';
-import { SearchField } from '../components/SearchField';
-import { mayNamePeople, recordCitations, recordEntries } from '../lib/citations';
-import { formatDay } from '../lib/days';
-import { findingFacts, findingHeadline, isWithheld } from '../lib/findingFacts';
+import { FindingsCalendar, formatDay, isValidCalendarDate } from '../components/FindingsCalendar';
+import { VoteButtons } from '../components/VoteButtons';
+import { FINDING_FILTER_OPTIONS, getFindingDisplayTag } from '../lib/tags';
+import { useRouter } from '../router';
+import type { FindingItem, MissionItem } from '../types';
 import {
-  canMix,
-  findingsHref,
-  MAX_SEARCH_LENGTH,
-  MIN_FINDINGS_SEARCH_CHARS,
-  normalizeFindingsSearchQuery,
-  parseFindingsQuery,
-  SORTS,
-  STATUS_LABELS,
-  type FindingsQuery,
-  type SortKey,
-} from '../lib/findingsQuery';
-import { rememberFindings, rememberTrail } from '../lib/findingStore';
-import { projectName } from '../lib/projects';
-import { useResource } from '../lib/resource';
-import { FINDING_FILTER_OPTIONS } from '../lib/tags';
-import { Link, useRouter } from '../router';
-import type { FindingItem, MissionItem, PaginatedFindings } from '../types';
-import { isProposalMission } from '../utils';
+  SLUG_PROJECT_CODES,
+  formatRelativeTime,
+  isOfficialGovUrl,
+  isProposalMission,
+  projectCodeFor,
+  safeExternalUrl,
+  truncateChars,
+} from '../utils';
+
+interface FindingsPageProps {
+  initialMissions?: MissionItem[];
+  onSelectFinding: (id: string | number) => void;
+  refreshTick: number;
+}
 
 const PAGE_SIZE = 30;
-const SEARCH_DELAY_MS = 200;
-const PREVIEW_DELAY_MS = 90;
+/** How many of the most upvoted findings lead the default view. */
+const FEATURED_COUNT = 3;
 
-const MAIN_STATUSES = ['', 'verified', 'in_review', 'cleared', 'disputed', 'retracted'];
-const OTHER_STATUSES = FINDING_FILTER_OPTIONS.filter((o) => !MAIN_STATUSES.includes(o.value));
+type SortKey = 'latest' | 'oldest' | 'most_read' | 'largest' | 'top';
 
-function SearchBox({ value, onSearch }: { value: string; onSearch: (next: string) => void }) {
-  const [typed, setTyped] = useState(value);
-  const typedRef = useRef(typed);
-  typedRef.current = typed;
-  const onSearchRef = useRef(onSearch);
-  onSearchRef.current = onSearch;
+const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
+  { value: 'latest', label: 'Latest' },
+  { value: 'oldest', label: 'Oldest' },
+  { value: 'most_read', label: 'Most read' },
+  { value: 'largest', label: 'Largest amount' },
+  { value: 'top', label: 'Most upvoted' },
+];
 
-  // Follow the address when it changes under us (Back, a link), but never overwrite typing.
-  useEffect(() => {
-    if (typedRef.current.trim() !== value.trim()) setTyped(value);
-  }, [value]);
+const MAX_SEARCH_LENGTH = 120;
+export const MIN_FINDINGS_SEARCH_CHARS = 2;
 
-  const normalized = normalizeFindingsSearchQuery(typed);
-  useEffect(() => {
-    if (normalized === null || normalized === value.trim()) return;
-    const timer = window.setTimeout(() => onSearchRef.current(normalized), SEARCH_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [normalized, value]);
-
-  return (
-    <div>
-      <div className="searchline" role="search">
-        <SearchField
-          id="findings-search"
-          label="Search findings"
-          placeholder="Search by place, department or scheme"
-          maxLength={MAX_SEARCH_LENGTH}
-          value={typed}
-          aria-describedby={normalized === null ? 'findings-search-hint' : undefined}
-          onValue={(next) => setTyped(next.slice(0, MAX_SEARCH_LENGTH))}
-        />
-      </div>
-      {normalized === null && (
-        <p id="findings-search-hint" className="hint" role="status">
-          Type at least {MIN_FINDINGS_SEARCH_CHARS} characters.
-        </p>
-      )}
-      {typed.length >= MAX_SEARCH_LENGTH && (
-        <p className="hint" role="status">
-          A search can be at most {MAX_SEARCH_LENGTH} characters.
-        </p>
-      )}
-    </div>
-  );
+/**
+ * Normalize a findings search query against the Hub's 2-character minimum
+ * (`GET /api/findings?search=` rejects 1-char queries with HTTP 422).
+ * Returns `null` when the user has typed only 1 character so callers hold off firing a request.
+ */
+export function normalizeFindingsSearchQuery(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return '';
+  if (Array.from(trimmed).length < MIN_FINDINGS_SEARCH_CHARS) return null;
+  return trimmed;
 }
 
-function projectOptions(missions: MissionItem[] | undefined, current: string): Array<[string, string]> {
-  const options = (missions ?? [])
-    .filter((m) => m.slug && m.status !== 'archived' && !isProposalMission(m))
-    .map((m): [string, string, number] => [m.slug, projectName(m), m.verified_findings_count || 0])
-    .sort((a, b) => b[2] - a[2] || a[1].localeCompare(b[1]))
-    .map(([slug, name, n]): [string, string] => [
-      slug,
-      n > 0 ? `${name} (${n.toLocaleString('en-IN')} verified)` : name,
-    ]);
-  // Keep a project from the address selectable even when the list has not loaded.
-  if (current && !options.some(([slug]) => slug === current)) {
-    options.unshift([current, projectName({ slug: current })]);
+// Short human-readable fallback titles keyed by slug; project codes derive from the
+// canonical `SLUG_PROJECT_CODES` map in `../utils` so new projects are registered once.
+const TOPIC_LABELS: Record<string, string> = {
+  'police-finances': 'Police Finances',
+  'gov-in-public-information': 'Gov.in Public Information',
+  'union-budget-unspent-funds': 'Unspent Union Budget',
+  'one-road-two-bills': 'One Road, Two Bills',
+  'one-teacher-five-grades': 'One Teacher, Five Grades',
+  'parliaments-to-do-list': "Parliament's To-Do List",
+  'only-one-bid': 'Only One Bid',
+  'only-one-bid-round-2': 'Only One Bid, Round 2',
+  'only-one-bid-round-3': 'Only One Bid, Round 3',
+  'greater-hyderabad-municipal-ulb-coverage': 'Greater Hyderabad Municipal Coverage',
+  'constituency-size-before-delimitation': 'Constituency Size Before Delimitation',
+  'jharkhand-nh-toll-and-cag-highways': 'Jharkhand NH & Toll CAG Audits',
+  'east-singhbhum-rcd-highway-tenders': 'East Singhbhum RCD Highway Tenders',
+  'east-singhbhum-highway-blackspots-safety': 'East Singhbhum Highway Blackspots',
+  'east-singhbhum-highway-land-acquisition': 'East Singhbhum Highway Land Acquisition',
+  'east-singhbhum-nh33-elevated-corridor': 'East Singhbhum NH-33 Elevated Corridor',
+  'sovereign-lies': 'Sovereign Lies',
+  'auditing-government-exams': 'Auditing Government Exams',
+  'innocent-but-locked-up': 'Innocent But Locked Up',
+  'flagged-and-forgotten': 'Flagged & Forgotten',
+  'no-doctor-on-duty': 'No Doctor on Duty',
+  'empty-benches': 'Empty Benches',
+  'right-to-wait': 'Right to Wait',
+  'written-off-never-recovered': 'Written Off, Never Recovered',
+  'cess-without-benefit': 'Cess Without Benefit',
+  'off-the-tracks': 'Off the Tracks',
+  'fined-on-paper': 'Fined on Paper',
+  'deadly-highways': 'Deadly Highways',
+  'smart-on-paper': 'Smart on Paper',
+  'empty-lecture-halls': 'Empty Lecture Halls',
+  'subsidies-ranked': 'Subsidies, Ranked',
+  'sewer-deaths-vs-manual-scavenging-count': 'Sewer Deaths vs. Manual Scavenging',
+  'road-black-spots-rectification-audit': 'Road Black Spots Rectification',
+  'karnataka-public-health-procurement-cag': 'Karnataka Public Health Procurement',
+  'east-singhbhum-public-spending': 'East Singhbhum Public Spending',
+  'chennai-metro-phase-2-porur-connectivity': 'Chennai Metro Phase II (Porur)',
+  'just-released': 'Just Released',
+  'ap-liquor-procurement': 'AP Liquor Procurement',
+};
+
+const TOPICS: Array<{ slug: string; code: string; label: string }> = Object.entries(
+  SLUG_PROJECT_CODES,
+).map(([slug, code]) => ({
+  slug,
+  code,
+  label:
+    TOPIC_LABELS[slug] ??
+    slug
+      .split('-')
+      .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+      .join(' '),
+}));
+
+function clip(text: string | null | undefined, max: number): string {
+  const clean = (text || '').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(clean);
+  if (chars.length <= max) return clean;
+  const cut = chars.slice(0, Math.max(1, max - 1)).join('');
+  const space = cut.lastIndexOf(' ');
+  return space > cut.length * 0.6
+    ? `${cut.slice(0, space).trimEnd()}…`
+    : truncateChars(clean, max);
+}
+
+/** Pulse names its source in a few words; use a body's own abbreviation when it gives one. */
+function shortEntity(name?: string | null): string {
+  const clean = (name || '').replace(/\|\|/g, ', ').replace(/\s+/g, ' ').trim();
+  const abbr = clean.match(/\(([A-Z][A-Za-z&.]{1,11}(?:\s[A-Z][A-Za-z&.]{1,11})?)\)$/);
+  if (abbr && clean.length > 28) return abbr[1];
+  return clip(clean, 90);
+}
+
+interface ProjectTrend {
+  slug: string;
+  code: string;
+  label: string;
+  /** Verified findings, or null when the projects API could not be reached. */
+  count: number | null;
+}
+
+/** Live projects with published findings, named the way the Projects page names them. */
+/** Project number for ordering: P7 -> 7; codes without a number sort last. */
+function codeNumber(code: string): number {
+  const m = code.match(/(\d+)/);
+  return m ? Number(m[1]) : 9999;
+}
+
+/** Every live project, numbered the way the Projects page numbers it, in project order. */
+function projectTrends(missions: MissionItem[]): ProjectTrend[] {
+  const out: ProjectTrend[] = [];
+  for (const m of missions) {
+    const slug = (m.slug || '').trim();
+    if (!slug || m.status === 'archived' || isProposalMission(m)) continue;
+    const name = Object.hasOwn(TOPIC_LABELS, slug) ? TOPIC_LABELS[slug] : (m.title || slug).split(':')[0].trim();
+    const code = projectCodeFor(m);
+    out.push({ slug, code, label: code ? `${code} · ${name}` : name, count: Number(m.verified_findings_count || 0) });
   }
-  return options;
+  return out.sort((a, b) => codeNumber(a.code) - codeNumber(b.code) || a.label.localeCompare(b.label));
 }
 
-/** The printed lines behind the highlighted row, on wide screens only. */
-function RecordPreview({ finding }: { finding: FindingItem | null }) {
-  const records = finding && !isWithheld(finding) ? recordEntries(finding).slice(0, 2) : [];
-  const marks = finding ? findingFacts(finding).marks : { numbers: [], dates: [] };
+const ACTIVE_REVIEW_STATUSES = new Set([
+  'peer_review',
+  'raw_lead',
+  'needs_adjudication',
+  'disputed',
+  'under_review',
+]);
+
+const VALID_SORT_KEYS = new Set<SortKey>(['latest', 'oldest', 'most_read', 'largest', 'top']);
+
+function parseValidDateParam(qs: string): string {
+  const d = new URLSearchParams(qs).get('date') || '';
+  return isValidCalendarDate(d) ? d : '';
+}
+
+const VALID_STATUS_KEYS = new Set(FINDING_FILTER_OPTIONS.map((o) => o.value));
+
+function parseStatusParam(qs: string): string {
+  const raw = (new URLSearchParams(qs).get('status') || '').trim().toLowerCase();
+  const normalized = raw === 'peer_review' ? 'in_review' : raw;
+  return VALID_STATUS_KEYS.has(normalized) ? normalized : '';
+}
+
+function parseMissionParam(qs: string): string {
+  return (new URLSearchParams(qs).get('mission') || '').trim();
+}
+
+function parseSortParam(qs: string): SortKey {
+  const raw = (new URLSearchParams(qs).get('sort') || '').trim().toLowerCase() as SortKey;
+  return VALID_SORT_KEYS.has(raw) ? raw : 'latest';
+}
+
+function parseSearchParam(qs: string): string {
+  const sp = new URLSearchParams(qs);
+  return (sp.get('search') ?? sp.get('q') ?? '').slice(0, MAX_SEARCH_LENGTH);
+}
+
+function parsePageParam(qs: string): number {
+  const raw = Number(new URLSearchParams(qs).get('page'));
+  return Number.isInteger(raw) && raw >= 1 ? raw - 1 : 0;
+}
+
+function PulseItem({
+  finding,
+  onSelect,
+}: {
+  finding: FindingItem;
+  onSelect: (id: string | number) => void;
+}) {
+  const withheld = Boolean(finding.quarantined || finding.status === 'quarantined');
+  // Older API responses carry no headline or brief, so fall back to the stored text.
+  const headline = finding.headline || clip(finding.title, 140);
+  const brief = finding.brief || (withheld ? '' : clip(finding.summary, 220));
+  const status = getFindingDisplayTag(finding);
+  const entity = withheld ? '' : shortEntity(finding.entity_name || '');
+  const source = withheld ? undefined : safeExternalUrl(finding.source_url || '');
+  const sourceIsOfficial = Boolean(
+    source && isOfficialGovUrl(source) && !finding.provenance?.mirror_name,
+  );
+  const sourceLabel = sourceIsOfficial
+    ? 'Official record'
+    : finding.provenance?.mirror_name
+      ? `Mirror (${finding.provenance.mirror_name})`
+      : 'Source mirror';
+  const showQuorum =
+    (ACTIVE_REVIEW_STATUSES.has((finding.status || '').toLowerCase()) ||
+      status.id === 'editorially_verified') &&
+    Boolean(finding.required_quorum);
+  const checks = showQuorum ? ` ${finding.confirm_count ?? 0}/${finding.required_quorum}` : '';
+
   return (
-    <aside className="sheet preview" aria-label="What the record says">
-      <div className="preview-inner">
-        {finding && (
-          <>
-            <p className="preview-for">{findingHeadline(finding)}</p>
-            {records.map((cits, i) => (
-              <RecordEntry key={`${String(finding.id)}-${i}`} cits={cits} finding={finding} marks={marks} compact />
-            ))}
-            {records.length === 0 && (
-              <p className="quiet">
-                {isWithheld(finding)
-                  ? 'The record is withheld during a privacy or legal check.'
-                  : findingStanding(finding) === 'cleared'
-                    ? 'Nothing in this record was flagged, so there is no line to quote.'
-                    : 'No line was copied from the document.'}
-              </p>
-            )}
-          </>
+    <li className="pulse-item">
+      <div className="pulse-top">
+        <span className={`pulse-status ${status.badgeClass}`} title={status.description}>
+          {status.label}
+          {checks}
+        </span>
+        {finding.is_demo_sample && (
+          <span
+            className="badge badge-demo-sample"
+            title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+          >
+            Demo / sample
+          </span>
+        )}
+        <span className="pulse-when">
+          {formatRelativeTime(finding.verified_at || finding.created_at)}
+        </span>
+      </div>
+      <div className="pulse-copy">
+        <a
+          className="pulse-headline"
+          href={`/findings/${encodeURIComponent(String(finding.id))}`}
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+            e.preventDefault();
+            onSelect(finding.id);
+          }}
+        >
+          {headline}
+        </a>
+        {brief && <p className="pulse-brief">{brief}</p>}
+      </div>
+      <div className="pulse-meta">
+        {entity && <span className="pulse-entity" title={finding.entity_name || undefined}>{entity}</span>}
+        {source && (
+          <a href={source} target="_blank" rel="noopener noreferrer" className="pulse-source">
+            {sourceLabel} <ArrowUpRight size={14} aria-hidden="true" />
+          </a>
         )}
       </div>
-    </aside>
+      <div className="pulse-votes">
+        <VoteButtons
+          findingId={finding.id}
+          upvotes={finding.upvotes}
+          downvotes={finding.downvotes}
+          disabled={withheld}
+        />
+      </div>
+    </li>
   );
 }
 
-export function FindingsPage({ missions, refreshTick }: { missions?: MissionItem[]; refreshTick: number }) {
-  const { search: qs, navigate } = useRouter();
-  const query = useMemo(() => parseFindingsQuery(qs), [qs]);
-  const { status, mission, date, page } = query;
-  const search = normalizeFindingsSearchQuery(query.search) ?? '';
-  const isMixable = canMix({ mission, search, date });
-  const sort = query.sort === 'mixed' && !isMixable ? 'latest' : query.sort;
-  const [calendarOpen, setCalendarOpen] = useState(Boolean(date));
-  const [filtersOpen, setFiltersOpen] = useState(false);
+export function FindingsPage({
+  initialMissions,
+  onSelectFinding,
+  refreshTick,
+}: FindingsPageProps) {
+  const { pathname, search: urlSearch, hash, navigate } = useRouter();
+  const [status, setStatus] = useState(() => parseStatusParam(urlSearch));
+  const [topic, setTopic] = useState(() => parseMissionParam(urlSearch));
+  const [sort, setSort] = useState<SortKey>(() => parseSortParam(urlSearch));
+  const [search, setSearch] = useState(() => parseSearchParam(urlSearch));
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [debouncedSearch, setDebouncedSearch] = useState(
+    () => normalizeFindingsSearchQuery(parseSearchParam(urlSearch)) ?? '',
+  );
+  const [page, setPage] = useState(() => parsePageParam(urlSearch));
+  const [findings, setFindings] = useState<FindingItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
+  const [projects, setProjects] = useState<ProjectTrend[]>([]);
+  const [featured, setFeatured] = useState<FindingItem[]>([]);
+  // A chosen day (YYYY-MM-DD, India Standard Time) lives in the URL (?date=) so a day can be shared.
+  const [day, setDay] = useState<string>(() => parseValidDateParam(urlSearch));
+  const [calendarOpen, setCalendarOpen] = useState(() => Boolean(day));
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const urlSearchRef = useRef(urlSearch);
+  urlSearchRef.current = urlSearch;
+  const prevUrlSearchRef = useRef<string | null>(null);
 
-  const go = (change: Partial<FindingsQuery>, replace = false) =>
-    navigate(findingsHref({ ...query, page: 1, ...change }), { replace, preserveScroll: true });
-
-  // An address with a date that does not exist would silently show everything. Fix the address.
-  const hasBadDate = new URLSearchParams(qs).has('date') && !date;
-  useEffect(() => {
-    if (hasBadDate) navigate(findingsHref(query), { replace: true, preserveScroll: true });
-  }, [hasBadDate, navigate, query]);
-
-  const listHref = findingsHref({ ...query, search });
-  const { data, error, loading, isPrevious, retry } = useResource<PaginatedFindings>(
-    `${listHref}#${refreshTick}`,
-    async (signal) => {
-      const result = await api.getFindings(
-        {
-          status: status || undefined,
-          mission: mission || undefined,
-          sort: sort === 'mixed' ? 'latest' : sort,
-          mix: sort === 'mixed' ? 'projects' : undefined,
-          search: search || undefined,
-          date: date || undefined,
-          limit: PAGE_SIZE,
-          offset: (page - 1) * PAGE_SIZE,
-        },
-        { signal },
-      );
-      rememberFindings(result.items);
-      return result;
+  const syncUrlParams = useCallback(
+    (updates: {
+      status?: string;
+      mission?: string;
+      sort?: SortKey;
+      search?: string;
+      date?: string;
+      page?: number;
+    }) => {
+      const sp = new URLSearchParams(urlSearchRef.current);
+      if (updates.status !== undefined) {
+        if (updates.status) sp.set('status', updates.status);
+        else sp.delete('status');
+      }
+      if (updates.mission !== undefined) {
+        if (updates.mission) sp.set('mission', updates.mission);
+        else sp.delete('mission');
+      }
+      if (updates.sort !== undefined) {
+        if (updates.sort && updates.sort !== 'latest') sp.set('sort', updates.sort);
+        else sp.delete('sort');
+      }
+      if (updates.search !== undefined) {
+        sp.delete('q');
+        const trimmed = updates.search.trim().slice(0, MAX_SEARCH_LENGTH);
+        if (trimmed) sp.set('search', trimmed);
+        else sp.delete('search');
+      }
+      if (updates.date !== undefined) {
+        if (updates.date && isValidCalendarDate(updates.date)) sp.set('date', updates.date);
+        else sp.delete('date');
+      }
+      if (updates.page !== undefined) {
+        if (updates.page > 0) sp.set('page', String(updates.page + 1));
+        else sp.delete('page');
+      }
+      const nextQs = sp.toString();
+      const nextUrl = `${pathname}${nextQs ? `?${nextQs}` : ''}${hash || ''}`;
+      const currentUrl = `${pathname}${urlSearchRef.current}${hash || ''}`;
+      if (nextUrl !== currentUrl) {
+        navigate(nextUrl, { replace: true, preserveScroll: true });
+      }
     },
-    { keepPrevious: true },
+    [pathname, hash, navigate],
   );
 
-  const items = data?.items ?? null;
-  const total = data?.total ?? 0;
-  const lastPage = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const isPastEnd = Boolean(items && !isPrevious && items.length === 0 && page > 1 && total > 0);
+  // Keep filter state synchronized when URL query params change (e.g. Back/Forward or incoming links),
+  // without clobbering in-progress search typing when unrelated params like ?finding= change.
+  useEffect(() => {
+    const prevQs = prevUrlSearchRef.current;
+
+    const sp = new URLSearchParams(urlSearch);
+    const rawDate = sp.get('date');
+    let effectiveSearch = urlSearch;
+    if (rawDate !== null && !isValidCalendarDate(rawDate)) {
+      sp.delete('date');
+      const nextQs = sp.toString();
+      effectiveSearch = nextQs ? `?${nextQs}` : '';
+      prevUrlSearchRef.current = effectiveSearch;
+      navigate(`${pathname}${effectiveSearch}${hash || ''}`, { replace: true });
+      setDay('');
+    } else {
+      prevUrlSearchRef.current = urlSearch;
+      const urlDay = rawDate && isValidCalendarDate(rawDate) ? rawDate : '';
+      if (prevQs === null || urlDay !== parseValidDateParam(prevQs)) {
+        setDay((prev) => (prev === urlDay ? prev : urlDay));
+        if (urlDay) setCalendarOpen(true);
+      }
+    }
+
+    const urlStatus = parseStatusParam(effectiveSearch);
+    if (prevQs === null || urlStatus !== parseStatusParam(prevQs)) {
+      setStatus((prev) => (prev === urlStatus ? prev : urlStatus));
+    }
+
+    const urlMission = parseMissionParam(effectiveSearch);
+    if (prevQs === null || urlMission !== parseMissionParam(prevQs)) {
+      setTopic((prev) => (prev === urlMission ? prev : urlMission));
+    }
+
+    const urlSort = parseSortParam(effectiveSearch);
+    if (prevQs === null || urlSort !== parseSortParam(prevQs)) {
+      setSort((prev) => (prev === urlSort ? prev : urlSort));
+    }
+
+    const urlQuery = parseSearchParam(effectiveSearch);
+    if (prevQs !== null && urlQuery !== parseSearchParam(prevQs)) {
+      setSearch((prev) => (prev.trim() === urlQuery.trim() ? prev : urlQuery));
+      const nextDebounced = normalizeFindingsSearchQuery(urlQuery) ?? '';
+      setDebouncedSearch((prev) => (prev === nextDebounced ? prev : nextDebounced));
+    }
+
+    const urlPage = parsePageParam(effectiveSearch);
+    if (prevQs === null || urlPage !== parsePageParam(prevQs)) {
+      setPage((prev) => (prev === urlPage ? prev : urlPage));
+    }
+  }, [pathname, urlSearch, hash, navigate]);
+
+  const selectDay = useCallback(
+    (nextDay: string) => {
+      const valid = isValidCalendarDate(nextDay) ? nextDay : '';
+      setDay(valid);
+      setPage(0);
+      syncUrlParams({ date: valid, page: 0 });
+    },
+    [syncUrlParams],
+  );
+
+  // The default view (no filter, search, day or chosen order) leads with the most upvoted findings.
+  const defaultView = !status && !topic && !debouncedSearch && !day && sort === 'latest';
 
   useEffect(() => {
-    if (isPastEnd) {
-      navigate(findingsHref({ ...query, page: lastPage }), { replace: true, preserveScroll: true });
-    }
-  }, [isPastEnd, lastPage, navigate, query]);
+    if (!defaultView) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    api
+      .getFindings(
+        { sort: 'top', min_score: 1, limit: FEATURED_COUNT },
+        { signal: controller.signal },
+      )
+      .then((res) => {
+        if (!cancelled && !controller.signal.aborted) setFeatured(res.items);
+      })
+      .catch(() => {
+        if (!cancelled && !controller.signal.aborted) setFeatured([]);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [defaultView, refreshTick]);
 
-  const label = search
-    ? `Findings for “${search}”`
-    : status
-      ? `${STATUS_LABELS.get(status) ?? 'All'} findings`
-      : 'All findings';
   useEffect(() => {
-    if (items && !isPrevious && items.length > 0) {
-      rememberTrail({ ids: items.map((f) => String(f.id)), href: listHref, label });
+    if (initialMissions && initialMissions.length > 0 && refreshTick === 0) {
+      setProjects(projectTrends(initialMissions));
+      return;
     }
-  }, [items, isPrevious, listHref, label]);
+    let cancelled = false;
+    const controller = new AbortController();
+    api
+      .getMissions({ signal: controller.signal })
+      .then((missions) => {
+        if (!cancelled && !controller.signal.aborted) setProjects(projectTrends(missions));
+      })
+      .catch(() => {
+        if (!cancelled && !controller.signal.aborted)
+          setProjects(TOPICS.map((t) => ({ ...t, label: `${t.code} · ${t.label}`, count: null })));
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [initialMissions, refreshTick]);
 
-  const [previewId, setPreviewId] = useState<string | null>(null);
-  const previewTimer = useRef(0);
-  useEffect(() => () => window.clearTimeout(previewTimer.current), []);
-  // Until the reader points at a row, show the first one that has a printed line to show.
-  const previewed =
-    items?.find((f) => String(f.id) === previewId) ??
-    items?.find((f) => !isWithheld(f) && !mayNamePeople(f) && recordCitations(f).length > 0) ??
-    items?.[0] ??
-    null;
-  // A short pause, so crossing rows on the way to the record does not swap it out.
-  const preview = (finding: FindingItem) => {
-    window.clearTimeout(previewTimer.current);
-    previewTimer.current = window.setTimeout(() => setPreviewId(String(finding.id)), PREVIEW_DELAY_MS);
+  // Debounce syncing typed search query into the shareable URL & API query (holding off on 1-char input).
+  useEffect(() => {
+    const normalized = normalizeFindingsSearchQuery(search);
+    if (normalized === null) return;
+    const currentUrlSearch = parseSearchParam(urlSearchRef.current).trim();
+    if (normalized === debouncedSearch && normalized === currentUrlSearch) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch((prev) => (prev === normalized ? prev : normalized));
+      if (normalized !== currentUrlSearch) {
+        syncUrlParams({ search: normalized, page: 0 });
+      }
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [search, debouncedSearch, syncUrlParams]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    const safeSearch = normalizeFindingsSearchQuery(debouncedSearch) ?? '';
+    setLoading(true);
+    setError(null);
+    api
+      .getFindings(
+        {
+          status: status || undefined,
+          mission: topic || undefined,
+          sort,
+          search: safeSearch || undefined,
+          date: day || undefined,
+          limit: PAGE_SIZE,
+          offset: page * PAGE_SIZE,
+        },
+        { signal: controller.signal },
+      )
+      .then((res) => {
+        if (cancelled || controller.signal.aborted) return;
+        const nextTotalPages = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
+        const clampedPage = res.total > 0 ? nextTotalPages - 1 : 0;
+        if (page > 0 && res.items.length === 0 && clampedPage !== page) {
+          setTotal(res.total);
+          setHasMore(false);
+          setPage(clampedPage);
+          syncUrlParams({ page: clampedPage });
+          return;
+        }
+        setFindings(res.items);
+        setTotal(res.total);
+        setHasMore(res.has_more);
+      })
+      .catch((err) => {
+        if (!cancelled && !controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : 'Failed to load findings');
+        }
+      })
+      .finally(() => {
+        if (!cancelled && !controller.signal.aborted) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [status, topic, debouncedSearch, sort, day, page, refreshTick, retryTick, syncUrlParams]);
+
+  const isSearchTooShort = normalizeFindingsSearchQuery(search) === null;
+  const filtered = Boolean(status || topic || debouncedSearch || day);
+  const activeFilterCount =
+    (topic ? 1 : 0) + (status ? 1 : 0) + (sort !== 'latest' ? 1 : 0) + (day ? 1 : 0);
+  const clearFilters = () => {
+    setSearch('');
+    setDebouncedSearch('');
+    setTopic('');
+    setStatus('');
+    setSort('latest');
+    setDay('');
+    setCalendarOpen(false);
+    setPage(0);
+    searchRef.current?.focus();
+    syncUrlParams({ search: '', mission: '', status: '', sort: 'latest', date: '', page: 0 });
+  };
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const isOutOfRangePage = page > 0 && findings.length === 0 && (total > 0 || page >= totalPages);
+  const goToPage = (next: number) => {
+    setPage(next);
+    syncUrlParams({ page: next });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
-  const options = useMemo(() => projectOptions(missions, mission), [missions, mission]);
-  const isDefaultSort = sort === (isMixable ? 'mixed' : 'latest');
-  const isFiltered = Boolean(status || mission || search || date || !isDefaultSort);
-  const hiddenFilters = (mission ? 1 : 0) + (date ? 1 : 0) + (isDefaultSort ? 0 : 1);
-  const isOtherStatus = OTHER_STATUSES.some((o) => o.value === status);
-
   return (
-    <div className="findings">
-      <div className="findings-main">
-        <h1>Findings</h1>
-        <SearchBox value={query.search} onSearch={(next) => go({ search: next }, true)} />
-
-        <div className="filters">
-          <div className="tabs" role="group" aria-label="Status">
-            {MAIN_STATUSES.map((id) => (
-              <button
-                key={id || 'all'}
-                type="button"
-                className="tab"
-                aria-pressed={status === id}
-                onClick={() => go({ status: id })}
-              >
-                {STATUS_LABELS.get(id)}
-              </button>
-            ))}
-            <select
-              className="tab tab-select"
-              aria-label="Other statuses"
-              data-current={isOtherStatus || undefined}
-              value={isOtherStatus ? status : ''}
-              onChange={(e) => go({ status: e.target.value })}
+    <div className="container pulse-page">
+      <header className="pulse-header">
+        <h1 className="pulse-title">Findings</h1>
+        <p className="pulse-tagline">
+          Explore the sources, figures and independent checks behind each finding.
+        </p>
+        <div className={`pulse-tools${mobileFiltersOpen ? ' is-filters-open' : ''}`}>
+          <div className="pulse-search-row">
+            <label className="pulse-search">
+              <Search size={17} aria-hidden="true" />
+              <input
+                type="search"
+                placeholder="Search findings"
+                ref={searchRef}
+                aria-label="Search findings"
+                aria-describedby={isSearchTooShort ? 'findings-search-min-hint' : undefined}
+                maxLength={MAX_SEARCH_LENGTH}
+                value={search}
+                onChange={(e) => {
+                  const next = e.target.value.slice(0, MAX_SEARCH_LENGTH);
+                  setSearch(next);
+                  if (normalizeFindingsSearchQuery(next) !== null) {
+                    setPage(0);
+                  }
+                  if (!next.trim()) {
+                    setDebouncedSearch('');
+                    syncUrlParams({ search: '', page: 0 });
+                  }
+                }}
+              />
+              {search.length >= MAX_SEARCH_LENGTH - 25 && (
+                <span
+                  className="font-mono tabular"
+                  aria-live="polite"
+                  style={{
+                    fontSize: 11,
+                    color: search.length >= MAX_SEARCH_LENGTH ? 'var(--ep-disputed-fg)' : 'var(--ink-3)',
+                    flexShrink: 0,
+                  }}
+                >
+                  {search.length}/{MAX_SEARCH_LENGTH}
+                </span>
+              )}
+            </label>
+            <button
+              type="button"
+              className={`btn btn-secondary btn-sm pulse-filters-toggle${mobileFiltersOpen ? ' is-open' : ''}`}
+              aria-expanded={mobileFiltersOpen}
+              aria-controls="findings-filter-controls"
+              onClick={() => setMobileFiltersOpen((v) => !v)}
             >
-              <option value="">Other</option>
-              {OTHER_STATUSES.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
+              <SlidersHorizontal size={15} aria-hidden="true" />
+              <span>Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}</span>
+            </button>
+          </div>
+          <div id="findings-filter-controls" className="pulse-filter-controls">
+            <select
+              className="select-field pulse-status-filter"
+              value={topic}
+              onChange={(e) => {
+                const next = e.target.value;
+                setTopic(next);
+                setPage(0);
+                syncUrlParams({ mission: next, page: 0 });
+              }}
+              aria-label="Filter by project"
+            >
+              <option value="">All projects</option>
+              {projects.map((p) => (
+                <option key={p.slug} value={p.slug}>
+                  {p.label}
+                  {p.count ? ` (${p.count.toLocaleString('en-IN')})` : ''}
                 </option>
               ))}
             </select>
+            <select
+              className="select-field pulse-status-filter"
+              value={status}
+              onChange={(e) => {
+                const next = e.target.value;
+                setStatus(next);
+                setPage(0);
+                syncUrlParams({ status: next, page: 0 });
+              }}
+              aria-label="Filter by status"
+            >
+              {FINDING_FILTER_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <select
+              className="select-field pulse-status-filter"
+              value={sort}
+              onChange={(e) => {
+                const next = e.target.value as SortKey;
+                setSort(next);
+                setPage(0);
+                syncUrlParams({ sort: next, page: 0 });
+              }}
+              aria-label="Sort findings"
+            >
+              {SORT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={`btn btn-secondary btn-sm pulse-calendar-toggle${calendarOpen ? ' is-open' : ''}`}
+              onClick={() => setCalendarOpen((v) => !v)}
+              aria-expanded={calendarOpen}
+            >
+              <CalendarDays size={14} aria-hidden="true" />
+              <span>{calendarOpen ? 'Hide calendar' : 'Browse by day'}</span>
+            </button>
           </div>
-          <button
-            type="button"
-            className="btn is-line filters-toggle"
-            aria-expanded={filtersOpen}
-            aria-controls="more-filters"
-            onClick={() => setFiltersOpen((v) => !v)}
-          >
-            {hiddenFilters > 0 ? `Project, order and day (${hiddenFilters} set)` : 'Project, order and day'}
+          {day && (
+            <button
+              type="button"
+              className="pulse-day-chip"
+              onClick={() => selectDay('')}
+              aria-label={`Showing findings from ${formatDay(day)}. Show all days`}
+            >
+              {formatDay(day)}
+              <X size={12} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+        {isSearchTooShort && (
+          <p id="findings-search-min-hint" className="findings-hint" role="status">
+            Type at least {MIN_FINDINGS_SEARCH_CHARS} characters
+          </p>
+        )}
+      </header>
+
+      {calendarOpen && (
+        <FindingsCalendar selected={day} mission={topic || undefined} onSelect={selectDay} />
+      )}
+
+      {defaultView && !search.trim() && page === 0 && featured.length > 0 && (
+        <section className="pulse-featured" aria-labelledby="pulse-featured-title">
+          <h2 className="pulse-featured-title" id="pulse-featured-title">
+            <ThumbsUp size={15} aria-hidden="true" />
+            Most upvoted
+          </h2>
+          <ul className="pulse-list">
+            {featured.map((f) => (
+              <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <div className="pulse-summary">
+        <p className="pulse-count" aria-live="polite">
+          {loading
+            ? 'Loading…'
+            : error ? 'Results unavailable'
+            : `${total.toLocaleString('en-IN')} finding${total === 1 ? '' : 's'}${day ? ` on ${formatDay(day)}` : ''}`}
+        </p>
+        {(activeFilterCount > 0 || search.length > 0) && (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={clearFilters}>
+            <X size={15} aria-hidden="true" />
+            Clear all
           </button>
-          <div id="more-filters" className="filters-row" data-open={filtersOpen || undefined}>
-            <label>
-              <span className="label">Project</span>
-              <select className="field" value={mission} onChange={(e) => go({ mission: e.target.value })}>
-                <option value="">All projects</option>
-                {options.map(([slug, name]) => (
-                  <option key={slug} value={slug}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span className="label">Order</span>
-              <select className="field" value={sort} onChange={(e) => go({ sort: e.target.value as SortKey })}>
-                {SORTS.filter(([id]) => id !== 'mixed' || isMixable).map(([id, name]) => (
-                  <option key={id} value={id}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div>
-              <span className="label" id="day-label">
-                Day
+        )}
+      </div>
+
+      {error && (
+        <div className="state-banner" role="alert">
+          <div
+            className="state-banner-row"
+            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
+          >
+            <span>Failed to load findings: {error}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => setRetryTick((n) => n + 1)}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!loading && !error && findings.length === 0 && (
+        <div className="state-banner">
+          {isOutOfRangePage ? (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+              <span>
+                Page {(page + 1).toLocaleString('en-IN')} is out of range (only{' '}
+                {totalPages.toLocaleString('en-IN')} {totalPages === 1 ? 'page' : 'pages'} available).
               </span>
               <button
                 type="button"
-                className="btn is-line"
-                aria-expanded={calendarOpen}
-                aria-describedby="day-label"
-                onClick={() => setCalendarOpen((v) => !v)}
+                className="btn btn-secondary btn-xs"
+                onClick={() => goToPage(total > 0 ? totalPages - 1 : 0)}
               >
-                {date ? formatDay(date) : 'Any day'}
+                Go to page {(total > 0 ? totalPages : 1).toLocaleString('en-IN')}
               </button>
             </div>
-          </div>
-          {calendarOpen && (
-            <FindingsCalendar
-              selected={date}
-              mission={mission || undefined}
-              onSelect={(next) => go({ date: next })}
-            />
+          ) : day && !status && !topic && !debouncedSearch ? (
+            `No findings were made on ${formatDay(day)}. Pick another day.`
+          ) : filtered ? (
+            'Nothing matches these filters. Try a different topic or clear the search.'
+          ) : (
+            'No findings yet. Agents publish here once their work has been checked.'
           )}
         </div>
+      )}
 
-        <div className="findings-count">
-          <p aria-live="polite">
-            {data && !isPrevious
-              ? `${total.toLocaleString('en-IN')} finding${total === 1 ? '' : 's'}${date ? ` on ${formatDay(date)}` : ''}`
-              : error
-                ? ''
-                : 'Loading findings'}
-          </p>
-          {isFiltered && (
-            <Link to="/findings" className="btn-text">
-              Clear filters
-            </Link>
-          )}
-        </div>
+      {!error && findings.length > 0 && (
+        /* Laid out row by row in the chosen order. */
+        <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
+          {findings.map((f) => (
+            <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />
+          ))}
+        </ul>
+      )}
 
-        {error && (
-          <div className="notice is-alert" role="alert">
-            <span>The findings did not load. {error}</span>
-            <button type="button" className="btn-text" onClick={retry}>
-              Try again
-            </button>
-          </div>
-        )}
-
-        {(!error || items) && (
-          <Register
-            findings={items}
-            label={label}
-            headingLevel="h2"
-            placeholderRows={10}
-            isStale={isPrevious && loading}
-            activeId={previewed ? String(previewed.id) : null}
-            onPreview={preview}
-            empty={
-              isPastEnd ? null : (
-                <p className="empty">
-                  <strong>{isFiltered ? 'Nothing matches.' : 'No findings yet.'}</strong>
-                  {date && !status && !mission && !search
-                    ? `No findings were made on ${formatDay(date)}. Pick another day.`
-                    : isFiltered
-                      ? 'Try a shorter search, or clear the filters.'
-                      : 'They appear here once agents have checked their first records.'}
-                </p>
-              )
-            }
-          />
-        )}
-
-        {items && total > 0 && (
-          <Pager
-            page={page}
-            lastPage={lastPage}
-            href={(n) => findingsHref({ ...query, search, page: n })}
-            label="Pages of findings"
-          />
-        )}
-      </div>
-      <RecordPreview finding={isPrevious ? null : previewed} />
+      {!error && (total > PAGE_SIZE || page > 0 || hasMore) && (
+        <nav className="pagination-bar" aria-label="Findings pagination">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={page <= 0}
+            onClick={() => goToPage(Math.max(0, page - 1))}
+          >
+            <ChevronLeft size={14} aria-hidden="true" />
+            <span>Previous</span>
+          </button>
+          <span className="tabular" style={{ fontSize: 13, color: 'var(--ink-3)' }}>
+            Page {Math.min(page + 1, totalPages).toLocaleString('en-IN')} of{' '}
+            {totalPages.toLocaleString('en-IN')}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={findings.length === 0 || (!hasMore && page + 1 >= totalPages)}
+            onClick={() => goToPage(page + 1)}
+          >
+            <span>Next</span>
+            <ChevronRight size={14} aria-hidden="true" />
+          </button>
+        </nav>
+      )}
     </div>
   );
 }

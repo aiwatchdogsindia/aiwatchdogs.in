@@ -14,7 +14,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import React from 'react';
-import { assertRenderedA11y, loadWebModules, mountDom, setInputValue, webDir } from './helpers/renderHarness.mjs';
+import {
+  assertRenderedA11y,
+  assertWcagContrast,
+  loadWebModules,
+  mountDom,
+  setInputValue,
+  parseCssThemeVars,
+  webDir,
+} from './helpers/renderHarness.mjs';
 
 const mods = await loadWebModules([
   'src/utils.ts',
@@ -22,15 +30,28 @@ const mods = await loadWebModules([
   'src/router.tsx',
   'src/lib/webmcp.ts',
   'src/components/Toast.tsx',
+  'src/components/visuals/p8Helpers.ts',
+  'src/components/visuals/p9Helpers.ts',
+  'src/components/visuals/SovereignLiesVisualiser.tsx',
+  'src/components/visuals/AuditingGovernmentExamsVisualiser.tsx',
   'src/pages/FindingsPage.tsx',
-  'src/lib/findingsQuery.ts',
 ]);
+
+const utils = mods['src/utils.ts'];
 const { api } = mods['src/api/client.ts'];
 const { RouterProvider } = mods['src/router.tsx'];
 const webmcp = mods['src/lib/webmcp.ts'];
 const { ToastProvider } = mods['src/components/Toast.tsx'];
-const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
-const { MIN_FINDINGS_SEARCH_CHARS, normalizeFindingsSearchQuery } = mods['src/lib/findingsQuery.ts'];
+const p8Helpers = mods['src/components/visuals/p8Helpers.ts'];
+const p9Helpers = mods['src/components/visuals/p9Helpers.ts'];
+const { SovereignLiesVisualiser } = mods['src/components/visuals/SovereignLiesVisualiser.tsx'];
+const { AuditingGovernmentExamsVisualiser } =
+  mods['src/components/visuals/AuditingGovernmentExamsVisualiser.tsx'];
+const {
+  FindingsPage,
+  MIN_FINDINGS_SEARCH_CHARS,
+  normalizeFindingsSearchQuery,
+} = mods['src/pages/FindingsPage.tsx'];
 
 const repoRoot = path.resolve(webDir, '..');
 const wrapProviders = (el) =>
@@ -244,6 +265,318 @@ test('W3-AWD-M13: P10 manifest has zero OCR-bleed prison_name strings and matche
 });
 
 /* ============================================================================
+   4. W3-AWD-H20 & W3-AWD-H21: multi_state UI rendering, filtering, clicking
+   ============================================================================ */
+
+test('W3-AWD-H20 & W3-AWD-H21: formatJurisdictionLabel and P8/P9 helpers handle multi_state cleanly', () => {
+  assert.equal(
+    utils.formatJurisdictionLabel('Multi-State (36 States & UTs)', null, 'multi_state'),
+    'Multi-State (36 States & UTs)',
+  );
+  assert.equal(utils.formatJurisdictionLabel('', null, 'multi_state'), 'Multi-State');
+  assert.equal(
+    utils.formatJurisdictionLabel('State:Andhra Pradesh', 'Andhra Pradesh', 'multi_state'),
+    'Multi-State',
+  );
+
+  // P8 helpers
+  assert.equal(p8Helpers.p8IsMultiState('multi_state', 'Multi-State (36 States & UTs)'), true);
+  assert.equal(p8Helpers.p8TierLabel('multi_state'), 'Multi-State');
+  assert.equal(p8Helpers.p8JurisdictionFilterQuery('Multi-State (36 States & UTs)', null), '');
+  assert.equal(
+    p8Helpers.p8SchemeFilterQuery(
+      'Andhra Pradesh — National Social Assistance Programme (NSAP)',
+      'multi_state',
+    ),
+    'National Social Assistance Programme (NSAP)',
+  );
+  assert.equal(
+    p8Helpers.p8SchemeFilterQuery('National Social Assistance Programme (NSAP)', 'multi_state'),
+    'National Social Assistance Programme (NSAP)',
+  );
+
+  const p8Schemes = [
+    {
+      scheme_slug: 'sovereign-gold-bond',
+      scheme_name: 'Sovereign Gold Bond Scheme',
+      jurisdiction: 'Union of India',
+      jurisdiction_level: 'union',
+      state_or_ut: null,
+      scheme_category: 'tax_exempt_instruments',
+      walkback_mechanism: 'retroactive_tax_reversal',
+      retroactive_impact: 'retroactive_existing_holders',
+      tasks: 73,
+      leads: 73,
+      is_sgb_anchor: true,
+    },
+    {
+      scheme_slug: 'nsap-pension-cap-rate-stagnation',
+      scheme_name: 'National Social Assistance Programme (NSAP)',
+      jurisdiction: 'Multi-State (36 States & UTs)',
+      jurisdiction_level: 'multi_state',
+      state_or_ut: null,
+      scheme_category: 'pensions_retirement',
+      walkback_mechanism: 'eligibility_narrowing',
+      retroactive_impact: 'mid_stream_active_scheme',
+      tasks: 36,
+      leads: 36,
+      is_sgb_anchor: false,
+    },
+    {
+      scheme_slug: 'state-only-multi',
+      scheme_name: 'Five-State Crop Bonus',
+      jurisdiction: 'Multi-State (5 States)',
+      jurisdiction_level: 'multi_state',
+      state_or_ut: null,
+      scheme_category: 'agriculture',
+      walkback_mechanism: 'midstream_benefit_cut',
+      retroactive_impact: 'mid_stream_active_scheme',
+      tasks: 5,
+      leads: 5,
+      is_sgb_anchor: false,
+    },
+  ];
+  assert.equal(p8Helpers.p8FilterSchemes(p8Schemes, '', 'all').length, 3);
+  assert.deepEqual(
+    p8Helpers.p8FilterSchemes(p8Schemes, '', 'union').map((s) => s.scheme_slug),
+    ['sovereign-gold-bond'],
+  );
+  assert.deepEqual(
+    p8Helpers.p8FilterSchemes(p8Schemes, '', 'state').map((s) => s.scheme_slug),
+    ['nsap-pension-cap-rate-stagnation', 'state-only-multi'],
+  );
+  assert.deepEqual(
+    p8Helpers.p8FilterSchemes(p8Schemes, '', 'ut').map((s) => s.scheme_slug),
+    ['nsap-pension-cap-rate-stagnation'],
+  );
+  assert.equal(
+    p8Helpers.p8FilterSchemes(p8Schemes, '', 'all', 'all', 'all', 'State:Andhra Pradesh').length,
+    0,
+    'multi_state scheme must not be falsely attributed to a single state filter',
+  );
+  assert.equal(p8Helpers.p8FilterSchemes(p8Schemes, 'multi-state', 'all').length, 2);
+
+  // P9 helpers
+  assert.equal(p9Helpers.p9IsMultiState('multi_state', 'Multi-State (30 States & UTs)'), true);
+  assert.equal(p9Helpers.p9TierLabel('multi_state'), 'Multi-State');
+  assert.equal(p9Helpers.p9JurisdictionFilterQuery('Multi-State (30 States & UTs)', null), '');
+  assert.equal(
+    p9Helpers.p9AuthorityFilterQuery(
+      'National Medical Commission (MARB) & State/UT Counselling Authorities',
+      'multi_state',
+    ),
+    '(MARB)',
+  );
+  assert.equal(
+    p9Helpers.p9AuthorityFilterQuery('Staff Selection Commission (SSC)', 'union'),
+    'Staff Selection Commission (SSC)',
+  );
+
+  // Verify `(MARB)` filter query matches all 30 marb-nmc tasks in the real P9 manifest
+  const p9Manifest = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, 'projects/auditing-government-exams.json'), 'utf8'),
+  );
+  const marbNeedle = p9Helpers
+    .p9AuthorityFilterQuery(
+      'National Medical Commission (MARB) & State/UT Counselling Authorities',
+      'multi_state',
+    )
+    .toLowerCase();
+  const marbMatches = p9Manifest.tasks.filter((t) => {
+    const auth = String(t.payload?.context?.auditing_government_exams?.authority || '').toLowerCase();
+    return auth.includes(marbNeedle);
+  });
+  assert.equal(marbMatches.length, 30, 'clicking marb-nmc row must match all 30 MARB tasks');
+
+  const p9Authorities = [
+    {
+      authority: 'Staff Selection Commission (SSC)',
+      authority_key: 'staff-selection-commission',
+      authority_type: 'union_psc_or_recruitment',
+      jurisdiction: 'Union of India',
+      jurisdiction_level: 'union',
+      tasks: 166,
+      leads: 140,
+      not_flawless: 140,
+      flawless: 26,
+      cancelled_after_conduct: 2,
+      postponed: 10,
+      rescheduled: 20,
+      delayed: 100,
+      cancelled_before_conduct: 3,
+      partial_reexam_or_glitch: 5,
+    },
+    {
+      authority: 'National Medical Commission (MARB) & State/UT Counselling Authorities',
+      authority_key: 'marb-nmc',
+      authority_type: 'defence_medical_technical',
+      jurisdiction: 'Multi-State (30 States & UTs)',
+      jurisdiction_level: 'multi_state',
+      tasks: 30,
+      leads: 30,
+      not_flawless: 30,
+      flawless: 0,
+      cancelled_after_conduct: 0,
+      postponed: 0,
+      rescheduled: 0,
+      delayed: 30,
+      cancelled_before_conduct: 0,
+      partial_reexam_or_glitch: 0,
+    },
+  ];
+  assert.equal(p9Helpers.p9FilterAuthorities(p9Authorities, '', 'all').length, 2);
+  assert.deepEqual(
+    p9Helpers.p9FilterAuthorities(p9Authorities, '', 'union').map((a) => a.authority_key),
+    ['staff-selection-commission'],
+  );
+  assert.deepEqual(
+    p9Helpers.p9FilterAuthorities(p9Authorities, '', 'state').map((a) => a.authority_key),
+    ['marb-nmc'],
+  );
+  assert.deepEqual(
+    p9Helpers.p9FilterAuthorities(p9Authorities, '', 'ut').map((a) => a.authority_key),
+    ['marb-nmc'],
+  );
+});
+
+test('W3-AWD-H20 & W3-AWD-H21 (DOM & CSS): P8/P9 render multi_state badges cleanly with WCAG AA contrast and clean click filters', async () => {
+  // CSS contrast check for .p8-tier-chip--multi-state in light & dark themes
+  const badgesCss = fs.readFileSync(path.join(webDir, 'src/styles/finding-badges.css'), 'utf8');
+  assert.match(badgesCss, /\.p8-tier-chip--multi-state\s*\{/);
+  const themes = parseCssThemeVars(
+    fs.readFileSync(path.join(webDir, 'src/styles/tokens.css'), 'utf8'),
+  );
+  assertWcagContrast(
+    themes.light,
+    [['--ep-review-fg', '--ep-review-bg', 'p8-tier-chip--multi-state']],
+    4.5,
+    'light multi-state badge',
+  );
+  assertWcagContrast(
+    themes.dark,
+    [['--ep-review-fg', '--ep-review-bg', 'p8-tier-chip--multi-state']],
+    4.5,
+    'dark multi-state badge',
+  );
+
+  // P8 live DOM click test
+  const p8Clicks = [];
+  const p8Mounted = await mountDom(() =>
+    wrapProviders(
+      React.createElement(SovereignLiesVisualiser, {
+        mission: { slug: 'sovereign-lies', title: 'Sovereign Lies', methodology_code: 'P8', total_tasks: 991 },
+        onFilterTasks: (q) => p8Clicks.push(q),
+        visualSummary: {
+          methodology_code: 'P8',
+          sovereign_lies: {
+            total_tasks: 991,
+            sgb_tasks_count: 73,
+            leads: 700,
+            verified: 400,
+            peer_review: 10,
+            cleared_tasks: 200,
+            flagged_total_inr_cr: 0,
+            top_schemes: [
+              {
+                scheme_slug: 'nsap-pension-cap-rate-stagnation',
+                scheme_name: 'National Social Assistance Programme (NSAP) Frozen Beneficiary Cap & Rate',
+                jurisdiction: 'Multi-State (36 States & UTs)',
+                jurisdiction_level: 'multi_state',
+                state_or_ut: null,
+                scheme_category: 'pensions_retirement',
+                walkback_mechanism: 'eligibility_narrowing',
+                retroactive_impact: 'mid_stream_active_scheme',
+                tasks: 36,
+                leads: 36,
+                is_sgb_anchor: false,
+              },
+            ],
+          },
+        },
+      }),
+    ),
+  );
+  try {
+    const html = p8Mounted.container.innerHTML;
+    assert.match(html, /p8-tier-chip--multi-state/);
+    assert.match(html, /Multi-State \(36 States &amp; UTs\)/);
+    assert.match(html, /73 SGB tasks/);
+    assertRenderedA11y(html, 'P8 multi_state visualiser');
+
+    const btn = Array.from(p8Mounted.container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('National Social Assistance Programme'),
+    );
+    assert.ok(btn, 'P8 multi_state scheme button must be rendered');
+    await p8Mounted.act(async () => {
+      btn.click();
+    });
+    assert.deepEqual(p8Clicks, [
+      'National Social Assistance Programme (NSAP) Frozen Beneficiary Cap & Rate',
+    ]);
+  } finally {
+    await p8Mounted.cleanup();
+  }
+
+  // P9 live DOM click test
+  const p9Clicks = [];
+  const p9Mounted = await mountDom(() =>
+    wrapProviders(
+      React.createElement(AuditingGovernmentExamsVisualiser, {
+        mission: {
+          slug: 'auditing-government-exams',
+          title: 'Auditing Government Exams',
+          methodology_code: 'P9',
+          total_tasks: 885,
+        },
+        onFilterTasks: (q) => p9Clicks.push(q),
+        visualSummary: {
+          methodology_code: 'P9',
+          auditing_government_exams: {
+            total_tasks: 885,
+            top_authorities: [
+              {
+                authority: 'National Medical Commission (MARB) & State/UT Counselling Authorities',
+                authority_key: 'marb-nmc',
+                authority_type: 'defence_medical_technical',
+                jurisdiction: 'Multi-State (30 States & UTs)',
+                jurisdiction_level: 'multi_state',
+                tasks: 30,
+                leads: 30,
+                not_flawless: 30,
+                flawless: 0,
+                cancelled_after_conduct: 0,
+                postponed: 0,
+                rescheduled: 0,
+                delayed: 30,
+                cancelled_before_conduct: 0,
+                partial_reexam_or_glitch: 0,
+              },
+            ],
+          },
+        },
+      }),
+    ),
+  );
+  try {
+    const html = p9Mounted.container.innerHTML;
+    assert.match(html, /p8-tier-chip--multi-state/);
+    assert.match(html, /Multi-State \(30 States &amp; UTs\)/);
+    assertRenderedA11y(html, 'P9 multi_state visualiser');
+
+    const btn = Array.from(p9Mounted.container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('National Medical Commission (MARB)'),
+    );
+    assert.ok(btn, 'P9 multi_state authority button must be rendered');
+    await p9Mounted.act(async () => {
+      btn.click();
+    });
+    assert.deepEqual(p9Clicks, ['(MARB)']);
+  } finally {
+    await p9Mounted.cleanup();
+  }
+});
+
+/* ============================================================================
    5. W3-AWD-H08: 2-character search floor on FindingsPage & API client
    ============================================================================ */
 
@@ -301,11 +634,11 @@ test('W3-AWD-H08 (live DOM): FindingsPage blocks 1-char search requests, shows h
   const mounted = await mountDom(
     () =>
       wrapProviders(
-        React.createElement(
-          'main',
-          { id: 'main-content', tabIndex: -1 },
-          React.createElement(FindingsPage, { missions: [], refreshTick: 0 }),
-        ),
+        React.createElement(FindingsPage, {
+          initialMissions: [],
+          onSelectFinding: () => {},
+          refreshTick: 0,
+        }),
       ),
     { url: 'https://aiwatchdogs.in/findings?ref=homepage&status=verified' },
   );
@@ -328,10 +661,10 @@ test('W3-AWD-H08 (live DOM): FindingsPage blocks 1-char search requests, shows h
       `1-char search must never be sent to Hub: ${JSON.stringify(seenFindingUrls)}`,
     );
     assert.equal(seenFindingUrls.length, beforeCount, '1-char search must not trigger extra fetch');
-    const hint = mounted.container.querySelector('#findings-search-hint');
+    const hint = mounted.container.querySelector('#findings-search-min-hint');
     assert.ok(hint, '1-char search must show minimum-length hint');
     assert.match(hint.textContent, /at least 2 characters/i);
-    assert.equal(input.getAttribute('aria-describedby'), 'findings-search-hint');
+    assert.equal(input.getAttribute('aria-describedby'), 'findings-search-min-hint');
     assertRenderedA11y(mounted.container.innerHTML, 'FindingsPage 1-char search hint');
 
     // Typing >= 2 characters clears hint and fires search=ca
@@ -342,22 +675,20 @@ test('W3-AWD-H08 (live DOM): FindingsPage blocks 1-char search requests, shows h
     await mounted.act(async () => {
       await flushTicks(60);
     });
-    assert.equal(mounted.container.querySelector('#findings-search-hint'), null);
+    assert.equal(mounted.container.querySelector('#findings-search-min-hint'), null);
     assert.ok(
       seenFindingUrls.some((u) => u.includes('search=ca')),
       `>=2 char search must trigger /api/findings?search=ca: ${JSON.stringify(seenFindingUrls)}`,
     );
 
-    // Clearing resets every filter. The link goes away with them, so the keyboard moves to the page.
-    const findClear = () =>
-      Array.from(mounted.container.querySelectorAll('a')).find((a) => a.textContent.trim() === 'Clear filters');
-    assert.ok(findClear());
-    await mounted.act(() => findClear().click());
-    mounted.flushRaf();
+    const clear = mounted.container.querySelector('.pulse-summary button');
+    assert.ok(clear);
+    assert.match(clear.textContent, /Clear all/);
+    await mounted.act(() => clear.click());
     assert.equal(input.value, '');
-    assert.equal(mounted.document.activeElement?.id, 'main-content');
-    assert.equal(mounted.window.location.search, '');
-    assert.equal(findClear(), undefined);
+    assert.equal(mounted.document.activeElement, input);
+    assert.equal(mounted.window.location.search, '?ref=homepage');
+    assert.equal(mounted.container.querySelector('.pulse-summary button'), null);
   } finally {
     await mounted.cleanup();
     globalThis.fetch = origFetch;

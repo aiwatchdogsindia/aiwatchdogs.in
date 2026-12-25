@@ -1,22 +1,24 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
-import { loadWebModules } from './helpers/renderHarness.mjs';
+import { loadWebModules, webDir } from './helpers/renderHarness.mjs';
 
 const mods = await loadWebModules([
   'src/utils.ts',
+  'src/components/visuals/p6Helpers.ts',
   'src/api/client.ts',
-  'src/lib/tags.ts',
 ]);
 
 const utilsMod = mods['src/utils.ts'];
+const visualsMod = mods['src/components/visuals/p6Helpers.ts'];
 const clientMod = mods['src/api/client.ts'];
-const tagsMod = mods['src/lib/tags.ts'];
 
 test('P6 project metadata helpers resolve slug, code, work type, pillar, and official Digital Sansad hosts', () => {
   assert.equal(utilsMod.projectCodeFor({ slug: 'parliaments-to-do-list' }), 'P6');
   assert.equal(utilsMod.projectCodeFor({ methodology_code: 'P6' }), 'P6');
   assert.equal(utilsMod.pillarLabel('parliament'), 'Parliament & RTI');
-  assert.equal(tagsMod.getWorkTypeTag('anomaly_scan', 'P6').label, 'Parliament assurances');
+  assert.equal(utilsMod.workTypeLabel('anomaly_scan', 'P6'), 'Parliament assurances');
   assert.ok(utilsMod.METHODOLOGY_DESCRIPTIONS.P6?.name.includes("Parliament's To-Do List"));
 
   // Digital Sansad hosts must be recognized as official government sources
@@ -69,6 +71,59 @@ test('formatAssuranceStatus and extractAssuranceMetrics parse Jhunjhunu-Fatehpur
   assert.equal(utilsMod.extractAssuranceMetrics({ unrelated: 1 }), null);
 });
 
+test('P6 visualiser helpers normalize recorded statuses, house counts, signals, and ministry filters', () => {
+  assert.equal(
+    visualsMod.P6_DEFAULT_HOOK,
+    'A minister promised Parliament an answer. Did it ever get one?',
+  );
+  assert.equal(visualsMod.p6SignalLabel('overdue_pending_assurance'), 'Pending past 90-day norm');
+  assert.equal(visualsMod.p6SignalLabel('partly_implemented_assurance'), 'Partly implemented');
+  assert.equal(visualsMod.p6SignalLabel('dropped_without_fulfillment'), 'Dropped without fulfillment');
+  assert.equal(
+    visualsMod.p6SignalLabel('delayed_or_unreadable_followup'),
+    'Delayed or unreadable follow-up',
+  );
+
+  const normalized = visualsMod.p6NormalizeRecordedStatuses({
+    pending: 420,
+    fully_implemented: 480,
+    partly_implemented: 65,
+    dropped: 35,
+  });
+  assert.deepEqual(normalized, {
+    pending: 420,
+    fulfilled: 480,
+    partly: 65,
+    dropped: 35,
+    other: 0,
+    total: 1000,
+  });
+
+  // Also accepts `fulfilled` alias
+  assert.equal(visualsMod.p6NormalizeRecordedStatuses({ fulfilled: 12 }).fulfilled, 12);
+
+  // Supports both object and numeric by_house shapes
+  assert.deepEqual(
+    visualsMod.p6SummarizeHouses({
+      'Lok Sabha': { tasks: 650, pending: 280 },
+      'Rajya Sabha': { tasks: 350, pending: 140 },
+    }),
+    { lokSabha: 650, rajyaSabha: 350 },
+  );
+  assert.deepEqual(
+    visualsMod.p6SummarizeHouses({ lok_sabha: 600, rajya_sabha: 400 }),
+    { lokSabha: 600, rajyaSabha: 400 },
+  );
+
+  const ministries = [
+    { ministry: 'Road Transport and Highways', tasks: 22, done: 2, claimed: 0, open: 20, pct: 9.1, pending_count: 14, fulfilled_count: 8, leads: 1 },
+    { ministry: 'Space', tasks: 12, done: 1, claimed: 0, open: 11, pct: 8.3, pending_count: 0, fulfilled_count: 12, leads: 0 },
+  ];
+  assert.equal(visualsMod.p6FilterMinistries(ministries, 'road', 'all').length, 1);
+  assert.equal(visualsMod.p6FilterMinistries(ministries, '', 'pending').length, 1);
+  assert.equal(visualsMod.p6FilterMinistries(ministries, '', 'fulfilled').length, 2);
+});
+
 test('API client normalizes P6 mission fallback code and citation role cleanly', () => {
   const mission = clientMod.normalizeMission({
     slug: 'parliaments-to-do-list',
@@ -101,3 +156,205 @@ test('API client normalizes P6 mission fallback code and citation role cleanly',
   assert.equal(finding.citations[0].excerpt, 'DPR initiated in January 2026.');
 });
 
+test('P6 drawer and card headline metrics show recorded status ahead of monetary_exposure_inr: 0 while leaving non-P6 unchanged', () => {
+  const pendingP6 = {
+    methodology_code: 'P6',
+    monetary_exposure_inr: 0,
+    amount_label: null,
+    anomaly_metrics: {
+      recorded_status: 'pending',
+      days_elapsed: 480,
+      original_promise: 'The Government is actively engaged with manuscript stakeholders.',
+    },
+  };
+  assert.deepEqual(utilsMod.resolveFindingDrawerMetric(pendingP6), {
+    label: 'Recorded Status',
+    value: 'Pending · 480d',
+  });
+  assert.deepEqual(utilsMod.resolveFindingCardMetric(pendingP6), {
+    value: 'Pending · 480d',
+    prominent: true,
+  });
+
+  const fulfilledP6 = {
+    methodology_code: 'P6',
+    monetary_exposure_inr: 0,
+    anomaly_metrics: {
+      recorded_status: 'FULLY IMPLEMENTED',
+      days_elapsed: null,
+    },
+  };
+  assert.deepEqual(utilsMod.resolveFindingDrawerMetric(fulfilledP6), {
+    label: 'Recorded Status',
+    value: 'Fully implemented',
+  });
+  assert.deepEqual(utilsMod.resolveFindingCardMetric(fulfilledP6), {
+    value: 'Fully implemented',
+    prominent: true,
+  });
+
+  // Even if monetary_exposure_inr were non-zero, P6 status still takes precedence
+  const droppedP6 = {
+    methodology_code: 'P6',
+    monetary_exposure_inr: 100000,
+    anomaly_metrics: {
+      recorded_status: 'DROPPED',
+      days_elapsed: 997,
+      fulfillment_days: 215,
+    },
+  };
+  assert.deepEqual(utilsMod.resolveFindingDrawerMetric(droppedP6), {
+    label: 'Recorded Status',
+    value: 'Dropped · 215d',
+  });
+  assert.deepEqual(utilsMod.resolveFindingCardMetric(droppedP6), {
+    value: 'Dropped · 215d',
+    prominent: true,
+  });
+
+  delete droppedP6.anomaly_metrics.fulfillment_days;
+  assert.equal(utilsMod.resolveFindingCardMetric(droppedP6).value, 'Dropped');
+  assert.equal(utilsMod.resolveFindingDrawerMetric(droppedP6).value, 'Dropped');
+  assert.equal(utilsMod.assuranceTiming('pending', 1, 997).description, 'Pending for 1 day');
+  assert.equal(utilsMod.assuranceTiming('partly', 997, 5).description, 'Partial follow-up after 5 days');
+
+  // Quarantined P6 finding stays withheld on card
+  assert.deepEqual(
+    utilsMod.resolveFindingCardMetric({ ...pendingP6, quarantined: true }, 'Withheld'),
+    { value: 'Withheld', prominent: false },
+  );
+
+  // Non-P6 findings remain completely unchanged
+  const p1Monetary = {
+    methodology_code: 'P1',
+    monetary_exposure_inr: 180_000_000,
+    amount_label: 'budget_variance',
+    anomaly_metrics: { pct_difference: -16.5 },
+  };
+  assert.deepEqual(utilsMod.resolveFindingDrawerMetric(p1Monetary), {
+    label: 'budget variance',
+    value: utilsMod.formatInr(180_000_000),
+  });
+  assert.deepEqual(utilsMod.resolveFindingCardMetric(p1Monetary), {
+    value: utilsMod.formatInr(180_000_000),
+    prominent: true,
+  });
+
+  const nonP6Zero = {
+    methodology_code: 'P5',
+    monetary_exposure_inr: 0,
+    amount_label: null,
+    anomaly_metrics: { single_teacher_schools: 120 },
+  };
+  assert.deepEqual(utilsMod.resolveFindingDrawerMetric(nonP6Zero), {
+    label: 'Reported Figure',
+    value: 'Disclosure Lead',
+  });
+  assert.deepEqual(utilsMod.resolveFindingCardMetric(nonP6Zero), {
+    value: 'Disclosure lead',
+    prominent: false,
+  });
+
+  const nonP6Null = {
+    methodology_code: 'W1',
+    monetary_exposure_inr: null,
+    amount_label: null,
+    anomaly_metrics: {},
+  };
+  assert.deepEqual(utilsMod.resolveFindingDrawerMetric(nonP6Null), {
+    label: 'Reported Figure',
+    value: 'Disclosure Lead',
+  });
+  assert.deepEqual(utilsMod.resolveFindingCardMetric(nonP6Null), {
+    value: 'Disclosure lead',
+    prominent: false,
+  });
+});
+
+test('p6MinistryFilterQuery formats exact `${ministry} ·` prefix and has zero substring collisions across all 1,000 P6 tasks', () => {
+  assert.equal(visualsMod.p6MinistryFilterQuery('Culture'), 'Culture ·');
+  assert.equal(
+    visualsMod.p6MinistryFilterQuery('  Road Transport and Highways  '),
+    'Road Transport and Highways ·',
+  );
+  assert.equal(visualsMod.p6MinistryFilterQuery('   '), '');
+
+  const projectPath = path.resolve(webDir, '../projects/parliaments-to-do-list.json');
+  const project = JSON.parse(fs.readFileSync(projectPath, 'utf8'));
+  const tasks = project.tasks;
+  assert.equal(tasks.length, 1000);
+
+  const byMinistry = new Map();
+  for (const t of tasks) {
+    const ministry = t.payload.context.parliaments_to_do_list.ministry;
+    assert.ok(
+      t.title.startsWith(`${ministry} · `),
+      `Task ${t.id} title ${JSON.stringify(t.title)} must start with "${ministry} · "`,
+    );
+    if (!byMinistry.has(ministry)) byMinistry.set(ministry, []);
+    byMinistry.get(ministry).push(t);
+  }
+  assert.equal(byMinistry.size, 56);
+
+  // Verify zero substring collisions across all 56 ministries using the same case-insensitive
+  // substring matching used by `desk.py` (`LOWER(t.title) LIKE '%needle%'`).
+  for (const [ministry, expectedTasks] of byMinistry.entries()) {
+    const needle = visualsMod.p6MinistryFilterQuery(ministry).toLowerCase();
+    const matched = tasks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(needle) ||
+        String(t.id).toLowerCase().includes(needle),
+    );
+    assert.equal(
+      matched.length,
+      expectedTasks.length,
+      `Filter query ${JSON.stringify(needle)} matched ${matched.length} tasks instead of ${expectedTasks.length} for ${ministry}`,
+    );
+    for (const m of matched) {
+      assert.equal(m.payload.context.parliaments_to_do_list.ministry, ministry);
+    }
+  }
+
+  // Explicit regression check for the reported Culture vs Agriculture and Farmers Welfare collision
+  const cultureNeedle = visualsMod.p6MinistryFilterQuery('Culture').toLowerCase();
+  const cultureMatches = tasks.filter((t) => t.title.toLowerCase().includes(cultureNeedle));
+  assert.ok(cultureMatches.length > 0);
+  assert.equal(
+    cultureMatches.some((t) =>
+      t.payload.context.parliaments_to_do_list.ministry.includes('Agriculture'),
+    ),
+    false,
+  );
+});
+
+test('Parliament uses the recorded event duration for closed assurances', () => {
+  for (const [status, label] of [
+    ['FIMP', 'Fully implemented'], ['DROPPED', 'Dropped'], ['PIMP', 'Partly implemented'],
+  ]) {
+    const finding = {
+      methodology_code: 'P6',
+      anomaly_metrics: { recorded_status: status, days_elapsed: 997, fulfillment_days: 13 },
+    };
+    assert.equal(utilsMod.resolveFindingCardMetric(finding).value, `${label} · 13d`);
+    assert.equal(utilsMod.resolveFindingDrawerMetric(finding).value, `${label} · 13d`);
+    finding.anomaly_metrics.fulfillment_days = 0;
+    assert.equal(utilsMod.resolveFindingCardMetric(finding).value, `${label} · 0d`);
+  }
+});
+
+test('Parliament distinguishes register codes from incidental words and invalid counts', () => {
+  for (const status of ['suspended', 'not dropped', 'implementation note', 'proposed partial change']) {
+    assert.equal(utilsMod.formatAssuranceStatus(status).key, 'other');
+  }
+  const summary = visualsMod.p6NormalizeRecordedStatuses({
+    suspended: 1, 'not dropped': 3, 'implementation note': 2, 'proposed partial change': 1,
+    PIMP: 1, FIMP: 4, DRP: 2, pending: 1.5, P: 7, completed: true,
+  });
+  assert.deepEqual(summary, { pending: 7, partly: 1, fulfilled: 4, dropped: 2, other: 7, total: 21 });
+  const metrics = utilsMod.extractAssuranceMetrics({
+    recorded_status: 'pending', days_elapsed: -2, fulfillment_days: 3.5, extensions_count: '0x05',
+  });
+  assert.equal(metrics.daysElapsed, null);
+  assert.equal(metrics.fulfillmentDays, null);
+  assert.equal(metrics.extensionsCount, null);
+});

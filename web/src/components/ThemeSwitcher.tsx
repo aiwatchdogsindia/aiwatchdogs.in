@@ -32,7 +32,7 @@ export function ThemeSwitcher() {
   };
 
   return (
-    <div className="switcher" role="radiogroup" aria-label="Theme">
+    <div className="theme-switcher" role="radiogroup" aria-label="Theme">
       {THEME_SWITCHER_OPTIONS.map(({ value, label, Icon }, index) => {
         const active = preference === value;
         return (
@@ -44,13 +44,14 @@ export function ThemeSwitcher() {
             type="button"
             role="radio"
             aria-checked={active}
+            aria-label={label}
+            title={label}
             tabIndex={active ? 0 : -1}
-            className="switcher-option"
+            className={`theme-switcher-option${active ? ' is-active' : ''}`}
             onClick={() => setThemePreference(value)}
             onKeyDown={(e) => handleKeyDown(e, index)}
           >
-            <Icon size={16} aria-hidden="true" />
-            <span>{label}</span>
+            <Icon size={14} aria-hidden="true" />
           </button>
         );
       })}
