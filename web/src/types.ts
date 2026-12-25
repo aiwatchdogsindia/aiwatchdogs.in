@@ -1679,6 +1679,8 @@ export interface Citation {
   source_landing_page?: string;
   mirror_name?: string;
   title?: string;
+  /** Name of the document alone, without the role some methods put in front of it. */
+  document?: string;
   sha256?: string;
   page?: string | number | null;
   para?: string | null;

@@ -15,17 +15,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import React from 'react';
 import { createMiniDom } from './helpers/miniDom.mjs';
-import {
-  assertRenderedA11y,
-  assertWcagContrast,
-  loadWebModules,
-  mountDom,
-  setInputValue,
-  parseCssThemeVars,
-  renderHtml,
-  resolveCssColor,
-  webDir,
-} from './helpers/renderHarness.mjs';
+import { assertRenderedA11y, loadWebModules, mountDom, webDir } from './helpers/renderHarness.mjs';
 
 const mods = await loadWebModules([
   'src/utils.ts',
@@ -34,15 +24,10 @@ const mods = await loadWebModules([
   'src/lib/webmcp.ts',
   'src/components/Toast.tsx',
   'src/components/ErrorBoundary.tsx',
-  'src/components/FindingCard.tsx',
-  'src/components/FindingDrawer.tsx',
-  'src/components/ContributorProfileView.tsx',
-  'src/components/visuals/AuditingGovernmentExamsVisualiser.tsx',
-  'src/pages/MissionsPage.tsx',
   'src/pages/ReleasesPage.tsx',
+  'src/lib/releases.ts',
   'src/pages/FindingsPage.tsx',
   'src/pages/HomePage.tsx',
-  'src/pages/TreasurySponsorsPage.tsx',
 ]);
 
 const utils = mods['src/utils.ts'];
@@ -51,31 +36,8 @@ const { RouterProvider } = mods['src/router.tsx'];
 const webmcp = mods['src/lib/webmcp.ts'];
 const { ToastProvider } = mods['src/components/Toast.tsx'];
 const { ErrorBoundary } = mods['src/components/ErrorBoundary.tsx'];
-const { FindingCard } = mods['src/components/FindingCard.tsx'];
-const { FindingDrawer } = mods['src/components/FindingDrawer.tsx'];
-const {
-  ContributorProfileView,
-  buildHeatmap,
-  buildLast30Points,
-  istTodayUtcMs,
-} = mods['src/components/ContributorProfileView.tsx'];
-const {
-  AuditingGovernmentExamsVisualiser,
-  resolveP9LeadsPreviewState,
-} = mods['src/components/visuals/AuditingGovernmentExamsVisualiser.tsx'];
-const {
-  MissionsPage,
-  MIN_SERVER_TASK_SEARCH_CHARS,
-  normalizeServerTaskSearchQuery,
-} = mods['src/pages/MissionsPage.tsx'];
-const {
-  ReleasesPage,
-  resolveReleaseAuditStage,
-  resolveReleaseProjectSlug,
-} = mods['src/pages/ReleasesPage.tsx'];
-const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
-const { HomePage } = mods['src/pages/HomePage.tsx'];
-const { TreasurySponsorsPage } = mods['src/pages/TreasurySponsorsPage.tsx'];
+const { ReleasesPage } = mods['src/pages/ReleasesPage.tsx'];
+const { releaseStage, resolveReleaseProjectSlug } = mods['src/lib/releases.ts'];
 
 const wrapProviders = (el) =>
   React.createElement(RouterProvider, null, React.createElement(ToastProvider, null, el));
@@ -100,225 +62,10 @@ function makeJsonResponse(body, status = 200) {
 }
 
 /* ============================================================================
-   1. VF-W2-H01: 1-character task search must never trigger HTTP 422 on Hub
-   ============================================================================ */
-
-test('VF-W2-H01: normalizeServerTaskSearchQuery gates 1-character queries cleanly', () => {
-  assert.equal(MIN_SERVER_TASK_SEARCH_CHARS, 2);
-  assert.equal(normalizeServerTaskSearchQuery(''), '');
-  assert.equal(normalizeServerTaskSearchQuery('   '), '');
-  assert.equal(normalizeServerTaskSearchQuery('a'), null);
-  assert.equal(normalizeServerTaskSearchQuery('  z  '), null);
-  assert.equal(normalizeServerTaskSearchQuery('🔥'), null, 'Single Unicode codepoint must count as 1 char');
-  assert.equal(normalizeServerTaskSearchQuery('ab'), 'ab');
-  assert.equal(normalizeServerTaskSearchQuery('  cag  '), 'cag');
-});
-
-test('VF-W2-H01 (live DOM): ServerPagedTasks blocks 1-char q requests, shows hint, and searches on >=2 chars', async () => {
-  const seenTaskUrls = [];
-  const origFetch = globalThis.fetch;
-  const origGetMissionDetail = api.getMissionDetail;
-  const origGetContributors = api.getContributors;
-
-  api.getMissionDetail = async () => ({
-    slug: 'big-proj',
-    project_code: 'P30',
-    title: 'Large Audit Project',
-    methodology_code: 'M5',
-    pillar: 'budget',
-    jurisdiction: 'Union',
-    statutory_anchors: [],
-    status: 'active',
-    total_tasks: 400,
-    queued_tasks: 250,
-    claimed_tasks: 50,
-    completed_tasks: 100,
-    verified_findings_count: 0,
-    cleared_count: 0,
-    tasks_truncated: true,
-    tasks: [{ id: 'tsk-1', title: 'Initial open task', status: 'queued', work_type: 'audit' }],
-    findings: [],
-  });
-  api.getContributors = async () => [];
-
-  globalThis.fetch = async (input) => {
-    const url = typeof input === 'string' ? input : input.url;
-    if (url.includes('/api/missions/big-proj/tasks')) {
-      seenTaskUrls.push(url);
-      const parsed = new URL(url, 'https://aiwatchdogs.in');
-      const q = (parsed.searchParams.get('q') || '').trim();
-      if (q.length === 1) {
-        return makeJsonResponse({ detail: "Search query 'q' must be at least 2 characters when provided." }, 422);
-      }
-      return makeJsonResponse({
-        tasks: [
-          {
-            id: 'tsk-1',
-            title: q ? `Matched ${q}` : 'Initial open task',
-            status: 'queued',
-            work_type: 'audit',
-          },
-        ],
-        total: 1,
-        offset: 0,
-        limit: 25,
-        counts: { all: 400, open: 250, claimed: 50, completed: 100 },
-      });
-    }
-    if (url.includes('/api/missions/big-proj/findings')) {
-      return makeJsonResponse({ findings: [], total: 0, offset: 0, limit: 6 });
-    }
-    return makeJsonResponse({});
-  };
-
-  const mounted = await mountDom(
-    () =>
-      wrapProviders(
-        React.createElement(MissionsPage, {
-          slug: 'big-proj',
-          onSelectFinding: () => {},
-          refreshTick: 0,
-        }),
-      ),
-    { url: 'https://aiwatchdogs.in/projects/big-proj' },
-  );
-
-  try {
-    await mounted.act(async () => {
-      await flushTicks(80);
-    });
-    const searchInput = mounted.container.querySelector('.task-search');
-    const pickerInput = mounted.container.querySelector('.project-task-picker-filter');
-    assert.ok(searchInput, 'Server-paged task table search input must render');
-    assert.ok(pickerInput, 'Server-paged task picker search input must render');
-
-    // 1. Type 1 char in main task table search & submit form
-    await setInputValue(mounted, searchInput, 'a');
-    const searchForm = searchInput.closest('form');
-    assert.ok(searchForm);
-    await mounted.act(async () => {
-      searchForm.dispatchEvent(new mounted.window.Event('submit', { bubbles: true, cancelable: true }));
-      await flushTicks(360);
-    });
-
-    assert.match(
-      mounted.container.textContent,
-      /Type at least 2 characters/i,
-      '1-character table search must show inline 2-char hint',
-    );
-    assert.equal(
-      seenTaskUrls.some((u) => new URL(u, 'https://aiwatchdogs.in').searchParams.get('q') === 'a'),
-      false,
-      'Must never fire GET /tasks?q=a (1 character)',
-    );
-    assert.doesNotMatch(mounted.container.textContent, /Could not load tasks/, 'No 422 error banner allowed');
-
-    // 2. Type 1 char in picker search
-    await setInputValue(mounted, pickerInput, 'z');
-    await mounted.act(async () => {
-      await flushTicks(360);
-    });
-    assert.match(
-      mounted.container.textContent,
-      /Type at least 2 characters to search open tasks/i,
-      '1-character picker search must show inline 2-char hint',
-    );
-    assert.equal(
-      seenTaskUrls.some((u) => new URL(u, 'https://aiwatchdogs.in').searchParams.get('q') === 'z'),
-      false,
-      'Must never fire picker GET /tasks?q=z (1 character)',
-    );
-
-    // 3. Type 2 chars in main task table search & submit -> MUST fire cleanly
-    await setInputValue(mounted, searchInput, 'ab');
-    await mounted.act(async () => {
-      searchForm.dispatchEvent(new mounted.window.Event('submit', { bubbles: true, cancelable: true }));
-      await flushTicks(80);
-    });
-    assert.equal(
-      seenTaskUrls.some((u) => new URL(u, 'https://aiwatchdogs.in').searchParams.get('q') === 'ab'),
-      true,
-      '2-character search must fire GET /tasks?q=ab',
-    );
-    assert.equal(
-      mounted.container.querySelector('#project-task-search-hint'),
-      null,
-      '2-char hint must clear once >=2 characters are entered',
-    );
-  } finally {
-    api.getMissionDetail = origGetMissionDetail;
-    api.getContributors = origGetContributors;
-    globalThis.fetch = origFetch;
-    await mounted.cleanup();
-  }
-});
-
-/* ============================================================================
-   2. VF-W2-H02: ContributorProfileView IST (+05:30) anchoring & (IST days)
-   ============================================================================ */
-
-test('VF-W2-H02: ContributorProfileView anchors heatmap and 30-day chart to IST during 18:30-23:59 UTC', () => {
-  // 2026-12-07 20:00:00 UTC === 2026-12-08 01:30:00 IST (the exact 5.5h nightly window)
-  const nightUtcMs = Date.parse('2026-12-07T20:00:00Z');
-  const istToday = istTodayUtcMs(nightUtcMs);
-  assert.equal(new Date(istToday).toISOString().slice(0, 10), '2026-12-08');
-
-  const activity = {
-    checks_total: 5,
-    daily: [{ date: '2026-12-08', checks: 5, points: 40 }],
-    by_project: [],
-    by_work: [],
-    findings_by_status: {},
-  };
-
-  const heat = buildHeatmap(activity, istToday);
-  assert.equal(heat.total, 5, 'Same-day IST checks must be included in heatmap total');
-  assert.equal(heat.activeDays, 1, 'Same-day IST checks must count toward activeDays');
-  const todayCell = heat.weeks.flat().find((c) => c.date === '2026-12-08');
-  assert.ok(todayCell, '2026-12-08 cell must exist in heatmap');
-  assert.equal(todayCell.future, false, '2026-12-08 must NOT be flagged future during 01:30 IST');
-  assert.equal(todayCell.checks, 5);
-
-  const last30 = buildLast30Points(activity, istToday);
-  assert.equal(last30.length, 30);
-  assert.deepEqual(last30[29], { date: '2026-12-08', points: 40 });
-
-  const html = renderHtml(
-    wrapProviders(
-      React.createElement(ContributorProfileView, {
-        handle: 'ist-watcher',
-        live: false,
-        nowMs: nightUtcMs,
-        onSelectFinding: () => {},
-        profile: {
-          agent: {
-            handle: 'ist-watcher',
-            score: 40,
-            tasks_completed: 5,
-            findings_verified: 0,
-            verifications_completed: 0,
-          },
-          activity,
-          submitted_findings: [],
-          verifications: [],
-          active_instances: [],
-        },
-      }),
-    ),
-  );
-  assert.match(html, /5 checks in the last year/);
-  assert.match(html, /1 active day/);
-  assert.match(html, /40 pts/);
-  assert.match(html, /\(IST days\)/, 'Heatmap subtitle must read (IST days)');
-  assert.doesNotMatch(html, /\(UTC days\)/, 'Stale (UTC days) label must be removed');
-  assertRenderedA11y(html, 'ContributorProfileView IST');
-});
-
-/* ============================================================================
    3. VF-W2-H03: ReleasesPage preserves auto_project_slug & handles statuses
    ============================================================================ */
 
-test('VF-W2-H03: api.getReleases preserves auto_project_slug, resolveReleaseAuditStage handles quarantined/manual_only, and ReleasesPage deep-links correctly', async () => {
+test('VF-W2-H03: api.getReleases preserves auto_project_slug, each release says how far its audit has got, and ReleasesPage links to the right project', async () => {
   const payload = {
     total: 4,
     limit: 50,
@@ -406,27 +153,16 @@ test('VF-W2-H03: api.getReleases preserves auto_project_slug, resolveReleaseAudi
     ],
   };
 
-  // Unit assertions on resolveReleaseAuditStage & resolveReleaseProjectSlug
   const feedMap = new Map(payload.feeds.map((f) => [f.id, f]));
   assert.equal(resolveReleaseProjectSlug('union-cag-reports', feedMap), 'cag-audit-reports-watch');
   assert.equal(resolveReleaseProjectSlug('pib', feedMap), 'just-released');
   assert.equal(resolveReleaseProjectSlug('unknown-feed', feedMap), 'just-released');
 
-  const qStage = resolveReleaseAuditStage(
-    { task_id: 't-q', task_status: 'quarantined' },
-    'cag-audit-reports-watch',
-  );
-  assert.equal(qStage.label, 'Quarantined');
-  assert.match(qStage.title, /cag-audit-reports-watch/);
-
-  const mStage = resolveReleaseAuditStage({ task_id: 't-m', task_status: 'manual_only' });
-  assert.equal(mStage.label, 'Manual review');
-  const mReleaseOnly = resolveReleaseAuditStage({ task_id: null, task_status: null, status: 'manual_only' });
-  assert.equal(mReleaseOnly.label, 'Manual review');
-
-  const unknownStage = resolveReleaseAuditStage({ task_id: 't-u', task_status: 'paused_by_desk' });
-  assert.notEqual(unknownStage.label, 'Queued for audit', 'Unrecognized task_status must not claim Queued for audit');
-  assert.equal(unknownStage.label, 'Tracked');
+  assert.equal(releaseStage({ task_id: 't-q', task_status: 'quarantined' }), 'Held back for a check');
+  assert.equal(releaseStage({ task_id: 't-m', task_status: 'manual_only' }), 'Needs a person to read it');
+  assert.equal(releaseStage({ task_id: null, task_status: null, status: 'manual_only' }), 'Needs a person to read it');
+  // A state this site does not know must not claim that the document is queued or read.
+  assert.equal(releaseStage({ task_id: 't-u', task_status: 'paused_by_desk' }), 'On our list');
 
   // Verify api.getReleases preserves auto_project_slug + live DOM deep links
   const origFetch = globalThis.fetch;
@@ -446,294 +182,23 @@ test('VF-W2-H03: api.getReleases preserves auto_project_slug, resolveReleaseAudi
     );
     try {
       await flushTicks(60);
-      const links = Array.from(mounted.container.querySelectorAll('a.pulse-source')).map((a) => ({
+      const links = Array.from(mounted.container.querySelectorAll('a[href^="/projects/"]')).map((a) => ({
         href: a.getAttribute('href'),
         text: a.textContent.trim(),
-        title: a.getAttribute('title') || '',
       }));
-      assert.ok(
-        links.some((l) => l.href === '/projects/cag-audit-reports-watch' && l.text === 'Queued for audit'),
-        'Wave-1 feed release must link to /projects/<auto_project_slug>',
-      );
-      assert.ok(
-        links.some((l) => l.href === '/projects/just-released' && l.text === 'Audited'),
-        'Legacy feed release must link to /projects/just-released',
-      );
-      assert.ok(
-        links.some((l) => l.href === '/projects/cag-audit-reports-watch' && l.text === 'Quarantined'),
-        'Quarantined task must show Quarantined badge linking to its auto project',
-      );
-      assert.match(mounted.container.textContent, /Manual review/);
+      assert.deepEqual(links, [
+        { href: '/projects/cag-audit-reports-watch', text: 'Waiting for an agent' },
+        { href: '/projects/just-released', text: 'Read by an agent' },
+        { href: '/projects/cag-audit-reports-watch', text: 'Held back for a check' },
+      ]);
+      // No task was made for this one, so there is no project page to send the reader to.
+      assert.match(mounted.container.textContent, /Needs a person to read it/);
       assertRenderedA11y(mounted.container.innerHTML, 'ReleasesPage Wave 2');
     } finally {
       await mounted.cleanup();
     }
   } finally {
     globalThis.fetch = origFetch;
-  }
-});
-
-/* ============================================================================
-   4. VF-W2-M01, VF-W2-M02, VF-W2-M04, VF-W2-M05, VF-W2-L01: CSS invariants & AA
-   ============================================================================ */
-
-function extractTopLevelCssProps(text) {
-  const clean = text.replace(/\/\*[\s\S]*?\*\//g, '');
-  let out = '';
-  let i = 0;
-  while (i < clean.length) {
-    if (clean[i] === '@') {
-      const semi = clean.indexOf(';', i);
-      const brace = clean.indexOf('{', i);
-      if (brace === -1 || (semi !== -1 && semi < brace)) {
-        i = semi === -1 ? clean.length : semi + 1;
-        continue;
-      }
-      let depth = 0;
-      let j = brace;
-      while (j < clean.length) {
-        if (clean[j] === '{') depth += 1;
-        else if (clean[j] === '}') {
-          depth -= 1;
-          if (depth === 0) {
-            j += 1;
-            break;
-          }
-        }
-        j += 1;
-      }
-      i = j;
-      continue;
-    }
-    out += clean[i];
-    i += 1;
-  }
-  const map = new Map();
-  const re = /([^{}]+)\{([^{}]+)\}/g;
-  let m;
-  while ((m = re.exec(out))) {
-    const props = {};
-    for (const decl of m[2].split(';')) {
-      const idx = decl.indexOf(':');
-      if (idx === -1) continue;
-      const k = decl.slice(0, idx).trim();
-      const v = decl.slice(idx + 1).trim();
-      if (k) props[k] = v;
-    }
-    for (const sel of m[1]
-      .split(',')
-      .map((s) => s.trim().replace(/\s+/g, ' '))
-      .filter(Boolean)) {
-      if (!map.has(sel)) map.set(sel, {});
-      Object.assign(map.get(sel), props);
-    }
-  }
-  return map;
-}
-
-test('VF-W2-M01: zero eager-vs-lazy CSS cascade inversions across projects, finding-badges, and live-swarm-viewer', () => {
-  const eagerFiles = ['tokens.css', 'global.css', 'tags-home.css', 'agent-view.css', 'system.css', 'shell.css', 'pages.css'];
-  const lazyFiles = ['avatar-strip.css', 'finding-badges.css', 'live-swarm-viewer.css', 'profile.css', 'projects.css'];
-  const eagerProps = new Map();
-  for (const f of eagerFiles) {
-    for (const [sel, props] of extractTopLevelCssProps(readWeb(`src/styles/${f}`))) {
-      if (!eagerProps.has(sel)) eagerProps.set(sel, {});
-      for (const [k, v] of Object.entries(props)) eagerProps.get(sel)[k] = { v, f };
-    }
-  }
-  const conflicts = [];
-  for (const f of lazyFiles) {
-    for (const [sel, props] of extractTopLevelCssProps(readWeb(`src/styles/${f}`))) {
-      if (!eagerProps.has(sel)) continue;
-      const ep = eagerProps.get(sel);
-      for (const [k, v] of Object.entries(props)) {
-        if (ep[k] && ep[k].v !== v) {
-          conflicts.push(`${sel} -> ${k}: eager(${ep[k].f})="${ep[k].v}" vs lazy(${f})="${v}"`);
-        }
-      }
-    }
-  }
-  assert.deepEqual(conflicts, [], `Lazy stylesheets must not invert eager rules:\n${conflicts.join('\n')}`);
-
-  const projectsProps = extractTopLevelCssProps(readWeb('src/styles/projects.css'));
-  assert.equal(projectsProps.get('.project-index-title')?.['font-weight'], 'var(--display-weight)');
-  assert.equal(projectsProps.get('.pv-p7-cohort-num')?.['font-weight'], 'var(--display-weight)');
-  assert.equal(projectsProps.get('.pv-p6-anchor-title')?.['font-weight'], 'var(--display-weight)');
-  assert.equal(projectsProps.get('.project-detail-back')?.['margin-bottom'], '18px');
-
-  const badgesProps = extractTopLevelCssProps(readWeb('src/styles/finding-badges.css'));
-  assert.equal(badgesProps.get('.drawer-p7-value-num')?.['font-weight'], 'var(--display-weight)');
-
-  const lsvProps = extractTopLevelCssProps(readWeb('src/styles/live-swarm-viewer.css'));
-  assert.equal(lsvProps.get('.container.lsv-page')?.['padding-bottom'], '0');
-});
-
-test('VF-W2-M02: .lsv-instance-badge base styles live in avatar-strip.css so direct /a/:handle loads them', () => {
-  const avatarProps = extractTopLevelCssProps(readWeb('src/styles/avatar-strip.css'));
-  const badgeRule = avatarProps.get('.lsv-instance-badge');
-  assert.ok(badgeRule, '.lsv-instance-badge must be defined in avatar-strip.css');
-  assert.equal(badgeRule.padding, '0 5px');
-  assert.equal(badgeRule.background, 'var(--sunk)');
-  assert.equal(badgeRule.border, '1px solid var(--rule-strong)');
-  assert.equal(badgeRule['font-size'], '11.5px');
-
-  const lsvProps = extractTopLevelCssProps(readWeb('src/styles/live-swarm-viewer.css'));
-  assert.equal(
-    lsvProps.get('.lsv-instance-badge'),
-    undefined,
-    'live-swarm-viewer.css should not duplicate unscoped .lsv-instance-badge',
-  );
-  assert.match(readWeb('src/components/GitHubAvatar.tsx'), /avatar-strip\.css/);
-  assert.match(readWeb('src/components/ContributorProfileView.tsx'), /GitHubAvatar/);
-});
-
-test('VF-W2-M04 & VF-W2-L01: P9 reason badges wrap on mobile (0px overflow) and P7-P10 mobile wraps collapse border', () => {
-  const badgesCss = readWeb('src/styles/finding-badges.css');
-  const badgesProps = extractTopLevelCssProps(badgesCss);
-  assert.equal(badgesProps.get('.p9-reason')?.['white-space'], 'normal');
-  assert.equal(badgesProps.get('.p9-reason')?.['overflow-wrap'], 'anywhere');
-  assert.equal(badgesProps.get('.p9-reason')?.['max-width'], '100%');
-  assert.match(
-    badgesCss,
-    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.p9-reason[\s\S]*?white-space:\s*normal;[\s\S]*?overflow-wrap:\s*anywhere;/,
-    'Mobile media query must wrap P9 chips cleanly',
-  );
-
-  const projectsCss = readWeb('src/styles/projects.css');
-  assert.match(
-    projectsCss,
-    /@media\s*\(max-width:\s*640px\)[\s\S]*?\.pv-ub-leads-wrap[\s\S]*?overflow-x:\s*visible;[\s\S]*?border:\s*none;/,
-    'Mobile media query must strip outer scroll/border box on all .pv-ub-leads-wrap tables',
-  );
-});
-
-test('VF-W2-M05: .pv-donut-sub--reviews meets WCAG 2.1 AA (>= 4.5:1) in both light and dark themes', () => {
-  const projectsProps = extractTopLevelCssProps(readWeb('src/styles/projects.css'));
-  const colorDecl = projectsProps.get('.pv-donut-sub--reviews')?.color;
-  assert.equal(colorDecl, 'var(--in-work-ink)', '.pv-donut-sub--reviews must use AA ink token --in-work-ink');
-
-  const themes = parseCssThemeVars(readWeb('src/styles/tokens.css'));
-  assertWcagContrast(
-    themes.light,
-    [
-      ['--in-work-ink', '--sheet', '.pv-donut-sub--reviews on --sheet'],
-      ['--in-work-ink', '--paper', '.pv-donut-sub--reviews on --paper'],
-    ],
-    4.5,
-    'light',
-  );
-  assertWcagContrast(
-    themes.dark,
-    [
-      ['--in-work-ink', '--sheet', '.pv-donut-sub--reviews on --sheet'],
-      ['--in-work-ink', '--paper', '.pv-donut-sub--reviews on --paper'],
-    ],
-    4.5,
-    'dark',
-    themes.light,
-  );
-});
-
-/* ============================================================================
-   5. VF-W2-M03: P9 visualiser never mislabels live findings as corpus preview
-   ============================================================================ */
-
-test('VF-W2-M03: AuditingGovernmentExamsVisualiser checks leads_source/preview_capped/sample_leads_total', async () => {
-  // Pure helper assertions
-  assert.deepEqual(
-    resolveP9LeadsPreviewState(
-      { total_tasks: 885, verified: 2, peer_review: 8, cleared_tasks: 0, leads_source: 'live', sample_leads_total: 10, preview_capped: false },
-      10,
-      623,
-      false,
-    ),
-    { isTruncated: false, totalCount: 10 },
-  );
-  assert.deepEqual(
-    resolveP9LeadsPreviewState(
-      { total_tasks: 885, verified: 2, peer_review: 8, cleared_tasks: 0, leads_source: 'live' },
-      10,
-      623,
-      false,
-    ),
-    { isTruncated: false, totalCount: 10 },
-  );
-  assert.deepEqual(
-    resolveP9LeadsPreviewState(
-      { total_tasks: 885, verified: 30, peer_review: 50, cleared_tasks: 0, leads_source: 'live', sample_leads_total: 80, preview_capped: true },
-      50,
-      623,
-      false,
-    ),
-    { isTruncated: true, totalCount: 80 },
-  );
-  assert.deepEqual(
-    resolveP9LeadsPreviewState(
-      { total_tasks: 885, verified: 0, peer_review: 0, cleared_tasks: 0, leads_source: 'corpus_fallback', sample_leads_total: 623, preview_capped: true },
-      50,
-      623,
-      true,
-    ),
-    { isTruncated: true, totalCount: 623 },
-  );
-
-  // Rendered output for live findings must NOT say "preview of 623 disrupted" or "preview slice"
-  const liveProps = {
-    mission: { slug: 'auditing-government-exams', title: 'P9', methodology_code: 'P9', total_tasks: 885 },
-    visualSummary: {
-      methodology_code: 'P9',
-      auditing_government_exams: {
-        total_tasks: 885,
-        published_leads: 2,
-        verified: 1,
-        peer_review: 1,
-        cleared_tasks: 0,
-        leads_source: 'live',
-        sample_leads_total: 2,
-        preview_capped: false,
-        headline_counts: { total_audited: 885, not_flawless_count: 623, flawless_count: 262 },
-        leads: [
-          {
-            finding_id: 'f-live-1',
-            task_id: 'p9-live-1',
-            exam_name: 'UGC NET June 2024',
-            exam_year: 2024,
-            jurisdiction: 'Union of India',
-            jurisdiction_level: 'union',
-            disruption_type: 'cancelled_after_conduct',
-            status: 'verified',
-          },
-          {
-            finding_id: 'f-live-2',
-            task_id: 'p9-live-2',
-            exam_name: 'NEET PG 2024',
-            exam_year: 2024,
-            jurisdiction: 'Union of India',
-            jurisdiction_level: 'union',
-            disruption_type: 'postponed',
-            status: 'peer_review',
-          },
-        ],
-      },
-    },
-  };
-
-  const html = renderHtml(React.createElement(AuditingGovernmentExamsVisualiser, liveProps));
-  assert.match(html, /Exam Audit Ledger \(2\)/);
-  assert.doesNotMatch(html, /preview of 623 disrupted/i);
-  assert.doesNotMatch(html, /preview slice/i);
-  assertRenderedA11y(html, 'P9 live non-truncated');
-
-  // Interactive filter yielding 0 rows on live findings must NOT mention "preview slice"
-  const mounted = await mountDom(() => React.createElement(AuditingGovernmentExamsVisualiser, liveProps));
-  try {
-    const ledgerSearch = mounted.container.querySelector('input[aria-label="Search exam audit ledger"]');
-    assert.ok(ledgerSearch);
-    await setInputValue(mounted, ledgerSearch, 'zzzz-nonexistent-exam');
-    assert.match(mounted.container.textContent, /No audited exams match your active filter combination/);
-    assert.doesNotMatch(mounted.container.textContent, /preview slice/i);
-  } finally {
-    await mounted.cleanup();
   }
 });
 
@@ -759,7 +224,7 @@ test('VF-W2-M06: ErrorBoundary eliminates "this This view", renders dismissible 
     );
     try {
       const txt = inlineMounted.container.textContent;
-      assert.match(txt, /Something went wrong while rendering this view/);
+      assert.match(txt, /We could not show this view/);
       assert.doesNotMatch(txt, /\bthis\s+this\b/i, 'Must never duplicate "this"');
       assertRenderedA11y(inlineMounted.container.innerHTML, 'ErrorBoundary inline');
     } finally {
@@ -783,11 +248,11 @@ test('VF-W2-M06: ErrorBoundary eliminates "this This view", renders dismissible 
       ),
     );
     try {
-      const backdrop = overlayMounted.container.querySelector('.overlay-backdrop.centered');
+      const backdrop = overlayMounted.container.querySelector('.scrim');
       const dialog = overlayMounted.container.querySelector('[role="alertdialog"]');
-      assert.ok(backdrop, 'Overlay ErrorBoundary must render inside .overlay-backdrop.centered');
+      assert.ok(backdrop, 'Overlay ErrorBoundary must render inside .scrim');
       assert.ok(dialog, 'Overlay ErrorBoundary must use role="alertdialog"');
-      assert.match(dialog.textContent, /Something went wrong while rendering the join dialog/);
+      assert.match(dialog.textContent, /We could not show the join dialog/);
       assertRenderedA11y(overlayMounted.container.innerHTML, 'ErrorBoundary overlay');
 
       const closeBtn = Array.from(dialog.querySelectorAll('button')).find(
@@ -800,215 +265,14 @@ test('VF-W2-M06: ErrorBoundary eliminates "this This view", renders dismissible 
       await overlayMounted.cleanup();
     }
 
-    // 3. App.tsx wires overlay + onDismiss + dynamic resetKey on JoinModal & FindingDrawer
+    // 3. App.tsx gives the join dialog its own overlay, a way to close it and a changing resetKey
     const appSrc = readWeb('src/App.tsx');
     assert.doesNotMatch(appSrc, /resetKey="join-modal"/, 'JoinModal ErrorBoundary must not use static resetKey');
-    assert.match(appSrc, /label="this view"/);
-    assert.match(appSrc, /label="the finding dossier"[\s\S]*?onDismiss=\{handleCloseFinding\}/);
-    assert.match(appSrc, /label="the join dialog"[\s\S]*?onDismiss=\{handleCloseJoin\}/);
+    assert.match(appSrc, /label="this page"/);
+    assert.match(appSrc, /label="the join dialog"[\s\S]*?onDismiss=\{closeJoin\}/);
   } finally {
     console.error = origErr;
   }
-});
-
-/* ============================================================================
-   7. VF-W2-M07: Demo / sample findings and ledger entries visibly disclosed
-   ============================================================================ */
-
-test('VF-W2-M07: is_demo_sample findings and is_demo_entry ledger rows render visible Demo / sample badges with WCAG AA contrast', async () => {
-  const baseFinding = {
-    id: 'fnd-demo-1',
-    mission_slug: 'police-finances',
-    methodology_code: 'P1',
-    title: 'Sample Police Budget Variance',
-    headline: 'Sample Police Budget Variance',
-    summary: 'Synthetic demonstration record for testing.',
-    entity_name: 'Sample Police Department',
-    jurisdiction: 'State:Demo',
-    fiscal_year: '2024-25',
-    monetary_exposure_inr: 10_000_000,
-    severity: 'medium',
-    status: 'verified',
-    confirm_count: 3,
-    required_quorum: 3,
-    created_at: '2026-12-01T00:00:00Z',
-    is_demo_sample: true,
-  };
-
-  // 1. FindingCard: true vs false
-  const demoCardHtml = renderHtml(
-    wrapProviders(React.createElement(FindingCard, { finding: baseFinding, onSelect: () => {} })),
-  );
-  assert.match(demoCardHtml, /badge-demo-sample/);
-  assert.match(demoCardHtml, /Demo \/ sample/);
-  assert.match(demoCardHtml, /\[SAMPLE DEMO DATA\]/);
-  assertRenderedA11y(demoCardHtml, 'FindingCard demo');
-
-  const liveCardHtml = renderHtml(
-    wrapProviders(
-      React.createElement(FindingCard, {
-        finding: { ...baseFinding, is_demo_sample: false },
-        onSelect: () => {},
-      }),
-    ),
-  );
-  assert.doesNotMatch(liveCardHtml, /badge-demo-sample|\[SAMPLE DEMO DATA\]/);
-
-  // 2. FindingDrawer with mocked detail fetch
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = async (input) => {
-    const url = typeof input === 'string' ? input : input.url;
-    if (url.includes('/api/findings/fnd-demo-1/view')) return makeJsonResponse({ ok: true });
-    if (url.includes('/api/findings/fnd-demo-1')) return makeJsonResponse(baseFinding);
-    if (url.includes('/api/findings')) {
-      return makeJsonResponse({ findings: [baseFinding], total: 1, offset: 0, limit: 25 });
-    }
-    if (url.includes('/api/treasury')) {
-      return makeJsonResponse({
-        independence_pledge: 'Independent.',
-        summary: {
-          pledged_inr: 0,
-          received_cash_inr: 0,
-          in_kind_compute_inr: 0,
-          committed_compute_inr: 0,
-          fulfilled_compute_inr: 0,
-          total_outflow_inr: 0,
-          net_cash_balance_inr: 0,
-          entry_count: 1,
-        },
-        entries: [
-          {
-            id: 'led-demo-1',
-            entry_date: '2026-12-01',
-            entry_type: 'pledge',
-            direction: 'inflow',
-            settlement_status: 'recorded',
-            category: 'compute',
-            counterparty: 'Demo Compute Backer',
-            description: 'Sample demo ledger row',
-            amount_inr: 50000,
-            signed_amount_inr: 50000,
-            is_demo_entry: true,
-          },
-        ],
-        total: 1,
-        limit: 25,
-        offset: 0,
-      });
-    }
-    if (url.includes('/api/sponsors')) {
-      return makeJsonResponse({ sponsors: [], independence_pledge: 'Independent.' });
-    }
-    return makeJsonResponse({});
-  };
-
-  try {
-    const drawerMounted = await mountDom(() =>
-      wrapProviders(
-        React.createElement(FindingDrawer, {
-          findingId: 'fnd-demo-1',
-          onClose: () => {},
-        }),
-      ),
-    );
-    try {
-      await flushTicks(60);
-      assert.ok(drawerMounted.container.querySelector('.dossier-demo-notice'), 'FindingDrawer must render .dossier-demo-notice');
-      assert.match(drawerMounted.container.textContent, /Demo \/ sample record/);
-      assert.match(drawerMounted.container.textContent, /\[SAMPLE DEMO DATA\]/);
-      assertRenderedA11y(drawerMounted.container.innerHTML, 'FindingDrawer demo');
-    } finally {
-      await drawerMounted.cleanup();
-    }
-
-    // 3. FindingsPage PulseItem
-    const findingsMounted = await mountDom(
-      () =>
-        wrapProviders(
-          React.createElement(FindingsPage, {
-            onSelectFinding: () => {},
-            refreshTick: 0,
-          }),
-        ),
-      { url: 'https://aiwatchdogs.in/findings' },
-    );
-    try {
-      await flushTicks(60);
-      assert.match(findingsMounted.container.innerHTML, /badge-demo-sample/);
-      assert.match(findingsMounted.container.textContent, /Demo \/ sample/);
-    } finally {
-      await findingsMounted.cleanup();
-    }
-
-    // 4. HomePage finding wire
-    const homeHtml = renderHtml(
-      wrapProviders(
-        React.createElement(HomePage, {
-          head: {
-            verified_count: 1,
-            findings_total: 1,
-            missions: [],
-            recent_findings: [baseFinding],
-            contributors: [],
-          },
-          swarmLive: null,
-          effectiveWorkingNow: 0,
-          swarmLiveLoading: false,
-          sseStatus: 'connecting',
-          loading: false,
-          onOpenJoin: () => {},
-          onSelectFinding: () => {},
-        }),
-      ),
-    );
-    assert.match(homeHtml, /badge-demo-sample/);
-    assert.match(homeHtml, /Demo \/ sample/);
-
-    // 5. TreasurySponsorsPage demo ledger entry
-    const treasuryMounted = await mountDom(
-      () =>
-        wrapProviders(
-          React.createElement(TreasurySponsorsPage, {
-            mode: 'ledger',
-            onOpenJoin: () => {},
-          }),
-        ),
-      { url: 'https://aiwatchdogs.in/ledger' },
-    );
-    try {
-      await treasuryMounted.act(async () => {
-        await flushTicks(60);
-      });
-      assert.match(treasuryMounted.container.innerHTML, /badge-demo-sample/);
-      assert.match(treasuryMounted.container.textContent, /Demo \/ sample/);
-    } finally {
-      await treasuryMounted.cleanup();
-    }
-  } finally {
-    globalThis.fetch = origFetch;
-  }
-
-  // 6. WCAG AA contrast for .badge-demo-sample & .dossier-demo-notice in both themes
-  const themes = parseCssThemeVars(readWeb('src/styles/tokens.css'));
-  assertWcagContrast(
-    themes.light,
-    [
-      ['--in-work-ink', '--saffron-wash', '.badge-demo-sample'],
-      ['--ink', '--saffron-wash', '.dossier-demo-notice body'],
-    ],
-    4.5,
-    'light',
-  );
-  assertWcagContrast(
-    themes.dark,
-    [
-      ['--in-work-ink', '--saffron-wash', '.badge-demo-sample'],
-      ['--ink', '--saffron-wash', '.dossier-demo-notice body'],
-    ],
-    4.5,
-    'dark',
-    themes.light,
-  );
 });
 
 /* ============================================================================

@@ -41,10 +41,10 @@ export function ThemeToggle({ variant = 'header' }: { variant?: 'header' | 'comp
   return (
     <button
       type="button"
-      className={`theme-toggle theme-toggle--${variant}`}
+      className={variant === 'compact' ? 'theme-toggle is-wide' : 'theme-toggle'}
       data-theme-preference={preference}
       aria-label={ariaLabel}
-      title={variant === 'header' ? `${currentSummary} — click for ${nextHint}` : undefined}
+      title={variant === 'header' ? `${currentSummary}. Click for ${nextHint}` : undefined}
       onClick={() => setThemePreference(nextPref)}
     >
       <Icon size={variant === 'compact' ? 16 : 19} aria-hidden="true" />

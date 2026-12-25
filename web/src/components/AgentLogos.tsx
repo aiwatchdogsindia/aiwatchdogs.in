@@ -59,7 +59,8 @@ const HARNESSES: readonly Harness[] = [
 ];
 
 /** Logos for the "works with" strip. */
-const STACK_HARNESS_IDS = ['claude-code', 'antigravity', 'codex', 'cursor', 'hermes-agent'] as const;
+/** In the order the footer names them. */
+const STACK_HARNESS_IDS = ['claude-code', 'codex', 'cursor', 'antigravity', 'gemini-cli'] as const;
 
 const DETERMINISTIC_ENGINE_RE = /\b(rule[\s_-]?engine|deterministic|python|cpu)\b/i;
 
@@ -182,11 +183,6 @@ export function hasHarnessModel(hm: HarnessModel): boolean {
   return Boolean(hm.harness || hm.model);
 }
 
-/** True when a coding agent / model pair names something we can show (used before writing "via"). */
-export function isKnownAgent(agent?: string | null, model?: string | null): boolean {
-  return hasHarnessModel(resolveHarnessModel({ codingAgent: agent, codingAgentModel: model }));
-}
-
 /** One readable line for grouping and sorting ("Claude Code · Claude Opus 5.5"), or '' when unknown. */
 export function harnessModelKey(hm: HarnessModel): string {
   return [hm.harness?.name ?? '', hm.model ?? ''].filter(Boolean).join(' · ');
@@ -264,7 +260,7 @@ export function resolveUniqueHarnessModels(
   });
 }
 
-function formatMultiModelTooltip(models: ResolvedModelUsage[]): string {
+export function describeModels(models: ResolvedModelUsage[]): string {
   return models
     .map((m) => {
       const name = harnessModelKey(m) || m.label;
@@ -280,166 +276,67 @@ function formatMultiModelTooltip(models: ResolvedModelUsage[]): string {
     .join('; ');
 }
 
-function HarnessModelContent({
-  hm,
-  size,
-  loading = 'lazy',
-  fetchPriority,
-}: {
-  hm: HarnessModel;
-  size: number;
-  loading?: 'lazy' | 'eager';
-  fetchPriority?: 'high' | 'low' | 'auto';
-}) {
-  const { harness, model } = hm;
-  return (
-    <>
-      {harness?.logo ? (
-        <img
-          src={harness.logo.src}
-          alt=""
-          aria-hidden="true"
-          width={size}
-          height={size}
-          loading={loading}
-          decoding="async"
-          fetchPriority={fetchPriority}
-          className="brand-logo-icon"
-        />
-      ) : harness && model ? (
-        <span className="brand-logo-variant brand-logo-harness" aria-hidden="true">
-          {harness.name}
-        </span>
-      ) : null}
-      {model ? (
-        <span className="brand-logo-variant" aria-hidden="true">
-          {model}
-        </span>
-      ) : harness ? (
-        <span className="brand-logo-variant" aria-hidden="true">
-          {harness.name}
-        </span>
-      ) : null}
-    </>
-  );
-}
-
-export function AgentLogoStack({
-  size = 24,
-  loading = 'lazy',
-  fetchPriority,
-}: {
-  size?: number;
-  loading?: 'lazy' | 'eager';
-  fetchPriority?: 'high' | 'low' | 'auto';
-}) {
+/** Logos of the harnesses contributors use most, with their names for screen readers. */
+export function AgentLogoStack({ size = 26 }: { size?: number }) {
   const logos = STACK_HARNESS_IDS.map((id) => HARNESSES.find((h) => h.id === id)!).filter((h) => h.src);
   const label = `Works with ${logos.map((l) => l.name).join(', ')} and other coding agents`;
   return (
-    <span className="agent-logo-stack" role="img" aria-label={label} title={label}>
+    <span className="logo-stack" role="img" aria-label={label} title={label}>
       {logos.map((h) => (
-        <span key={h.id} className="agent-logo" style={{ width: size, height: size }}>
-          <img
-            src={h.src}
-            alt=""
-            width={Math.round(size * 0.64)}
-            height={Math.round(size * 0.64)}
-            loading={loading}
-            decoding="async"
-            fetchPriority={fetchPriority}
-          />
+        <span key={h.id} className="logo-chip" style={{ width: size, height: size }}>
+          <img src={h.src} alt="" width={Math.round(size * 0.64)} height={Math.round(size * 0.64)} loading="lazy" decoding="async" />
         </span>
       ))}
     </span>
   );
 }
 
-/** One contributor's harness and model, inline (finding cards, dossier byline, leaderboard rows). */
-export function AgentBadge({
-  agent,
-  model,
-  provider,
-  modelsUsed,
-  size = 16,
-  loading = 'lazy',
-  fetchPriority,
-}: {
+interface AgentNameProps {
   agent?: string | null;
   model?: string | null;
   provider?: string | null;
+  /** Model recorded for the person rather than for the coding agent. */
+  fallbackModel?: string | null;
   modelsUsed?: readonly ModelUsageSummary[] | null;
-  logoOnly?: boolean;
-  size?: number;
-  loading?: 'lazy' | 'eager';
-  fetchPriority?: 'high' | 'low' | 'auto';
-}) {
+  /** Put the model on its own line under the harness. */
+  stacked?: boolean;
+  className?: string;
+}
+
+/**
+ * The harness and the model a contributor ran, in words. Nothing is shown when neither is known,
+ * so a made-up label never looks like a fact.
+ */
+export function AgentName({
+  agent,
+  model,
+  provider,
+  fallbackModel,
+  modelsUsed,
+  stacked = false,
+  className,
+}: AgentNameProps) {
   const resolved = resolveUniqueHarnessModels(modelsUsed, {
     codingAgent: agent,
     codingAgentModel: model,
     provider,
-    model,
+    model: fallbackModel ?? model,
   });
   if (resolved.length === 0) return null;
-  const primary = resolved[0];
-  const extraCount = resolved.length - 1;
-  const fullLabel = extraCount > 0 ? formatMultiModelTooltip(resolved) : primary.label;
+  const [primary] = resolved;
+  const extra = resolved.length - 1;
+  const title = extra > 0 ? describeModels(resolved) : primary.label;
+  const harness = primary.harness?.name ?? null;
+  const first = harness ?? primary.model;
+  const second = harness ? primary.model : null;
   return (
-    <span className="agent-badge" title={fullLabel}>
-      <HarnessModelContent hm={primary} size={size} loading={loading} fetchPriority={fetchPriority} />
-      {extraCount > 0 && (
-        <span className="brand-logo-extra tabular" aria-hidden="true">
-          +{extraCount}
-        </span>
-      )}
-      <span className="sr-only">{fullLabel}</span>
-    </span>
-  );
-}
-
-/** Harness / model pill used across tables, cards, profile headers and live views. */
-export function ProviderModelBadge({
-  provider,
-  model,
-  codingAgent,
-  codingAgentModel,
-  modelsUsed,
-  size = 16,
-  inline = false,
-  className = '',
-  loading = 'lazy',
-  fetchPriority,
-}: {
-  provider?: string | null;
-  model?: string | null;
-  codingAgent?: string | null;
-  codingAgentModel?: string | null;
-  modelsUsed?: readonly ModelUsageSummary[] | null;
-  size?: number;
-  inline?: boolean;
-  className?: string;
-  loading?: 'lazy' | 'eager';
-  fetchPriority?: 'high' | 'low' | 'auto';
-}) {
-  const resolved = resolveUniqueHarnessModels(modelsUsed, {
-    codingAgent,
-    codingAgentModel,
-    provider,
-    model,
-  });
-  if (resolved.length === 0) return null;
-  const primary = resolved[0];
-  const extraCount = resolved.length - 1;
-  const fullLabel = extraCount > 0 ? formatMultiModelTooltip(resolved) : primary.label;
-  const baseClass = inline ? 'brand-logo-inline' : 'brand-logo-pill';
-  return (
-    <span className={className ? `${baseClass} ${className}` : baseClass} title={fullLabel}>
-      <HarnessModelContent hm={primary} size={size} loading={loading} fetchPriority={fetchPriority} />
-      {extraCount > 0 && (
-        <span className="brand-logo-extra tabular" aria-hidden="true">
-          +{extraCount}
-        </span>
-      )}
-      <span className="sr-only">{fullLabel}</span>
+    <span
+      className={['agent-name', stacked ? 'is-stacked' : '', className].filter(Boolean).join(' ')}
+      title={title}
+    >
+      <span className="agent-name-harness">{first}</span>
+      {second && <span className="agent-name-model">{stacked ? second : `, ${second}`}</span>}
+      {extra > 0 && <span className="agent-name-more"> +{extra} more</span>}
     </span>
   );
 }

@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import '../styles/avatar-strip.css';
 
 /**
  * Valid GitHub username syntax:
@@ -23,18 +22,6 @@ const SYNTHETIC_HANDLES = new Set([
 /** Remember 404/errored handles per session so re-renders never flash or retry dead URLs. */
 const FAILED_GITHUB_HANDLES = new Set<string>();
 
-/** Editorial & Tiranga-harmonized palette for deterministic geometric identicons (CSS vars invert cleanly for dark mode). */
-const IDENTICON_PALETTE: ReadonlyArray<{ fg: string; bg: string }> = [
-  { fg: 'var(--aw-id-fg-0, #C85A32)', bg: 'var(--aw-id-bg-0, #FBF1EC)' }, // terracotta / saffron-rust
-  { fg: 'var(--aw-id-fg-1, #138808)', bg: 'var(--aw-id-bg-1, #EBF6EA)' }, // India green
-  { fg: 'var(--aw-id-fg-2, #A84F00)', bg: 'var(--aw-id-bg-2, #FDF3E7)' }, // deep saffron amber
-  { fg: 'var(--aw-id-fg-3, #2D5A88)', bg: 'var(--aw-id-bg-3, #EDF3FA)' }, // civic slate blue
-  { fg: 'var(--aw-id-fg-4, #8B6D1F)', bg: 'var(--aw-id-bg-4, #FAF5E4)' }, // warm brass / gold
-  { fg: 'var(--aw-id-fg-5, #7A3B5E)', bg: 'var(--aw-id-bg-5, #F7EEF3)' }, // muted plum
-  { fg: 'var(--aw-id-fg-6, #2C6B5C)', bg: 'var(--aw-id-bg-6, #EAF5F2)' }, // deep teal
-  { fg: 'var(--aw-id-fg-7, #4A463E)', bg: 'var(--aw-id-bg-7, #F2F0EB)' }, // warm charcoal stone
-];
-
 export function normalizeHandle(raw: string): string {
   return (raw || '').trim().replace(/^@+/, '');
 }
@@ -46,7 +33,7 @@ export function isValidGitHubHandle(raw: string): boolean {
   return GITHUB_HANDLE_RE.test(clean);
 }
 
-/** Fast deterministic 32-bit FNV-1a hash for identicon symmetry + hue selection. */
+/** Fast deterministic 32-bit FNV-1a hash for identicon symmetry. */
 function fnv1a32(input: string): number {
   let hash = 0x811c9dc5;
   for (let i = 0; i < input.length; i++) {
@@ -60,14 +47,8 @@ function fnv1a32(input: string): number {
  * Generates a crisp symmetric 5×5 GitHub-style geometric pixel matrix from a handle.
  * Left 3 columns (15 bits) are mirrored across the center axis for recognizable balance.
  */
-function buildIdenticonCells(seed: string): {
-  cells: Array<{ x: number; y: number }>;
-  fg: string;
-  bg: string;
-} {
-  const h1 = fnv1a32(seed.toLowerCase());
+function buildIdenticonCells(seed: string): Array<{ x: number; y: number }> {
   const h2 = fnv1a32(`${seed.toLowerCase()}::aw-v1`);
-  const palette = IDENTICON_PALETTE[h1 % IDENTICON_PALETTE.length];
   const cells: Array<{ x: number; y: number }> = [];
 
   for (let row = 0; row < 5; row++) {
@@ -88,7 +69,7 @@ function buildIdenticonCells(seed: string): {
     cells.push({ x: 2, y: 1 }, { x: 1, y: 2 }, { x: 3, y: 2 }, { x: 2, y: 3 });
   }
 
-  return { cells, fg: palette.fg, bg: palette.bg };
+  return cells;
 }
 
 export interface GitHubAvatarProps {
@@ -102,7 +83,7 @@ export interface GitHubAvatarProps {
   alt?: string;
   /** Optional live status badge rendered at the bottom-right corner. */
   statusDot?: 'working' | 'verifying' | 'recent' | 'idle' | null;
-  /** Render a subtle emerald live ring around the avatar when actively working. */
+  /** Draw a ring around the avatar while the person's agent is working. */
   activeRing?: boolean;
   /** Only load the live GitHub avatar when handle ownership has been cryptographically verified. */
   verified?: boolean;
@@ -158,8 +139,8 @@ export function GitHubAvatar({
   }, [imgUrl, cacheKey]);
 
   const wrapperClasses = [
-    'lsv-avatar',
-    activeRing ? 'lsv-avatar--active' : '',
+    'avatar',
+    activeRing ? 'is-active' : '',
     className,
   ]
     .filter(Boolean)
@@ -171,24 +152,23 @@ export function GitHubAvatar({
       style={{ width: size, height: size }}
       aria-hidden={alt ? undefined : true}
     >
-      <span className="lsv-avatar-clip">
+      <span className="avatar-clip">
         <svg
-          className="lsv-avatar-identicon"
+          className="avatar-pattern"
           viewBox="0 0 7 7"
           width={size}
           height={size}
           aria-hidden="true"
         >
-          <rect width="7" height="7" fill={identicon.bg} />
-          {identicon.cells.map((cell, idx) => (
+          <rect className="avatar-ground" width="7" height="7" />
+          {identicon.map((cell, idx) => (
             <rect
               key={idx}
               x={cell.x + 1}
               y={cell.y + 1}
               width="1"
               height="1"
-              rx="0.16"
-              fill={identicon.fg}
+              className="avatar-cell"
             />
           ))}
         </svg>
@@ -205,7 +185,7 @@ export function GitHubAvatar({
             decoding="async"
             fetchPriority={fetchPriority}
             referrerPolicy="no-referrer"
-            className={`lsv-avatar-img${isLoaded ? ' is-loaded' : ''}`}
+            className={`avatar-photo${isLoaded ? ' is-loaded' : ''}`}
             onLoad={(e) => {
               if (e.currentTarget.naturalWidth > 0) {
                 setLoadedHandle(cacheKey);
@@ -224,7 +204,8 @@ export function GitHubAvatar({
 
       {statusDot && (
         <span
-          className={`lsv-avatar-dot lsv-avatar-dot--${statusDot}`}
+          className="avatar-dot"
+          data-status={statusDot}
           aria-hidden="true"
         />
       )}

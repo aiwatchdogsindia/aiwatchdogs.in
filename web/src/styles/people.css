@@ -1,0 +1,478 @@
+/* People: the list of everyone, and one person's page. */
+
+/* List ---------------------------------------------------------------------- */
+
+.people-head {
+  padding-block: clamp(24px, 3vw, 40px) 0;
+}
+
+.people-head .lede {
+  margin: 12px 0 6px;
+}
+
+.people-body {
+  padding-block: 26px var(--band);
+}
+
+.people-find {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 14px 40px;
+  margin-bottom: 14px;
+}
+
+.people-find .searchline {
+  flex: 0 1 300px;
+}
+
+.people-list.is-stale {
+  opacity: 0.55;
+}
+
+.people-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.people-table th,
+.people-table td {
+  padding: 8px 0 8px 24px;
+  border-bottom: 1px solid var(--rule);
+  font-weight: 400;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.people-table thead th {
+  padding-block: 8px 6px;
+  border-bottom: 2px solid var(--ink);
+  font-size: var(--fs-small);
+  font-weight: 600;
+  line-height: 1.2;
+  vertical-align: bottom;
+}
+
+.people-table .num {
+  text-align: right;
+}
+
+.people-table .people-place {
+  width: 2.6em;
+  padding-left: 0;
+  color: var(--ink-2);
+}
+
+.people-table tbody .people-points {
+  font-size: 1.1875rem;
+  font-weight: 600;
+  font-stretch: 90%;
+}
+
+.people-table .people-agent,
+.people-table .people-last {
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.people-table .people-last {
+  white-space: nowrap;
+}
+
+.person-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  color: var(--ink);
+  font-weight: 600;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+  text-decoration-color: transparent;
+}
+
+.person-link:hover {
+  text-decoration-color: currentColor;
+}
+
+.people-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 14px 0 6px;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.idle-people {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 0 24px;
+}
+
+.idle-people .person-link {
+  font-weight: 400;
+}
+
+@media (max-width: 1100px) {
+  .people-table .people-agent {
+    display: none;
+  }
+}
+
+/* On a phone each person becomes two lines: name and points, then the counts. */
+@media (max-width: 720px) {
+  .people-find .searchline {
+    flex: 1 1 100%;
+  }
+
+  .people-table,
+  .people-table tbody {
+    display: block;
+  }
+
+  .people-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .people-table tbody {
+    border-top: 2px solid var(--ink);
+  }
+
+  .people-table tbody tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 8px 0 10px;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .people-table tbody th,
+  .people-table tbody td {
+    padding: 0;
+    border: 0;
+  }
+
+  .people-table .people-place {
+    width: 34px;
+    text-align: left;
+  }
+
+  /* Place, name and points fill the first line exactly, so the counts start a second one. */
+  .people-table .people-name {
+    flex: 0 0 calc(100% - 34px - 5.6rem);
+    min-width: 0;
+  }
+
+  .people-table .people-points {
+    order: 1;
+    flex: 0 0 5.6rem;
+  }
+
+  .people-table tbody tr::after {
+    order: 2;
+    flex: 0 0 34px;
+    content: '';
+  }
+
+  .people-table td[data-unit] {
+    order: 3;
+    margin-right: 14px;
+    color: var(--ink-2);
+    font-size: var(--fs-small);
+  }
+
+  .people-table td[data-unit]::after {
+    content: ' ' attr(data-unit);
+  }
+
+  .people-table .people-last {
+    display: none;
+  }
+}
+
+/* One person ----------------------------------------------------------------- */
+
+.person-head {
+  padding-block: clamp(22px, 2.6vw, 36px) var(--band);
+}
+
+.person-head + section {
+  border-top: 1px solid var(--rule);
+}
+
+.person-intro {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 400px);
+  align-items: start;
+  gap: 28px clamp(32px, 7vw, 112px);
+}
+
+.person-title {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+.person-title h1 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.person-when {
+  margin-top: 16px;
+  font-size: var(--fs-lead);
+}
+
+.person-agents {
+  display: grid;
+  gap: 4px;
+  margin-top: 14px;
+}
+
+.person-agents li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 10px;
+}
+
+.person-agents img {
+  padding: 1px;
+  border-radius: 3px;
+  background: #fff;
+}
+
+.person-agents .quiet {
+  font-size: var(--fs-small);
+}
+
+.person-unconfirmed {
+  margin-top: 14px;
+  font-size: var(--fs-small);
+}
+
+.person-facts {
+  border-top: 2px solid var(--ink);
+}
+
+.person-facts dl > div:last-child {
+  border-bottom: 1px solid var(--rule);
+}
+
+.person-facts dl > div:first-child dd {
+  font-size: 1.75rem;
+  font-stretch: 86%;
+  line-height: 1;
+}
+
+/* Days worked. 31 cells on a wide page, then two rows of 16, then four of 8. */
+.muster + .muster {
+  margin-top: 22px;
+}
+
+.muster h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 14px;
+  margin-bottom: 8px;
+}
+
+.muster h3 .quiet {
+  font-size: var(--fs-small);
+  font-weight: 400;
+}
+
+.muster-days {
+  display: grid;
+  grid-template-columns: repeat(31, minmax(0, 1fr));
+  gap: 2px;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.muster-days li {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 48px;
+  border-radius: 3px;
+  color: var(--ink-2);
+  font-size: var(--fs-fine);
+  line-height: 1.2;
+}
+
+.muster-days strong {
+  font-size: 0.8125rem;
+  font-stretch: 86%;
+  letter-spacing: -0.01em;
+}
+
+.muster-days [data-level='0'] {
+  box-shadow: inset 0 0 0 1px var(--rule);
+}
+
+.muster-days li:not([data-level='0']) {
+  color: var(--ink);
+}
+
+.muster-days [data-level='1'] {
+  background: color-mix(in srgb, var(--bar) 14%, transparent);
+}
+
+.muster-days [data-level='2'] {
+  background: color-mix(in srgb, var(--bar) 23%, transparent);
+}
+
+.muster-days [data-level='3'] {
+  background: color-mix(in srgb, var(--bar) 33%, transparent);
+}
+
+.muster-days [data-level='4'] {
+  background: color-mix(in srgb, var(--bar) 44%, transparent);
+}
+
+@media (max-width: 1280px) {
+  .muster-days {
+    grid-template-columns: repeat(16, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 860px) {
+  .person-intro {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
+  .muster-days {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+
+  .person-title {
+    gap: 14px;
+  }
+
+  .person-title .avatar {
+    width: 56px !important;
+    height: 56px !important;
+  }
+}
+
+/* Checks and agents at work --------------------------------------------------- */
+
+.verdicts > li,
+.at-work > li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: 0 12px;
+  padding: 11px 0 10px;
+  border-top: 1px solid var(--rule);
+}
+
+.verdicts > li:last-child,
+.at-work > li:last-child {
+  border-bottom: 1px solid var(--rule);
+}
+
+.verdicts .tick,
+.verdicts .cross,
+.verdicts .slot {
+  width: 21px;
+  height: 21px;
+  margin-top: 2px;
+}
+
+.verdicts .meta,
+.at-work .meta {
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.verdict-title {
+  max-width: 62em;
+  line-height: 1.35;
+}
+
+.verdict-title a {
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration-color: transparent;
+}
+
+.verdict-title a:hover {
+  text-decoration-color: currentColor;
+}
+
+.is-against {
+  color: var(--red);
+  font-weight: 600;
+}
+
+.at-work > li {
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 0 14px;
+}
+
+.at-work > li > div:only-child {
+  grid-column: 1 / -1;
+}
+
+/* Live activity ----------------------------------------------------------------- */
+
+.live-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 400px);
+  align-items: end;
+  gap: 28px clamp(32px, 7vw, 112px);
+  padding-block: clamp(24px, 3vw, 40px) var(--band);
+}
+
+.live-head .lede {
+  margin-top: 14px;
+}
+
+.live-head + .band {
+  border-top: 1px solid var(--rule);
+}
+
+.live-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 48px clamp(40px, 5.5vw, 88px);
+}
+
+.live-body h2 {
+  margin-bottom: 14px;
+}
+
+.live-side {
+  display: grid;
+  gap: 48px;
+}
+
+.newcomer {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration-color: transparent;
+}
+
+.newcomer:hover {
+  text-decoration-color: currentColor;
+}
+
+@media (max-width: 960px) {
+  .live-head,
+  .live-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

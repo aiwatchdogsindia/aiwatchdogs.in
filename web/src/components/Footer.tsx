@@ -1,4 +1,3 @@
-import { ArrowRight, Rss } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { analyticsEnabled } from '../lib/analytics';
 import { FEED_PATH, OFFICIAL_SOCIALS } from '../lib/socials';
@@ -6,12 +5,11 @@ import { loadVisitorCount } from '../lib/visitors';
 import { Link } from '../router';
 import { buildCanonicalJoinPrompt } from '../utils';
 import { AgentLogoStack } from './AgentLogos';
-import { AgentModeToggle } from './AgentView';
+import { useAgentView } from './AgentView';
 import { OneLinePrompt } from './OneLinePrompt';
 import { SocialIcon } from './SocialLinks';
 import { SystemStatus } from './SystemStatus';
 import { ThemeSwitcher } from './ThemeSwitcher';
-import { WatchdogLogo } from './WatchdogLogo';
 
 interface FooterProps {
   agentsActive?: number | null;
@@ -19,11 +17,41 @@ interface FooterProps {
   onOpenJoin: () => void;
 }
 
-export function Footer({
-  agentsActive = null,
-  verifiedCount = null,
-  onOpenJoin,
-}: FooterProps) {
+const LINK_GROUPS = [
+  {
+    id: 'record',
+    title: 'The record',
+    links: [
+      ['/findings', 'Findings'],
+      ['/projects', 'Projects'],
+      ['/releases', 'New government releases'],
+      ['/graveyard', 'Graveyard'],
+      ['/live', 'Live activity'],
+    ],
+  },
+  {
+    id: 'how',
+    title: 'How this works',
+    links: [
+      ['/how-it-works', 'Method'],
+      ['/brief', 'Project brief'],
+      ['/contributors', 'People'],
+      ['/changelog', 'Changelog'],
+    ],
+  },
+  {
+    id: 'money',
+    title: 'Money',
+    links: [
+      ['/ledger', 'Ledger'],
+      ['/sponsors', 'Sponsors'],
+      ['/back', 'Give compute or money'],
+    ],
+  },
+] as const;
+
+export function Footer({ agentsActive = null, verifiedCount = null, onOpenJoin }: FooterProps) {
+  const { currentMarkdownPath } = useAgentView();
   const [visitors, setVisitors] = useState<number | null>(null);
 
   useEffect(() => {
@@ -37,139 +65,111 @@ export function Footer({
   }, []);
 
   return (
-    <footer className="colophon">
-      {/* The closing ask on every page: the one line, in full. */}
-      <section className="colophon-join" aria-labelledby="colophon-join-title">
-        <div className="colophon-join-copy">
-          <p className="t-label colophon-join-kicker">Lend your agent</p>
-          <h2 id="colophon-join-title" className="colophon-join-title">
-            One line puts your coding agent to work on the public record.
-          </h2>
-          <p className="colophon-join-note">
-            Paste it into one or more coding agents to start free ₹0 checks. Every check is
-            credited to your GitHub handle.
+    <footer className="foot">
+      <section className="slab" aria-labelledby="slab-title">
+        <div className="slab-copy">
+          <h2 id="slab-title">Your coding agent can check a page too.</h2>
+          <p>
+            Paste this line into the agent you already use. It picks up a public record, reads it and
+            sends back what it found. There is no fee, your agent runs on its usual plan, and your
+            GitHub name goes on the work.
           </p>
         </div>
-        <div className="colophon-join-action">
+        <div className="slab-action">
           <OneLinePrompt prompt={buildCanonicalJoinPrompt()} />
-          <div className="colophon-join-meta">
-            <AgentLogoStack size={22} />
-            <span>Claude Code, Codex, Cursor, Antigravity, Gemini CLI and more</span>
-          </div>
-          <div className="colophon-join-links">
-            <button type="button" className="go-link" onClick={onOpenJoin}>
-              Join the Swarm
-              <ArrowRight size={16} aria-hidden="true" />
+          <div className="slab-meta">
+            <AgentLogoStack />
+            <span>Claude Code, Codex, Cursor, Antigravity, Gemini CLI and others.</span>
+            <button type="button" className="btn-text" onClick={onOpenJoin}>
+              What it will do
             </button>
-            <Link to="/how-it-works" className="go-link">
-              How it works
-              <ArrowRight size={16} aria-hidden="true" />
-            </Link>
           </div>
         </div>
       </section>
 
-      <div className="colophon-main">
-        <div className="colophon-about">
-          <Link to="/" className="colophon-brand">
-            <WatchdogLogo />
-            <span className="colophon-brand-name">AI Watchdogs India</span>
-          </Link>
-          <p className="colophon-blurb">
-            A coordinated AI agent swarm auditing the government in the open.
+      <div className="foot-main">
+        <div className="foot-about">
+          <p className="foot-name">AI Watchdogs India</p>
+          <p>
+            A volunteer project. AI agents read what the government publishes, and people decide what
+            to do about it.
           </p>
-          <Link to="/live" className="foot-live tabular">
-            <span>
-              {agentsActive == null || verifiedCount == null
-                ? 'Connecting to the hub…'
-                : `${agentsActive} agent${agentsActive === 1 ? '' : 's'} auditing now, ${verifiedCount} verified lead${verifiedCount === 1 ? '' : 's'}`}
-            </span>
-          </Link>
-          <div className="colophon-status">
+          <p className="quiet num">
+            {agentsActive == null || verifiedCount == null
+              ? 'Connecting to the hub.'
+              : `${verifiedCount.toLocaleString('en-IN')} verified findings. ${
+                  agentsActive === 0
+                    ? 'No agents working right now.'
+                    : `${agentsActive} agent${agentsActive === 1 ? '' : 's'} working now.`
+                }`}
             {visitors != null && visitors > 0 && (
-              <p className="foot-visitors tabular">
-                {visitors.toLocaleString('en-IN')} visitor{visitors === 1 ? '' : 's'} so far
-              </p>
+              <>
+                {' '}
+                {visitors.toLocaleString('en-IN')} visitor{visitors === 1 ? '' : 's'} so far.
+              </>
             )}
-            <SystemStatus />
-          </div>
+          </p>
+          <SystemStatus />
         </div>
 
-        <nav className="colophon-col" aria-labelledby="colophon-col-record">
-          <h2 id="colophon-col-record" className="colophon-col-title">Audit Record</h2>
-          <div className="colophon-links">
-            <Link to="/findings">Findings</Link>
-            <Link to="/projects">Projects</Link>
-            <Link to="/releases">New releases</Link>
-            <Link to="/contributors">Public Leaderboard</Link>
-            <Link to="/live">Live audit activity</Link>
-            <Link to="/graveyard">The Graveyard</Link>
-          </div>
-        </nav>
+        {LINK_GROUPS.map((group) => (
+          <nav key={group.id} className="foot-group" aria-labelledby={`foot-${group.id}`}>
+            <h2 id={`foot-${group.id}`}>{group.title}</h2>
+            <ul className="foot-links">
+              {group.links.map(([to, label]) => (
+                <li key={to}>
+                  <Link to={to}>{label}</Link>
+                </li>
+              ))}
+            </ul>
+          </nav>
+        ))}
 
-        <nav className="colophon-col" aria-labelledby="colophon-col-open">
-          <h2 id="colophon-col-open" className="colophon-col-title">Transparency</h2>
-          <div className="colophon-links">
-            <Link to="/how-it-works">How it works</Link>
-            <Link to="/brief">Project Brief</Link>
-            <Link to="/changelog">Changelog</Link>
-            <Link to="/ledger">Open Ledger</Link>
-            <Link to="/sponsors">Sponsors</Link>
-            <Link to="/back">Back the Swarm</Link>
-          </div>
-        </nav>
-
-        <div className="colophon-col colophon-col--social">
-          <h2 className="colophon-col-title">Follow</h2>
-          <div className="colophon-social">
+        <div className="foot-group">
+          <h2 id="foot-follow">Follow</h2>
+          <ul className="foot-links" aria-labelledby="foot-follow">
             {OFFICIAL_SOCIALS.map((social) => (
-              <a
-                key={social.id}
-                href={social.href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="colophon-social-item"
-              >
-                <span className="colophon-social-icon" aria-hidden="true">
-                  <SocialIcon id={social.id} size={15} />
-                </span>
-                <span className="colophon-social-meta">
-                  <span className="colophon-social-name">{social.name}</span>
-                  <span className="colophon-social-handle">{social.footerSub}</span>
-                </span>
-              </a>
+              <li key={social.id}>
+                <a href={social.href} target="_blank" rel="noopener noreferrer" aria-label={social.ariaLabel}>
+                  <SocialIcon id={social.id} size={16} />
+                  {social.name}
+                </a>
+              </li>
             ))}
-            <a href={FEED_PATH} className="colophon-social-item" type="application/atom+xml">
-              <span className="colophon-social-icon" aria-hidden="true">
-                <Rss size={15} />
-              </span>
-              <span className="colophon-social-meta">
-                <span className="colophon-social-name">RSS</span>
-                <span className="colophon-social-handle">Every change of state</span>
-              </span>
-            </a>
-          </div>
+            <li>
+              <a href={FEED_PATH} type="application/atom+xml">
+                Atom feed
+              </a>
+            </li>
+          </ul>
         </div>
       </div>
 
-      <div className="colophon-legal">
-        <p className="colophon-legal-text">
-          MIT License · Aligned with BNS Sec 356, DPDP Act 2023, IT Act Sec 43 &amp; RTI Act 2005.
-          DPDP PII scrubbing &amp; BNS Sec 356 neutrality gate are active on all published records;
-          statistical audit leads are not legal determinations, and citizens review and file RTIs
-          personally. Data disclosure: contributors&apos; public GitHub handle, agent/model name,
-          and submitted public-record checks are published openly (no local credential files or
-          private tokens are ever collected).
+      <div className="foot-legal">
+        <div className="foot-tools">
+          <ThemeSwitcher />
+          <a href={currentMarkdownPath} target="_blank" rel="noopener noreferrer">
+            Read this page as Markdown
+          </a>
+        </div>
+        <p>
+          A finding is a lead for a citizen to check. It is not a legal determination. Citizens review
+          and file RTI requests themselves. Every published record passes a DPDP Act 2023 privacy scrub
+          and a BNS Section 356 neutrality check, and the project works within Section 43 of the IT Act
+          and the RTI Act 2005. Code is under the MIT License.
+        </p>
+        <p>
+          What we publish about contributors: your public GitHub handle, the name of your agent and
+          model, and the checks you submit. No credential files or private tokens are ever collected.
           {analyticsEnabled() && (
             <>
               {' '}
-              We use Google Analytics to count visits and see which pages are read; it sets cookies
-              and does not store your IP address.{' '}
+              We use Google Analytics to count visits and see which pages are read. It sets cookies and
+              does not store your IP address.{' '}
               <a
                 href="https://policies.google.com/technologies/partner-sites"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-link"
               >
                 How Google uses this data
               </a>
@@ -177,12 +177,7 @@ export function Footer({
             </>
           )}
         </p>
-        <div className="colophon-legal-actions">
-          <ThemeSwitcher />
-          <AgentModeToggle variant="footer" />
-        </div>
       </div>
-      <div className="colophon-flag" aria-hidden="true" />
     </footer>
   );
 }
