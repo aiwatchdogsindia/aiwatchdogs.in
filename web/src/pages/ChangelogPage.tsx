@@ -1,119 +1,91 @@
 import { useEffect, useState } from 'react';
-import { changelogAnchor } from '../components/ChangelogCard';
-import { CHANGELOG_ENTRIES } from '../lib/changelog';
+import { CHANGELOG_ENTRIES, type ChangelogEntry } from '../lib/changelog';
+import { changelogAnchor } from '../lib/changelogTypes';
+import { revealRows } from '../lib/reveal';
+import '../styles/text-pages.css';
 import { formatDateTimeIst, safeExternalUrl } from '../utils';
 
 const REPO = 'https://github.com/aiwatchdogsindia/aiwatchdogs.in';
-const CHANGELOG_BATCH_SIZE = 15;
+const BATCH = 15;
+
+const linkedIndex = () => {
+  const id = window.location.hash.replace(/^#/, '');
+  return id ? CHANGELOG_ENTRIES.findIndex((entry) => changelogAnchor(entry) === id) : -1;
+};
+
+/** Where the change was made: a pull request, or a commit made straight to the main branch. */
+function origin(entry: ChangelogEntry): { href: string; label: string } | null {
+  if (entry.pr) return { href: safeExternalUrl(entry.prUrl) || `${REPO}/pull/${entry.pr}`, label: `Pull request ${entry.pr}` };
+  if (entry.commit) {
+    return { href: safeExternalUrl(entry.commitUrl) || `${REPO}/commit/${entry.commit}`, label: `Commit ${entry.commit}` };
+  }
+  return null;
+}
 
 export function ChangelogPage() {
-  const [visibleCount, setVisibleCount] = useState(() => {
-    if (typeof window !== 'undefined') {
-      const hashId = window.location.hash.replace(/^#/, '');
-      if (hashId) {
-        const idx = CHANGELOG_ENTRIES.findIndex((entry) => changelogAnchor(entry) === hashId);
-        if (idx >= CHANGELOG_BATCH_SIZE) {
-          return Math.min(CHANGELOG_ENTRIES.length, idx + 5);
-        }
-      }
-    }
-    return CHANGELOG_BATCH_SIZE;
-  });
+  const [shown, setShown] = useState(() => Math.max(BATCH, linkedIndex() + 5));
 
-  // The page loads lazily, so a link to /changelog#pr-N can arrive before the entry exists.
+  // The browser cannot jump to an entry that was not on the page yet when the link was opened.
   useEffect(() => {
-    const id = window.location.hash.replace(/^#/, '');
-    if (!id) return;
-    const idx = CHANGELOG_ENTRIES.findIndex((entry) => changelogAnchor(entry) === id);
-    if (idx >= visibleCount) {
-      setVisibleCount(Math.min(CHANGELOG_ENTRIES.length, idx + 5));
-      return;
-    }
-    document.getElementById(id)?.scrollIntoView({ block: 'start' });
-  }, [visibleCount]);
+    const jump = () => {
+      const at = linkedIndex();
+      if (at < 0) return;
+      setShown((n) => Math.max(n, at + 5));
+      window.requestAnimationFrame(() =>
+        document.getElementById(changelogAnchor(CHANGELOG_ENTRIES[at]))?.scrollIntoView({ block: 'start' }),
+      );
+    };
+    jump();
+    window.addEventListener('hashchange', jump);
+    return () => window.removeEventListener('hashchange', jump);
+  }, []);
 
-  const visibleEntries = CHANGELOG_ENTRIES.slice(0, visibleCount);
-  const remaining = Math.max(0, CHANGELOG_ENTRIES.length - visibleEntries.length);
-
+  const older = Math.max(0, CHANGELOG_ENTRIES.length - shown);
+  const showUpTo = (n: number) => revealRows('changes', shown, () => setShown(n));
   return (
-    <div className="how changelog-page">
-      <header className="how-intro">
-        <div className="how-eyebrow">Public release history</div>
+    <div className="wrap changelog">
+      <header className="page-head">
         <h1>Changelog</h1>
-        <p>
-          Every release of AI Watchdogs India, linked to its GitHub pull request or commit with
-          exact date and time (IST). For changes to findings, follow the{' '}
-          <a href="/feed.atom">RSS feed</a>.
+        <p className="lede">
+          Changes to this site and to the way records are checked, newest first. For changes to findings, follow{' '}
+          <a href="/feed.atom">the findings feed</a>.
         </p>
       </header>
-
-      <ol className="changelog-list" aria-label="Pull request changelog">
-        {visibleEntries.map((entry) => {
-          const key = changelogAnchor(entry);
-          const refHref = entry.pr
-            ? safeExternalUrl(entry.prUrl) || `${REPO}/pull/${entry.pr}`
-            : entry.commit
-              ? safeExternalUrl(entry.commitUrl) || `${REPO}/commit/${entry.commit}`
-              : null;
-          const refLabel = entry.pr
-            ? `PR #${entry.pr}`
-            : entry.commit
-              ? `Commit · ${entry.commit}`
-              : 'Launch';
-
+      <ol id="changes" className="changes">
+        {CHANGELOG_ENTRIES.slice(0, shown).map((entry) => {
+          const from = origin(entry);
           return (
-            <li key={key} id={key} className="changelog-entry">
-              <article>
-                <div className="changelog-entry-meta">
-                  {refHref ? (
-                    <a
-                      href={refHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className={`changelog-pr-badge font-mono${entry.pr ? '' : ' changelog-pr-badge--milestone'}`}
-                    >
-                      {refLabel}
-                    </a>
-                  ) : (
-                    <span className="changelog-pr-badge changelog-pr-badge--milestone font-mono">
-                      {refLabel}
-                    </span>
-                  )}
-                  <time dateTime={entry.mergedAt} className="changelog-time tabular">
-                    {formatDateTimeIst(entry.mergedAt)}
-                  </time>
-                </div>
-
-                <h2 className="changelog-entry-title">{entry.title}</h2>
-
-                <ul className="text-list changelog-items">
+            <li key={changelogAnchor(entry)} id={changelogAnchor(entry)} className="change" tabIndex={-1}>
+              <p className="change-when">
+                <time dateTime={entry.mergedAt}>{formatDateTimeIst(entry.mergedAt)}</time>
+                {from && (
+                  <a href={from.href} target="_blank" rel="noopener noreferrer">
+                    {from.label}
+                    <span className="sr-only"> (opens in a new tab)</span>
+                  </a>
+                )}
+              </p>
+              <div>
+                <h2>{entry.title}</h2>
+                <ul className="points">
                   {entry.items.map((text) => (
                     <li key={text}>{text}</li>
                   ))}
                 </ul>
-              </article>
+              </div>
             </li>
           );
         })}
       </ol>
-
-      {remaining > 0 && (
-        <div className="load-more-bar" role="region" aria-label="Load older changelog entries">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => setVisibleCount((c) => Math.min(CHANGELOG_ENTRIES.length, c + CHANGELOG_BATCH_SIZE))}
-          >
-            Show older releases ({remaining.toLocaleString('en-IN')} remaining)
+      {older > 0 && (
+        <p className="actions">
+          <button type="button" className="btn is-line" onClick={() => showUpTo(shown + BATCH)}>
+            Show {Math.min(BATCH, older).toLocaleString('en-IN')} older
           </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => setVisibleCount(CHANGELOG_ENTRIES.length)}
-          >
+          <button type="button" className="btn-text" onClick={() => showUpTo(CHANGELOG_ENTRIES.length)}>
             Show all {CHANGELOG_ENTRIES.length.toLocaleString('en-IN')}
           </button>
-        </div>
+        </p>
       )}
     </div>
   );

@@ -1,6 +1,6 @@
-import { Check, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { useTheme } from '../lib/theme';
+import { Tick } from './Marks';
 
 export const TOAST_DEFAULT_DURATION_MS = 5000;
 const TOAST_MIN_RESUME_MS = 1200;
@@ -27,7 +27,6 @@ type PushToast = (message: string, options?: ToastOptions) => void;
 const ToastContext = createContext<PushToast>(() => {});
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
-  const theme = useTheme();
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const timersRef = useRef<Map<number, ToastTimerState>>(new Map());
   const nextIdRef = useRef(1);
@@ -159,12 +158,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               }
             }}
           >
-            <Check
-              size={14}
-              color={theme === 'dark' ? '#138808' : '#5FD35A'}
-              className="toast-icon"
-              aria-hidden="true"
-            />
+            <Tick className="toast-icon" />
             <span className="toast-message">{t.message}</span>
             <button
               type="button"
@@ -172,7 +166,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               aria-label="Dismiss notification"
               onClick={() => dismissToast(t.id)}
             >
-              <X size={13} aria-hidden="true" />
+              <X size={16} aria-hidden="true" />
             </button>
           </div>
         ))}

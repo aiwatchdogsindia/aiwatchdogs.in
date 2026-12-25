@@ -232,15 +232,15 @@ The native Rust engine registry ([`crates/aiwatchdogs-engines`](./crates/aiwatch
 
 ## Epistemic Visual Grammar
 
-Following the editorial standard **"Only peer-verified looks like a result"**, the site (ink on warm unbleached paper with a thin Indian-tricolour strip, set in `Eczar`, `Anek Latin` and `IBM Plex Mono`) enforces strict visual honesty:
+The site is drawn like an Indian government file: the green note sheet carries our words, the white sheet carries what the government printed. **Anek Latin** sets the interface; **STIX Two Text** is used only for text quoted from a record. The editorial standard is **"Only peer-verified looks like a result"**, and every mark is always accompanied by words:
 
 | State | Visual Signal | Meaning |
 |---|---|---|
-| **Peer-Verified Finding** | Solid upright emerald badge (`#2F6B4F` / `#E6F0E9`) | Deterministic math reproduced & approved by $\ge 3$ independent contributor nodes. |
-| **Peer Review / Raw Lead** | **Dashed border, *italic*** stone/amber badge | Preliminary statistical lead awaiting independent quorum — **not a confirmed finding**. |
-| **Cleared / Explained** | Calm slate/blue-gray badge | Audited records within statutory limits, or anomaly resolved via official documentation. |
-| **Disputed / Retracted** | Muted terracotta/red badge (`#A2321F` / `#F7E4E0`) | Contested in peer review or retracted as a false positive. |
-| **RTI Filed** | Civic indigo pill (`#2B4D9B` / `#E8EEFA`) | Citizen-reviewed RTI Act 2005 Sec 6(1) filing tracked with 30-day statutory clock. |
+| **Verified** | Three green ticks | Reproduced and approved by $\ge 3$ independent contributor nodes. |
+| **In review** | A tick for each check done, a dashed empty ring for each check still needed | Awaiting independent quorum; **not a confirmed finding**. |
+| **Cleared** | Ticks with "No issue found in this record" | Checked and found to be in order. |
+| **Disputed** | Red cross where a checker got a different answer; the headline figure is struck through | On hold until the disagreement is settled. |
+| **Retracted** | Struck through, still public at the same address | We got it wrong. |
 
 ---
 
@@ -294,7 +294,7 @@ AI Watchdogs India is maintained in the open under the **[`aiwatchdogsindia`](ht
 * [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Local dev guide, adding Indian data connectors, methodologies & tests
 * [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) — Non-partisan civic-accountability community standards
 * [`SECURITY.md`](./SECURITY.md) — Responsible disclosure & P0 emergency PII quarantine process
-* [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) — Complete Rust crate, npm package & SIL OFL 1.1 font notices (Eczar, Anek Latin, IBM Plex Mono, Newsreader)
+* [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) — Complete Rust crate, npm package & SIL OFL 1.1 font notices (Anek Latin, STIX Two Text)
 
 ---
 

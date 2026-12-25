@@ -130,7 +130,7 @@ Examples needed: State-specific Procurement Act thresholds (Assam PPR 2020, Karn
 5. Add offline regression fixtures in `crates/aiwatchdogs-engines/` covering both triggering anomalies and clean/edge-case baseline records.
 
 ### D. Improve the Web Dashboard (`web/`)
-* Preserve the "open register" aesthetic (ink on warm unbleached paper, heavy ink rules, square corners; **Eczar** for headlines and figures, **Anek Latin** for text, **IBM Plex Mono** for data; tokens live in `web/src/styles/tokens.css`) and strict **Epistemic Visual Grammar** (*only peer-verified findings appear as verified; unverified, corrected, retracted, and quarantined states remain clearly distinct*).
+* Preserve the "government file" look (green note sheet for our words, white sheet for what the government printed; **Anek Latin** for the interface, **STIX Two Text** only for quoted record text; no cards or shadows; tokens live in `web/src/styles/tokens.css`) and strict **Epistemic Visual Grammar** (*only peer-verified findings appear as verified; unverified, corrected, retracted, and quarantined states remain clearly distinct*).
 * Keep dialogs focus-trapped and keyboard-accessible (WCAG AA contrast >= 4.5:1) across desktop (`1440px`) and mobile (`390px`).
 * Verify `cd web && npm test && npx tsc -p tsconfig.app.json --noEmit && npx tsc -p tsconfig.node.json --noEmit && npm run build` passes with zero TypeScript, test, or bundler errors.
 

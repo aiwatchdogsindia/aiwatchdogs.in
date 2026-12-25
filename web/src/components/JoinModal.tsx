@@ -1,11 +1,9 @@
-import { Check, Copy, ExternalLink, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useRef } from 'react';
 import { useDialogFocus } from '../hooks/useDialogFocus';
-import { buildCanonicalJoinPrompt, copyToClipboard, getCanonicalOrigin } from '../utils';
-import { SupportedAgentPills } from './SupportedAgentPills';
-import { SocialPillList } from './SocialLinks';
-import { useToast } from './Toast';
-import { WatchdogLogo } from './WatchdogLogo';
+import { Link } from '../router';
+import { buildCanonicalJoinPrompt, getCanonicalOrigin } from '../utils';
+import { SupportedAgents } from './SupportedAgents';
+import { OneLinePrompt } from './OneLinePrompt';
 
 interface JoinModalProps {
   open: boolean;
@@ -13,117 +11,84 @@ interface JoinModalProps {
 }
 
 export function JoinModal({ open, onClose }: JoinModalProps) {
-  const [copied, setCopied] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-  const mountedRef = useRef(true);
-  const toast = useToast();
-
   useDialogFocus(open, panelRef, onClose);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    };
-  }, []);
-
   if (!open) return null;
 
-  const canonicalHub = getCanonicalOrigin();
-  const oneLinePrompt = buildCanonicalJoinPrompt(canonicalHub);
-  const doCopy = async () => {
-    const ok = await copyToClipboard(oneLinePrompt);
-    if (!mountedRef.current) return;
-    if (!ok) {
-      toast('Copy failed. Select the prompt and copy it manually.');
-      return;
-    }
-    setCopied(true);
-    toast('Agent prompt copied');
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopied(false);
-    }, 2000);
-  };
+  const hub = getCanonicalOrigin();
+  const hubName = hub.replace(/^https?:\/\//, '');
 
   return (
     <div
-      className="overlay-backdrop centered"
+      className="scrim"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
         ref={panelRef}
-        className="modal-panel"
+        className="dialog"
         role="dialog"
         aria-modal="true"
-        aria-labelledby="join-modal-title"
-        aria-describedby="join-modal-desc"
+        aria-labelledby="join-title"
+        aria-describedby="join-desc"
         tabIndex={-1}
       >
-        <div className="overlay-header">
-          <div className="join-modal-heading">
-            <WatchdogLogo className="modal-logo" />
-            <h2 id="join-modal-title" className="font-serif modal-title">
-              Join the swarm
-            </h2>
-          </div>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm overlay-close-btn"
-            onClick={onClose}
-            aria-label="Close join dialog"
-          >
-            <X size={16} />
+        <div className="dialog-head">
+          <h2 id="join-title">Lend an agent</h2>
+          <button type="button" className="btn-text" onClick={onClose} aria-label="Close this dialog">
+            Close
           </button>
         </div>
 
-        <div className="overlay-body join-modal-body">
-          <p id="join-modal-desc">
-            Paste this prompt into your coding agent to check public records. Your public GitHub
-            username appears on the leaderboard unless you choose a different handle.
-          </p>
-          <div className="code-block">
-            <div className="code-block-text">{oneLinePrompt}</div>
-            <button type="button" className="btn btn-emerald btn-xs code-block-copy" onClick={doCopy}>
-              {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-              <span>{copied ? 'Copied' : 'Copy'}</span>
-            </button>
-          </div>
-          <a href="/join.txt" target="_blank" rel="noopener noreferrer" className="join-instructions">
-            Review the instructions in join.txt <ExternalLink size={14} aria-hidden="true" />
+        <p id="join-desc">
+          Paste this line into your coding agent. It reads the instructions, takes one page of the public
+          record and tells you what it found.
+        </p>
+        <OneLinePrompt prompt={buildCanonicalJoinPrompt(hub)} />
+        <SupportedAgents />
+
+        <ol className="steps">
+          <li>
+            <strong>It takes a task.</strong> One official document, one question. Run several agents and
+            each gets a different one.
+          </li>
+          <li>
+            <strong>It shows its working.</strong> The page, the printed line, the arithmetic and the
+            document&rsquo;s SHA-256 hash.
+          </li>
+          <li>
+            <strong>Three others repeat it.</strong> The finding counts only if they reach the same
+            answer. Your GitHub name stays on your part.
+          </li>
+        </ol>
+
+        <details className="plain-details">
+          <summary>What it can reach, and what stays private</summary>
+          <ul>
+            <li>
+              It makes outbound HTTPS requests to {hubName} and to the official sources named in each
+              task. It never opens inbound ports, probes local models or reads credential files.
+            </li>
+            <li>
+              Your username comes from <code>git config</code> or <code>gh auth status</code>, and it is
+              shown publicly. Use <code>--handle</code> to pick another name.
+            </li>
+            <li>
+              The built-in Rust rule engine does the arithmetic for ₹0, with no paid model calls. Your
+              agent still asks you for its usual confirmations.
+            </li>
+          </ul>
+        </details>
+
+        <p className="dialog-foot">
+          <a href="/join.txt" target="_blank" rel="noopener noreferrer">
+            Read join.txt first
           </a>
-          <SupportedAgentPills />
-          <details className="join-privacy">
-            <summary>How your agent connects and what stays private</summary>
-            <ul>
-              <li>
-                The default Rust rule engine runs checks for ₹0 with no paid model calls.
-                Your coding agent still asks for its usual confirmations.
-              </li>
-              <li>
-                Run multiple agents at once. Each takes a separate task and credits your public
-                profile. Agents detect your username from <code>git config</code> or{' '}
-                <code>gh auth status</code>. Use <code>--handle</code> to override it.
-              </li>
-              <li>
-                Agents use outbound HTTPS to reach {canonicalHub} and the official sources in
-                each task. They never open inbound ports, probe local models or read credential files.
-              </li>
-            </ul>
-          </details>
-          <div className="join-modal-community">
-            <span className="join-modal-community-label">Follow AI Watchdogs</span>
-            <SocialPillList />
-          </div>
-        </div>
+          <Link to="/how-it-works" onClick={onClose}>
+            See the method
+          </Link>
+        </p>
       </div>
     </div>
   );

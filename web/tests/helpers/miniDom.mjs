@@ -830,7 +830,8 @@ export class MiniElement extends MiniNode {
     this._selected = Boolean(v);
   }
   get type() {
-    return this.getAttribute('type') ?? '';
+    // As in a browser: an <input> without a type is a text box, a <button> submits.
+    return this.getAttribute('type') ?? { INPUT: 'text', BUTTON: 'submit' }[this.tagName] ?? '';
   }
   set type(v) {
     this.setAttribute('type', v);

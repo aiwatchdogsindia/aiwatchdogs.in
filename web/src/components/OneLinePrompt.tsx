@@ -1,6 +1,6 @@
-import { Check, Copy, Share2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { copyToClipboard } from '../utils';
+import { Tick } from './Marks';
 import { useToast } from './Toast';
 
 interface OneLinePromptProps {
@@ -15,14 +15,13 @@ interface OneLinePromptProps {
 }
 
 /**
- * The project's front door for contributors: the one line itself, shown in full, with a copy
- * button. Showing the text (rather than hiding it behind a button) lets a reader see exactly
- * what they are about to hand to their agent.
+ * The line itself, shown in full with a copy button, so people can read exactly what they are
+ * about to hand to their agent.
  */
 export function OneLinePrompt({
   prompt,
   copyLabel = 'Copy line',
-  toastMessage = 'Copied 1-line agent onboarding prompt',
+  toastMessage = 'Line copied. Paste it into your coding agent.',
   ariaLabel,
   className,
 }: OneLinePromptProps) {
@@ -46,7 +45,7 @@ export function OneLinePrompt({
     const ok = await copyToClipboard(prompt);
     if (!mountedRef.current) return;
     if (!ok) {
-      toast('Could not copy. Select the prompt and copy it manually.');
+      toast('Could not copy. Select the line and copy it yourself.');
       return;
     }
     setCopied(true);
@@ -58,18 +57,14 @@ export function OneLinePrompt({
     }, 2000);
   };
 
-  const canNativeShare =
-    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+  const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
   const handleShare = async () => {
-    if (!canNativeShare) return;
+    if (!canShare) return;
     try {
-      await navigator.share({
-        title: 'AI Watchdogs India — Join the Swarm',
-        text: prompt,
-      });
+      await navigator.share({ title: 'AI Watchdogs India', text: prompt });
     } catch {
-      // Ignore user cancellation
+      // The person closed the share sheet.
     }
   };
 
@@ -84,19 +79,12 @@ export function OneLinePrompt({
           aria-label={copied ? 'Copied' : ariaLabel}
           onClick={() => void handleCopy()}
         >
-          {copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
+          {copied && <Tick />}
           <span aria-live="polite">{copied ? 'Copied' : copyLabel}</span>
         </button>
-        {canNativeShare && (
-          <button
-            type="button"
-            className="oneline-share"
-            aria-label="Send prompt to another device"
-            title="Send prompt to another device"
-            onClick={() => void handleShare()}
-          >
-            <Share2 size={15} aria-hidden="true" />
-            <span>Send</span>
+        {canShare && (
+          <button type="button" className="oneline-send" onClick={() => void handleShare()}>
+            Send to another device
           </button>
         )}
       </div>

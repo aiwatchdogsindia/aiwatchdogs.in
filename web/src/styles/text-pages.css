@@ -1,0 +1,342 @@
+/* Method, brief and changelog: pages that are mostly words. */
+
+.prose {
+  display: grid;
+  gap: 14px;
+  max-width: 44em;
+}
+
+/* Method ------------------------------------------------------------------ */
+
+.method-steps {
+  counter-reset: method;
+  border-bottom: 1px solid var(--rule);
+}
+
+.method-step {
+  display: grid;
+  grid-template-columns: calc(var(--pad) + (100% - 2 * var(--pad)) * 0.5) minmax(0, 1fr);
+  border-top: 1px solid var(--rule);
+  counter-increment: method;
+}
+
+.method-words {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  padding: clamp(28px, 3.4vw, 48px) clamp(28px, 4vw, 64px) clamp(30px, 3.6vw, 52px) calc(var(--pad) + 3.4rem);
+}
+
+.method-words h2::before {
+  content: counter(method) '.';
+  position: absolute;
+  left: var(--pad);
+}
+
+.method-words p {
+  max-width: 36em;
+}
+
+.method-shown {
+  min-width: 0;
+  padding: clamp(30px, 3.6vw, 52px) var(--pad) clamp(30px, 3.6vw, 52px) clamp(28px, 4vw, 64px);
+}
+
+.method-question {
+  max-width: 24em;
+  font-size: clamp(1.25rem, 1.9vw, 1.625rem);
+  font-weight: 600;
+  font-stretch: 92%;
+  line-height: 1.22;
+}
+
+.method-question + .quiet {
+  margin-top: 8px;
+}
+
+.method-question a {
+  color: var(--ink);
+  text-decoration-color: transparent;
+}
+
+.method-question a:hover {
+  text-decoration-color: currentColor;
+}
+
+.method-shown .figure-line {
+  margin-top: 26px;
+}
+
+.method-hash {
+  margin-top: 16px;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.method-hash code {
+  color: var(--ink);
+}
+
+.method-letter {
+  display: grid;
+  gap: 8px;
+  max-width: 36em;
+}
+
+.method-letter p:first-child:not(:has(a)) {
+  font-weight: 600;
+}
+
+.method-ruled {
+  display: grid;
+  gap: 22px;
+}
+
+.method-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 20px clamp(32px, 5vw, 72px);
+}
+
+.statuses > div {
+  display: grid;
+  grid-template-columns: 11.5rem minmax(0, 1fr);
+  gap: 2px 24px;
+  padding: 12px 0 11px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.statuses > div:first-child {
+  padding-top: 2px;
+}
+
+.statuses dt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  align-self: start;
+  font-weight: 600;
+}
+
+.statuses dt a {
+  color: var(--ink);
+}
+
+.status-marks {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  width: 54px;
+}
+
+.status-marks svg {
+  width: 16px;
+  height: 16px;
+}
+
+.statuses dd {
+  max-width: 40em;
+}
+
+.method-more {
+  display: grid;
+  gap: 10px;
+}
+
+.method-more .plain-links {
+  margin-top: 0;
+  gap: 10px;
+}
+
+.method-more .plain-details summary {
+  padding: 0;
+  font-weight: inherit;
+}
+
+.method-more .plain-details > p,
+.method-more h3 {
+  margin-top: 14px;
+}
+
+.method-sources {
+  max-width: 62em;
+}
+
+.method-video {
+  display: block;
+  width: 100%;
+  max-width: 760px;
+  aspect-ratio: 16 / 9;
+  margin-top: 12px;
+  background: var(--sheet);
+}
+
+.method-transcript {
+  max-width: 44em;
+  margin-top: 8px;
+}
+
+.method-transcript > div {
+  display: grid;
+  grid-template-columns: 3.4em minmax(0, 1fr);
+  padding: 6px 0;
+}
+
+.method-transcript dt {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 860px) {
+  .method-step {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .method-words {
+    padding: 28px var(--gutter) 20px calc(var(--gutter) + 2.1rem);
+  }
+
+  .method-words h2::before {
+    left: var(--gutter);
+  }
+
+  .method-shown {
+    padding: 4px var(--gutter) 30px calc(var(--gutter) + 2.1rem);
+  }
+
+  .method-shown.sheet {
+    padding: 24px var(--gutter) 28px;
+  }
+
+  .method-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .statuses > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Brief ------------------------------------------------------------------- */
+
+.brief {
+  padding-bottom: var(--band);
+}
+
+.brief-part {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 14px clamp(32px, 5vw, 72px);
+  padding-block: clamp(26px, 3vw, 42px);
+  border-top: 1px solid var(--rule);
+}
+
+/* Government notes number every paragraph, so anyone can refer to one. */
+.brief-paras {
+  display: grid;
+  gap: 16px;
+}
+
+.brief-paras > li {
+  position: relative;
+  max-width: 43em;
+  padding-left: 2.9rem;
+}
+
+.brief-paras > li > a:first-child.brief-number {
+  position: absolute;
+  left: 0;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  text-decoration-color: transparent;
+}
+
+.brief-paras > li > a:first-child.brief-number:hover {
+  text-decoration-color: currentColor;
+}
+
+.brief-paras > li:target {
+  background: var(--note-deep);
+  box-shadow: 0 0 0 10px var(--note-deep);
+}
+
+.brief-projects {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.brief-projects dt {
+  font-weight: 600;
+}
+
+.brief-projects dd a {
+  color: var(--ink);
+}
+
+/* Changelog --------------------------------------------------------------- */
+
+.changes {
+  border-top: 2px solid var(--ink);
+}
+
+.change {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 3fr);
+  gap: 6px clamp(28px, 4vw, 56px);
+  padding: 22px 0 20px;
+  border-bottom: 1px solid var(--rule);
+  scroll-margin-top: calc(var(--bar-height) + 12px);
+}
+
+.change:target {
+  box-shadow: inset 3px 0 0 var(--ink);
+  padding-left: 16px;
+}
+
+.change-when {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.change-when time {
+  color: var(--ink);
+}
+
+.change h2 {
+  max-width: 34em;
+  font-size: 1.25rem;
+  line-height: 1.25;
+}
+
+.change .points {
+  max-width: 50em;
+  margin-top: 10px;
+  font-size: var(--fs-small);
+  line-height: 1.5;
+}
+
+@media (max-width: 860px) {
+  .brief-part,
+  .change {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .change-when {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 14px;
+  }
+}
+
+@media (max-width: 560px) {
+  .brief-paras > li {
+    padding-left: 2.3rem;
+  }
+}

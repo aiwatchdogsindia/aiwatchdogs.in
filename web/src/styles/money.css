@@ -1,0 +1,196 @@
+/* Ledger, sponsors and the form to give. */
+
+.money-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 460px);
+  align-items: start;
+  gap: 26px clamp(32px, 7vw, 112px);
+  padding-block: clamp(20px, 2.4vw, 32px) var(--band);
+}
+
+.money-head > .tabs {
+  grid-column: 1 / -1;
+}
+
+.money-head .lede {
+  margin-top: 14px;
+}
+
+.account,
+.ledger {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.account thead {
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.account th,
+.account td {
+  padding: 7px 0;
+  border-bottom: 1px solid var(--rule);
+  font-weight: 400;
+  text-align: right;
+}
+
+.account thead th,
+.account thead td {
+  border-bottom: 2px solid var(--ink);
+}
+
+.account tbody th {
+  text-align: left;
+}
+
+.account tbody td {
+  font-weight: 600;
+}
+
+.ledger-scroll {
+  margin-top: 18px;
+  overflow-x: auto;
+}
+
+.ledger th,
+.ledger td {
+  padding: 11px 24px 10px 0;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+  vertical-align: baseline;
+}
+
+.ledger thead th {
+  border-bottom: 2px solid var(--ink);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+}
+
+.ledger tbody th {
+  font-weight: 600;
+}
+
+.ledger td:first-child,
+.ledger .num {
+  white-space: nowrap;
+}
+
+.ledger .num {
+  padding-right: 0;
+  text-align: right;
+}
+
+.ledger-note {
+  display: block;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.band > h2 + .empty,
+.band > h2 + .prose-line {
+  margin-top: 14px;
+  padding-block: 0;
+}
+
+.prose-line {
+  max-width: 44em;
+}
+
+.sponsors {
+  margin-top: 18px;
+  border-top: 2px solid var(--ink);
+}
+
+.sponsor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 4px clamp(32px, 5vw, 72px);
+  padding: 16px 0 15px;
+  border-bottom: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+
+.sponsor > div:last-child {
+  max-width: 44em;
+}
+
+.money-rules {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 14px clamp(32px, 5vw, 72px);
+}
+
+.money-rules > * {
+  grid-column: 2;
+  max-width: 44em;
+}
+
+.money-rules > h2 {
+  grid-column: 1;
+}
+
+.pledge {
+  display: grid;
+  gap: 22px;
+  max-width: 720px;
+}
+
+.pledge-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px 24px;
+}
+
+.pledge .hint {
+  margin-top: 5px;
+}
+
+.pledge .field[aria-invalid] {
+  border-color: var(--red);
+}
+
+.pledge .is-problem {
+  color: var(--red);
+  font-weight: 600;
+}
+
+.pledge-send {
+  display: flex;
+  align-items: center;
+  gap: 14px 22px;
+}
+
+.pledge-send .btn {
+  flex: none;
+}
+
+.pledge-send .quiet {
+  font-size: var(--fs-small);
+  line-height: 1.45;
+}
+
+@media (max-width: 860px) {
+  .money-head,
+  .money-rules,
+  .sponsor {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .money-rules > *,
+  .money-rules > h2 {
+    grid-column: 1;
+  }
+}
+
+@media (max-width: 560px) {
+  .pledge-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pledge-send {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}

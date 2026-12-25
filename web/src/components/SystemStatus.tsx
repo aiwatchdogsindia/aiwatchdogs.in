@@ -3,10 +3,10 @@ import { useEffect, useState } from 'react';
 type Status = 'checking' | 'ok' | 'degraded' | 'unreachable';
 
 const LABEL: Record<Status, string> = {
-  checking: 'Checking status',
-  ok: 'All systems normal.',
-  degraded: 'Hub degraded.',
-  unreachable: 'Hub unreachable.',
+  checking: 'Checking the hub',
+  ok: 'Hub is running',
+  degraded: 'Hub is having trouble',
+  unreachable: 'Hub cannot be reached',
 };
 
 const RECHECK_MS = 60_000;
@@ -119,10 +119,11 @@ export function SystemStatus() {
       href="/health"
       target="_blank"
       rel="noopener noreferrer"
-      className={`system-status system-status--${status}`}
+      className="hub-status"
+      data-status={status}
       title="Live hub health check (/health)"
     >
-      <span className="system-status-dot" aria-hidden="true" />
+      <span className="hub-status-dot" aria-hidden="true" />
       <span role="status">{LABEL[status]}</span>
     </a>
   );

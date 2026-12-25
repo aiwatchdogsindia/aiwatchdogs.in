@@ -1,0 +1,436 @@
+/*
+ * Charts are tables drawn as bars. One hue carries the point being made; the pale step is context.
+ * Bars start square on the baseline and are rounded at the data end.
+ */
+
+.chart {
+  position: relative;
+  container-type: inline-size;
+  min-width: 0;
+}
+
+.chart-title {
+  font-size: clamp(1.3125rem, 1.7vw, 1.5625rem);
+  font-stretch: 90%;
+  line-height: 1.15;
+}
+
+.chart-lede {
+  max-width: 40em;
+  margin-top: 6px;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin-top: 10px;
+  font-size: var(--fs-small);
+}
+
+.chart-legend li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.chart-key {
+  flex: none;
+  width: 18px;
+  height: 11px;
+  border-radius: 0 3px 3px 0;
+  background: var(--bar);
+}
+
+.chart-key[data-kind='soft'] {
+  background: var(--bar-soft);
+}
+
+.chart-key[data-kind='line'] {
+  align-self: center;
+  width: 2px;
+  height: 18px;
+  margin-inline: 8px;
+  border-radius: 0;
+  background: var(--ink);
+}
+
+.chart-table {
+  display: block;
+  margin-top: 18px;
+}
+
+.chart-table tbody {
+  display: block;
+}
+
+.chart-row {
+  display: grid;
+  grid-template-columns: min(var(--label) + 14px, 40%) minmax(0, 1fr);
+}
+
+.chart-label {
+  padding: 7px 14px 7px 0;
+  font-weight: 450;
+  font-size: var(--fs-small);
+  line-height: 1.25;
+  text-align: right;
+  text-wrap: balance;
+}
+
+.chart-short {
+  display: none;
+}
+
+.chart-label a {
+  color: var(--ink);
+}
+
+.chart-sub {
+  display: block;
+  color: var(--ink-2);
+  font-size: var(--fs-fine);
+}
+
+.chart-cell {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: center;
+  column-gap: 9px;
+  padding: 5px 0;
+  border-left: 1.5px solid var(--ink-2);
+}
+
+.chart-track {
+  position: relative;
+  flex: none;
+  width: calc((100% - var(--tip)) * var(--size));
+  height: 20px;
+}
+
+.chart-whole,
+.chart-part {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 0 4px 4px 0;
+}
+
+.chart-whole {
+  width: 100%;
+  background: var(--bar-soft);
+}
+
+.chart-part {
+  width: calc(100% * var(--part));
+  min-width: 2px;
+  background: var(--bar);
+}
+
+.chart-row[data-context] .chart-part {
+  background: var(--bar-soft);
+}
+
+.chart-value {
+  font-size: var(--fs-small);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums lining-nums;
+  white-space: nowrap;
+}
+
+.chart-detail {
+  flex-basis: 100%;
+  color: var(--ink-2);
+  font-size: var(--fs-fine);
+  line-height: 1.35;
+}
+
+.chart-table:not([data-details]) .chart-detail {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.chart-table[data-details] .chart-detail {
+  padding: 1px 0 4px 10px;
+}
+
+/* The mark under the pointer answers it. */
+.chart-row[data-active] .chart-part {
+  background: var(--bar-hover);
+}
+
+/* A reference line runs through every row, so the segments join up. */
+.chart-table[data-mark] .chart-cell::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc((100% - var(--tip)) * var(--mark));
+  width: 2px;
+  background: var(--ink);
+  box-shadow: 0 0 0 1.5px var(--note);
+  content: '';
+}
+
+/* A value that lands on the line stays readable: the line breaks around it. */
+.chart-table[data-mark] .chart-value {
+  z-index: 1;
+  background: var(--note);
+  box-shadow: 0 0 0 3px var(--note);
+}
+
+.chart-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 22px;
+  margin-top: 8px;
+}
+
+.chart-note {
+  max-width: 44em;
+  margin-top: 10px;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+  line-height: 1.42;
+}
+
+.chart-tip {
+  position: absolute;
+  z-index: 5;
+  top: var(--y);
+  left: clamp(120px, var(--x), 100% - 120px);
+  display: grid;
+  width: max-content;
+  max-width: 260px;
+  padding: 9px 13px 10px;
+  border-radius: var(--radius);
+  background: var(--slab);
+  color: var(--on-slab);
+  font-size: var(--fs-fine);
+  line-height: 1.35;
+  pointer-events: none;
+  transform: translate(-50%, calc(-100% - 7px));
+}
+
+.chart-tip[data-below] {
+  transform: translate(-50%, 7px);
+}
+
+.chart-tip strong {
+  font-size: 1.0625rem;
+}
+
+.chart-tip .quiet {
+  color: var(--on-slab-2);
+}
+
+:root[data-theme='dark'] .chart-tip {
+  outline: 1px solid var(--slab-line);
+}
+
+/* Columns, for years. They lie down as rows when there is no room to stand. */
+@container (min-width: 560px) {
+  .chart-table[data-form='years'] tbody {
+    display: grid;
+    grid-template-columns: repeat(var(--rows), minmax(0, 1fr));
+    height: 232px;
+  }
+
+  .chart-table[data-form='years'] .chart-row {
+    display: flex;
+    flex-direction: column-reverse;
+    min-width: 0;
+  }
+
+  .chart-table[data-form='years'] .chart-label {
+    padding: 6px 0 0;
+    color: var(--ink-2);
+    font-size: var(--fs-fine);
+    font-variant-numeric: tabular-nums lining-nums;
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .chart-table[data-form='years'] .chart-long {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .chart-table[data-form='years'] .chart-short {
+    display: inline;
+  }
+
+  .chart-table[data-form='years'] .chart-cell {
+    flex: 1;
+    flex-flow: column-reverse nowrap;
+    align-items: center;
+    align-content: normal;
+    justify-content: flex-start;
+    gap: 3px;
+    padding: 0;
+    border: 0;
+    border-bottom: 1.5px solid var(--ink-2);
+  }
+
+  .chart-table[data-form='years'] .chart-track {
+    width: 24px;
+    height: calc((100% - 24px) * var(--size));
+  }
+
+  .chart-table[data-form='years'] .chart-whole,
+  .chart-table[data-form='years'] .chart-part {
+    inset: auto 0 0;
+    width: 100%;
+    min-width: 0;
+    height: calc(100% * var(--part));
+    min-height: 2px;
+    border-radius: 4px 4px 0 0;
+  }
+
+  .chart-table[data-form='years'] .chart-value {
+    font-size: var(--fs-fine);
+  }
+
+  .chart-table[data-form='years'][data-details] tbody {
+    height: auto;
+    min-height: 232px;
+  }
+}
+
+/* Long labels, and every chart on a phone: words on one line, the bar under them. */
+.chart-table[data-stacked] .chart-row {
+  position: relative;
+  display: block;
+  padding: 10px 0 12px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.chart-table[data-stacked] .chart-row:first-child {
+  border-top: 1px solid var(--rule);
+}
+
+.chart-table[data-stacked] .chart-label {
+  display: block;
+  padding: 0;
+  text-align: left;
+}
+
+.chart-table[data-stacked] .chart-cell {
+  position: static;
+  padding: 5px 0 0;
+  border: 0;
+}
+
+.chart-table[data-stacked] .chart-track {
+  order: 2;
+  width: calc(100% * var(--size));
+  height: 14px;
+}
+
+.chart-table[data-stacked] .chart-value {
+  flex-basis: 100%;
+  margin-bottom: 4px;
+}
+
+@container (min-width: 520px) {
+  .chart-table[data-stacked] .chart-label {
+    max-width: calc(100% - var(--tip));
+    text-wrap: pretty;
+  }
+
+  .chart-table[data-stacked] .chart-value {
+    position: absolute;
+    top: 10px;
+    right: 0;
+    margin: 0;
+  }
+}
+
+.chart-table[data-stacked] .chart-detail {
+  order: 3;
+}
+
+@container (max-width: 480px) {
+  .chart-table:not([data-stacked]) .chart-row {
+    display: block;
+    padding: 5px 0;
+  }
+
+  .chart-table:not([data-stacked]) .chart-label {
+    display: block;
+    padding: 0 0 1px;
+    text-align: left;
+  }
+
+  .chart-table:not([data-stacked]) .chart-cell {
+    padding: 2px 0;
+    border: 0;
+  }
+
+  .chart-table:not([data-stacked]) .chart-track {
+    height: 16px;
+  }
+
+  .chart-table[data-form='years'] .chart-row {
+    display: grid;
+    grid-template-columns: 5em minmax(0, 1fr);
+    align-items: center;
+    padding: 0;
+  }
+
+  .chart-table[data-form='years'] .chart-cell {
+    border-left: 1.5px solid var(--ink-2);
+  }
+}
+
+@media (forced-colors: active) {
+  .chart-part,
+  .chart-whole,
+  .chart-key {
+    border: 1px solid CanvasText;
+  }
+
+  .chart-part {
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
+}
+
+/* A page of charts, side by side. */
+.charts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 52px clamp(40px, 5.5vw, 88px);
+}
+
+.charts[data-count='1'] {
+  grid-template-columns: minmax(0, 880px);
+}
+
+.charts-column {
+  display: grid;
+  gap: 52px;
+  align-content: start;
+  min-width: 0;
+}
+
+.charts-head {
+  grid-column: 1 / -1;
+  margin-bottom: -20px;
+}
+
+@media (max-width: 1000px) {
+  .charts,
+  .charts[data-count='1'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

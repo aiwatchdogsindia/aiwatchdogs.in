@@ -1,0 +1,269 @@
+/* The graveyard and the releases list. */
+
+/* Graveyard --------------------------------------------------------------- */
+
+.graveyard {
+  padding-bottom: var(--band);
+}
+
+.grave-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 32px;
+}
+
+.grave-heads,
+.grave {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px clamp(32px, 5vw, 72px);
+}
+
+.grave-heads {
+  margin-top: 28px;
+  padding-bottom: 7px;
+  border-bottom: 2px solid var(--ink);
+  font-weight: 600;
+}
+
+.grave {
+  padding: 18px 0 17px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.graves.is-stale,
+.is-stale {
+  opacity: 0.55;
+}
+
+.grave-title {
+  max-width: 34em;
+  font-size: 1.125rem;
+  font-weight: 600;
+  font-stretch: 94%;
+  line-height: 1.3;
+  letter-spacing: 0;
+}
+
+.grave-title a {
+  color: var(--ink);
+  text-decoration-color: transparent;
+}
+
+.grave-title a:hover {
+  text-decoration-color: currentColor;
+}
+
+.grave-title s {
+  color: var(--ink-2);
+  font-weight: 500;
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--red);
+}
+
+.grave .meta {
+  margin-top: 4px;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.grave > div:last-child {
+  max-width: 40em;
+}
+
+.grave-status {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+
+.grave-status svg {
+  flex: none;
+  align-self: center;
+  width: 14px;
+  height: 14px;
+}
+
+.grave-status strong {
+  color: var(--ink);
+}
+
+.grave-status[data-struck] strong {
+  color: var(--red);
+}
+
+
+.grave-source {
+  margin-top: 4px;
+  font-size: var(--fs-small);
+}
+
+@media (max-width: 760px) {
+  .grave-heads {
+    display: none;
+  }
+
+  .graves {
+    margin-top: 22px;
+    border-top: 2px solid var(--ink);
+  }
+
+  .grave {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+
+/* Releases ---------------------------------------------------------------- */
+
+.releases {
+  display: grid;
+  grid-template-columns: minmax(300px, 0.62fr) minmax(0, 1fr);
+}
+
+.releases-ours {
+  padding: clamp(24px, 3vw, 40px) clamp(28px, 4vw, 64px) var(--band) var(--pad);
+}
+
+.releases-ours .lede {
+  margin-top: 14px;
+}
+
+/* The filters stay beside the list, unless the open list of sites makes them taller than the window. */
+@media (min-width: 861px) and (min-height: 780px) {
+  .releases-ours:not(:has(details[open])) {
+    position: sticky;
+    top: var(--bar-height);
+    align-self: start;
+  }
+}
+
+.releases-theirs {
+  min-height: 80vh;
+  padding: clamp(24px, 3vw, 44px) var(--pad) var(--band) clamp(28px, 4vw, 64px);
+}
+
+.kinds {
+  margin-top: 30px;
+  border-top: 2px solid var(--ink);
+}
+
+.kinds li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.kinds a {
+  flex: 1 1 auto;
+  padding: 9px 0 8px;
+  color: var(--ink);
+  text-decoration-color: transparent;
+}
+
+.kinds a:hover {
+  text-decoration-color: currentColor;
+}
+
+.kinds a[aria-current] {
+  font-weight: 700;
+}
+
+.kinds a[aria-current]::before {
+  content: '';
+  display: inline-block;
+  width: 3px;
+  height: 0.95em;
+  margin-right: 9px;
+  background: var(--ink);
+  vertical-align: -0.1em;
+}
+
+.kinds .num {
+  color: var(--ink-2);
+}
+
+.sources {
+  margin-top: 28px;
+}
+
+.sources ul {
+  gap: 0;
+  padding: 6px 0 0;
+}
+
+.sources li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 16px;
+  padding: 9px 0 8px;
+  border-bottom: 1px solid var(--rule);
+  line-height: 1.35;
+}
+
+.sources li a[aria-current] {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.sources li p {
+  grid-column: 1 / -1;
+  color: var(--ink-2);
+  font-size: var(--fs-fine);
+}
+
+.sources li p.is-failing {
+  color: var(--red);
+}
+
+.releases-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 24px;
+  margin-bottom: 20px;
+}
+
+@media (max-width: 860px) {
+  .releases {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .releases-ours,
+  .releases-theirs {
+    padding-inline: var(--gutter);
+  }
+
+  .releases-ours {
+    padding-bottom: 32px;
+  }
+
+  .kinds {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 20px;
+    margin-top: 20px;
+    border-top: 0;
+  }
+
+  .kinds li {
+    gap: 6px;
+    border-bottom: 0;
+  }
+
+  .kinds a {
+    text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  }
+
+  .sources {
+    margin-top: 18px;
+  }
+}
