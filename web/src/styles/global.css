@@ -4772,7 +4772,7 @@ html:has(.overlay-backdrop) {
 /* The site mark and single-ink agent logos are drawn in charcoal: flip them to
    ivory on dark paper. Full-colour logos (Claude, Gemini ...) are left as they are. */
 :root[data-theme="dark"] img:is(
-  [src$="/logo.svg"],
+  .watchdog-logo,
   [src$="/agents/cline.svg"],
   [src$="/agents/copilot.svg"],
   [src$="/agents/cursor.svg"],

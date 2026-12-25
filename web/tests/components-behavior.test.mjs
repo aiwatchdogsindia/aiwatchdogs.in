@@ -395,6 +395,27 @@ test('B-PERF-3 (+C-L4) & D-90: ProjectVisuals is split into lazy modules and fmt
   }
 });
 
+test('Vite bundles the watchdog mark so the app cannot reuse a stale /logo.svg response', async () => {
+  // The React test harness alone does not run Vite's asset transforms.
+  const { build } = await import('vite');
+  const { output } = await build({
+    root: webDir,
+    configFile: false,
+    logLevel: 'silent',
+    build: {
+      write: false,
+      rolldownOptions: {
+        input: path.join(webDir, 'src/components/WatchdogLogo.tsx'),
+        external: ['react/jsx-runtime'],
+        preserveEntrySignatures: 'strict',
+      },
+    },
+  });
+  const entry = output.find((file) => file.isEntry);
+  assert.match(entry.code, /data:image\/svg\+xml/);
+  assert.doesNotMatch(entry.code, /\/logo\.svg/);
+});
+
 test('B-PERF-8: vite.config.ts buildHubProxy constructs all 20 hub routes from a single target', async () => {
   const viteMod = await loadWebModule('vite.config.ts');
   const custom = viteMod.buildHubProxy('http://hub.internal:9000');
