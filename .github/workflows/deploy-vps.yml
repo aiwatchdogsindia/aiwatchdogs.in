@@ -35,6 +35,12 @@ on:
       - ".github/workflows/deploy-vps.yml"
   workflow_dispatch:
     inputs:
+      findings_review:
+        description: "December 2026 findings review (production main only)"
+        required: false
+        type: choice
+        default: "skip"
+        options: [skip, preview, apply]
       deploy_profile:
         description: "Docker Compose profile on VPS (tunnel = Mode B2 cloudflared [recommended], tls = Mode B1 Origin CA)"
         required: false
@@ -160,6 +166,7 @@ jobs:
           VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
           VPS_APP_DIR: ${{ vars.VPS_APP_DIR || '/opt/aiwatchdogs' }}
           VPS_HEALTH_URL: ${{ vars.VPS_HEALTH_URL || 'https://aiwatchdogs.in/health?live=1' }}
+          FINDINGS_REVIEW: ${{ inputs.findings_review || 'skip' }}
           DEPLOY_PROFILE: ${{ inputs.deploy_profile || vars.VPS_DEPLOY_PROFILE || 'tunnel' }}
         run: |
           set -euo pipefail
@@ -178,6 +185,15 @@ jobs:
           fi
           if ! [[ "${GH_ACTOR}" =~ ^[A-Za-z0-9._-]+(\[bot\])?$ ]]; then
             echo "ERROR: invalid GH_ACTOR '${GH_ACTOR}'" >&2
+            exit 1
+          fi
+          if ! [[ "${FINDINGS_REVIEW}" =~ ^(skip|preview|apply)$ ]]; then
+            echo "ERROR: invalid findings review mode" >&2
+            exit 1
+          fi
+          if [[ "${FINDINGS_REVIEW}" != skip ]] && [[ "${GITHUB_EVENT_NAME}" != workflow_dispatch ||
+              "${GITHUB_REF}" != refs/heads/main || "${GITHUB_REPOSITORY}" != aiwatchdogsindia/aiwatchdogs.in ]]; then
+            echo "ERROR: findings review requires manual dispatch on production main" >&2
             exit 1
           fi
           IMAGE_REF="${IMAGE_REPO}@${IMAGE_DIGEST}"
@@ -247,6 +263,7 @@ jobs:
           PROFILE="$3"
           SHA="$4"
           ACTOR="$5"
+          REVIEW="$6"
 
           # Read ephemeral least-privilege (packages:read only) GHCR token from stdin into a
           # private temporary DOCKER_CONFIG so both private and public GHCR packages pull cleanly
@@ -364,6 +381,9 @@ jobs:
             fi
           fi
 
+          if [[ "${REVIEW}" != skip ]]; then
+            docker compose "${COMPOSE_ARGS[@]}" exec -T hub aiwatchdogs-hub --review-20261226 "${REVIEW}"
+          fi
           docker image prune -f --filter "until=72h" >/dev/null || true
           REMOTE
           )"
@@ -372,7 +392,7 @@ jobs:
           # stdin carries ONLY the job-scoped read-only packages:read token (zero write scopes).
           # shellcheck disable=SC2029
           printf '%s\n' "${GHCR_PULL_TOKEN}" | ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" \
-            "bash -c \"\$(printf '%s' '${REMOTE_B64}' | base64 -d)\" _ '${VPS_APP_DIR}' '${IMAGE_REF}' '${DEPLOY_PROFILE}' '${COMMIT_SHA}' '${GH_ACTOR}'"
+            "bash -c \"\$(printf '%s' '${REMOTE_B64}' | base64 -d)\" _ '${VPS_APP_DIR}' '${IMAGE_REF}' '${DEPLOY_PROFILE}' '${COMMIT_SHA}' '${GH_ACTOR}' '${FINDINGS_REVIEW}'"
 
           HEALTH_OK="false"
           for _ in $(seq 1 18); do

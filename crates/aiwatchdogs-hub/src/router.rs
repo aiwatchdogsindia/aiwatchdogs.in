@@ -4387,14 +4387,16 @@ async fn inject_spa_route_metadata(
             // VB-M13: Filter archived parent missions, demo samples, and editorial_status='quarantined'.
             if let Ok(Some(row)) = read
                 .query_opt(
-                    "SELECT f.id, f.title, f.summary, f.status, f.quarantined, \
-                     COALESCE(f.editorial_status, 'none') AS editorial_status, \
+                    "SELECT f.id, COALESCE(n.summary,f.title) AS title, COALESCE(n.details,f.summary) AS summary, \
+                     f.status, f.quarantined, COALESCE(f.editorial_status, 'none') AS editorial_status, \
                      COALESCE(f.is_demo_sample, 0) AS is_demo_sample, \
                      m.status AS mission_status \
                      FROM findings f \
                      JOIN missions m ON m.id = f.mission_id \
+                     LEFT JOIN finding_corrections n ON n.finding_id=f.id AND n.reviewed_by=? \
+                         AND (SELECT COUNT(*) FROM finding_corrections c WHERE c.finding_id=f.id)=1 \
                      WHERE f.id = ?",
-                    &[DbValue::from(fid)],
+                    &[DbValue::from(crate::desk::DECEMBER_REVIEW),DbValue::from(fid)],
                 )
                 .await
             {

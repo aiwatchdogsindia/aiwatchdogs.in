@@ -231,6 +231,9 @@ function PulseItem({
           {status.label}
           {checks}
         </span>
+        {finding.editorial_notice && finding.status === 'verified' && (
+          <span className="badge">Editorial update</span>
+        )}
         {finding.is_demo_sample && (
           <span
             className="badge badge-demo-sample"
