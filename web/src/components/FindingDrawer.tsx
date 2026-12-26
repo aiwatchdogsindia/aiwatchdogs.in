@@ -508,7 +508,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       : finding?.fiscal_year || 'Unrecorded';
 
   const p6Record =
-    finding?.methodology_code === 'P6' && !isQuarantined
+    finding?.methodology_code === 'P6' && !isQuarantined && !finding.editorial_notice
       ? extractAssuranceMetrics(finding.anomaly_metrics)
       : null;
   const p6Status = p6Record?.recordedStatus
@@ -516,7 +516,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     : null;
   const p6Timing = assuranceTiming(p6Status?.key, p6Record?.daysElapsed, p6Record?.fulfillmentDays);
   const p7Record =
-    finding?.methodology_code === 'P7' && !isQuarantined
+    finding?.methodology_code === 'P7' && !isQuarantined && !finding.editorial_notice
       ? extractOnlyOneBidMetrics(finding.anomaly_metrics)
       : null;
   const p7Signal = p7Record?.signalCategory
@@ -530,7 +530,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       : p7Record?.targetTenderValueInr ?? null;
 
   const p8Record =
-    finding?.methodology_code === 'P8' && !isQuarantined
+    finding?.methodology_code === 'P8' && !isQuarantined && !finding.editorial_notice
       ? extractSovereignLiesMetrics(finding.anomaly_metrics, finding.monetary_exposure_inr)
       : null;
   const p8Mechanism =
@@ -579,7 +579,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const p8WalkbackSha = p8WalkbackCit?.sha256 || prov?.secondary_sha256 || prov?.observed_sha256 || null;
 
   const p9Record =
-    finding?.methodology_code === 'P9' && !isQuarantined
+    finding?.methodology_code === 'P9' && !isQuarantined && !finding.editorial_notice
       ? extractAuditingGovernmentExamsMetrics(finding.anomaly_metrics)
       : null;
   const p9Disruption =
@@ -623,7 +623,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
 
 
   const p10Record =
-    finding?.methodology_code === 'P10' && !isQuarantined
+    finding?.methodology_code === 'P10' && !isQuarantined && !finding.editorial_notice
       ? extractInnocentButLockedUpMetrics(finding.anomaly_metrics)
       : null;
   const p10Mechanism =
@@ -662,7 +662,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const p10OrderSha = p10OrderCit?.sha256 || prov?.observed_sha256 || null;
   const p10ContemptSha = p10ContemptCit?.sha256 || prov?.secondary_sha256 || prov?.observed_sha256 || null;
 
-  const drawerMetric = finding ? resolveFindingDrawerMetric(finding) : null;
+  const drawerMetric = finding?.editorial_notice
+    ? { label: 'Record', value: 'See editorial history' }
+    : finding ? resolveFindingDrawerMetric(finding) : null;
   // Retain the diagnostic fields supplied by the engine. Apply the same
   // evidence checks to existing display keys without adding inferred ones.
   const custodyMetrics: Record<string, unknown> | null =
@@ -730,7 +732,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       ? rawTitle
       : rawHeadline || rawTitle || 'Finding Dossier';
   const showSeparateRecordTitle = Boolean(
-    !loading && rawHeadline && rawTitle && rawHeadline !== rawTitle && !isTruncatedDuplicateHeadline,
+    !loading && !finding?.editorial_notice && rawHeadline && rawTitle && rawHeadline !== rawTitle && !isTruncatedDuplicateHeadline,
   );
 
   const handleShareFinding = async () => {
@@ -1001,6 +1003,15 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                   </div>
 
                   {/* Neutral Editorial Summary */}
+                  {finding.editorial_notice ? (
+                    <details className="card card-pad">
+                      <summary>Original submission before editorial review</summary>
+                      <p>The original calculation and peer votes are preserved for reproducibility. Use the editorial history above when interpreting these fields.</p>
+                      <strong>{finding.title}</strong>
+                      <p>{finding.summary}</p>
+                      {finding.editorial_interpretation && <p>{finding.editorial_interpretation}</p>}
+                    </details>
+                  ) : (
                   <div className="card card-pad">
                     <div className="section-kicker">Factual Public-Record Summary</div>
                     <p style={{ margin: '6px 0 10px', fontSize: 14.5, lineHeight: 1.6, color: 'var(--ink-2)' }}>
@@ -1039,6 +1050,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       )}
                     </div>
                   </div>
+
+                  )}
 
                   {/* P6 Structured 3-Part Assurance Record (Original Promise -> Recorded Status -> Follow-Up Answer) */}
                   {p6Record && (
@@ -2407,7 +2420,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         }}
                       >
                         <div className="section-kicker" style={{ marginBottom: 0 }}>
-                          Deterministic Computed Metrics (Reproducible)
+                          {finding.editorial_notice ? 'Original computed metrics before editorial review' : 'Deterministic Computed Metrics (Reproducible)'}
                         </div>
                         {finding.verifier_script_hash && (
                           <span className="font-mono" style={{ fontSize: 12, color: 'var(--ink-3)' }}>
@@ -3005,6 +3018,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               : 'Editorial Caution:'}
                         </strong>{' '}
                         {rtiDraft?.editorial_warning ||
+                          (finding.editorial_notice && !rtiHold && 'This draft uses the original computation. Check the editorial update and revise the request before filing.') ||
                           (rtiHold === 'editorial'
                             ? 'This record is on hold. Draft generation, copy and download are unavailable until the review is resolved.'
                             : rtiHold === 'disputed'

@@ -157,6 +157,8 @@ mod editorial;
 mod helpers;
 mod leases;
 mod reads;
+mod review_20261226;
+pub(crate) use review_20261226::REVIEWER as DECEMBER_REVIEW;
 mod submit;
 mod treasury;
 mod union_budget;

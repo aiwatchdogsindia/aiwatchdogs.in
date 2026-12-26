@@ -83,7 +83,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
       (!editorialTag && !isNonCorrectedEditorial && Boolean(finding.has_corrections)));
   const cardMetric = resolveFindingCardMetric(finding, FINDING_TAGS.withheld.label);
   const p7Record =
-    finding.methodology_code === 'P7' && !isQuarantined
+    finding.methodology_code === 'P7' && !isQuarantined && !finding.editorial_notice
       ? extractOnlyOneBidMetrics(finding.anomaly_metrics)
       : null;
   const p7Signal = p7Record?.signalCategory
@@ -97,7 +97,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
       : p7Record?.targetTenderValueInr ?? null;
 
   const p8Record =
-    finding.methodology_code === 'P8' && !isQuarantined
+    finding.methodology_code === 'P8' && !isQuarantined && !finding.editorial_notice
       ? extractSovereignLiesMetrics(finding.anomaly_metrics, finding.monetary_exposure_inr)
       : null;
   const p8Mechanism = p8Record?.walkbackMechanism || p8Record?.signalCategory
@@ -114,7 +114,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
     : null;
 
   const p9Record =
-    finding.methodology_code === 'P9' && !isQuarantined
+    finding.methodology_code === 'P9' && !isQuarantined && !finding.editorial_notice
       ? extractAuditingGovernmentExamsMetrics(finding.anomaly_metrics)
       : null;
   const p9Disruption =
@@ -134,7 +134,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
     : null;
 
   const p10Record =
-    finding.methodology_code === 'P10' && !isQuarantined
+    finding.methodology_code === 'P10' && !isQuarantined && !finding.editorial_notice
       ? extractInnocentButLockedUpMetrics(finding.anomaly_metrics)
       : null;
   const p10Mechanism =
@@ -270,7 +270,7 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
             color: cardMetric.prominent ? 'var(--ink)' : 'var(--ink-4)',
           }}
         >
-          {cardMetric.value}
+          {finding.editorial_notice ? 'Editorial update' : cardMetric.value}
         </div>
       </div>
 
@@ -315,7 +315,9 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
           {isQuarantined
             ? finding.quarantine_reason ||
               'This record is quarantined pending privacy or legal compliance review. Raw metrics and excerpts are withheld.'
-            : finding.summary
+            : finding.editorial_notice
+              ? finding.brief
+              : finding.summary
               ? truncateChars(finding.summary, 220)
               : ''}
         </p>

@@ -1796,6 +1796,7 @@ export interface RtiDraft {
 }
 
 export interface FindingItem {
+  editorial_notice?: boolean;
   submitted_coding_agent?: string;
   submitted_coding_agent_model?: string;
 

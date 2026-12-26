@@ -833,6 +833,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     pillar: optStr(raw.pillar ?? missionObj.pillar) ?? undefined,
     title: String(raw.title || 'Public Record Audit Lead'),
     summary: String(raw.summary || ''),
+    editorial_notice: raw.editorial_notice === true,
     headline: optStr(raw.headline) ?? undefined,
     brief: optStr(raw.brief) ?? undefined,
     editorial_interpretation: optStr(raw.editorial_interpretation),

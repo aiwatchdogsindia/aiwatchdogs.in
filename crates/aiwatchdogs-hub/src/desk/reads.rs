@@ -42,7 +42,10 @@ const VISIBLE_COVERAGE_SQL: &str = "\
 const FINDING_LIST_ENRICH_SQL: &str = "\
     EXISTS(SELECT 1 FROM peer_verifications pv WHERE pv.finding_id = f.id AND COALESCE(pv.stale, 0) = 1) AS has_stale_pv, \
     EXISTS(SELECT 1 FROM rti_drafts rd WHERE rd.finding_id = f.id AND rd.status NOT IN ('quarantined', 'editorial_hold')) AS has_rti_draft, \
-    (SELECT COUNT(*) FROM finding_corrections fc WHERE fc.finding_id = f.id) AS corr_count";
+    (SELECT COUNT(*) FROM finding_corrections fc WHERE fc.finding_id = f.id) AS corr_count, \
+    (SELECT fc.reviewed_by FROM finding_corrections fc WHERE fc.finding_id = f.id LIMIT 1) AS notice_reviewer, \
+    (SELECT fc.summary FROM finding_corrections fc WHERE fc.finding_id = f.id LIMIT 1) AS notice_headline, \
+    (SELECT fc.details FROM finding_corrections fc WHERE fc.finding_id = f.id LIMIT 1) AS notice_text";
 
 // Older PostgreSQL servers cannot validate a TEXT column before casting it to
 // JSONB. Resolve disclosure in bounded batches there so a single bad legacy row
@@ -584,6 +587,32 @@ impl DeskService {
             "has_corrections": corr_count > 0,
             "corrections": corr_vec,
         });
+        // Keep the submitted fields available for reproduction. A later correction always
+        // supersedes this edition. Lists load the copy only for the requested page.
+        if corr_count == 1 {
+            let first = &out["corrections"][0];
+            let (reviewer, headline, note) = if first.is_object() {
+                (
+                    first["reviewed_by"].as_str().unwrap_or_default().to_owned(),
+                    first["summary"].as_str().unwrap_or_default().to_owned(),
+                    first["details"].as_str().unwrap_or_default().to_owned(),
+                )
+            } else {
+                (
+                    row.get_str("notice_reviewer"),
+                    row.get_str("notice_headline"),
+                    row.get_str("notice_text"),
+                )
+            };
+            if reviewer == super::review_20261226::REVIEWER {
+                out["editorial_notice"] = json!(true);
+                out["headline"] = json!(headline);
+                out["brief"] = json!(note);
+                out["plain_brief"] = json!(note);
+                out["plain_detail"] = json!(note);
+                return out;
+            }
+        }
         let plain = render_plain_finding(&out);
         let brief = if !stored_brief.trim().is_empty() {
             stored_brief

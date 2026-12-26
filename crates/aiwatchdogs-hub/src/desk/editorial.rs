@@ -302,6 +302,16 @@ impl DeskService {
         finding_id: &str,
         params: EditorialCorrectionParams,
     ) -> Result<Value, HubError> {
+        self.record_guarded_correction(finding_id, params, None)
+            .await
+    }
+
+    pub(super) async fn record_guarded_correction(
+        &self,
+        finding_id: &str,
+        params: EditorialCorrectionParams,
+        expected: Option<&super::review_20261226::Entry>,
+    ) -> Result<Value, HubError> {
         let allowed_correction_types = [
             "correction",
             "factual_correction",
@@ -492,6 +502,9 @@ impl DeskService {
         let prev_status = row.get_str("status");
         let prev_ed = row.get_str("editorial_status");
         let prev_quar = row.get_bool("quarantined");
+        if let Some(entry) = expected {
+            entry.check_locked(&mut tx, finding_id).await?;
+        }
 
         // D-4 / A-U2 / VB-H19 / VB-M32: Compute `merged_metrics_opt` BEFORE checking un-quarantine
         // PII/neutrality so untouched keys of `existing_metrics` can NEVER bypass guardrails, AND

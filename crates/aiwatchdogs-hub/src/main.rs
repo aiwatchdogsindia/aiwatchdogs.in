@@ -64,6 +64,11 @@ struct Cli {
     )]
     read_only: Option<bool>,
 
+    /// Check or publish the fixed December 2026 review against an existing SQLite ledger.
+    #[arg(long = "review-20261226", value_parser = ["preview", "apply"],
+          conflicts_with_all = ["init_db_only", "write_catalog_index"])]
+    review_20261226: Option<String>,
+
     /// Skip syncing project manifests on startup.
     #[arg(long, default_value_t = false)]
     no_sync: bool,
@@ -146,6 +151,33 @@ async fn main() -> anyhow::Result<()> {
             schema_version,
             "Initialized AI Watchdogs India Hub database schema (--init-db-only)"
         );
+        return Ok(());
+    }
+    if let Some(mode) = cli.review_20261226 {
+        use aiwatchdogs_hub::{db, desk::DeskService, sse::SSEBroker};
+        let apply = mode == "apply";
+        anyhow::ensure!(
+            !apply || !(db::is_read_only_deployment() || cli.read_only == Some(true)),
+            "Cannot publish on a read-only deployment."
+        );
+        anyhow::ensure!(
+            cli.db_path.as_ref().is_some_and(|p| p.is_file())
+                && !db::is_postgres_required()
+                && cli.database_url.as_deref().unwrap_or("").trim().is_empty()
+                && std::env::var("POSTGRES_URL")
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty(),
+            "This review requires an existing SQLite ledger."
+        );
+        let ledger = db::Database::open(cli.db_path.as_deref(), None, !apply, false).await?;
+        let desk = DeskService::new(
+            ledger.clone(),
+            SSEBroker::new(ledger),
+            cli.projects_dir
+                .unwrap_or_else(|| PathBuf::from("projects")),
+        );
+        desk.review_20261226(apply).await?;
         return Ok(());
     }
     let cfg = HubConfig {
