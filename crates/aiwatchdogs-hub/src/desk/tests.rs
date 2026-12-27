@@ -3911,7 +3911,22 @@ async fn m5_f019_f040_f020_f048_f049_f050_f125_f126_visuals_filters_and_mix() {
         &pdir,
         "p1-vis-proj",
         "P1",
-        vec![sample_task("p1-t1", "P1 Check", 5000, json!({}))],
+        vec![sample_task(
+            "p1-t1",
+            "P1 Check",
+            5000,
+            json!({
+                "context": {
+                    "budget_lines": [{
+                        "key": "total_police",
+                        "page": 1,
+                        "pattern": "Total",
+                        "unit": "crore",
+                        "values": {"be": 0}
+                    }]
+                }
+            }),
+        )],
     );
     desk.sync_projects_from_dir(&pdir).await.expect("sync");
 
