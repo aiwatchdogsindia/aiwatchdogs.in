@@ -191,6 +191,7 @@ export function mergeHomeContributors(
   nowMs: number = Date.now(),
   liveWindowSeconds: number = DEFAULT_LIVE_WINDOW_SECONDS,
   idleWindowSeconds: number = DEFAULT_IDLE_WINDOW_SECONDS,
+  hourContributorsAreFresher: boolean = true,
 ): AgentRecord[] {
   const byHandle = new Map<string, AgentRecord>();
   const order: string[] = [];
@@ -221,8 +222,14 @@ export function mergeHomeContributors(
     const existing = byHandle.get(key);
     const hrFreshLive = isFreshAgent(hr);
     const hrFreshCount = hrFreshLive ? Math.max(0, Number(hr.active_agents_count ?? 0) || 0) : 0;
+    const hrScore1h = hr.score_1h ?? hr.hourly_score ?? hr.window_score ?? 0;
+    const hrChecks1h = hr.checks_1h ?? 0;
     if (existing) {
       const existingFreshCount = freshAgentCount(existing);
+      const existingScore1h = existing.score_1h ?? existing.hourly_score ?? 0;
+      const existingChecks1h = existing.checks_1h ?? 0;
+      const nextScore1h = hourContributorsAreFresher ? hrScore1h : existingScore1h;
+      const nextChecks1h = hourContributorsAreFresher ? hrChecks1h : existingChecks1h;
       byHandle.set(key, {
         ...existing,
         display_name: existing.display_name || hr.display_name,
@@ -236,15 +243,9 @@ export function mergeHomeContributors(
         is_active: Boolean(existing.is_active || hrFreshLive),
         github_verified: Boolean(existing.github_verified || hr.github_verified),
         github_verified_at: existing.github_verified_at ?? hr.github_verified_at ?? null,
-        score_1h: Math.max(
-          existing.score_1h ?? existing.hourly_score ?? 0,
-          hr.score_1h ?? hr.hourly_score ?? hr.window_score ?? 0,
-        ),
-        hourly_score: Math.max(
-          existing.hourly_score ?? 0,
-          hr.hourly_score ?? hr.score_1h ?? hr.window_score ?? 0,
-        ),
-        checks_1h: Math.max(existing.checks_1h ?? 0, hr.checks_1h ?? 0),
+        score_1h: nextScore1h,
+        hourly_score: nextScore1h,
+        checks_1h: nextChecks1h,
         score_10m: existing.score_10m ?? hr.score_10m,
         checks_10m: existing.checks_10m ?? hr.checks_10m,
         score_today: existing.score_today ?? hr.score_today,
@@ -266,8 +267,8 @@ export function mergeHomeContributors(
         ...hr,
         active_agents_count: hr.active_agents_count != null ? hrFreshCount : undefined,
         is_active: hrFreshLive,
-        score_1h: hr.score_1h ?? hr.hourly_score ?? hr.window_score ?? 0,
-        checks_1h: hr.checks_1h ?? 0,
+        score_1h: hrScore1h,
+        checks_1h: hrChecks1h,
       });
     }
   }
@@ -534,14 +535,43 @@ export function HomePage({
   const joinVideoWrapRef = useRef<HTMLElement | null>(null);
   const [joinVideoReady, setJoinVideoReady] = useState(false);
   const [hourContribs, setHourContribs] = useState<AgentRecord[]>([]);
+  const [hourFetchedAtMs, setHourFetchedAtMs] = useState<number>(0);
+  const [headReceivedAtMs, setHeadReceivedAtMs] = useState<number>(() => (head ? Date.now() : 0));
+  const [hourRetryTick, setHourRetryTick] = useState<number>(0);
+  const mountedRef = useRef<boolean>(true);
+  const clientClockSeqRef = useRef<number>(head ? Date.now() : 0);
+  const lastHeadKeyRef = useRef<string | null>(head ? (head.generated_at ?? '__loaded__') : null);
   const hourFetchAbortRef = useRef<AbortController | null>(null);
   const lastHourFetchAtRef = useRef<number>(0);
+  const hasHourContribsRef = useRef<boolean>(false);
+  const pendingZeroRefreshRef = useRef<boolean>(false);
   const prevWorkingNowRef = useRef<number | null>(null);
   const hourFailureCountRef = useRef<number>(0);
   const hourNextRetryAtRef = useRef<number>(0);
 
+  const nextClientStamp = () => {
+    const now = Date.now();
+    const next = now > clientClockSeqRef.current ? now : clientClockSeqRef.current + 1;
+    clientClockSeqRef.current = next;
+    return next;
+  };
+
   useEffect(() => {
+    const nextKey = head ? (head.generated_at ?? '__loaded__') : null;
+    if (nextKey !== lastHeadKeyRef.current) {
+      lastHeadKeyRef.current = nextKey;
+      setHeadReceivedAtMs(nextKey ? nextClientStamp() : 0);
+    }
+  }, [head]);
+
+  hasHourContribsRef.current = hourContribs.some(
+    (a) => (a.score_1h ?? a.hourly_score ?? a.window_score ?? 0) > 0 || (a.checks_1h ?? 0) > 0,
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       hourFetchAbortRef.current?.abort();
       hourFetchAbortRef.current = null;
     };
@@ -551,30 +581,39 @@ export function HomePage({
     const now = Date.now();
     const prevWorking = prevWorkingNowRef.current;
     prevWorkingNowRef.current = effectiveWorkingNow ?? null;
-    const justTransitionedToZero =
-      prevWorking != null && prevWorking > 0 && effectiveWorkingNow === 0;
+    if (prevWorking != null && prevWorking > 0 && effectiveWorkingNow === 0) {
+      pendingZeroRefreshRef.current = true;
+    }
 
     if (hourFetchAbortRef.current) return;
-    if (now < hourNextRetryAtRef.current && !justTransitionedToZero) return;
+    const forceZeroRefresh = pendingZeroRefreshRef.current;
+    if (now < hourNextRetryAtRef.current && !forceZeroRefresh) return;
     // Always fetch once on mount (to pick up hourly leaders outside the all-time top 12),
-    // refresh once when activity drops to 0 so stale rows clear, then skip idle re-polls.
+    // refresh when activity drops to 0, and continue refreshing on the normal cadence while
+    // non-empty hourly entries remain so expired 60-minute rows clear automatically (WEB-04).
+    // Once idle AND hourContribs is empty, skip idle re-polls.
     if (
-      !justTransitionedToZero &&
+      !forceZeroRefresh &&
       lastHourFetchAtRef.current > 0 &&
       (now - lastHourFetchAtRef.current < 30_000 ||
-        (effectiveWorkingNow != null && effectiveWorkingNow === 0))
+        (effectiveWorkingNow != null &&
+          effectiveWorkingNow === 0 &&
+          !hasHourContribsRef.current))
     ) {
       return;
     }
+    pendingZeroRefreshRef.current = false;
     const controller = new AbortController();
     hourFetchAbortRef.current = controller;
     api
       .getContributors('hour', { signal: controller.signal })
       .then((list) => {
         if (!controller.signal.aborted) {
+          const fetchedAt = nextClientStamp();
           lastHourFetchAtRef.current = Date.now();
           hourFailureCountRef.current = 0;
           hourNextRetryAtRef.current = 0;
+          setHourFetchedAtMs(fetchedAt);
           setHourContribs(list);
         }
       })
@@ -588,9 +627,12 @@ export function HomePage({
       .finally(() => {
         if (hourFetchAbortRef.current === controller) {
           hourFetchAbortRef.current = null;
+          if (pendingZeroRefreshRef.current && mountedRef.current) {
+            setHourRetryTick((n) => n + 1);
+          }
         }
       });
-  }, [head?.generated_at, swarmLive?.generated_at, effectiveWorkingNow]);
+  }, [head?.generated_at, swarmLive?.generated_at, effectiveWorkingNow, hourRetryTick]);
 
   useEffect(() => {
     const el = joinVideoWrapRef.current;
@@ -682,6 +724,8 @@ export function HomePage({
   }, [swarmLive, head?.active_agents, nowMs, liveWindowSeconds]);
 
   const idleWindowSeconds = swarmLive?.idle_window_seconds ?? DEFAULT_IDLE_WINDOW_SECONDS;
+  const hourContributorsAreFresher =
+    hourFetchedAtMs === 0 || headReceivedAtMs === 0 || hourFetchedAtMs >= headReceivedAtMs;
   const topContribs = useMemo(
     () =>
       mergeHomeContributors(
@@ -691,8 +735,17 @@ export function HomePage({
         nowMs,
         liveWindowSeconds,
         idleWindowSeconds,
+        hourContributorsAreFresher,
       ),
-    [head?.top_contributors, hourContribs, swarmLive?.active_nodes, nowMs, liveWindowSeconds, idleWindowSeconds],
+    [
+      head?.top_contributors,
+      hourContribs,
+      swarmLive?.active_nodes,
+      nowMs,
+      liveWindowSeconds,
+      idleWindowSeconds,
+      hourContributorsAreFresher,
+    ],
   );
   const canonicalJoinPrompt = buildCanonicalJoinPrompt();
 
