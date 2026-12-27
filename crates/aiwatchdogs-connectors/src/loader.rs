@@ -142,8 +142,10 @@ pub struct LoadDatasetOptions {
     pub timeout_secs: f64,
     pub total_timeout_secs: Option<f64>,
     pub source_url_hint: Option<String>,
+    pub secondary_source_url_hint: Option<String>,
     pub context: Map<String, Value>,
     pub file_format: Option<String>,
+    pub secondary_file_format: Option<String>,
     pub allow_private_urls: bool,
     pub require_https: bool,
     pub respect_robots: bool,
@@ -171,8 +173,10 @@ impl Default for LoadDatasetOptions {
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             total_timeout_secs: None,
             source_url_hint: None,
+            secondary_source_url_hint: None,
             context: Map::new(),
             file_format: None,
+            secondary_file_format: None,
             allow_private_urls: false,
             require_https: true,
             respect_robots: true,
@@ -732,6 +736,46 @@ pub(crate) fn read_validated_disk_cache(
         fetched_at,
         final_url,
     }))
+}
+
+/// Safely look up raw artifact bytes for a SHA-256-pinned remote URL from the connector's
+/// in-memory cache and locked private disk cache (`CLI-03`).
+///
+/// Honors `AIWATCHDOGS_DISABLE_CACHE=1`, checks `PINNED_MEM_CACHE` before touching disk,
+/// and delegates disk reads to [`read_validated_disk_cache`] (which verifies ancestor symlinks,
+/// owner UID, `0700` mode, directory flock, metadata URL match, and SHA-256 digest).
+pub fn read_pinned_cached_artifact_bytes(
+    urls: &[&str],
+    expected_sha256: &str,
+    max_bytes: usize,
+    explicit_cache_dir: Option<&Path>,
+) -> Option<Vec<u8>> {
+    if cache_disabled_by_env() {
+        return None;
+    }
+    let exp_norm = expected_sha256.trim().to_ascii_lowercase();
+    if !SHA256_PIN_RE.is_match(&exp_norm) {
+        return None;
+    }
+    let capped = max_bytes.min(DEFAULT_MAX_DOWNLOAD_BYTES);
+    let cdir = resolve_cache_dir(explicit_cache_dir);
+    for raw_url in urls {
+        let url = raw_url.trim();
+        if !is_http_url(url) {
+            continue;
+        }
+        if let Ok(Some(hit)) = read_pinned_mem_cache(url, Some(&exp_norm), capped) {
+            if !hit.bytes.is_empty() && compute_sha256(&hit.bytes) == exp_norm {
+                return Some(hit.bytes);
+            }
+        }
+        if let Ok(Some(hit)) = read_validated_disk_cache(url, Some(&exp_norm), capped, &cdir) {
+            if !hit.bytes.is_empty() && compute_sha256(&hit.bytes) == exp_norm {
+                return Some(hit.bytes);
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4177,15 +4221,52 @@ pub async fn load_dataset_with_validator<F>(
 where
     F: FnMut(&str) -> Result<(), ConnectorError> + Send,
 {
-    load_dataset_with_validator_inner(source, opts, &mut url_validator).await
+    load_dataset_with_validator_inner(
+        PrimaryLoadInput::Location(source),
+        None,
+        opts,
+        &mut url_validator,
+    )
+    .await
+}
+
+/// Load a dataset from already-verified in-memory primary bytes (plus optional in-memory staged
+/// secondary bytes or a remote secondary URL in `opts.secondary_url`), preserving full URL-hint
+/// format/OCDS/provenance inference without writing raw unscrubbed bytes to `/tmp` (`CONN-01`).
+pub async fn load_dataset_from_staged_bytes(
+    primary_bytes: Vec<u8>,
+    primary_source_ref: &str,
+    secondary_staged: Option<(Vec<u8>, String)>,
+    opts: &LoadDatasetOptions,
+) -> Result<LoadedDataset, ConnectorError> {
+    let mut allow_all = |_: &str| Ok(());
+    load_dataset_with_validator_inner(
+        PrimaryLoadInput::StagedBytes {
+            source_ref: primary_source_ref,
+            bytes: primary_bytes,
+        },
+        secondary_staged,
+        opts,
+        &mut allow_all,
+    )
+    .await
+}
+
+enum PrimaryLoadInput<'a> {
+    Location(&'a str),
+    StagedBytes { source_ref: &'a str, bytes: Vec<u8> },
 }
 
 async fn load_dataset_with_validator_inner(
-    source: &str,
+    primary: PrimaryLoadInput<'_>,
+    staged_secondary: Option<(Vec<u8>, String)>,
     opts: &LoadDatasetOptions,
     url_validator: &mut (dyn FnMut(&str) -> Result<(), ConnectorError> + Send),
 ) -> Result<LoadedDataset, ConnectorError> {
-    let source_ref = source.trim();
+    let (source_ref, staged_primary_bytes) = match primary {
+        PrimaryLoadInput::Location(src) => (src.trim(), None),
+        PrimaryLoadInput::StagedBytes { source_ref, bytes } => (source_ref.trim(), Some(bytes)),
+    };
     let ctx = &opts.context;
 
     let env_cache = std::env::var("AIWATCHDOGS_ENABLE_RAW_CACHE")
@@ -4256,14 +4337,25 @@ async fn load_dataset_with_validator_inner(
             }
         });
 
-    let is_remote = is_http_url(source_ref);
+    let is_remote = staged_primary_bytes.is_none() && is_http_url(source_ref);
     let mut from_cache = false;
     let raw_bytes: Vec<u8>;
     let content_type: String;
     let fetched_at: String;
     let final_url: String;
 
-    if is_remote {
+    if let Some(bytes) = staged_primary_bytes {
+        if bytes.len() > max_download_bytes {
+            return Err(ConnectorError::SizeLimitExceeded(format!(
+                "Staged dataset {source_ref} size {} bytes exceeds limit of {max_download_bytes} bytes.",
+                bytes.len()
+            )));
+        }
+        raw_bytes = bytes;
+        content_type = String::new();
+        fetched_at = utc_now_iso();
+        final_url = source_ref.to_string();
+    } else if is_remote {
         // Validate requested URL upfront (even on cache hit!)
         let _ = validate_safe_http_url_opts(
             source_ref,
@@ -4578,11 +4670,19 @@ async fn load_dataset_with_validator_inner(
     let mut secondary_redactions: Vec<String> = Vec::new();
     let mut sec_is_demo = false;
 
-    if !secondary_ref.is_empty() && secondary_ref == source_ref {
+    let (effective_secondary_ref, staged_sec_bytes) = match staged_secondary {
+        Some((bytes, sec_ref)) => (sec_ref, Some(bytes)),
+        None => (secondary_ref, None),
+    };
+
+    if staged_sec_bytes.is_none()
+        && !effective_secondary_ref.is_empty()
+        && effective_secondary_ref == source_ref
+    {
         if let Some(ref exp_sec) = resolved_sec_expected_sha {
             if processed.sha256 != *exp_sec {
                 return Err(ConnectorError::DigestMismatch {
-                    source_ref: secondary_ref,
+                    source_ref: effective_secondary_ref,
                     expected: exp_sec.clone(),
                     observed: processed.sha256,
                 });
@@ -4593,7 +4693,8 @@ async fn load_dataset_with_validator_inner(
         }
         secondary_sha256 = Some(processed.sha256.clone());
         sec_is_demo = primary_is_demo;
-    } else if !secondary_ref.is_empty() {
+    } else if staged_sec_bytes.is_some() || !effective_secondary_ref.is_empty() {
+        let secondary_ref = effective_secondary_ref;
         let mut sec_ctx = Map::new();
         sec_ctx.insert(
             "max_download_bytes".into(),
@@ -4672,9 +4773,11 @@ async fn load_dataset_with_validator_inner(
             max_pdf_chars,
             timeout_secs: opts.timeout_secs,
             total_timeout_secs: opts.total_timeout_secs,
-            source_url_hint: None,
+            source_url_hint: opts.secondary_source_url_hint.clone(),
+            secondary_source_url_hint: None,
             context: sec_ctx,
-            file_format: None,
+            file_format: opts.secondary_file_format.clone(),
+            secondary_file_format: None,
             allow_private_urls: opts.allow_private_urls,
             require_https: opts.require_https,
             respect_robots: opts.respect_robots,
@@ -4682,8 +4785,16 @@ async fn load_dataset_with_validator_inner(
             allow_pdftotext_fallback: opts.allow_pdftotext_fallback,
         };
 
+        let sec_input = match staged_sec_bytes {
+            Some(bytes) => PrimaryLoadInput::StagedBytes {
+                source_ref: &secondary_ref,
+                bytes,
+            },
+            None => PrimaryLoadInput::Location(&secondary_ref),
+        };
         let sec_ds = Box::pin(load_dataset_with_validator_inner(
-            &secondary_ref,
+            sec_input,
+            None,
             &sec_opts,
             url_validator,
         ))
@@ -4743,8 +4854,14 @@ async fn load_dataset_with_validator_inner(
                 records.push(r);
             }
         } else {
+            let join_sec_ref = opts
+                .secondary_source_url_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&secondary_ref);
             records =
-                join_secondary_records(records, &sec_ds.records, &secondary_ref, &sec_ds.sha256);
+                join_secondary_records(records, &sec_ds.records, join_sec_ref, &sec_ds.sha256);
         }
     }
 
@@ -8000,5 +8117,131 @@ mod tests {
                 "clean PDF with clean /Info, /Outlines, and Link /Annots must remain cacheable"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn conn01_staged_secondary_preserves_url_hint_provenance_and_format() {
+        let primary_csv = b"company_name,bond_value_inr\nAcme Works Ltd,10000000\n".to_vec();
+        let secondary_csv = b"company_name,csr_spent_inr\nAcme Works Ltd,500000\n".to_vec();
+        let pri_sha = compute_sha256(&primary_csv);
+        let sec_sha = compute_sha256(&secondary_csv);
+        let sec_url = "https://eprocure.gov.in/files/suppliers.csv";
+
+        let opts = LoadDatasetOptions {
+            expected_sha256: Some(pri_sha.clone()),
+            secondary_expected_sha256: Some(sec_sha.clone()),
+            source_url_hint: Some("https://data.gov.in/files/tenders.csv".to_string()),
+            secondary_source_url_hint: Some(sec_url.to_string()),
+            secondary_file_format: Some("csv".to_string()),
+            allow_local_files: false,
+            ..LoadDatasetOptions::default()
+        };
+
+        let ds = load_dataset_from_staged_bytes(
+            primary_csv,
+            "primary-source",
+            Some((secondary_csv, "secondary-source".to_string())),
+            &opts,
+        )
+        .await
+        .expect("CONN-01: in-memory staged primary + secondary must succeed");
+
+        assert_eq!(ds.sha256, pri_sha);
+        assert_eq!(ds.secondary_sha256.as_deref(), Some(sec_sha.as_str()));
+        assert_eq!(ds.digest_verified, Some(true));
+        assert_eq!(ds.secondary_digest_verified, Some(true));
+        assert_eq!(
+            ds.official_publisher.as_deref(),
+            Some("Open Government Data (OGD) Platform India, NIC")
+        );
+        let sec_prov = ds
+            .secondary_provenance
+            .as_ref()
+            .and_then(Value::as_object)
+            .expect("secondary provenance object");
+        assert_eq!(
+            sec_prov.get("official_publisher").and_then(Value::as_str),
+            Some("Central Public Procurement Portal (CPPP), NIC / Ministry of Finance"),
+            "CONN-01: staged secondary must infer official_publisher from secondary_source_url_hint"
+        );
+        assert_ne!(
+            sec_prov.get("mirror_name").and_then(Value::as_str),
+            Some("local_file"),
+            "CONN-01: staged secondary must not degrade mirror_name to local_file"
+        );
+        assert_eq!(ds.records.len(), 1);
+        assert_eq!(
+            ds.records[0]
+                .get("secondary_source_url")
+                .and_then(Value::as_str),
+            Some(sec_url),
+            "CONN-01: joined records must carry canonical secondary_source_url, not temp filename"
+        );
+        assert_eq!(
+            ds.records[0]
+                .get("secondary_sha256")
+                .and_then(Value::as_str),
+            Some(sec_sha.as_str())
+        );
+    }
+
+    #[test]
+    fn cli03_read_pinned_cached_artifact_bytes_checks_mem_cache_and_enforces_private_disk_dir() {
+        let url = "https://indiabudget.gov.in/cli03-cache-test.pdf";
+        let payload = b"%PDF-1.4\ncli03 cache payload\n%%EOF\n";
+        let sha = compute_sha256(payload);
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let cdir = tmp.path().join("cache_0700");
+
+        // 1. Clean 0700 disk cache hit succeeds.
+        evict_pinned_mem_cache(url, None);
+        persist_raw_cache_if_clean(
+            url,
+            payload,
+            "application/pdf",
+            &sha,
+            &utc_now_iso(),
+            false,
+            url,
+            &cdir,
+        );
+        let hit = read_pinned_cached_artifact_bytes(&[url], &sha, 1024 * 1024, Some(&cdir));
+        assert_eq!(hit.as_deref(), Some(payload.as_slice()));
+
+        // 2. World-readable (0755) cache dir must be refused fail-closed on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cdir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+            let blocked = read_pinned_cached_artifact_bytes(&[url], &sha, 1024 * 1024, Some(&cdir));
+            assert!(
+                blocked.is_none(),
+                "CLI-03: non-private 0755 cache dir must be refused"
+            );
+            fs::set_permissions(&cdir, fs::Permissions::from_mode(0o700)).expect("restore 0700");
+        }
+
+        // 3. In-memory PINNED_MEM_CACHE hit succeeds even when disk cache is absent.
+        let mem_url = "https://indiabudget.gov.in/cli03-mem-only.pdf";
+        let mem_bytes = b"%PDF-1.4\ncli03 mem only\n%%EOF\n";
+        let mem_sha = compute_sha256(mem_bytes);
+        let empty_dir = tmp.path().join("empty_cache");
+        store_pinned_mem_cache(
+            mem_url,
+            Some(&mem_sha),
+            mem_bytes,
+            "application/pdf",
+            &utc_now_iso(),
+            false,
+            mem_url,
+        );
+        let mem_hit =
+            read_pinned_cached_artifact_bytes(&[mem_url], &mem_sha, 1024 * 1024, Some(&empty_dir));
+        assert_eq!(
+            mem_hit.as_deref(),
+            Some(mem_bytes.as_slice()),
+            "CLI-03: PINNED_MEM_CACHE must be consulted before re-fetching"
+        );
+        evict_pinned_mem_cache(mem_url, None);
     }
 }

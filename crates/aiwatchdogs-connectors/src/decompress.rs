@@ -341,6 +341,26 @@ pub struct TarMemberMeta {
     pub entry_index: usize,
 }
 
+fn tar_entry_authoritative_size<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    name: &str,
+) -> Result<u64, ConnectorError> {
+    let has_pax_size = entry
+        .pax_extensions()
+        .map_err(|e| ConnectorError::Parse(format!("Invalid TAR PAX header for '{name}': {e}")))?
+        .is_some_and(|exts| {
+            exts.filter_map(Result::ok)
+                .any(|ext| ext.key_bytes() == b"size")
+        });
+    if has_pax_size {
+        Ok(entry.size())
+    } else {
+        entry.header().size().map_err(|e| {
+            ConnectorError::Parse(format!("Invalid TAR header size for '{name}': {e}"))
+        })
+    }
+}
+
 /// Validate a TAR archive's member count and all member paths (rejecting traversal/absolute paths)
 /// and return regular, non-metadata file entries.
 ///
@@ -377,7 +397,7 @@ pub fn inspect_tar_members(
                 "TAR archive has more than {max_members} members (exceeding cap)."
             )));
         }
-        let entry = entry_res.map_err(|e| {
+        let mut entry = entry_res.map_err(|e| {
             ConnectorError::Parse(format!("Malformed TAR entry in {source_ref}: {e}"))
         })?;
         let raw_path = entry
@@ -393,9 +413,7 @@ pub fn inspect_tar_members(
         if is_ignorable_archive_entry(&name) {
             continue;
         }
-        let size = entry.header().size().map_err(|e| {
-            ConnectorError::Parse(format!("Invalid TAR header size for '{name}': {e}"))
-        })?;
+        let size = tar_entry_authoritative_size(&mut entry, &name)?;
         regular_members.push(TarMemberMeta {
             name,
             size,
@@ -417,7 +435,7 @@ pub fn read_tar_member_bounded(
         .map_err(|e| ConnectorError::Parse(format!("Malformed TAR archive: {e}")))?;
 
     for (idx, entry_res) in entries.enumerate() {
-        let entry = entry_res
+        let mut entry = entry_res
             .map_err(|e| ConnectorError::Parse(format!("Malformed TAR entry #{idx}: {e}")))?;
         if idx != entry_index {
             continue;
@@ -434,9 +452,7 @@ pub fn read_tar_member_bounded(
                 "Refused non-regular TAR member '{name}'."
             )));
         }
-        let declared = entry.header().size().map_err(|e| {
-            ConnectorError::Parse(format!("Invalid TAR header size for '{name}': {e}"))
-        })?;
+        let declared = tar_entry_authoritative_size(&mut entry, &name)?;
         if declared > member_limit as u64 {
             return Err(ConnectorError::SizeLimitExceeded(format!(
                 "TAR member '{name}' size {declared} exceeds remaining limit {member_limit}."
@@ -647,5 +663,73 @@ mod tests {
         let err = read_tar_member_bounded(&tar_buf, 0, 1024)
             .expect_err("direct TAR member read must reject symlinks");
         assert!(matches!(err, ConnectorError::UnsafeArchivePath(_)));
+    }
+
+    #[test]
+    fn conn02_tar_pax_size_override_respected_in_inspect_and_bounded_read() {
+        let payload = b"id,amount\n1,50000\n2,75000\n".to_vec();
+        let mut tar_buf = Vec::new();
+        {
+            // Construct a TAR entry whose USTAR header declares size 0 while its PAX extended
+            // header overrides `size=<payload.len()>`.
+            let pax_body = format!("size={}\n", payload.len());
+            let mut total = pax_body.len() + 2;
+            let pax_rec = loop {
+                let candidate = format!("{total} {pax_body}");
+                if candidate.len() == total {
+                    break candidate;
+                }
+                total = candidate.len();
+            };
+            let pax_bytes = pax_rec.as_bytes();
+
+            let mut pax_hdr = tar::Header::new_ustar();
+            pax_hdr.set_entry_type(tar::EntryType::XHeader);
+            pax_hdr.set_path("PaxHeaders/data.csv").unwrap();
+            pax_hdr.set_size(pax_bytes.len() as u64);
+            pax_hdr.set_mode(0o644);
+            pax_hdr.set_cksum();
+            tar_buf.extend_from_slice(pax_hdr.as_bytes());
+            tar_buf.extend_from_slice(pax_bytes);
+            let pad = (512 - (pax_bytes.len() % 512)) % 512;
+            tar_buf.extend(std::iter::repeat_n(0u8, pad));
+
+            let mut file_hdr = tar::Header::new_ustar();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_path("data.csv").unwrap();
+            file_hdr.set_size(0); // USTAR header says 0; PAX overrides!
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            tar_buf.extend_from_slice(file_hdr.as_bytes());
+            tar_buf.extend_from_slice(&payload);
+            let fpad = (512 - (payload.len() % 512)) % 512;
+            tar_buf.extend(std::iter::repeat_n(0u8, fpad));
+
+            tar_buf.extend(std::iter::repeat_n(0u8, 1024));
+        }
+
+        let members = inspect_tar_members(&tar_buf, 16, "pax.tar").expect("inspect pax tar");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].name, "data.csv");
+        assert_eq!(
+            members[0].size,
+            payload.len() as u64,
+            "CONN-02: inspect_tar_members must report PAX size, not USTAR 0"
+        );
+
+        let err = read_tar_member_bounded(&tar_buf, members[0].entry_index, payload.len() - 1)
+            .expect_err("CONN-02: PAX size exceeding member_limit must fail upfront");
+        match err {
+            ConnectorError::SizeLimitExceeded(msg) => assert!(
+                msg.contains(&format!("size {}", payload.len())),
+                "expected upfront PAX declared-size rejection, got: {msg}"
+            ),
+            other => panic!("expected SizeLimitExceeded, got: {other:?}"),
+        }
+
+        let (name, out) = read_tar_member_bounded(&tar_buf, members[0].entry_index, payload.len())
+            .expect("reading within PAX size limit must succeed");
+        assert_eq!(name, "data.csv");
+        assert_eq!(out, payload);
     }
 }
