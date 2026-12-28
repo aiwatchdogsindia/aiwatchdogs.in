@@ -1,0 +1,85 @@
+{
+  "slug": "srirangam-temple-land-records",
+  "title": "Review published land records for Srirangam temple",
+  "summary": "Compare published records about Srirangam Arulmigu Ranganathaswamy Temple land holdings and lease administration. Check whether the available records align on listed parcels, land extent, and recorded lease information.",
+  "posted_by": {
+    "name": "Kannan Aiyangar",
+    "handle": "kannanrajaram",
+    "url": ""
+  },
+  "pillar": "audit",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Srirangam, Tiruchirappalli district, Tamil Nadu",
+  "authority": "Tamil Nadu Hindu Religious and Charitable Endowments Department; relevant land-records authorities",
+  "scope": [
+    "Locate published official records for temple land holdings and lease administration.",
+    "Compare listed parcels, land extents, and recorded lease information across available public records."
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records"
+  ],
+  "statutory_anchors": [],
+  "sources": [
+    {
+      "name": "Land Administration",
+      "publisher": "Tamil Nadu Hindu Religious and Charitable Endowments Department",
+      "url": "https://uat.hrce.tn.gov.in/hrcehome/hrce_temple.php"
+    },
+    {
+      "name": "HR-CE-GIS",
+      "publisher": "Government of Tamil Nadu",
+      "url": "https://gisnic.tn.nic.in/geoitms/itms/index.php"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "srirangam-temple-land-records-discover-sources",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Locate official public records for Srirangam temple lands",
+      "instructions": "Search the seed official portals for published PDF/CSV/JSON public records answering the audit question, fingerprint each file with `aiwatchdogs fetch-source`, and submit verified URLs + SHA-256 digests.",
+      "dataset_key": "srirangam-temple-land-records-discovery-1",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Rough guess for source discovery across official portals.",
+      "payload": {
+        "official_publisher": "Tamil Nadu Hindu Religious and Charitable Endowments Department",
+        "source_landing_page": "https://uat.hrce.tn.gov.in/hrcehome/hrce_temple.php",
+        "context": {
+          "discovery": {
+            "audit_question": "What do published official records show about Srirangam temple land holdings and lease administration, and do the records align on parcels and recorded details?",
+            "seed_urls": [
+              "https://uat.hrce.tn.gov.in/hrcehome/hrce_temple.php",
+              "https://gisnic.tn.nic.in/geoitms/itms/index.php"
+            ],
+            "max_sources": 10,
+            "extraction_schema": {
+              "document_type": "public_record",
+              "extraction_goal": "Extract listed land parcels, survey identifiers, land extents, and published lease-related figures or entries.",
+              "required_fields": [
+                "label"
+              ],
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Locate official published records on Srirangam temple lands",
+      "type": "find_sources",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Rough guess for source discovery across official portals."
+    },
+    {
+      "title": "Cross-check land and lease details across published official records",
+      "type": "cross_check",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Rough guess; exact records and page counts are not yet known."
+    }
+  ]
+}
