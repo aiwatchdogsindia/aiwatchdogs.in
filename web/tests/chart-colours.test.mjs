@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { loadWebModules, parseCssThemeVars, webDir } from './helpers/renderHarness.mjs';
+import { contrastRatio, loadWebModules, parseCssThemeVars, webDir } from './helpers/renderHarness.mjs';
 
 const read = (file) => readFileSync(path.join(webDir, file), 'utf8');
 const mods = await loadWebModules(['src/components/LiveSwarmViewer.tsx', 'src/lib/theme.ts']);
@@ -81,5 +81,19 @@ test('Live viewer legend roles have distinct colours in both themes', () => {
       Object.fromEntries(legend.map((role) => [role, themed(ROLE_VISUALS[role].color, theme)])),
       `${theme} live viewer`,
     );
+  }
+});
+
+test('The custody chain stages stay distinct and readable, and the scrim stays dark', () => {
+  const tokens = parseCssThemeVars(read('src/styles/tokens.css'));
+  for (const theme of ['light', 'dark']) {
+    const vars = { ...tokens.light, ...tokens[theme] };
+    const stages = Object.fromEntries([1, 2, 3, 4].map((n) => [n, vars[`--stage-${n}`]]));
+    assertDistinct(stages, `${theme} custody chain`);
+    for (const colour of Object.values(stages)) {
+      assert.ok(contrastRatio(colour, vars['--paper']) >= 4.5, `${theme} stage ${colour}`);
+    }
+    const [r, g, b] = vars['--scrim'].match(/\d+/g).map(Number);
+    assert.ok(Math.max(r, g, b) <= 16, `${theme} scrim must be dark`);
   }
 });

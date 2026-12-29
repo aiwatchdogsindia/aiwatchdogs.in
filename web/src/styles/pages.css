@@ -819,6 +819,10 @@ a.pulse-entity:hover {
     text-align: center;
   }
 
+  .support-reference {
+    margin-inline: auto;
+  }
+
   .support-hero .btn {
     width: 100%;
     justify-content: center;

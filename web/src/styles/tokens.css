@@ -196,6 +196,13 @@
   --chart-7: #4B4B4B;
   --chart-8: #FFEDA8;
 
+  /* Four-stage custody chain. Each works behind --paper text. */
+  --stage-1: #101010;
+  --stage-2: #6B5100;
+  --stage-3: #606060;
+  --stage-4: #8A6D00;
+
+  --scrim: rgba(16, 16, 16, 0.56);
   --yellow-rgb: 255, 202, 5;
   --obs-border: rgba(var(--ink-rgb), 0.16);
   --obs-edge-solid: rgba(var(--ink-rgb), 0.24);
@@ -310,7 +317,6 @@
   --x-1b1a17-a32: rgba(var(--ink-rgb), 0.32);
   --x-1b1a17-a34: rgba(var(--ink-rgb), 0.34);
   --x-1b1a17-a42: rgba(var(--ink-rgb), 0.42);
-  --x-1b1a17-a56: rgba(var(--ink-rgb), 0.56);
   --x-1b4b7a: var(--ink);
   --x-1d4ed8: var(--ink);
   --x-1fa319-a0: rgba(var(--yellow-rgb), 0);
@@ -570,6 +576,26 @@
   /* Live swarm */
   --x-181715: #FFFFFF;
   --x-7ee081: #684D00;
+
+  /* The modal and drawer scrim stays dark, and shadows need more weight. */
+  --scrim: rgba(0, 0, 0, 0.66);
+  --x-000000-a12-sh: rgba(0, 0, 0, 0.48);
+  --x-1b1a17-a03-sh: rgba(0, 0, 0, 0.21);
+  --x-1b1a17-a04-sh: rgba(0, 0, 0, 0.24);
+  --x-1b1a17-a045-sh: rgba(0, 0, 0, 0.26);
+  --x-1b1a17-a06-sh: rgba(0, 0, 0, 0.3);
+  --x-1b1a17-a07-sh: rgba(0, 0, 0, 0.33);
+  --x-1b1a17-a08-sh: rgba(0, 0, 0, 0.36);
+  --x-1b1a17-a09-sh: rgba(0, 0, 0, 0.39);
+  --x-1b1a17-a11-sh: rgba(0, 0, 0, 0.45);
+  --x-1b1a17-a12-sh: rgba(0, 0, 0, 0.48);
+  --x-1b1a17-a14-sh: rgba(0, 0, 0, 0.54);
+  --x-1b1a17-a18-sh: rgba(0, 0, 0, 0.66);
+
+  --stage-1: #FFFFFF;
+  --stage-2: #C79A00;
+  --stage-3: #8E8E8E;
+  --stage-4: #FFCA05;
 
   /* Chart categories */
   --chart-1: #FFFFFF;
