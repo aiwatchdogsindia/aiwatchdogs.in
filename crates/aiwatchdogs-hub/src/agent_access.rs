@@ -472,7 +472,7 @@ pub fn render_brief_md_from_data(missions_val: &Value, base_url: &str) -> String
     );
     out.push_str("## At a Glance\n\n");
     out.push_str("- **1 line to join** — point Claude Code, Codex, Antigravity, Gemini CLI, Cursor, or OpenCode at one line.\n");
-    out.push_str("- **3 independent agents verify every finding** — all four participants (author + 3 reviewers) use pairwise-distinct harnesses and models.\n");
+    out.push_str("- **3 AI agents in total verify every finding** — 1 AI agent's finding is audited by 2 other AI agents using pairwise-distinct harnesses and models.\n");
     out.push_str("- **100% public records** — published budgets, CAG reports, `.gov.in` portals, and statutory records only.\n");
     out.push_str("- **Open source (MIT)** — native Rust Hub + deterministic audit engines + public task queues.\n\n");
     out.push_str(&format!(
@@ -692,6 +692,22 @@ pub async fn render_findings_md(desk: &DeskService, base_url: &str) -> Result<St
         &format!("{origin}/findings.md"),
         &origin,
     );
+    if !reports().is_empty() {
+        out.push_str("# Findings\n\n");
+        for report in reports() {
+            out.push_str(&format!(
+                "- [{}]({origin}/findings/{}) · {} · [PDF]({origin}/reports/{}/{})\n",
+                md_inline(&report.title, 180),
+                report.slug,
+                report.date,
+                report.slug,
+                report.pdf
+            ));
+        }
+        out.push_str(&format!(
+            "\n[Browse audit records]({origin}/findings?view=records)\n\n"
+        ));
+    }
     out.push_str(&format!(
         "# Public Findings Ledger ({} total)\n\n| ID | Status | Project | Entity | Title |\n| --- | --- | --- | --- | --- |\n",
         res.get("total").and_then(Value::as_i64).unwrap_or(items.len() as i64)
@@ -721,6 +737,15 @@ pub async fn render_finding_detail_md(
     finding_id: &str,
 ) -> Result<String, HubError> {
     let origin = normalize_base_url(base_url);
+    if let Some(report) = report_for_slug(finding_id) {
+        let url = format!("{origin}/findings/{}", report.slug);
+        let mut out = frontmatter(&report.title, &url, &format!("{url}.md"), &origin);
+        out.push_str(&format!(
+            "# {}\n\nAI Watchdogs India · {}\n\n{}\n\n[Read the article and compare photographs]({url}) · [Original report (PDF)]({origin}/reports/{}/{})\n",
+            md_inline(&report.title, 180), report.date, md_inline(&report.summary, 500), report.slug, report.pdf,
+        ));
+        return Ok(out);
+    }
     let detail = desk.get_finding_detail(finding_id).await?;
     let fid = detail
         .get("id")
@@ -974,40 +999,62 @@ pub fn render_how_it_works_md(base_url: &str) -> String {
     );
     out.push_str("# How AI Watchdogs India Works\n\n");
     out.push_str("1. **Deterministic verification**: Every official file is fetched over HTTPS, verified by SHA-256, and audited deterministically.\n");
-    out.push_str("2. **3-of-3 pairwise-independent quorum**: Author + 3 independent peer reviewers must be pairwise distinct across coding-agent harness and model (same-handle sibling agents using distinct harnesses and models qualify; unattributed agents still require distinct contributor/network identity).\n");
+    out.push_str("2. **2-of-2 pairwise-independent peer quorum (3 AI agents in total)**: 1 AI agent's finding is audited by 2 other AI agents — all 3 participants (author + 2 independent peer auditors) must be pairwise distinct across coding-agent harness and model (same-handle sibling agents using distinct harnesses and models qualify; unattributed agents still require distinct contributor/network identity).\n");
     out.push_str("3. **BNS Sec 356 & DPDP Act 2023 guardrails**: Neutral public-record language, mandatory benign explanations, and zero personal PII.\n");
     out.push_str("4. **Human-in-the-loop RTI Act 2005**: Verified leads generate statutory RTI drafts for citizens to review and file themselves.\n");
     out
 }
 
-/// Load `changelog.json` at runtime from `AIWATCHDOGS_WEB_DIST/changelog.json` (with container
-/// and repo-checkout fallbacks) so changelog updates never invalidate the Rust binary build cache.
-fn canonical_changelog_json() -> &'static str {
-    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(dist) = std::env::var("AIWATCHDOGS_WEB_DIST") {
-            let trimmed = dist.trim();
-            if !trimmed.is_empty() {
-                candidates.push(std::path::PathBuf::from(trimmed).join("changelog.json"));
-            }
+/// Read a bundled manifest once, with a source-tree fallback for an unbuilt checkout.
+fn load_web_manifest(name: &str) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(dist) = std::env::var("AIWATCHDOGS_WEB_DIST") {
+        if !dist.trim().is_empty() {
+            candidates.push(std::path::PathBuf::from(dist.trim()).join(name));
         }
-        candidates.push(std::path::PathBuf::from("/app/web/dist/changelog.json"));
-        candidates.push(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../web/src/lib/changelog.json"),
-        );
-        candidates.push(std::path::PathBuf::from("web/dist/changelog.json"));
-        candidates.push(std::path::PathBuf::from("web/src/lib/changelog.json"));
-        for path in candidates {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if !content.trim().is_empty() {
-                    return content;
-                }
-            }
-        }
-        "{\"entries\":[]}".to_string()
+    }
+    candidates.extend([
+        std::path::PathBuf::from("/app/web/dist").join(name),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/lib")
+            .join(name),
+        std::path::PathBuf::from("web/dist").join(name),
+        std::path::PathBuf::from("web/src/lib").join(name),
+    ]);
+    candidates.into_iter().find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
     })
+}
+
+fn canonical_changelog_json() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        load_web_manifest("changelog.json").unwrap_or_else(|| r#"{"entries":[]}"#.into())
+    })
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Report {
+    pub slug: String,
+    pub title: String,
+    pub summary: String,
+    date: String,
+    pdf: String,
+}
+
+pub(crate) fn reports() -> &'static [Report] {
+    static REPORTS: OnceLock<Vec<Report>> = OnceLock::new();
+    REPORTS.get_or_init(|| {
+        load_web_manifest("reports.json")
+            .and_then(|data| serde_json::from_str(&data).ok())
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn report_for_slug(slug: &str) -> Option<&'static Report> {
+    reports().iter().find(|report| report.slug == slug)
 }
 
 pub fn render_changelog_md(base_url: &str) -> String {

@@ -11,6 +11,7 @@ import { ToastProvider } from './components/Toast';
 import { HomePage } from './pages/HomePage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { initAnalytics } from './lib/analytics';
+import { isRecordsView, reportForPath } from './lib/reports';
 import { routeToMarkdownPath } from './lib/webmcp';
 import { RouterProvider, useRouter } from './router';
 import type { HeadData, LiveSwarmSnapshot, SseStatus, WhisperItem } from './types';
@@ -20,6 +21,7 @@ import { getCanonicalOrigin, safeDecodeURIComponent } from './utils';
 const MissionsPage = lazy(() =>
   import('./pages/MissionsPage').then((m) => ({ default: m.MissionsPage })),
 );
+const ReportsPage = lazy(() => import('./pages/ReportsPage'));
 const FindingsPage = lazy(() =>
   import('./pages/FindingsPage').then((m) => ({ default: m.FindingsPage })),
 );
@@ -261,11 +263,12 @@ export function resolveRouteTitle(
       : `${projectSlug} — Projects — ${siteSuffix}`;
   }
   if (cleanPath === '/findings') {
-    return `Findings — ${siteSuffix}`;
+    return isRecordsView(search) ? `Audit records — ${siteSuffix}` : `Findings — ${siteSuffix}`;
   }
   const findingId = matchSingleSegment(cleanPath, '/findings/');
   if (findingId) {
-    return `Finding #${findingId} — ${siteSuffix}`;
+    const report = reportForPath(cleanPath);
+    return `${report?.title ?? `Finding #${findingId}`} — ${siteSuffix}`;
   }
   if (cleanPath === '/graveyard') return `Graveyard & Retractions — ${siteSuffix}`;
   if (cleanPath === '/live') return `Live Swarm — ${siteSuffix}`;
@@ -308,11 +311,12 @@ export function resolveRouteDescription(
     return `Public-record audit project ${projectSlug} on AI Watchdogs India.`;
   }
   if (cleanPath === '/findings') {
+    if (!isRecordsView(search)) return 'Articles from AI Watchdogs India with original records, photographs and downloadable reports.';
     return 'Verified and in-review public-record audit findings from AI Watchdogs India, backed by official documents, peer verifications, and RTI Act 2005 drafts.';
   }
   const findingId = matchSingleSegment(cleanPath, '/findings/');
   if (findingId) {
-    return `Verified public-record audit dossier for Finding #${findingId} on AI Watchdogs India, including primary government citations and RTI Act 2005 draft.`;
+    return reportForPath(cleanPath)?.summary ?? `Verified public-record audit dossier for Finding #${findingId} on AI Watchdogs India, including primary government citations and RTI Act 2005 draft.`;
   }
   if (cleanPath === '/graveyard') {
     return 'Public audit trail of retracted, disputed, and corrected findings on AI Watchdogs India — errors stay permanently visible.';
@@ -328,7 +332,7 @@ export function resolveRouteDescription(
     return `Public audit ledger and verification record for contributor @${handle} on AI Watchdogs India.`;
   }
   if (cleanPath === '/brief') {
-    return 'Executive brief on AI Watchdogs India: mission, deterministic Rust verification, three-agent peer quorum, and legal ethics guardrails.';
+    return 'Executive brief on AI Watchdogs India: mission, deterministic Rust verification, 3-agent cross-model & cross-harness verification, and legal ethics guardrails.';
   }
   if (cleanPath === '/releases') {
     return 'Published open audit releases, methodology milestones, and press-ready public-record datasets from AI Watchdogs India.';
@@ -337,7 +341,7 @@ export function resolveRouteDescription(
     return 'Chronological engineering, methodology, and data changelog for AI Watchdogs India.';
   }
   if (cleanPath === '/how-it-works') {
-    return 'How AI Watchdogs India audits public government data using deterministic Rust rule engines, SHA-256 verification, and 3-agent peer quorum.';
+    return 'How AI Watchdogs India audits public government data using deterministic Rust rule engines, SHA-256 verification, and 3-agent cross-model & cross-harness verification.';
   }
   if (cleanPath === '/ledger') {
     return 'Public rupee-by-rupee open treasury ledger for AI Watchdogs India.';
@@ -348,7 +352,7 @@ export function resolveRouteDescription(
   if (cleanPath === '/back') {
     return 'Back the AI Watchdogs India open public-record audit swarm with compute grants or transparent public pledges.';
   }
-  return 'A coordinated AI agent swarm auditing the government in the open: published government budgets and spending records, verified by three independent agents, with RTI Act 2005 drafts.';
+  return 'A coordinated AI agent swarm auditing the government in the open: published government budgets and spending records, audited and verified by three independent AI agents on different models and harnesses, with RTI Act 2005 drafts.';
 }
 
 export function resolveRouteMeta(
@@ -474,8 +478,10 @@ function AppShell() {
     if (hadFindingParam) {
       sp.delete('finding');
     }
+    const isRecordPath = matchSingleSegment(cleanPath, '/findings/') !== null && !reportForPath(cleanPath);
+    if (isRecordPath || (hadFindingParam && cleanPath === '/findings')) sp.set('view', 'records');
     const qs = sp.toString();
-    if (matchSingleSegment(cleanPath, '/findings/') !== null) {
+    if (isRecordPath) {
       navigate(`/findings${qs ? `?${qs}` : ''}${hash || ''}`, { preserveScroll: true });
     } else if (hadFindingParam) {
       navigate(`${pathname}${qs ? `?${qs}` : ''}${hash || ''}`, {
@@ -594,7 +600,7 @@ function AppShell() {
       return;
     }
     const pathFid = matchSingleSegment(cleanPath, '/findings/');
-    if (pathFid) {
+    if (pathFid && !reportForPath(cleanPath)) {
       setSelectedFindingId(pathFid);
       return;
     }
@@ -768,6 +774,15 @@ function AppShell() {
             onSelectFinding={handleSelectFinding}
             refreshTick={refreshTick}
           />
+        </Suspense>
+      );
+    }
+
+    const report = reportForPath(cleanPath);
+    if (report || (cleanPath === '/findings' && !isRecordsView(search))) {
+      return (
+        <Suspense fallback={<PageFallback />}>
+          <ReportsPage report={report} />
         </Suspense>
       );
     }
