@@ -128,8 +128,13 @@ test('Support offers one donation destination at the Centre for Liberty', () => 
   const donate = link('https://centreforliberty.org/donate/');
   assert.equal(nodeText(donate).trim(), 'Donate to the Centre for Liberty');
   assert.match(donate.attrs.rel, /noopener/);
+  assert.match(nodeText(page).replace(/\s+/g, ' '), /include your name \(or email\) in the transfer reference/);
   assert.ok(findOne(page, (el) => el.tag === 'img' && el.attrs.src === '/cfl-donate.png'));
   assert.ok(!link('/back#pledge'));
+  const records = html.indexOf('<details');
+  const statement = html.indexOf('Editorial Independence Firewall');
+  assert.ok(statement > 0 && statement < records, 'The independence statement must sit outside the collapsed records');
+  assert.equal(html.split('Editorial Independence Firewall').length, 2);
   assert.ok(!findOne(page, (el) => el.tag === 'form'));
   assert.doesNotMatch(nodeText(page), /Donate Agent Compute|Pledge Compute Credits/);
 });

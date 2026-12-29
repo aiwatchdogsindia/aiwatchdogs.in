@@ -186,6 +186,16 @@
   --pillar-scheme: var(--yellow-hover);
   --pillar-disclosure: var(--ink-5);
 
+  /* Chart categories. Use one step per category within a chart. */
+  --chart-1: #101010;
+  --chart-2: #FFCA05;
+  --chart-3: #808080;
+  --chart-4: #6B5100;
+  --chart-5: #C4C4C4;
+  --chart-6: #B88A00;
+  --chart-7: #4B4B4B;
+  --chart-8: #FFEDA8;
+
   --yellow-rgb: 255, 202, 5;
   --obs-border: rgba(var(--ink-rgb), 0.16);
   --obs-edge-solid: rgba(var(--ink-rgb), 0.24);
@@ -560,6 +570,16 @@
   /* Live swarm */
   --x-181715: #FFFFFF;
   --x-7ee081: #684D00;
+
+  /* Chart categories */
+  --chart-1: #FFFFFF;
+  --chart-2: #FFCA05;
+  --chart-3: #8E8E8E;
+  --chart-4: #8F6D00;
+  --chart-5: #5E5E5E;
+  --chart-6: #C79A00;
+  --chart-7: #C4C4C4;
+  --chart-8: #FFEB9E;
 }
 
 @media (max-width: 1100px) and (min-width: 761px) {

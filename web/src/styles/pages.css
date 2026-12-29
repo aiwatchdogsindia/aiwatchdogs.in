@@ -267,6 +267,18 @@
   white-space: normal;
 }
 
+.support-reference {
+  margin: 16px 0 0;
+  max-width: 52ch;
+  color: var(--ink-2);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+.support-independence {
+  margin-top: 24px;
+}
+
 .funding-records > summary {
   padding: 18px 0;
   color: var(--ink-2);

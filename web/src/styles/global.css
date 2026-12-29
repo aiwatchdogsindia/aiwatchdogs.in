@@ -4888,7 +4888,8 @@ html:has(.overlay-backdrop) {
 }
 
 .system-status--degraded .system-status-dot {
-  background: var(--flag-saffron);
+  background: transparent;
+  border: 2px solid var(--accent-deep);
 }
 
 .system-status--unreachable {

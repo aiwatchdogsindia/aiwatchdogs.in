@@ -128,6 +128,8 @@ const TOKEN_DARK_OVERRIDES: Record<string, string> = {
   '#505050': '#C4C4C4',
   '#514300': '#FFEB9E',
   '#626262': '#ACACAC',
+  '#707070': '#969696',
+  '#8A6D00': '#C79A00',
 };
 
 export function darkRgba({ r, g, b, a }: Rgba): Rgba {

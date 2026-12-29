@@ -296,6 +296,22 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
 
   const sponsorList = sponsors?.sponsors ?? [];
 
+  const independenceStatement = (
+    <div
+      className="card card-pad-sm"
+      style={{
+        display: 'flex',
+        alignItems: 'flex-start',
+        gap: 10,
+      }}
+    >
+      <ShieldCheck size={16} style={{ color: 'var(--ep-verified-fg)', flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+      <div style={{ fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+        <strong>Editorial Independence Firewall:</strong> {independencePledge}
+      </div>
+    </div>
+  );
+
   const records = (
     <>
       <header className="page-head">
@@ -343,19 +359,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
           </div>
         </nav>
 
-        <div
-          className="card card-pad-sm"
-          style={{
-            display: 'flex',
-            alignItems: 'flex-start',
-            gap: 10,
-          }}
-        >
-          <ShieldCheck size={16} style={{ color: 'var(--ep-verified-fg)', flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
-          <div style={{ fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
-            <strong>Editorial Independence Firewall:</strong> {independencePledge}
-          </div>
-        </div>
+        {mode !== 'back' && independenceStatement}
       </header>
 
       {(treasuryError || sponsorsError) && (
@@ -779,9 +783,14 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
               <Link to={CFL_LINKS.donate} target="_blank" className="btn btn-primary">
                 Donate to the Centre for Liberty <ArrowUpRight size={18} aria-hidden="true" />
               </Link>
+              <p className="support-reference">
+                Please include your name (or email) in the transfer reference so we can record your
+                contribution correctly towards the AI Watchdogs India project.
+              </p>
             </div>
             <img src="/cfl-donate.png" width="185" height="185" alt="Scan to open the Centre for Liberty donation page" />
           </header>
+          <div className="support-independence">{independenceStatement}</div>
           <details className="funding-records">
             <summary>View sponsors and the public ledger</summary>
             {records}

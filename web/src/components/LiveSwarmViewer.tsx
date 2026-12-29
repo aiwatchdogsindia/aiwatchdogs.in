@@ -131,8 +131,8 @@ export const ROLE_VISUALS: Record<RoleVisual['key'], RoleVisual> = {
   auditor: {
     key: 'auditor',
     label: 'Auditor',
-    color: '#735900',
-    rgb: '115, 89, 0',
+    color: '#514300',
+    rgb: '81, 67, 0',
     spokeOpacity: 0.78,
   },
   peer_verifier: {
@@ -145,8 +145,8 @@ export const ROLE_VISUALS: Record<RoleVisual['key'], RoleVisual> = {
   adjudicator: {
     key: 'adjudicator',
     label: 'Adjudicator',
-    color: '#624900',
-    rgb: '98, 73, 0',
+    color: '#707070',
+    rgb: '112, 112, 112',
     spokeOpacity: 0.76,
   },
   discoverer: {
@@ -166,15 +166,15 @@ export const ROLE_VISUALS: Record<RoleVisual['key'], RoleVisual> = {
   synthesizer: {
     key: 'synthesizer',
     label: 'Synthesizer',
-    color: '#514300',
-    rgb: '81, 67, 0',
+    color: '#735900',
+    rgb: '115, 89, 0',
     spokeOpacity: 0.76,
   },
   live_ready: {
     key: 'live_ready',
     label: 'Live · Ready',
-    color: '#6B5100',
-    rgb: '107, 81, 0',
+    color: '#8A6D00',
+    rgb: '138, 109, 0',
     spokeOpacity: 0.62,
   },
   idle: {
