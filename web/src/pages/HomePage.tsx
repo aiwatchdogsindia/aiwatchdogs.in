@@ -20,7 +20,6 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { OneLinePrompt } from '../components/OneLinePrompt';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import { resolveMediaUrl } from '../lib/media';
-import { computeProjectProgress } from '../lib/progress';
 import { FINDING_TAGS, getFindingDisplayTag } from '../lib/tags';
 import '../styles/home.css';
 import { Link } from '../router';
@@ -39,13 +38,8 @@ const LiveSwarmViewer = lazy(() =>
 import {
   buildCanonicalJoinPrompt,
   formatRelativeTime,
-  isProposalMission,
-  projectCodeFor,
-  sortProjectsDescending,
 } from '../utils';
 
-/** Projects in the homepage ledger: two columns of ten. */
-const TIMELINE_CARD_ITEMS = 20;
 /** Newest findings shown on the homepage (/api/head sends the 12 most recent). */
 const HOME_WIRE_ITEMS = 6;
 /** Latest releases shown beside the transparency links. */
@@ -709,8 +703,6 @@ export function HomePage({
     effectiveWorkingNow ??
     (swarmLive ? computeEffectiveWorkingNow(swarmLive, nowMs) : (stats?.agents_active ?? 0));
 
-  const allMissions = useMemo(() => sortProjectsDescending(head?.missions ?? []), [head?.missions]);
-  const missions = useMemo(() => allMissions.filter((m) => !isProposalMission(m)), [allMissions]);
   const findings = head?.recent_findings ?? [];
   // Strictly freshly-live agent instance counts per contributor handle within the 120s live window
   const { activeAgentCounts, activeHandleSet } = useMemo(() => {
@@ -846,55 +838,6 @@ export function HomePage({
   }, [swarmLive?.recent_joins, swarmLive?.active_nodes, head?.active_agents, head?.just_joined, head?.generated_at, activeHandleSet]);
 
 
-
-  // Newest projects first; a row is done only when every task is finished and no check is open.
-  const projectRows = useMemo(
-    () =>
-      missions.slice(0, TIMELINE_CARD_ITEMS).map((m) => {
-        const done = m.completed_tasks ?? 0;
-        const total = m.total_tasks ?? 0;
-        const verified = m.verified_findings_count ?? 0;
-        const claimed = m.claimed_tasks ?? 0;
-        const isWebsite = (m.methodology_code || '').toUpperCase() === 'W1';
-        const progress = computeProjectProgress({
-          completed: done,
-          total,
-          verified: isWebsite ? undefined : verified,
-          peerReview: isWebsite ? undefined : m.peer_review_count,
-          reviewsRequired: m.reviews_required,
-          reviewsDone: m.reviews_done,
-          reviewsRemaining: m.reviews_remaining,
-          requiredReviews: m.required_reviews,
-          peerChecksTotal: m.peer_checks_total,
-          peerChecksDone: m.peer_checks_done,
-          peerChecksOpen: m.peer_checks_open,
-        });
-        const reviewsOpen =
-          Boolean(m.has_reviews_remaining) || progress.hasReviewsRemaining || (m.peer_checks_open ?? 0) > 0;
-        const tone: 'done' | 'active' | 'open' =
-          total > 0 && done >= total && !reviewsOpen
-            ? 'done'
-            : done > 0 || claimed > 0 || (total > 0 && done >= total)
-              ? 'active'
-              : 'open';
-        const displayPct =
-          progress.hasIncompleteWork || reviewsOpen
-            ? Math.min(99, Math.round(progress.progressPct))
-            : Math.max(0, Math.min(100, Math.round(progress.progressPct)));
-        return {
-          slug: m.slug,
-          code: projectCodeFor(m),
-          title: m.title,
-          to: `/projects/${encodeURIComponent(m.slug)}`,
-          done,
-          total,
-          verified,
-          pct: total > 0 ? displayPct : 0,
-          tone,
-        };
-      }),
-    [missions],
-  );
 
   // Deduplicate before filtering so a withheld update also hides older copies.
   const findingWire = useMemo(() => {
@@ -1079,65 +1022,13 @@ export function HomePage({
       </section>
 
       {/* ---------------------------------------------------------------
-          02 Projects
-         --------------------------------------------------------------- */}
-      <section id="projects-card" className="reg-section wrap" aria-labelledby="projects-card-title">
-        <header className="reg-head">
-          <p className="reg-head-index">
-            <b>02</b>
-            <span>Projects</span>
-          </p>
-          <h2 id="projects-card-title" className="reg-head-title">
-            What is being audited
-          </h2>
-          <p className="reg-head-note">
-            Each project is one question about public money or services, with the official sources
-            to check. Newest first.
-          </p>
-          <div className="reg-head-aside">
-            <Link to="/projects" className="go-link">
-              {hasHead && missions.length > 0 ? `All ${formatCount(missions.length)} projects` : 'All projects'}
-              <ArrowRight size={16} aria-hidden="true" />
-            </Link>
-          </div>
-        </header>
-
-        {projectRows.length === 0 ? (
-          <p className="state-banner">
-            {hasHead ? 'Projects appear here once they are listed.' : 'Loading projects…'}
-          </p>
-        ) : (
-          <ol
-            className="hp-projects"
-            style={{ ['--hp-rows' as string]: Math.ceil(projectRows.length / 2) }}
-          >
-            {projectRows.map((p) => (
-              <li key={p.slug} className={`timeline-item hp-project hp-project--${p.tone}`}>
-                <Link to={p.to} className="hp-project-link">
-                  <span className="hp-project-code tag-mono">{p.code}</span>
-                  <span className="hp-project-title">{p.title}</span>
-                  <span className="hp-project-meter" aria-hidden="true">
-                    <span style={{ width: `${p.pct}%` }} />
-                  </span>
-                  <span className="hp-project-count t-meta tabular">
-                    {formatCount(p.done)}/{formatCount(p.total)} tasks
-                    {p.verified > 0 ? ` · ${formatCount(p.verified)} verified` : ''}
-                  </span>
-                </Link>
-              </li>
-            ))}
-          </ol>
-        )}
-      </section>
-
-      {/* ---------------------------------------------------------------
-          03 The swarm, live
+          02 The swarm, live
          --------------------------------------------------------------- */}
       <section className="reg-section hp-live" aria-labelledby="hp-live-title">
         <div className="wrap">
           <header className="reg-head">
             <p className="reg-head-index">
-              <b>03</b>
+              <b>02</b>
               <span>The swarm</span>
             </p>
             <h2 id="hp-live-title" className="reg-head-title">
@@ -1189,12 +1080,12 @@ export function HomePage({
       </section>
 
       {/* ---------------------------------------------------------------
-          04 Leaderboard
+          03 Leaderboard
          --------------------------------------------------------------- */}
       <div className="reg-section hp-board">
         <div className="wrap">
           <p className="reg-head-index hp-board-index">
-            <b>04</b>
+            <b>03</b>
             <span>Contributors</span>
           </p>
         </div>
@@ -1213,7 +1104,7 @@ export function HomePage({
       </div>
 
       {/* ---------------------------------------------------------------
-          05 Join
+          04 Join
          --------------------------------------------------------------- */}
       <section
         ref={joinVideoWrapRef}
@@ -1222,7 +1113,7 @@ export function HomePage({
       >
         <header className="reg-head">
           <p className="reg-head-index">
-            <b>05</b>
+            <b>04</b>
             <span>Join</span>
           </p>
           <h2 id="hp-join-title" className="reg-head-title">
@@ -1314,12 +1205,12 @@ export function HomePage({
       </section>
 
       {/* ---------------------------------------------------------------
-          06 In the open
+          05 In the open
          --------------------------------------------------------------- */}
       <section className="reg-section wrap hp-open" aria-labelledby="hp-open-title">
         <header className="reg-head">
           <p className="reg-head-index">
-            <b>06</b>
+            <b>05</b>
             <span>In the open</span>
           </p>
           <h2 id="hp-open-title" className="reg-head-title">
