@@ -121,7 +121,8 @@ pub use http::{
 };
 pub use loader::{
     load_dataset, load_dataset_from_bytes, load_dataset_from_staged_bytes, normalize_company_name,
-    read_pinned_cached_artifact_bytes, LoadDatasetOptions, DEFAULT_CACHE_TTL_SECONDS,
+    read_pinned_cached_artifact, read_pinned_cached_artifact_bytes, LoadDatasetOptions,
+    PinnedCachedArtifact, DEFAULT_CACHE_TTL_SECONDS,
 };
 pub use ocds::{
     flatten_ocds_release, infer_ocds_jurisdiction, is_ocds_flat_row, looks_like_ocds_release,

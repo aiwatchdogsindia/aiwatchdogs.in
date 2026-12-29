@@ -270,24 +270,6 @@ async fn hub_05_editorial_revision_and_unquarantine_scrub_held_rti_and_regenerat
         Some("5005"),
     )
     .await;
-    let (_, tok_v5) = register_agent(
-        &desk,
-        "h05_v5",
-        "Cline",
-        "qwen-3-coder",
-        "10.5.0.6",
-        Some("5006"),
-    )
-    .await;
-    let (_, tok_v6) = register_agent(
-        &desk,
-        "h05_v6",
-        "Roo Code",
-        "mistral-large",
-        "10.5.0.7",
-        Some("5007"),
-    )
-    .await;
 
     // --- Scenario A: Verified ₹500 Cr finding revised to ₹5 Cr and moved to peer_review ---
     let c1 = desk
@@ -313,7 +295,7 @@ async fn hub_05_editorial_revision_and_unquarantine_scrub_held_rti_and_regenerat
         .expect("submit f1");
     let fid1 = f1["finding_id"].as_str().unwrap().to_string();
 
-    for tok in [&tok_v1, &tok_v2, &tok_v3] {
+    for tok in [&tok_v1, &tok_v2] {
         submit_confirm(&desk, "hub05-proj", &fid1, tok, 40.0).await;
     }
 
@@ -373,8 +355,8 @@ async fn hub_05_editorial_revision_and_unquarantine_scrub_held_rti_and_regenerat
         "HUB-05: GET finding detail leaked unredacted pre-revision RTI body: {mid_body}"
     );
 
-    // 3 fresh peers confirm revised finding -> RTI draft MUST regenerate with ₹5 Cr, NOT resurrect ₹500 Cr.
-    for tok in [&tok_v4, &tok_v5, &tok_v6] {
+    // 2 fresh peers confirm revised finding -> RTI draft MUST regenerate with ₹5 Cr, NOT resurrect ₹500 Cr.
+    for tok in [&tok_v3, &tok_v4] {
         submit_confirm(&desk, "hub05-proj", &fid1, tok, 12.0).await;
     }
     let post_detail = desk.get_finding_detail(&fid1).await.expect("post detail");
@@ -432,7 +414,7 @@ async fn hub_05_editorial_revision_and_unquarantine_scrub_held_rti_and_regenerat
         "[EDITORIAL HOLD — REGENERATION REQUIRED]"
     );
 
-    // --- Scenario C: Direct non-placeholder editorial_hold row regenerated in-place on 3-of-3 ---
+    // --- Scenario C: Direct non-placeholder editorial_hold row regenerated in-place on 2-of-2 ---
     let c2 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok_a.clone()),
@@ -472,7 +454,7 @@ async fn hub_05_editorial_revision_and_unquarantine_scrub_held_rti_and_regenerat
         tx.commit().await.unwrap();
     }
     let mut last = json!({});
-    for tok in [&tok_v1, &tok_v2, &tok_v3] {
+    for tok in [&tok_v1, &tok_v2] {
         last = submit_confirm(&desk, "hub05-proj", &fid2, tok, 15.0).await;
     }
     assert_eq!(last["finding_status"], json!("verified"));
@@ -487,6 +469,80 @@ async fn hub_05_editorial_revision_and_unquarantine_scrub_held_rti_and_regenerat
     assert!(
         !body2.contains("STALE UNREDACTED BODY") && body2.contains("2.00 crore"),
         "HUB-05: auto_generate_rti_on_tx must regenerate held draft in-place from current finding_row: {body2}"
+    );
+
+    // --- Scenario D: Failed generate_rti_draft MUST preserve placeholder editorial_hold guard row ---
+    let c3 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok_a.clone()),
+            preferred_mission: Some("hub05-proj".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let f3 = desk
+        .submit_task(
+            &json!({
+                "lease_id": c3["lease_id"].as_str().unwrap(),
+                "outcome": "finding",
+                "finding": valid_finding("Guard Preservation Finding", 15_000_000.0, 18.0),
+            }),
+            Some(&tok_a),
+            None,
+        )
+        .await
+        .expect("submit f3");
+    let fid3 = f3["finding_id"].as_str().unwrap().to_string();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let now = "2026-12-27T00:00:00Z";
+        // Poison suggested_authority with a forbidden accusatory term so `generate_rti_draft` fails.
+        tx.execute(
+            "UPDATE findings SET suggested_authority = 'Corrupt Ministry of Finance' WHERE id = ?",
+            &[DbValue::from(fid3.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO rti_drafts (id, finding_id, version, public_authority, cpio_designation, rti_portal_url, \
+             jurisdiction_level, filing_channel, fee_note, central_portal_warning, statutory_sections_json, \
+             subject, body_text, word_count, requested_records_json, status, editorial_notice, created_at, updated_at) \
+             VALUES ('rti-guard-hold', ?, 1, 'MoF', 'CPIO', 'https://rtionline.gov.in', 'central', 'online', \
+                     'Rs 10', '', '[]', '[EDITORIAL HOLD — WITHHELD]', '[EDITORIAL HOLD — REGENERATION REQUIRED]', 0, '[]', \
+                     'editorial_hold', 'Guard row must survive generation failure', ?, ?)",
+            &[DbValue::from(fid3.as_str()), DbValue::from(now), DbValue::from(now)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut last3 = json!({});
+    for tok in [&tok_v1, &tok_v2] {
+        last3 = submit_confirm(&desk, "hub05-proj", &fid3, tok, 18.0).await;
+    }
+    assert_eq!(last3["finding_status"], json!("verified"));
+    assert!(
+        last3["rti_draft_id"].is_null(),
+        "HUB-05: failed generate_rti_draft must return null rti_draft_id: {last3}"
+    );
+    let guard_row = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT id, status, word_count, body_text FROM rti_drafts WHERE finding_id = ?",
+            &[DbValue::from(fid3.as_str())],
+        )
+        .await
+        .unwrap()
+        .expect("HUB-05: placeholder editorial_hold guard row must NOT be deleted when generate_rti_draft fails");
+    assert_eq!(guard_row.get_str("id"), "rti-guard-hold");
+    assert_eq!(guard_row.get_str("status"), "editorial_hold");
+    assert_eq!(guard_row.get_i64("word_count"), 0);
+    assert_eq!(
+        guard_row.get_str("body_text"),
+        "[EDITORIAL HOLD — REGENERATION REQUIRED]"
     );
 }
 
@@ -505,7 +561,10 @@ async fn hub_06_reopened_multi_dispute_finding_survives_confirms_and_initial_two
         &pdir,
         "hub06-proj",
         "M5",
-        vec![sample_task("h06-init", "Initial Task", "M5", json!({}))],
+        vec![
+            sample_task("h06-init", "Initial Task", "M5", json!({})),
+            sample_task("h06-init-q2", "Initial Q2 Task", "M5", json!({})),
+        ],
     );
     desk.sync_projects_from_dir(&pdir).await.expect("sync");
 
@@ -717,7 +776,8 @@ async fn hub_06_reopened_multi_dispute_finding_survives_confirms_and_initial_two
         .get_i64("c");
     assert_eq!(open_after_kill, 0);
 
-    // 4) Initial non-reopened finding with 2 `needs_review` disputes still terminates as `disputed`!
+    // 4) Initial non-reopened legacy `required_quorum = 3` finding with 2 `needs_review` disputes
+    //    still terminates as `disputed`!
     let c_init = desk
         .claim_next_task(ClaimParams {
             token: Some(toks["h06_author"].clone()),
@@ -740,6 +800,25 @@ async fn hub_06_reopened_multi_dispute_finding_survives_confirms_and_initial_two
         .await
         .unwrap();
     let fid_init = f_init["finding_id"].as_str().unwrap().to_string();
+    // Explicitly pin fid_init to legacy required_quorum = 3 (+ 3rd peer_verify slot) like Scenarios 1-3.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE findings SET required_quorum = 3 WHERE id = ?",
+            &[DbValue::from(fid_init.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, work_type, created_at, updated_at) \
+             SELECT 'pv-h06-init-slot3', mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, 'queued', work_type, created_at, updated_at \
+             FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' LIMIT 1",
+            &[DbValue::from(fid_init.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
     let mut last_init = json!({});
     for vh in ["h06_d1", "h06_d2"] {
         let pv = desk
@@ -774,7 +853,98 @@ async fn hub_06_reopened_multi_dispute_finding_survives_confirms_and_initial_two
     assert_eq!(
         last_init["finding_status"],
         json!("disputed"),
-        "HUB-06: initial non-reopened finding with 2 disputes must still terminate cleanly as disputed"
+        "HUB-06: initial non-reopened legacy required_quorum=3 finding with 2 disputes must still terminate cleanly as disputed"
+    );
+
+    // 5) Default `required_quorum = 2` finding MUST settle immediately on its 1st dispute even if
+    //    multiple extra open peer_verify slots exist (because qualifies_for_auto_verification(2)
+    //    requires dispute_count == 0 and extra confirms can never promote it).
+    let c_q2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(toks["h06_author"].clone()),
+            preferred_mission: Some("hub06-proj".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let f_q2 = desk
+        .submit_task(
+            &json!({
+                "lease_id": c_q2["lease_id"].as_str().unwrap(),
+                "outcome": "finding",
+                "finding": valid_finding("Q2 Immediate 1st-Dispute Test", 10_000_000.0, 25.0),
+            }),
+            Some(&toks["h06_author"]),
+            None,
+        )
+        .await
+        .unwrap();
+    let fid_q2 = f_q2["finding_id"].as_str().unwrap().to_string();
+    // Add 2 extra open slots (4 total, so 3 remain open when h06_d1 votes) to prove
+    // `reopened_slots_reachable` is gated on `req_quorum > 2`.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        for extra_id in ["pv-h06-q2-extra1", "pv-h06-q2-extra2"] {
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, work_type, created_at, updated_at) \
+                 SELECT ?, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, 'queued', work_type, created_at, updated_at \
+                 FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' LIMIT 1",
+                &[DbValue::from(extra_id), DbValue::from(fid_q2.as_str())],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    let pv_q2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(toks["h06_d1"].clone()),
+            preferred_mission: Some("hub06-proj".into()),
+            mode: Some("verify".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let q2_res = desk
+        .submit_task(
+            &json!({
+                "lease_id": pv_q2["lease_id"].as_str().unwrap(),
+                "outcome": "verification",
+                "verification": {
+                    "finding_id": fid_q2,
+                    "verdict": "needs_review",
+                    "checks": {"bytes_digest": "pass", "deterministic_reproduction": "pass", "metric_tolerance": "pass", "neutrality_privacy": "pass"},
+                    "reproduced_metrics": {"variance_pct": 25.0},
+                    "notes": "First dispute on 2-of-2 quorum finding."
+                }
+            }),
+            Some(&toks["h06_d1"]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        q2_res["finding_status"],
+        json!("disputed"),
+        "HUB-06 / #470: required_quorum=2 finding must settle immediately as disputed on its 1st dispute even with open slots"
+    );
+    let open_after_q2 = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND status IN ('queued','claimed')",
+            &[DbValue::from(fid_q2.as_str())],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("c");
+    assert_eq!(
+        open_after_q2, 0,
+        "HUB-06 / #470: remaining open peer_verify slots must be cancelled on 1st dispute for required_quorum=2"
     );
 }
 
@@ -1387,15 +1557,6 @@ async fn hub_25_editorial_status_normalization_verified_count_parity_and_in_plac
         Some("2503"),
     )
     .await;
-    let (_, tok_v3) = register_agent(
-        &desk,
-        "h25_v3",
-        "Windsurf",
-        "llama-4",
-        "10.25.0.4",
-        Some("2504"),
-    )
-    .await;
 
     let submit_and_verify = |title: &str, demo: bool| {
         let title = title.to_string();
@@ -1403,7 +1564,6 @@ async fn hub_25_editorial_status_normalization_verified_count_parity_and_in_plac
         let tok_a = &tok_a;
         let tok_v1 = &tok_v1;
         let tok_v2 = &tok_v2;
-        let tok_v3 = &tok_v3;
         async move {
             let c = desk
                 .claim_next_task(ClaimParams {
@@ -1431,7 +1591,7 @@ async fn hub_25_editorial_status_normalization_verified_count_parity_and_in_plac
                 .await
                 .unwrap();
             let fid = sub["finding_id"].as_str().unwrap().to_string();
-            for tok in [tok_v1, tok_v2, tok_v3] {
+            for tok in [tok_v1, tok_v2] {
                 submit_confirm(desk, "hub25-proj", &fid, tok, 22.0).await;
             }
             (fid, c["task"]["id"].as_str().unwrap().to_string())
@@ -1571,7 +1731,7 @@ async fn hub_25_editorial_status_normalization_verified_count_parity_and_in_plac
     assert_eq!(
         audit["pending_corrected_reverification_count"],
         json!(1),
-        "HUB-25: in-place corrected finding with 3 open PV tasks must be tracked as pending, not demoted: {audit}"
+        "HUB-25: in-place corrected finding with open PV tasks must be tracked as pending, not demoted: {audit}"
     );
     assert_eq!(audit["noncompliant_count"], json!(0));
     assert_eq!(audit["reopened"], json!(0));

@@ -3899,34 +3899,10 @@ async fn v1_leaderboard(
             )));
         }
         let canon_proj = state.desk.resolve_slug(&raw_proj.to_ascii_lowercase());
-        // HUB-46: Hide inactive (`archived`, `needs_data`, `paused`) and nonexistent projects on
-        // `/v1/leaderboard?project=...` matching `/v1/projects` and `/v1/projects/{slug}`.
-        let mission_status_opt = {
-            let r = state.desk.db.read().await;
-            match r
-                .query_opt(
-                    "SELECT status FROM missions WHERE slug = ? LIMIT 1",
-                    &[DbValue::from(canon_proj.as_str())],
-                )
-                .await
-            {
-                Ok(row) => row.map(|m| m.get_str("status").trim().to_ascii_lowercase()),
-                Err(e) => return protocol_error_response(HubError::from(e)),
-            }
-        };
-        let Some(mission_status) = mission_status_opt else {
-            return protocol_error_response(HubError::not_found(format!(
-                "Project '{raw_proj}' not found."
-            )));
-        };
-        if INACTIVE_PROJECT_STATUSES.contains(&mission_status.as_str()) {
-            return protocol_error_response(HubError::not_found(format!(
-                "Project '{raw_proj}' not found."
-            )));
-        }
         let cache_params = format!("{mapped}:{canon_proj}");
         let desk_c = state.desk.clone();
         let canon_c = canon_proj.clone();
+        let raw_proj_c = raw_proj.to_string();
         let mapped_c = mapped.to_string();
         match state
             .read_cache
@@ -3936,6 +3912,29 @@ async fn v1_leaderboard(
                 PUBLIC_SWR_FRESH_TTL,
                 PUBLIC_SWR_STALE_TTL,
                 move || async move {
+                    // HUB-46: Hide inactive (`archived`, `needs_data`, `paused`) and nonexistent
+                    // projects on `/v1/leaderboard?project=...` matching `/v1/projects` and
+                    // `/v1/projects/{slug}`, performed inside the SWR closure so warm hits execute
+                    // zero DB queries while `Err(not_found)` is never cached by `ReadCache`.
+                    let mission_status_opt = {
+                        let r = desk_c.db.read().await;
+                        r.query_opt(
+                            "SELECT status FROM missions WHERE slug = ? LIMIT 1",
+                            &[DbValue::from(canon_c.as_str())],
+                        )
+                        .await?
+                        .map(|m| m.get_str("status").trim().to_ascii_lowercase())
+                    };
+                    let Some(mission_status) = mission_status_opt else {
+                        return Err(HubError::not_found(format!(
+                            "Project '{raw_proj_c}' not found."
+                        )));
+                    };
+                    if INACTIVE_PROJECT_STATUSES.contains(&mission_status.as_str()) {
+                        return Err(HubError::not_found(format!(
+                            "Project '{raw_proj_c}' not found."
+                        )));
+                    }
                     desk_c
                         .get_project_leaderboard(&canon_c, &mapped_c, 200)
                         .await
@@ -4538,9 +4537,11 @@ mod tests {
         assert_eq!(st_rel, StatusCode::OK, "{rel}");
         assert_eq!(rel["release_note"], json!("Portal HTTP 503"));
 
-        // C-L10: v1_inspect_lease enforces rate limiting (120/min per agent -> 429 on #121)
+        // C-L10: v1_inspect_lease enforces rate limiting (120/min per agent -> 429 on #121).
+        // Iterate up to 245 times so a wall-clock 60s fixed-window boundary rollover mid-loop
+        // cannot split <=120 requests across two adjacent minute buckets and flake.
         let mut got_429 = false;
-        for _ in 0..125 {
+        for _ in 0..245 {
             let (st_i, _) = send(
                 Request::builder()
                     .method(Method::GET)

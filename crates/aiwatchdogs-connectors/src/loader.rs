@@ -327,12 +327,170 @@ fn o_nofollow_flag() -> Option<i32> {
     }
 }
 
+/// Strip trailing path separators while preserving root `/` (or Windows drive roots),
+/// preventing POSIX `lstat("symlink/")` from dereferencing a directory symlink.
+fn strip_trailing_path_separators(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return path.to_path_buf();
+        }
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(bytes[..end].to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() && !raw.is_empty() {
+            PathBuf::from(&raw[..1])
+        } else if trimmed.len() == 2 && trimmed.ends_with(':') && raw.len() > 2 {
+            PathBuf::from(format!("{trimmed}\\"))
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+}
+
+fn is_allowed_cache_ancestor_symlink(path: &Path, meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // On macOS/BSD/Linux, top-level OS compatibility symlinks like `/tmp -> /private/tmp`,
+        // `/var -> /private/var`, `/etc -> /private/etc` are root-owned at depth 1.
+        if path.parent() == Some(Path::new("/"))
+            && meta.uid() == 0
+            && matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("tmp" | "var" | "etc" | "bin" | "sbin" | "lib" | "lib64")
+            )
+        {
+            return true;
+        }
+        // Legitimate symlinked $HOME roots (e.g. /home/user -> /data/home/user) are allowed when
+        // the symlink itself is owned by current user or root and resolves to a user/root-owned dir.
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            let clean_home = strip_trailing_path_separators(&home);
+            let clean_path = strip_trailing_path_separators(path);
+            if clean_path == clean_home || clean_home.starts_with(&clean_path) {
+                if let Some(uid) = current_process_uid() {
+                    if (meta.uid() == uid || meta.uid() == 0)
+                        && fs::metadata(&clean_path)
+                            .map(|tm| tm.is_dir() && (tm.uid() == uid || tm.uid() == 0))
+                            .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, meta);
+    false
+}
+
+fn verify_no_unsafe_cache_ancestor_symlinks(path: &Path) -> bool {
+    let clean = strip_trailing_path_separators(path);
+    let mut cursor = clean.parent();
+    while let Some(anc) = cursor {
+        if anc.as_os_str().is_empty()
+            || anc == Path::new("/")
+            || anc == Path::new(".")
+            || anc.parent().is_none()
+        {
+            break;
+        }
+        match fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_allowed_cache_ancestor_symlink(anc, &meta) {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        cursor = anc.parent();
+    }
+    true
+}
+
+fn create_private_cache_dir_0700(path: &Path) -> std::io::Result<()> {
+    let clean = strip_trailing_path_separators(path);
+    if let Some(parent) = clean.parent() {
+        if !parent.as_os_str().is_empty()
+            && parent != Path::new("/")
+            && parent != Path::new(".")
+            && parent.parent().is_some()
+        {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink()
+                        && !is_allowed_cache_ancestor_symlink(parent, &meta)
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("Refusing symlink parent directory: {}", parent.display()),
+                        ));
+                    }
+                    if !meta.file_type().is_symlink() && !meta.file_type().is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("Parent path is not a directory: {}", parent.display()),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    create_private_cache_dir_0700(parent)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match fs::DirBuilder::new().mode(0o700).create(&clean) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::create_dir(&clean) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 fn ensure_private_cache_dir(cdir: &Path, create: bool) -> bool {
-    if create && fs::create_dir_all(cdir).is_err() {
+    let clean = strip_trailing_path_separators(cdir);
+    if clean.as_os_str().is_empty() || !verify_no_unsafe_cache_ancestor_symlinks(&clean) {
         return false;
     }
-    let Ok(meta) = fs::symlink_metadata(cdir) else {
-        return false;
+    let meta = match fs::symlink_metadata(&clean) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create || create_private_cache_dir_0700(&clean).is_err() {
+                return false;
+            }
+            let Ok(m) = fs::symlink_metadata(&clean) else {
+                return false;
+            };
+            m
+        }
+        Err(_) => return false,
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return false;
@@ -351,13 +509,17 @@ fn ensure_private_cache_dir(cdir: &Path, create: bool) -> bool {
             if !create {
                 return false;
             }
-            if fs::set_permissions(cdir, fs::Permissions::from_mode(0o700)).is_err() {
+            if fs::set_permissions(&clean, fs::Permissions::from_mode(0o700)).is_err() {
                 return false;
             }
-            let Ok(recheck) = fs::symlink_metadata(cdir) else {
+            let Ok(recheck) = fs::symlink_metadata(&clean) else {
                 return false;
             };
-            if recheck.permissions().mode() & 0o077 != 0 {
+            if recheck.file_type().is_symlink()
+                || !recheck.file_type().is_dir()
+                || recheck.uid() != my_uid
+                || recheck.permissions().mode() & 0o077 != 0
+            {
                 return false;
             }
         }
@@ -738,18 +900,25 @@ pub(crate) fn read_validated_disk_cache(
     }))
 }
 
-/// Safely look up raw artifact bytes for a SHA-256-pinned remote URL from the connector's
-/// in-memory cache and locked private disk cache (`CLI-03`).
+/// Validated SHA-256-pinned cache hit including its cached `final_url` for caller URL policy checks.
+#[derive(Debug, Clone)]
+pub struct PinnedCachedArtifact {
+    pub bytes: Vec<u8>,
+    pub final_url: String,
+}
+
+/// Safely look up raw artifact bytes and `final_url` for a SHA-256-pinned remote URL from the
+/// connector's in-memory cache and locked private disk cache (`CLI-03`).
 ///
 /// Honors `AIWATCHDOGS_DISABLE_CACHE=1`, checks `PINNED_MEM_CACHE` before touching disk,
 /// and delegates disk reads to [`read_validated_disk_cache`] (which verifies ancestor symlinks,
 /// owner UID, `0700` mode, directory flock, metadata URL match, and SHA-256 digest).
-pub fn read_pinned_cached_artifact_bytes(
+pub fn read_pinned_cached_artifact(
     urls: &[&str],
     expected_sha256: &str,
     max_bytes: usize,
     explicit_cache_dir: Option<&Path>,
-) -> Option<Vec<u8>> {
+) -> Option<PinnedCachedArtifact> {
     if cache_disabled_by_env() {
         return None;
     }
@@ -766,16 +935,48 @@ pub fn read_pinned_cached_artifact_bytes(
         }
         if let Ok(Some(hit)) = read_pinned_mem_cache(url, Some(&exp_norm), capped) {
             if !hit.bytes.is_empty() && compute_sha256(&hit.bytes) == exp_norm {
-                return Some(hit.bytes);
+                let final_url = if hit.final_url.is_empty() {
+                    url.to_string()
+                } else {
+                    hit.final_url
+                };
+                return Some(PinnedCachedArtifact {
+                    bytes: hit.bytes,
+                    final_url,
+                });
             }
         }
         if let Ok(Some(hit)) = read_validated_disk_cache(url, Some(&exp_norm), capped, &cdir) {
             if !hit.bytes.is_empty() && compute_sha256(&hit.bytes) == exp_norm {
-                return Some(hit.bytes);
+                let final_url = if hit.final_url.is_empty() {
+                    url.to_string()
+                } else {
+                    hit.final_url
+                };
+                return Some(PinnedCachedArtifact {
+                    bytes: hit.bytes,
+                    final_url,
+                });
             }
         }
     }
     None
+}
+
+/// Safely look up raw artifact bytes for a SHA-256-pinned remote URL from the connector's
+/// in-memory cache and locked private disk cache (`CLI-03`).
+///
+/// Honors `AIWATCHDOGS_DISABLE_CACHE=1`, checks `PINNED_MEM_CACHE` before touching disk,
+/// and delegates disk reads to [`read_validated_disk_cache`] (which verifies ancestor symlinks,
+/// owner UID, `0700` mode, directory flock, metadata URL match, and SHA-256 digest).
+pub fn read_pinned_cached_artifact_bytes(
+    urls: &[&str],
+    expected_sha256: &str,
+    max_bytes: usize,
+    explicit_cache_dir: Option<&Path>,
+) -> Option<Vec<u8>> {
+    read_pinned_cached_artifact(urls, expected_sha256, max_bytes, explicit_cache_dir)
+        .map(|hit| hit.bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4509,8 +4710,10 @@ async fn load_dataset_with_validator_inner(
     let should_cache_gate = is_remote && cache_enabled;
     // Offload synchronous CPU/subprocess parsing and pre-cache PII inspection onto Tokio's
     // blocking thread pool so PDF extraction / archive decompression never starves async workers.
-    let (raw_bytes, processed, cache_pii_gate) = {
-        type PrimaryProcessingOutcome = (Vec<u8>, ProcessedPrimary, Option<(bool, bool)>);
+    // Release primary `raw_bytes` immediately whenever it won't be persisted to cache so peak RAM
+    // is not doubled while recursively loading a secondary dataset.
+    let (raw_bytes_for_cache, processed, cache_pii_gate) = {
+        type PrimaryProcessingOutcome = (Option<Vec<u8>>, ProcessedPrimary, Option<(bool, bool)>);
         let source_owned = source_ref.to_string();
         let content_type_owned = content_type.clone();
         let final_url_owned = final_url.clone();
@@ -4563,7 +4766,13 @@ async fn load_dataset_with_validator_inner(
                 } else {
                     None
                 };
-                Ok((raw_bytes, processed, gate))
+                let bytes_for_cache = if !from_cache && matches!(gate, Some((false, true))) {
+                    Some(raw_bytes)
+                } else {
+                    drop(raw_bytes);
+                    None
+                };
+                Ok((bytes_for_cache, processed, gate))
             },
         )
         .await
@@ -4572,9 +4781,11 @@ async fn load_dataset_with_validator_inner(
         })??
     };
 
-    // Mandatory pre-cache PII gate (also purges pre-existing disk + memory caches on cache hit!)
-    if let Some((raw_has_pii, scan_complete)) = cache_pii_gate {
-        if raw_has_pii || !scan_complete {
+    // Mandatory pre-cache PII gate (also purges pre-existing disk + memory caches on cache hit!).
+    // Consumes and drops `raw_bytes_for_cache` before any recursive secondary dataset load.
+    match (cache_pii_gate, raw_bytes_for_cache) {
+        (Some((raw_has_pii, scan_complete)), raw_bytes_opt) if raw_has_pii || !scan_complete => {
+            drop(raw_bytes_opt);
             let source_owned = source_ref.to_string();
             let content_type_owned = content_type.clone();
             let sha_owned = processed.sha256.clone();
@@ -4598,7 +4809,8 @@ async fn load_dataset_with_validator_inner(
             .map_err(|e| {
                 ConnectorError::Parse(format!("Cache purge task panicked or cancelled: {e}"))
             })?;
-        } else if !from_cache {
+        }
+        (Some((false, true)), Some(raw_bytes)) if !from_cache => {
             let source_owned = source_ref.to_string();
             let expected_sha_owned = processed.resolved_expected_sha.clone();
             let content_type_owned = content_type.clone();
@@ -4632,6 +4844,9 @@ async fn load_dataset_with_validator_inner(
                 ConnectorError::Parse(format!("Disk cache write task panicked or cancelled: {e}"))
             })?;
         }
+        (_, raw_bytes_opt) => {
+            drop(raw_bytes_opt);
+        }
     }
 
     // Optional secondary dataset join (fail closed on secondary digest mismatch!)
@@ -4640,6 +4855,11 @@ async fn load_dataset_with_validator_inner(
         processed.parsed_json.as_ref(),
         &processed.records,
     );
+    // Drop primary-only intermediate buffers before recursively loading any secondary dataset.
+    drop(processed.raw_text_unscrubbed);
+    drop(processed.parsed_json);
+    drop(processed.decompressed_payload);
+    drop(processed.preextracted_pdf_pages);
     let mut records = processed.records;
     let secondary_ref = opts
         .secondary_url
@@ -8242,6 +8462,42 @@ mod tests {
             Some(mem_bytes.as_slice()),
             "CLI-03: PINNED_MEM_CACHE must be consulted before re-fetching"
         );
+        let mem_art =
+            read_pinned_cached_artifact(&[mem_url], &mem_sha, 1024 * 1024, Some(&empty_dir))
+                .expect("read_pinned_cached_artifact must return bytes and final_url");
+        assert_eq!(mem_art.bytes, mem_bytes);
+        assert_eq!(mem_art.final_url, mem_url);
         evict_pinned_mem_cache(mem_url, None);
+
+        // 4. Trailing-slash symlink and symlinked ancestor directories must be refused fail-closed.
+        #[cfg(unix)]
+        {
+            let real_dir = tmp.path().join("real_cache");
+            fs::create_dir_all(&real_dir).expect("mkdir real");
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+            let sym_dir = tmp.path().join("sym_cache");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).expect("symlink");
+            let sym_trailing = PathBuf::from(format!("{}/", sym_dir.display()));
+            assert!(
+                !ensure_private_cache_dir(&sym_trailing, false),
+                "trailing-slash symlink cache dir must be refused on read"
+            );
+            assert!(
+                !ensure_private_cache_dir(&sym_trailing, true),
+                "trailing-slash symlink cache dir must be refused on create"
+            );
+
+            let sub_through_sym = sym_dir.join("nested_sub");
+            assert!(
+                !ensure_private_cache_dir(&sub_through_sym, true),
+                "cache dir under symlinked ancestor must be refused before creating subdirs"
+            );
+            assert!(
+                !real_dir.join("nested_sub").exists(),
+                "refused symlinked ancestor must not create subdirectory inside symlink target"
+            );
+        }
     }
 }

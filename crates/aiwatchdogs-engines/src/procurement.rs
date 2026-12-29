@@ -560,13 +560,23 @@ fn extract_award_inr(rec: &Record, awd: &Record) -> AwardInrStatus {
             if !is_inr_or_empty_currency(curr_val) {
                 return AwardInrStatus::NonInr;
             }
-            // ENG-07: When `value_inr` is explicitly present as `null`, never fall through to raw `value`/`amount`.
+            // ENG-07: When `value_inr` is explicitly present as `null`, never fall through to raw
+            // `value`/`amount` as a positive INR amount. Only classify as `NonInr` when currency is
+            // not explicitly INR; explicit-INR zero/negative awards from OCDS flattening (`value: 0.0`
+            // or `< 0.0`, `currency: "INR"`, `value_inr: null`) must not be misclassified as NonInr.
             if awd.contains_key("value_inr") {
                 if let Some(v_inr) = to_float_opt(awd.get("value_inr")) {
                     return AwardInrStatus::Amount(v_inr);
                 }
-                if first_non_blank_value(awd, &["value", "amount"]).is_some() {
-                    return AwardInrStatus::NonInr;
+                if let Some(raw_val) = first_non_blank_value(awd, &["value", "amount"]) {
+                    if !is_explicit_inr_currency(curr_val) {
+                        return AwardInrStatus::NonInr;
+                    }
+                    if let Some(raw_amt) = to_float_opt(Some(raw_val)) {
+                        if raw_amt < 0.0 {
+                            return AwardInrStatus::Amount(raw_amt);
+                        }
+                    }
                 }
                 return AwardInrStatus::NoAmount;
             }
@@ -590,6 +600,7 @@ enum ActiveAwardsOverride {
     AllCancelled,
     NonInrOnly,
     ActiveNoAmount,
+    ActiveNegative,
 }
 
 fn active_awards_override_inr(rec: &Record) -> ActiveAwardsOverride {
@@ -600,6 +611,7 @@ fn active_awards_override_inr(rec: &Record) -> ActiveAwardsOverride {
         let mut saw_obj = false;
         let mut saw_active = false;
         let mut saw_non_inr = false;
+        let mut saw_negative = false;
         let mut active_sum = 0.0_f64;
         let mut has_active_val = false;
         for awd_val in raw_awards {
@@ -614,7 +626,9 @@ fn active_awards_override_inr(rec: &Record) -> ActiveAwardsOverride {
             saw_active = true;
             match extract_award_inr(rec, awd) {
                 AwardInrStatus::Amount(v) => {
-                    if v > 0.0 {
+                    if v < 0.0 {
+                        saw_negative = true;
+                    } else if v > 0.0 {
                         let next = active_sum + v;
                         if !next.is_finite() {
                             return ActiveAwardsOverride::NonInrOnly;
@@ -633,11 +647,14 @@ fn active_awards_override_inr(rec: &Record) -> ActiveAwardsOverride {
             if !saw_active {
                 return ActiveAwardsOverride::AllCancelled;
             }
-            if has_active_val {
-                return ActiveAwardsOverride::ActiveInrSum(active_sum);
-            }
             if saw_non_inr {
                 return ActiveAwardsOverride::NonInrOnly;
+            }
+            if saw_negative {
+                return ActiveAwardsOverride::ActiveNegative;
+            }
+            if has_active_val {
+                return ActiveAwardsOverride::ActiveInrSum(active_sum);
             }
             return ActiveAwardsOverride::ActiveNoAmount;
         }
@@ -784,6 +801,7 @@ fn extract_m3_award_value_with_neg(rec: &Record) -> (f64, bool) {
     }
     match active_awards_override_inr(rec) {
         ActiveAwardsOverride::ActiveInrSum(sum) => return (sum, false),
+        ActiveAwardsOverride::ActiveNegative => return (0.0, true),
         ActiveAwardsOverride::AllCancelled
         | ActiveAwardsOverride::NonInrOnly
         | ActiveAwardsOverride::ActiveNoAmount => return (0.0, false),
@@ -1084,7 +1102,8 @@ fn extract_typed_value(rec: &Record) -> (f64, String) {
             }
             ActiveAwardsOverride::AllCancelled
             | ActiveAwardsOverride::NonInrOnly
-            | ActiveAwardsOverride::ActiveNoAmount => {
+            | ActiveAwardsOverride::ActiveNoAmount
+            | ActiveAwardsOverride::ActiveNegative => {
                 award_suppressed = true;
             }
             ActiveAwardsOverride::NoAwards => {
@@ -3260,6 +3279,7 @@ fn m4_record_is_non_inr(rec: &Record) -> bool {
         ActiveAwardsOverride::NonInrOnly => true,
         ActiveAwardsOverride::ActiveInrSum(_)
         | ActiveAwardsOverride::ActiveNoAmount
+        | ActiveAwardsOverride::ActiveNegative
         | ActiveAwardsOverride::AllCancelled => false,
         ActiveAwardsOverride::NoAwards => {
             let flat_curr = first_non_blank_value(
@@ -3276,12 +3296,7 @@ fn m4_record_is_non_inr(rec: &Record) -> bool {
                     && !is_explicit_inr_currency(flat_curr)
                     && first_non_blank_value(
                         rec,
-                        &[
-                            "award_value_original",
-                            "awards/0/value/amount",
-                            "award_value_inr",
-                            "value_inr",
-                        ],
+                        &["award_value_original", "awards/0/value/amount", "value_inr"],
                     )
                     .is_some())
         }
@@ -3299,7 +3314,9 @@ fn get_m4_award_val(rec: &Record, unit_price: f64, qty: f64) -> (f64, bool) {
             }
             return (0.0, false);
         }
-        ActiveAwardsOverride::AllCancelled | ActiveAwardsOverride::NonInrOnly => {
+        ActiveAwardsOverride::AllCancelled
+        | ActiveAwardsOverride::NonInrOnly
+        | ActiveAwardsOverride::ActiveNegative => {
             return (0.0, false);
         }
         ActiveAwardsOverride::ActiveNoAmount => {
@@ -3397,12 +3414,18 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     for rec in records {
         let is_cancelled = record_is_cancelled_or_unawarded(rec);
         let is_non_inr = !is_cancelled && m4_record_is_non_inr(rec);
+        let is_neg_award = !is_cancelled
+            && matches!(
+                active_awards_override_inr(rec),
+                ActiveAwardsOverride::ActiveNegative
+            );
         let raw_qty_opt = to_float_opt(rec.get("quantity"));
         let bad_qty = raw_qty_opt.is_some_and(|q| q <= 0.0);
         let unit_price = to_float(rec.get("unit_price_inr"), 0.0);
 
         if !is_cancelled
             && !is_non_inr
+            && !is_neg_award
             && !bad_qty
             && extract_real_buyer(rec).is_some()
             && unit_price > 0.0
@@ -3436,7 +3459,12 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             cleared_count += 1;
             continue;
         }
-        if m4_record_is_non_inr(rec) {
+        if m4_record_is_non_inr(rec)
+            || matches!(
+                active_awards_override_inr(rec),
+                ActiveAwardsOverride::ActiveNegative
+            )
+        {
             unevaluable_count += 1;
             continue;
         }
@@ -5776,5 +5804,105 @@ mod tests {
         assert_eq!(out_with_est.cleared_count, 3);
         assert_eq!(out_with_est.unevaluable_count, 0);
         assert_eq!(out_with_est.monetary_audited_inr, 0.0);
+    }
+
+    #[test]
+    fn ocds_zero_inr_mixed_currency_negative_awards_and_flat_award_value_inr_parity() {
+        // 1. OCDS flattened zero-value active INR award (`value: 0.0, currency: "INR", value_inr: null`)
+        //    must NOT be misclassified as NonInr; BOQ Check 4A still evaluates cleanly.
+        let zero_inr_boq = rec(json!({
+            "buyer_name": "State Health Dept",
+            "item_category": "Surgical Gloves",
+            "unit": "box",
+            "quantity": 100.0,
+            "unit_price_inr": 500.0,
+            "benchmark_unit_price_inr": 100.0,
+            "awards": [{
+                "id": "AW-ZERO",
+                "status": "active",
+                "value": 0.0,
+                "currency": "INR",
+                "value_inr": null
+            }]
+        }));
+        assert_eq!(
+            active_awards_override_inr(&zero_inr_boq),
+            ActiveAwardsOverride::ActiveNoAmount
+        );
+        assert!(!m4_record_is_non_inr(&zero_inr_boq));
+        let out_zero = run_m4(&[zero_inr_boq], &Context::new()).unwrap();
+        assert_eq!(out_zero.leads.len(), 1);
+        assert_eq!(out_zero.unevaluable_count, 0);
+
+        // Zero-value active INR award alongside a positive active INR award preserves the positive sum.
+        let zero_plus_pos = rec(json!({
+            "awards": [
+                {"id": "A1", "status": "active", "value": 500_000.0, "currency": "INR", "value_inr": 500_000.0},
+                {"id": "A2", "status": "active", "value": 0.0, "currency": "INR", "value_inr": null}
+            ]
+        }));
+        assert_eq!(
+            active_awards_override_inr(&zero_plus_pos),
+            ActiveAwardsOverride::ActiveInrSum(500_000.0)
+        );
+
+        // 2. Mixed INR + USD active awards[] must quarantine as NonInrOnly (matching M3 ENG-13).
+        let mixed_curr = rec(json!({
+            "buyer_name": "Urban Dept",
+            "tender_estimate_inr": 500_000.0,
+            "awards": [
+                {"id": "A1", "status": "active", "value": 900_000.0, "currency": "INR", "value_inr": 900_000.0},
+                {"id": "A2", "status": "active", "value": 50_000.0, "currency": "USD", "value_inr": null}
+            ]
+        }));
+        assert_eq!(
+            active_awards_override_inr(&mixed_curr),
+            ActiveAwardsOverride::NonInrOnly
+        );
+        assert!(m4_record_is_non_inr(&mixed_curr));
+        let out_mixed = run_m4(&[mixed_curr], &Context::new()).unwrap();
+        assert!(out_mixed.leads.is_empty());
+        assert_eq!(out_mixed.unevaluable_count, 1);
+        assert_eq!(out_mixed.monetary_audited_inr, 0.0);
+
+        // 3. Negative active INR award must NOT silently fall into ActiveNoAmount / BOQ Check 4A.
+        let neg_award_boq = rec(json!({
+            "buyer_name": "State Health Dept",
+            "item_category": "Surgical Gloves",
+            "unit": "box",
+            "quantity": 100.0,
+            "unit_price_inr": 500.0,
+            "benchmark_unit_price_inr": 100.0,
+            "awards": [{
+                "id": "AW-NEG",
+                "status": "active",
+                "value": -50_000.0,
+                "currency": "INR",
+                "value_inr": null
+            }]
+        }));
+        assert_eq!(
+            active_awards_override_inr(&neg_award_boq),
+            ActiveAwardsOverride::ActiveNegative
+        );
+        assert_eq!(get_m4_award_val(&neg_award_boq, 500.0, 100.0), (0.0, false));
+        let out_neg = run_m4(&[neg_award_boq], &Context::new()).unwrap();
+        assert!(out_neg.leads.is_empty());
+        assert_eq!(out_neg.unevaluable_count, 1);
+        assert_eq!(out_neg.monetary_audited_inr, 0.0);
+
+        // 4. Flat record with currency_assumed_inr: false, empty currency, and explicit award_value_inr
+        //    is already INR and must NOT be treated as an unconverted non-INR raw column in M4.
+        let flat_inr = rec(json!({
+            "buyer_name": "State PWD",
+            "currency_assumed_inr": false,
+            "currency": "",
+            "tender_estimate_inr": 500_000.0,
+            "award_value_inr": 800_000.0
+        }));
+        assert!(!m4_record_is_non_inr(&flat_inr));
+        let out_flat = run_m4(&[flat_inr], &Context::new()).unwrap();
+        assert_eq!(out_flat.leads.len(), 1);
+        assert_eq!(out_flat.unevaluable_count, 0);
     }
 }

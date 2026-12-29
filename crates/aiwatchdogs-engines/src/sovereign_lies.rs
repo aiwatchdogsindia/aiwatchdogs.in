@@ -391,7 +391,7 @@ static NON_TRANSFER_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid non-transfer figure")
 });
 static CLAIM_BREAK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:[;\n]|,\s+(?:with|while|but|reflecting)\s+|\b(?:(?:up|down)\s+from|compared\s+(?:to|with)|versus|vs\.?)\s+)")
+    Regex::new(r"(?i)(?:[;\n]|,\s+(?:with|while|whereas|but|reflecting)\s+|\b(?:(?:up|down)\s+from|compared\s+(?:to|with)|versus|vs\.?)\s+)")
         .expect("valid comparison boundary")
 });
 
@@ -1260,7 +1260,15 @@ fn extract_num_or_nil_cells(text: &str) -> Vec<String> {
             } else if !cur.is_empty()
                 && matches!(
                     unit_cleaned.to_ascii_lowercase().as_str(),
-                    "cr" | "crs" | "crore" | "crores" | "lakh" | "lakhs" | "rs" | "inr"
+                    "cr" | "crs"
+                        | "crore"
+                        | "crores"
+                        | "lakh"
+                        | "lakhs"
+                        | "lac"
+                        | "lacs"
+                        | "rs"
+                        | "inr"
                 )
             {
                 continue;
@@ -1310,7 +1318,11 @@ fn monetary_metric_unit_multiplier(unit: &str) -> Option<f64> {
 
 /// In text, require a currency marker or an Indian monetary scale. Check
 /// the entire amount, including compound scales such as lakh crore.
-fn inline_exposure(text: &str, matches_val: impl Fn(f64) -> bool) -> bool {
+fn inline_exposure_inner(
+    text: &str,
+    require_explicit_scale: bool,
+    matches_val: impl Fn(f64) -> bool,
+) -> bool {
     EXPOSURE_CURRENCY_RE.captures_iter(text).any(|caps| {
         let Some(full) = caps.get(0) else {
             return false;
@@ -1329,6 +1341,9 @@ fn inline_exposure(text: &str, matches_val: impl Fn(f64) -> bool) -> bool {
                     .starts_with(|c: char| c.is_ascii_digit())
             || suffix.trim_start().starts_with('%')
         {
+            return false;
+        }
+        if require_explicit_scale && caps.get(3).is_none() {
             return false;
         }
         if caps.get(1).is_none() && caps.get(3).is_none() {
@@ -1361,6 +1376,10 @@ fn inline_exposure(text: &str, matches_val: impl Fn(f64) -> bool) -> bool {
         }
         matches_val(base * mult)
     })
+}
+
+fn inline_exposure(text: &str, matches_val: impl Fn(f64) -> bool) -> bool {
+    inline_exposure_inner(text, false, matches_val)
 }
 
 /// A scaled column is one amount. Never retry the same cell as unscaled
@@ -2082,9 +2101,10 @@ fn verify_state_exposure(
                 }
                 continue;
             }
-            if v.as_str()
-                .is_some_and(|text| inline_exposure(text, matches_val))
-            {
+            let require_explicit_scale = effective_mult > 1.0;
+            if v.as_str().is_some_and(|text| {
+                inline_exposure_inner(text, require_explicit_scale, matches_val)
+            }) {
                 return true;
             }
         }
@@ -2388,13 +2408,21 @@ fn zero_funding_years_inner(
         }
         eligible_clauses.push(clause);
         // When a clause pairs nonzero earlier-year figures with a zero figure
-        // (e.g. "INR 311.29 Cr in FY 2023-24 and FY 2024-25 INR 0.00 Cr"),
-        // split on `and`/`&` so only FY labels attached to the zero sub-segment are extracted.
-        let sub_segments: Vec<&str> = if has_nonzero_currency_amount(clause) {
-            AND_SPLIT_RE.split(clause).collect()
-        } else {
-            vec![clause]
-        };
+        // (e.g. "INR 311.29 Cr in FY 2023-24 and FY 2024-25 INR 0.00 Cr"), or
+        // mentions both the target state and another distinct Indian state/UT
+        // (e.g. "Kerala received full allocation and Goa received zero funds in FY 2024-25."),
+        // split on `and`/`&` so only FY labels attached to the target's zero sub-segment are extracted.
+        let mentions_target_and_other_state = active_state.is_some_and(|t_state| {
+            let norm_clause = norm_search(clause);
+            find_state_in_norm(t_state, &norm_clause).is_some()
+                && mentions_other_indian_state(&norm_clause, t_state)
+        });
+        let sub_segments: Vec<&str> =
+            if has_nonzero_currency_amount(clause) || mentions_target_and_other_state {
+                AND_SPLIT_RE.split(clause).collect()
+            } else {
+                vec![clause]
+            };
         let mut in_zero_segment = false;
         for sub in sub_segments {
             if belongs_to_other_state(sub) {
@@ -7474,6 +7502,63 @@ Grand Total    6000.00   6000.00
         assert!(
             aiwatchdogs_core::safety::scan_forbidden_terms(&flag_meta_str).is_empty(),
             "forbidden terms leaked into flagged run_p8 engine_meta: {flag_meta_str}"
+        );
+    }
+
+    #[test]
+    fn eng20_eng42_and_lac_tokens_prevent_unscaled_fallthrough_and_cross_state_and_whereas_leaks() {
+        // 1. ENG-42: `, whereas ` and `and` cross-state clauses without numeric amounts must not leak.
+        for prose in [
+            "Kerala received full allocation, whereas Goa received zero funds in FY 2024-25.",
+            "Kerala received full allocation and Goa received zero funds in FY 2024-25.",
+        ] {
+            assert_eq!(
+                prose_zero_funding_years_for_state(prose, "kerala"),
+                None,
+                "Goa's zero funding must not leak to Kerala: {prose}"
+            );
+            assert_eq!(
+                prose_zero_funding_years_for_state(prose, "goa"),
+                Some(vec!["2024-25".to_string()]),
+                "Goa's own zero funding must still extract: {prose}"
+            );
+        }
+
+        // 2. ENG-20: scaled column / metric_unit must NOT fall through to unscaled inline_exposure
+        //    on bare currency values with trailing annotations ("Rs. 12.50 (provisional)").
+        let prov_crore_row = rec(json!({
+            "state": "Goa",
+            "amount_inr_crore": "Rs. 12.50 (provisional)"
+        }));
+        assert!(
+            !verify_state_exposure(12.5, &[], &[prov_crore_row], "", Some("Goa")),
+            "Rs. 12.50 (provisional) in amount_inr_crore must NOT match unscaled 12.5 INR"
+        );
+        let prov_unit_row = rec(json!({
+            "state": "Goa",
+            "released_amount": "Rs. 12.50 (provisional)"
+        }));
+        assert!(
+            !verify_state_exposure(12.5, &[], &[prov_unit_row], "INR crore", Some("Goa")),
+            "Rs. 12.50 (provisional) under metric_unit='INR crore' must NOT match unscaled 12.5 INR"
+        );
+        // Explicit scale unit inside annotated cell still verifies at its declared scale.
+        let explicit_unit_row = rec(json!({
+            "state": "Goa",
+            "amount_inr_crore": "Rs. 12.50 crore (provisional)"
+        }));
+        assert!(verify_state_exposure(
+            125_000_000.0,
+            &[],
+            &[explicit_unit_row],
+            "",
+            Some("Goa")
+        ));
+
+        // 3. "lac" / "lacs" unit tokens inside numeric runs must not break extract_num_or_nil_cells.
+        assert_eq!(
+            extract_num_or_nil_cells("0.00 Lac  50.00 Lacs"),
+            vec!["0.00".to_string(), "50.00".to_string()]
         );
     }
 }

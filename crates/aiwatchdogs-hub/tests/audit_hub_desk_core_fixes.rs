@@ -602,6 +602,38 @@ async fn hub13_mission_task_search_unicode_escaped_json_and_paginated_batches() 
     assert_eq!(r_batch["total"], json!(280));
     assert_eq!(r_batch["tasks"].as_array().unwrap().len(), 10);
     assert_eq!(r_batch["tasks"][0]["id"], json!("t-fill-0260"));
+
+    // HUB-13 structural invariant: list_mission_tasks must acquire MISSION_TASK_SEARCH_SEMAPHORE
+    // BEFORE borrowing `self.db.read()`, and must drop its `read` borrow before `spawn_blocking`.
+    let reads_src = include_str!("../src/desk/reads.rs");
+    let fn_start = reads_src
+        .find("pub async fn list_mission_tasks(")
+        .expect("list_mission_tasks");
+    let fn_end = reads_src[fn_start..]
+        .find("let base_where = clauses.join")
+        .expect("list_mission_tasks non-search branch");
+    let search_body = &reads_src[fn_start..fn_start + fn_end];
+    let sem_pos = search_body
+        .find("MISSION_TASK_SEARCH_SEMAPHORE.acquire()")
+        .expect("search semaphore acquire");
+    let first_read_pos = search_body
+        .find("self.db.read().await")
+        .expect("first db.read()");
+    assert!(
+        sem_pos < first_read_pos,
+        "HUB-13: MISSION_TASK_SEARCH_SEMAPHORE.acquire() must precede self.db.read().await"
+    );
+    let spawn_pos = search_body
+        .find("tokio::task::spawn_blocking(filter_fn)")
+        .expect("spawn_blocking");
+    let batch_read_pos = search_body[..spawn_pos]
+        .rfind("self.db.read().await")
+        .expect("batch db.read()");
+    let between_read_and_spawn = &search_body[batch_read_pos..spawn_pos];
+    assert!(
+        between_read_and_spawn.contains("};"),
+        "HUB-13: batch self.db.read().await must be scoped and dropped before spawn_blocking"
+    );
 }
 
 #[tokio::test]

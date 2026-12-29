@@ -5244,12 +5244,15 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
             || norm_path.starts_with("findings/")
             || norm_path.starts_with("a/");
         if is_dynamic_neg {
-            if let Err(e) =
-                state
-                    .ro_mcp_limiter
-                    .check(&format!("dynamic_md_miss:{rate_ip}"), 120, 60, 1)
+            // HUB-04 / REV-H04: Use a dedicated bucket separate from `dynamic_md_miss` (direct
+            // `.md` cache-miss limit 60) and attach CORS headers on 429 responses as well.
+            if let Err(e) = state
+                .ro_mcp_limiter
+                .check(&format!("spa_md_req:{rate_ip}"), 120, 60, 1)
             {
-                return e.into_response();
+                let mut resp = e.into_response();
+                apply_allowed_cors_headers(&headers, &mut resp);
+                return resp;
             }
         }
         match render_markdown_for_path_cached(

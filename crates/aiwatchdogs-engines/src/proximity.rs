@@ -182,7 +182,8 @@ fn record_is_non_inr(rec: &Record) -> bool {
             };
             let explicitly_unconverted = awd.contains_key("value_inr")
                 && matches!(awd.get("value_inr"), Some(Value::Null))
-                && has_raw_amount;
+                && has_raw_amount
+                && !is_explicit_inr_currency(awd_curr);
             let curr_ok = if currency_assumed_false && has_raw_amount {
                 is_explicit_inr_currency(awd_curr)
             } else {
@@ -211,16 +212,11 @@ fn record_is_non_inr(rec: &Record) -> bool {
     }
     if currency_assumed_false
         && !is_explicit_inr_currency(currency_val)
-        && (first_non_blank_value(
+        && first_non_blank_value(
             rec,
-            &[
-                "award_value_original",
-                "award_value_inr",
-                "value_inr",
-                "awards/0/value/amount",
-            ],
+            &["award_value_original", "value_inr", "awards/0/value/amount"],
         )
-        .is_some())
+        .is_some()
     {
         return true;
     }
@@ -3622,5 +3618,64 @@ mod tests {
         assert_eq!(out_ab.leads.len(), 1);
         assert_eq!(out_ba.leads[0].jurisdiction, "Assam");
         assert_eq!(out_ab.leads[0].jurisdiction, "Assam");
+    }
+
+    #[test]
+    fn ocds_zero_inr_award_and_flat_award_value_inr_not_misclassified_as_non_inr() {
+        // 1. Flattened OCDS zero-value active INR award (`value: 0.0, currency: "INR", value_inr: null`)
+        //    must NOT be misclassified as non-INR, so bidder-overlap checks remain active.
+        let b1 = rec(json!({
+            "tender_id": "T-ZERO-INR",
+            "buyer_name": "Assam PWD",
+            "vendor_name": "Bidder Alpha Pvt Ltd",
+            "director_dins": ["00778899"],
+            "awards": [{
+                "id": "A1",
+                "status": "active",
+                "value": 0.0,
+                "currency": "INR",
+                "value_inr": null
+            }]
+        }));
+        let b2 = rec(json!({
+            "tender_id": "T-ZERO-INR",
+            "buyer_name": "Assam PWD",
+            "vendor_name": "Bidder Beta Pvt Ltd",
+            "director_dins": ["00778899"],
+            "award_value_inr": 20_000_000.0
+        }));
+        assert!(!record_is_non_inr(&b1));
+        let out_overlap = run_m8(&[b1, b2], &Context::new()).unwrap();
+        assert_eq!(out_overlap.leads.len(), 1);
+        assert_eq!(out_overlap.unevaluable_count, 0);
+
+        // Unconverted blank-currency OCDS award with value_inr: null remains quarantined as non-INR.
+        let foreign_unconverted = rec(json!({
+            "awards": [{
+                "id": "AF",
+                "status": "active",
+                "value": 500_000.0,
+                "currency": "",
+                "value_inr": null
+            }]
+        }));
+        assert!(record_is_non_inr(&foreign_unconverted));
+
+        // 2. Flat record with currency_assumed_inr: false, empty currency, and explicit award_value_inr
+        //    must NOT be treated as an unconverted non-INR raw column.
+        let flat_inr = rec(json!({
+            "tender_id": "T-FLAT-INR",
+            "buyer_name": "NHAI",
+            "vendor_name": "New Shell Infra Pvt Ltd",
+            "currency_assumed_inr": false,
+            "currency": "",
+            "award_value_inr": 60_000_000.0,
+            "incorporation_date": "2024-06-01",
+            "award_date": "2024-07-15"
+        }));
+        assert!(!record_is_non_inr(&flat_inr));
+        let out_flat = run_m8(&[flat_inr], &Context::new()).unwrap();
+        assert_eq!(out_flat.leads.len(), 1);
+        assert_eq!(out_flat.unevaluable_count, 0);
     }
 }

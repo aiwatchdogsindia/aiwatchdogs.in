@@ -1090,7 +1090,7 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         if self.fixture_db.exists():
             self.fixture_db.unlink()
         conn = sqlite3.connect(self.fixture_db)
-        _init_schema_v44(conn, schema_version=46)
+        _init_schema_v44(conn, schema_version=migrate_mod.MIN_SCHEMA_VERSION)
         _seed_baseline(conn)
         now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         conn.execute("UPDATE events SET created_at = ?", (now_iso,))
@@ -1193,8 +1193,9 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         self.assertIn("backup freshness check failed", self.alert_log.read_text(encoding="utf-8"))
 
     def test_verify_restore_fails_and_alerts_on_old_schema_version(self) -> None:
+        old_ver = migrate_mod.MIN_SCHEMA_VERSION - 1
         conn = sqlite3.connect(self.fixture_db)
-        conn.execute("UPDATE schema_migrations SET version = 45")
+        conn.execute("UPDATE schema_migrations SET version = ?", (old_ver,))
         conn.commit()
         conn.close()
         res = self._run_verify()
@@ -1202,7 +1203,7 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         self.assertTrue(self.alert_log.exists())
         alerts = [line for line in self.alert_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(alerts), 1, f"expected exactly 1 alert, got {alerts}")
-        self.assertIn("schema_version=45 < required 46", alerts[0])
+        self.assertIn(f"schema_version={old_ver} < required {migrate_mod.MIN_SCHEMA_VERSION}", alerts[0])
 
     def test_ops10_min_schema_version_matches_hub_latest_schema_version(self) -> None:
         db_rs = (OPS_DIR.parent / "crates" / "aiwatchdogs-hub" / "src" / "db.rs").read_text(encoding="utf-8")

@@ -3896,15 +3896,39 @@ impl DeskService {
                 "Search query 'q' must be at least 2 characters.",
             ));
         }
-        let read = self.db.read().await;
-        let mission = read
-            .query_opt(
+
+        // HUB-13: Gate heavy task-search scans behind a bounded concurrency semaphore BEFORE
+        // borrowing any DB read connection so queued searches waiting up to 2s cannot pin
+        // database pool connections and starve unrelated requests.
+        let _search_permit = if !search.is_empty() {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                MISSION_TASK_SEARCH_SEMAPHORE.acquire(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => Some(permit),
+                _ => {
+                    return Err(HubError::too_many_requests(
+                        "Task search is temporarily busy; please retry shortly.",
+                        2,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mid = {
+            let read = self.db.read().await;
+            read.query_opt(
                 "SELECT id FROM missions WHERE slug = ? AND status != 'archived'",
                 &[DbValue::from(canon.as_str())],
             )
             .await?
-            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
-        let mid = mission.get_str("id");
+            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?
+            .get_str("id")
+        };
 
         let mut clauses = vec![
             "t.mission_id = ?".to_string(),
@@ -3928,23 +3952,6 @@ impl DeskService {
         };
 
         if !search.is_empty() {
-            // HUB-13: Gate heavy task-search scans behind a bounded concurrency semaphore so
-            // repeated uncached searches cannot saturate DB I/O or Tokio blocking threads.
-            let _search_permit = match tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                MISSION_TASK_SEARCH_SEMAPHORE.acquire(),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => permit,
-                _ => {
-                    return Err(HubError::too_many_requests(
-                        "Task search is temporarily busy; please retry shortly.",
-                        2,
-                    ));
-                }
-            };
-
             // VB2-AWD-H05 (HR-02) + HUB-13: Dialect-safe SQL pre-filter (fixing PG `LIKE '%\u%'`
             // escape mismatch and extending sound pre-filtering to non-ASCII queries) + bounded
             // 250-row keyset cursor batching so peak memory stays O(batch) instead of full-mission.
@@ -3952,8 +3959,9 @@ impl DeskService {
             let needle_lower = bounded.to_lowercase();
             let mut scan_clauses = clauses;
             let mut scan_params = params;
+            let is_postgres = self.db.is_postgres();
             let literal_substr = |expr: &str| -> String {
-                if read.is_postgres() {
+                if is_postgres {
                     format!("STRPOS({expr}, ?) > 0")
                 } else {
                     format!("INSTR({expr}, ?) > 0")
@@ -4081,7 +4089,12 @@ impl DeskService {
                          ORDER BY t.created_at ASC, t.id ASC LIMIT ?"
                     )
                 };
-                let cand_rows = read.query_all(&batch_sql, &batch_params).await?;
+                // HUB-13: Borrow `self.db.read()` only for the batch query and release it
+                // before `spawn_blocking` / CPU filtering so blocking work never pins a DB connection.
+                let cand_rows = {
+                    let read = self.db.read().await;
+                    read.query_all(&batch_sql, &batch_params).await?
+                };
                 let fetched = cand_rows.len() as i64;
                 if cand_rows.is_empty() {
                     break;
@@ -4179,8 +4192,9 @@ impl DeskService {
                     .iter()
                     .map(|id| DbValue::from(id.as_str()))
                     .collect();
-                let page_rows = read
-                    .query_all(
+                let page_rows = {
+                    let read = self.db.read().await;
+                    read.query_all(
                         &format!(
                             "SELECT t.id, t.mission_slug, t.methodology_code, t.task_type, t.work_type, \
                              t.title, t.status, t.claimed_by_handle, t.lease_expires_at, t.lease_started_at, \
@@ -4190,7 +4204,8 @@ impl DeskService {
                         ),
                         &id_params,
                     )
-                    .await?;
+                    .await?
+                };
                 page_rows
                     .iter()
                     .map(Self::serialize_mission_task_row)
@@ -4214,6 +4229,7 @@ impl DeskService {
         }
 
         let base_where = clauses.join(" AND ");
+        let read = self.db.read().await;
         let count_row = read
             .query_opt(
                 &format!(

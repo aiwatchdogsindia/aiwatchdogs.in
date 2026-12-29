@@ -1086,6 +1086,18 @@ fn url_contains_email_pii(clean_url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(clean_url) else {
         return true;
     };
+    let raw_path = parsed.path();
+    if scrub_pii_with_tags(raw_path).1.iter().any(|t| t == "email") {
+        return true;
+    }
+    let decoded_path = percent_encoding::percent_decode_str(raw_path).decode_utf8_lossy();
+    if scrub_pii_with_tags(&decoded_path)
+        .1
+        .iter()
+        .any(|t| t == "email")
+    {
+        return true;
+    }
     if parsed.query_pairs().any(|(k, v)| {
         scrub_pii_with_tags(&k).1.iter().any(|t| t == "email")
             || scrub_pii_with_tags(&v).1.iter().any(|t| t == "email")
@@ -1103,9 +1115,14 @@ fn url_contains_email_pii(clean_url: &str) -> bool {
 
 /// Validate canonical citation/lead URLs via `validate_safe_citation_url` (which rejects
 /// non-HTTPS, private hosts, and embedded userinfo/credentials) without running free-text PII
-/// replacement over URL path/ID segments (ENG-26). Rejects URLs whose query/fragment carries
-/// email PII and clears the paired SHA-256 rather than emitting a corrupted `[REDACTED_*]` URL.
-fn sanitize_verified_source_url(url: &mut Option<String>, sha256: &mut Option<String>) {
+/// replacement over URL path/ID segments (ENG-26). Rejects URLs whose path/query/fragment carries
+/// email PII and clears the paired SHA-256 (plus legacy `sha256` on citations) rather than
+/// emitting a corrupted `[REDACTED_*]` URL.
+fn sanitize_verified_source_url(
+    url: &mut Option<String>,
+    sha256: &mut Option<String>,
+    legacy_sha256: Option<&mut Option<String>>,
+) {
     if let Some(raw_url) = url.take() {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
@@ -1114,12 +1131,18 @@ fn sanitize_verified_source_url(url: &mut Option<String>, sha256: &mut Option<St
             if url_contains_email_pii(&clean_url) {
                 *url = None;
                 *sha256 = None;
+                if let Some(legacy) = legacy_sha256 {
+                    *legacy = None;
+                }
             } else {
                 *url = Some(clean_url);
             }
         } else {
             *url = None;
             *sha256 = None;
+            if let Some(legacy) = legacy_sha256 {
+                *legacy = None;
+            }
         }
     }
 }
@@ -1133,7 +1156,11 @@ fn scrub_citation_in_place(cit: &mut Citation, method: &str) -> Result<(), Engin
     cit.quote = scrub_opt_string(cit.quote.take());
     cit.sha256 = scrub_opt_string(cit.sha256.take());
 
-    sanitize_verified_source_url(&mut cit.source_url, &mut cit.source_sha256);
+    sanitize_verified_source_url(
+        &mut cit.source_url,
+        &mut cit.source_sha256,
+        Some(&mut cit.sha256),
+    );
 
     if !cit.extra.is_empty() {
         let extra_val = Value::Object(std::mem::take(&mut cit.extra));
@@ -1182,7 +1209,7 @@ fn sanitize_and_lint_lead(
         .collect();
 
     // Defense-in-depth URL validation on lead.source_url (VB-H58 / ENG-26).
-    sanitize_verified_source_url(&mut lead.source_url, &mut lead.artifact_sha256);
+    sanitize_verified_source_url(&mut lead.source_url, &mut lead.artifact_sha256, None);
 
     // Recursively scrub anomaly_metrics (fail closed on depth-exceeded tag).
     let (scrubbed_metrics, metric_tags) =
@@ -2778,6 +2805,91 @@ mod tests {
         // Query carrying email PII must clear both URL and SHA-256 rather than emitting [REDACTED_EMAIL].
         assert!(clean.citations[2].source_url.is_none());
         assert!(clean.citations[2].source_sha256.is_none());
+    }
+
+    #[test]
+    fn eng26_url_path_raw_and_percent_encoded_emails_rejected_and_clear_legacy_sha256() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let sha_d = "d".repeat(64);
+        let sha_leg = "e".repeat(64);
+        let lead = AuditLead {
+            title: "Statistical divergence in procurement".into(),
+            summary: "Observed variance across tenders warrants public review.".into(),
+            methodology_code: "M3".into(),
+            entity_name: "Public Works Department".into(),
+            jurisdiction: "Union of India".into(),
+            fiscal_year: "FY2024-25".into(),
+            rule_triggered: "CCI Competition Indicators".into(),
+            source_url: Some("https://ministry.gov.in/users/citizen@example.com/order.pdf".into()),
+            artifact_sha256: Some(sha_a),
+            citations: vec![
+                Citation {
+                    source_url: Some(
+                        "https://ministry.gov.in/users/citizen@example.com/order.pdf".into(),
+                    ),
+                    source_sha256: Some(sha_b),
+                    sha256: Some(sha_leg.clone()),
+                    ..Default::default()
+                },
+                Citation {
+                    source_url: Some(
+                        "https://ministry.gov.in/users/officer%40nic.in/doc.pdf".into(),
+                    ),
+                    source_sha256: Some(sha_c),
+                    sha256: Some(sha_leg.clone()),
+                    ..Default::default()
+                },
+                Citation {
+                    source_url: Some("https://ministry.gov.in/orders/9876543210.pdf".into()),
+                    source_sha256: Some(sha_d.clone()),
+                    sha256: Some(sha_leg.clone()),
+                    ..Default::default()
+                },
+            ],
+            benign_explanations: vec![
+                "Routine administrative variation or phased procurement schedule may explain the observed distribution."
+                    .into(),
+            ],
+            ..Default::default()
+        };
+
+        let clean = sanitize_and_lint_lead(lead, "M3-2026.12-v4").expect("clean lead");
+        assert!(clean.source_url.is_none());
+        assert!(clean.artifact_sha256.is_none());
+        assert!(clean.citations[0].source_url.is_none());
+        assert!(clean.citations[0].source_sha256.is_none());
+        assert!(clean.citations[0].sha256.is_none());
+        assert!(clean.citations[1].source_url.is_none());
+        assert!(clean.citations[1].source_sha256.is_none());
+        assert!(clean.citations[1].sha256.is_none());
+        assert_eq!(
+            clean.citations[2].source_url.as_deref(),
+            Some("https://ministry.gov.in/orders/9876543210.pdf")
+        );
+        assert_eq!(
+            clean.citations[2].source_sha256.as_deref(),
+            Some(sha_d.as_str())
+        );
+
+        // Direct `scrub_citation_in_place` also clears legacy `sha256` on rejected URLs while preserving clean ones.
+        let mut bad_cit = Citation {
+            source_url: Some("https://ministry.gov.in/users/officer%40nic.in/doc.pdf".into()),
+            sha256: Some(sha_leg.clone()),
+            ..Default::default()
+        };
+        scrub_citation_in_place(&mut bad_cit, "M3").expect("scrub bad cit");
+        assert!(bad_cit.source_url.is_none());
+        assert!(bad_cit.sha256.is_none());
+
+        let mut ok_cit = Citation {
+            source_url: Some("https://ministry.gov.in/orders/9876543210.pdf".into()),
+            sha256: Some(sha_leg.clone()),
+            ..Default::default()
+        };
+        scrub_citation_in_place(&mut ok_cit, "M3").expect("scrub ok cit");
+        assert_eq!(ok_cit.sha256.as_deref(), Some(sha_leg.as_str()));
     }
 
     #[test]

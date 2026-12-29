@@ -1420,12 +1420,13 @@ pub async fn render_markdown_for_path_cached(
         .strip_prefix("/projects/")
         .and_then(|s| s.strip_suffix(".md"))
     {
-        let canon = desk.resolve_slug(rest);
+        let canon = desk.resolve_slug(&rest.to_ascii_lowercase());
         let p_key = format!("{origin}|{canon}");
         let origin_c = origin.clone();
+        let canon_c = canon.clone();
         let val = read_cache
             .get_or_compute("/md/project", &p_key, || async move {
-                let text = render_project_detail_md(desk, &origin_c, &canon).await?;
+                let text = render_project_detail_md(desk, &origin_c, &canon_c).await?;
                 Ok::<Value, HubError>(json!({ "md": text }))
             })
             .await?;
@@ -1434,7 +1435,7 @@ pub async fn render_markdown_for_path_cached(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        return Ok(Some((text, md_alt)));
+        return Ok(Some((text, format!("/projects/{canon}.md"))));
     }
     if let Some(fid) = md_alt
         .strip_prefix("/findings/")

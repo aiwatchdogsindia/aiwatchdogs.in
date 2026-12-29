@@ -10,7 +10,7 @@
 //! - Cross-shard exemption preservation (never letting default `"open"` erase secondary `"direct_exempt"`/`"proprietary"`).
 //! - Strict blank/null `field_map` semantics (no fallthrough), safe citation URLs, and anti-double-counting exposure.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_connectors::ocds::{is_inactive_award_status, BidDetailCounts, SupplierAllocation};
@@ -359,7 +359,7 @@ struct ExtractedRow {
     consortium_split_assumed_equal: bool,
     inherent_consortium_split_assumed: bool,
     supplier_values_from_authoritative_shard: bool,
-    cross_shard_supplier_values_inr: HashMap<String, f64>,
+    cross_shard_supplier_values_inr: BTreeMap<String, f64>,
     cross_shard_lot_signatures: BTreeSet<(String, String, Option<i64>, String, String)>,
     awards: Vec<AwardEntry>,
     award_currency: String,
@@ -1452,7 +1452,7 @@ fn extract_row(
         supplier_values_inr,
         consortium_split_assumed_equal,
         inherent_consortium_split_assumed: consortium_split_assumed_equal,
-        cross_shard_supplier_values_inr: HashMap::new(),
+        cross_shard_supplier_values_inr: BTreeMap::new(),
         cross_shard_lot_signatures: BTreeSet::new(),
         awards: awards_list,
         award_currency,
@@ -1711,7 +1711,7 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
         || (primary_has_secondary_shard_val && secondary_has_primary_shard_val);
 
     let reconcile_cross_shard = |target_total: f64,
-                                 cross_vals: &HashMap<String, f64>,
+                                 cross_vals: &BTreeMap<String, f64>,
                                  allow_equal_split: bool,
                                  out_vals: &mut HashMap<String, f64>,
                                  out_split_assumed: &mut bool| {
@@ -1726,7 +1726,7 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
                 && cross_vals.values().all(|v| v.is_finite() && *v >= 0.0)
                 && (cross_sum - target_total).abs() <= 0.01;
             if cross_reconciles {
-                *out_vals = cross_vals.clone();
+                *out_vals = cross_vals.iter().map(|(k, &v)| (k.clone(), v)).collect();
                 *out_split_assumed = inherent_split_assumed;
             } else if allow_equal_split && !norm_suppliers.is_empty() {
                 out_vals.clear();
@@ -1804,7 +1804,11 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
             merged_cross_sigs.clear();
             if merged_supplier_vals.is_empty() {
                 if primary_has_secondary_shard_val {
-                    merged_cross_vals = primary.supplier_values_inr.clone();
+                    merged_cross_vals = primary
+                        .supplier_values_inr
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
                     merged_cross_sigs = primary.lot_signatures.clone();
                 } else if !primary.cross_shard_supplier_values_inr.is_empty() {
                     merged_cross_vals = primary.cross_shard_supplier_values_inr.clone();
@@ -6253,5 +6257,75 @@ mod tests {
         );
         assert_eq!(with_dup.supplier_values_inr.get("beta"), Some(&3_000_000.0));
         assert!(!with_dup.consortium_split_assumed_equal);
+    }
+
+    #[test]
+    fn eng14_reconcile_cross_shard_uses_deterministic_btreemap_summation_order() {
+        let fm: HashMap<String, Option<String>> = HashMap::new();
+        let pri = extract_row(
+            &rec(json!({
+                "document": "primary",
+                "tender_id": "T-ENG14-DET",
+                "buyer_name": "PWD",
+                "award_value_inr": 5_000_001.0
+            })),
+            1,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+        let lots = [
+            ("L1", "Gamma Works", 2_000_000.34),
+            ("L2", "Alpha Works", 1_000_000.33),
+            ("L3", "Beta Works", 2_000_000.33),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (lot, vendor, amt))| {
+            extract_row(
+                &rec(json!({
+                    "document": "secondary",
+                    "tender_id": "T-ENG14-DET",
+                    "lot_id": lot,
+                    "buyer_name": "PWD",
+                    "vendor_name": vendor,
+                    "award_value_inr": amt
+                })),
+                (i + 2) as i64,
+                &fm,
+                "India",
+                "FY2024-25",
+                false,
+            )
+        })
+        .collect::<Vec<_>>();
+
+        let fwd = lots
+            .iter()
+            .fold(pri.clone(), |acc, lot| merge_extracted_rows(&acc, lot));
+        let rev = lots
+            .iter()
+            .rev()
+            .fold(pri, |acc, lot| merge_extracted_rows(&acc, lot));
+        let expected_keys = vec![
+            "alpha works".to_string(),
+            "beta works".to_string(),
+            "gamma works".to_string(),
+        ];
+        assert_eq!(
+            fwd.cross_shard_supplier_values_inr
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            expected_keys
+        );
+        assert_eq!(
+            fwd.cross_shard_supplier_values_inr,
+            rev.cross_shard_supplier_values_inr
+        );
+        assert_eq!(fwd.supplier_values_inr, rev.supplier_values_inr);
+        assert!(!fwd.consortium_split_assumed_equal);
+        assert!(!rev.consortium_split_assumed_equal);
     }
 }

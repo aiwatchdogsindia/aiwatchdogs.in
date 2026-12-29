@@ -3425,8 +3425,11 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         .map(|f| f.id)
         .collect();
 
-    // Track URLs inserted in earlier feeds within this transaction to avoid cross-feed duplicates.
+    // Track URLs inserted in earlier feeds within this transaction to avoid cross-feed duplicates,
+    // plus any general feed IDs whose rows were upgraded into a dedicated `auto_project` feed so
+    // their `release_feed_status.total_items` stays accurate even if not rescanned in this batch.
     let mut seen_urls_in_tx: HashSet<String> = HashSet::new();
+    let mut displaced_feed_ids: HashSet<String> = HashSet::new();
     let mut any_mutated = false;
 
     struct PendingOkFeed<'a> {
@@ -3595,6 +3598,7 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
                             .await?;
                         if updated > 0 {
                             seen_urls_in_tx.insert(item.url.clone());
+                            displaced_feed_ids.insert(ex_feed.clone());
                             inserted_for_feed += 1;
                             needs_count_refresh = true;
                             any_mutated = true;
@@ -3744,7 +3748,9 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         HashMap::new()
     };
 
+    let mut refreshed_feeds: HashSet<String> = HashSet::with_capacity(ok_feeds.len());
     for pf in ok_feeds {
+        refreshed_feeds.insert(pf.res.feed_id.clone());
         let new_total = if needs_count_refresh {
             feed_counts.get(&pf.res.feed_id).copied().unwrap_or(0)
         } else {
@@ -3800,6 +3806,25 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
             obj.insert("failed_pages".into(), json!(pf.res.failed_pages));
         }
         feed_summaries.push(summary);
+    }
+
+    // HUB-28: Recompute `release_feed_status.total_items` for any displaced general feeds whose
+    // items were upgraded into a dedicated `auto_project` feed during this scan, even if the
+    // displaced feed was not included in `ok_feeds`.
+    if needs_count_refresh && !displaced_feed_ids.is_empty() {
+        let mut displaced_sorted: Vec<String> = displaced_feed_ids
+            .into_iter()
+            .filter(|fid| !refreshed_feeds.contains(fid))
+            .collect();
+        displaced_sorted.sort();
+        for old_feed_id in displaced_sorted {
+            let new_total = feed_counts.get(&old_feed_id).copied().unwrap_or(0);
+            tx.execute(
+                "UPDATE release_feed_status SET total_items = ? WHERE feed_id = ?",
+                &[DbValue::Int(new_total), DbValue::from(old_feed_id.as_str())],
+            )
+            .await?;
+        }
     }
 
     if any_mutated {
@@ -4828,9 +4853,10 @@ struct ChannelCandidate {
 ///
 /// - On PostgreSQL >= 16 (`pg_supports_input_is_valid == true`): wraps `::jsonb` inside a
 ///   `CASE WHEN pg_input_is_valid(alert_delivery_json, 'jsonb')` branch (which PostgreSQL
-///   guarantees not to evaluate on invalid JSON) and bounds `attempts` to `<= 9` digits cast as
-///   `bigint` so neither malformed JSON (`22P02`) nor oversized attempt counters (`22003`) can
-///   abort the entire alert delivery scan.
+///   guarantees not to evaluate on invalid JSON), validates `attempts` with `~ '^[0-9]+$'` first,
+///   and casts `<= 9` digits to `bigint` while clamping `> 9` digits to `999999999` so neither
+///   malformed JSON (`22P02`) nor oversized attempt counters (`22003`) can abort or bypass the
+///   dead-letter scan filter.
 /// - On PostgreSQL < 16 (`pg_supports_input_is_valid == false`): omits SQL `::jsonb` casts so
 ///   the Rust loop filters `alert_delivery_json` safely via `loads_json` without crashing.
 /// - On SQLite: uses `json_valid(alert_delivery_json)` + `json_extract(...)`.
@@ -4852,13 +4878,13 @@ fn channel_candidate_dl_filter_sql(
                         OR ( \
                             COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'dead_letter'), 'false') != 'true' \
                             AND COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'ok'), 'false') != 'true' \
-                            AND COALESCE( \
-                                CASE WHEN LENGTH(COALESCE(alert_delivery_json::jsonb->'{channel}'->>'attempts', '')) <= 9 \
-                                      AND (alert_delivery_json::jsonb->'{channel}'->>'attempts') ~ '^[0-9]+$' \
-                                     THEN (alert_delivery_json::jsonb->'{channel}'->>'attempts')::bigint \
-                                     ELSE 0 END, \
-                                0 \
-                            ) < ? \
+                            AND CASE \
+                                WHEN COALESCE(alert_delivery_json::jsonb->'{channel}'->>'attempts', '') ~ '^[0-9]+$' THEN \
+                                    CASE WHEN LENGTH(alert_delivery_json::jsonb->'{channel}'->>'attempts') <= 9 \
+                                         THEN (alert_delivery_json::jsonb->'{channel}'->>'attempts')::bigint \
+                                         ELSE 999999999 END \
+                                ELSE 0 \
+                            END < ? \
                         ) \
                     ) \
                     ELSE TRUE \
@@ -7843,6 +7869,19 @@ mod tests {
         )
         .await
         .expect("prior sebi scan");
+        {
+            let r = db.read().await;
+            let sebi_before = r
+                .query_opt(
+                    "SELECT total_items FROM release_feed_status WHERE feed_id = 'sebi'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .expect("sebi status before upgrade")
+                .get_i64("total_items");
+            assert_eq!(sebi_before, 1);
+        }
         let _ = store_results(
             &db,
             &[FeedScanResult {
@@ -7873,6 +7912,29 @@ mod tests {
                 .expect("cross row");
             assert_eq!(row.get_str("feed_id"), "sebi-consultation-reports");
             assert_eq!(row.get_str("category"), "dataset");
+            let sebi_after = r
+                .query_opt(
+                    "SELECT total_items FROM release_feed_status WHERE feed_id = 'sebi'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .expect("sebi status after upgrade")
+                .get_i64("total_items");
+            assert_eq!(
+                sebi_after, 0,
+                "HUB-28: displaced general feed total_items must be refreshed after cross-scan upgrade"
+            );
+            let consult_after = r
+                .query_opt(
+                    "SELECT total_items FROM release_feed_status WHERE feed_id = 'sebi-consultation-reports'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .expect("sebi-consultation-reports status after upgrade")
+                .get_i64("total_items");
+            assert_eq!(consult_after, 2);
         }
 
         // 2. HUB-44: Multi-URL partial failure preserves succeeded items AND records redacted `last_error`.
@@ -8018,8 +8080,21 @@ mod tests {
         let (pg16_sql, pg16_binds) = channel_candidate_dl_filter_sql(true, true, "discord");
         assert!(pg16_binds);
         assert!(pg16_sql.contains("pg_input_is_valid(alert_delivery_json, 'jsonb')"));
-        assert!(pg16_sql.contains("<= 9"));
+        let regex_pos = pg16_sql
+            .find("~ '^[0-9]+$'")
+            .expect("HUB-14: regex digit guard must be present");
+        let len_pos = pg16_sql
+            .find("<= 9")
+            .expect("HUB-14: 9-digit length guard must be present");
+        assert!(
+            regex_pos < len_pos,
+            "HUB-14: ~ '^[0-9]+$' must be checked BEFORE LENGTH <= 9: {pg16_sql}"
+        );
         assert!(pg16_sql.contains("::bigint"));
+        assert!(
+            pg16_sql.contains("ELSE 999999999 END"),
+            "HUB-14: oversized (>9 digit) numeric attempts must clamp to 999999999 rather than 0: {pg16_sql}"
+        );
         assert!(
             !pg16_sql.contains("LEFT(LTRIM"),
             "HUB-14: unsafe LEFT(LTRIM) heuristic must be replaced by pg_input_is_valid"

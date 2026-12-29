@@ -2389,29 +2389,110 @@ TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,202
             json!("source_integrity_failed")
         );
 
-        // Valid staged-only secondary-source must succeed, verify both digests, and preserve
-        // secondary URL-hint provenance (not degrading mirror_name to "local_file") (CONN-01).
+        // Valid staged-only secondary-source must succeed and verify both digests.
         std::fs::write(inputs.join("secondary-source"), secondary_csv).unwrap();
         let out_ok = run_protocol_exec(ProtocolExecArgs {
             unit_path,
-            output_path: out_path,
-            inputs_dir: Some(inputs),
+            output_path: out_path.clone(),
+            inputs_dir: Some(inputs.clone()),
             hub_url: Some("https://aiwatchdogs.in".to_string()),
             allow_insecure_http: false,
         })
         .await
         .expect("protocol_exec valid staged-only secondary");
         assert_eq!(out_ok["outcome"], json!("result"));
-        if let Some(sec_prov) = out_ok
-            .pointer("/finding/provenance/secondary_provenance")
-            .or_else(|| out_ok.pointer("/findings/0/provenance/secondary_provenance"))
-            .and_then(Value::as_object)
-        {
-            assert_ne!(
-                sec_prov.get("mirror_name").and_then(Value::as_str),
-                Some("local_file"),
-                "CONN-01: staged secondary provenance must not degrade mirror_name to local_file: {sec_prov:?}"
-            );
-        }
+        let staged_only_finding = out_ok
+            .pointer("/artifact/findings/0")
+            .or_else(|| out_ok.pointer("/artifact/finding"))
+            .expect("staged-only result must emit finding under /artifact");
+        assert_eq!(staged_only_finding["artifact_sha256"], json!(sha_p));
+        assert_eq!(staged_only_finding["secondary_sha256"], json!(sha_s));
+        assert_eq!(
+            staged_only_finding["agent_trace"]["secondary_sha256_matched"],
+            json!(true)
+        );
+        assert_eq!(
+            staged_only_finding["anomaly_metrics"]["matched_csr_cin"],
+            json!("L12345MH2000PLC000001")
+        );
+
+        // CONN-01: Fixture with canonical primary `dataset_url` + `secondary_url` and staged
+        // primary/secondary files must preserve canonical provenance under `/artifact`, never
+        // degrade `mirror_name` to "local_file", and never leak local `inputs_dir` paths.
+        let canonical_primary_url = "https://data.gov.in/files/bonds.csv";
+        let canonical_secondary_url = "https://eprocure.gov.in/files/csr.csv";
+        let canonical_unit_path = tmp.path().join("unit-canonical-sec.json");
+        std::fs::write(
+            &canonical_unit_path,
+            serde_json::to_vec(&json!({
+                "unit": {
+                    "id": "u-sec-canonical",
+                    "kind": "execute",
+                    "program": "M8",
+                    "inputs": [
+                        {"name": "primary-source", "sha256": sha_p},
+                        {"name": "secondary-source", "sha256": sha_s}
+                    ],
+                    "payload": {
+                        "format": "csv",
+                        "secondary_format": "csv",
+                        "dataset_url": canonical_primary_url,
+                        "secondary_url": canonical_secondary_url
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out_canonical = run_protocol_exec(ProtocolExecArgs {
+            unit_path: canonical_unit_path,
+            output_path: out_path,
+            inputs_dir: Some(inputs.clone()),
+            hub_url: Some("https://aiwatchdogs.in".to_string()),
+            allow_insecure_http: false,
+        })
+        .await
+        .expect("protocol_exec canonical staged primary + secondary");
+        assert_eq!(out_canonical["outcome"], json!("result"));
+        let canonical_finding = out_canonical
+            .pointer("/artifact/findings/0")
+            .or_else(|| out_canonical.pointer("/artifact/finding"))
+            .expect("CONN-01: canonical staged fixture must emit finding under /artifact");
+        assert_eq!(canonical_finding["artifact_sha256"], json!(sha_p));
+        assert_eq!(canonical_finding["secondary_sha256"], json!(sha_s));
+        assert_eq!(
+            canonical_finding["dataset_url"],
+            json!(canonical_primary_url)
+        );
+        assert_eq!(
+            canonical_finding["secondary_url"],
+            json!(canonical_secondary_url)
+        );
+        assert_eq!(
+            canonical_finding["agent_trace"]["secondary_url"],
+            json!(canonical_secondary_url)
+        );
+        assert_eq!(
+            canonical_finding["agent_trace"]["secondary_sha256"],
+            json!(sha_s)
+        );
+        assert_eq!(
+            canonical_finding["agent_trace"]["secondary_sha256_matched"],
+            json!(true)
+        );
+        assert_eq!(
+            canonical_finding["official_publisher"],
+            json!("Open Government Data (OGD) Platform India, NIC")
+        );
+        assert_ne!(
+            canonical_finding.get("mirror_name").and_then(Value::as_str),
+            Some("local_file"),
+            "CONN-01: staged canonical finding must not degrade mirror_name to local_file: {canonical_finding:?}"
+        );
+        let serialized = serde_json::to_string(&out_canonical).expect("serialize");
+        assert!(
+            !serialized.contains(inputs.to_string_lossy().as_ref()),
+            "CONN-01: local staged inputs_dir path must not leak into output: {serialized}"
+        );
     }
 }

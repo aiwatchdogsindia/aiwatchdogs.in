@@ -919,7 +919,7 @@ fn nit_procurement_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:notice\s+inviting\s+tender|\b(?:e|re)[\s-]?nit\b|\bnit[\s/.-]*(?:cell|division|branch|section|wing|unit|circle|sub[\s-]?division|no\.?|number|ref\.?|reference|date|dated|id|tender|tenders|bid|bids|procurement|notice|work|works)\b|\b(?:pwd|public\s+works|municipal|panchayat|zilla|zila|state\s+govt|state\s+government|tender)\b)",
+            r"(?i)(?:notice\s+inviting\s+tenders?|\b(?:e|re)[\s-]?nits?\b|\bnits?[\s/.-]*(?:cell|division|branch|section|wing|unit|circle|sub[\s-]?division|no\.?|number|ref\.?|reference|date|dated|id|tender|tenders|bid|bids|procurement|notice|work|works)\b|\b(?:pwd|public\s+works|municipal|panchayat|zilla|zila|state\s+govt|state\s+government|tenders?)\b)",
         )
         .expect("valid nit_procurement_re")
     })
@@ -2843,6 +2843,51 @@ mod tests {
                 .contains("faculty"),
             "CORE-02 PWD NITs misrouted to higher-ed: {}",
             nits_audit_draft.body_text
+        );
+
+        // Plural "NITs" with plural "tenders" on a central agency (no PWD cue) must route to
+        // procurement/infra records, NEVER HIGHER_ED_RECORDS (`CORE-02`).
+        let nhai_nits_proc_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "pillar": "audit",
+                "title": "Multiple NITs issued for NHAI road tenders",
+                "entity_name": "NHAI",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26"
+            }),
+            None,
+        )
+        .expect("NHAI NITs procurement draft");
+        let nhai_proc_low = nhai_nits_proc_draft.body_text.to_ascii_lowercase();
+        assert!(
+            nhai_proc_low.contains("tender") || nhai_proc_low.contains("bid"),
+            "CORE-02 NHAI NITs road tenders should route to procurement: {}",
+            nhai_nits_proc_draft.body_text
+        );
+        assert!(
+            !nhai_proc_low.contains("faculty") && !nhai_proc_low.contains("scholarship"),
+            "CORE-02 NHAI NITs road tenders misrouted to higher-ed: {}",
+            nhai_nits_proc_draft.body_text
+        );
+
+        let nhai_full_nits_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "pillar": "audit",
+                "title": "Multiple NITs issued for NHAI road tenders",
+                "entity_name": "National Highways Authority of India",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26"
+            }),
+            None,
+        )
+        .expect("NHAI full name NITs draft");
+        let nhai_full_low = nhai_full_nits_draft.body_text.to_ascii_lowercase();
+        assert!(
+            !nhai_full_low.contains("faculty") && !nhai_full_low.contains("scholarship"),
+            "CORE-02 NHAI full name NITs road tenders misrouted to higher-ed: {}",
+            nhai_full_nits_draft.body_text
         );
 
         // Real National Institute of Technology campuses still route to HIGHER_ED_RECORDS

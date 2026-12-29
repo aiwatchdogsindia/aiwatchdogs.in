@@ -1172,17 +1172,28 @@ where
 // ============================================================================
 
 /// Virtual address-space cap (1 GiB) applied to `pdftoppm` via `prlimit --as=...` on Linux (`CLI-01`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const PDFTOPPM_RLIMIT_AS_BYTES: u64 = 1024 * 1024 * 1024;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 #[cfg(target_os = "linux")]
-static PRLIMIT_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
-    let mut cmd = Command::new("prlimit");
-    cmd.arg("--version");
-    run_command_with_timeout(cmd, PDFTOPPM_PROBE_TIMEOUT, false)
-        .is_some_and(|(st, _, _)| st.success())
-});
+fn probe_prlimit_as(limit_bytes: u64) -> bool {
+    let limit_arg = format!("--as={limit_bytes}");
+    for probe_bin in ["/bin/true", "true"] {
+        let mut cmd = Command::new("prlimit");
+        cmd.arg(&limit_arg).arg("--").arg(probe_bin);
+        if run_command_with_timeout(cmd, PDFTOPPM_PROBE_TIMEOUT, false)
+            .is_some_and(|(st, _, _)| st.success())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+static PRLIMIT_AVAILABLE: LazyLock<bool> =
+    LazyLock::new(|| probe_prlimit_as(PDFTOPPM_RLIMIT_AS_BYTES));
 
 fn pdftoppm_available() -> bool {
     let mut cmd = Command::new("pdftoppm");
@@ -4394,13 +4405,21 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n192\n%%EOF\n";
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         #[cfg(target_os = "linux")]
-        if *PRLIMIT_AVAILABLE {
-            assert_eq!(cmd.get_program().to_string_lossy(), "prlimit");
+        {
             assert!(
-                args.iter()
-                    .any(|a| a == &format!("--as={PDFTOPPM_RLIMIT_AS_BYTES}")),
-                "CLI-01: expected prlimit --as cap in args: {args:?}"
+                !probe_prlimit_as(1),
+                "CLI-01: prlimit capability probe must fail closed when RLIMIT_AS cannot be applied"
             );
+            if *PRLIMIT_AVAILABLE {
+                assert_eq!(cmd.get_program().to_string_lossy(), "prlimit");
+                assert!(
+                    args.iter()
+                        .any(|a| a == &format!("--as={PDFTOPPM_RLIMIT_AS_BYTES}")),
+                    "CLI-01: expected prlimit --as cap in args: {args:?}"
+                );
+            } else {
+                assert_eq!(cmd.get_program().to_string_lossy(), "pdftoppm");
+            }
         }
         assert!(
             !args.iter().any(|a| a.contains("source.pdf")),

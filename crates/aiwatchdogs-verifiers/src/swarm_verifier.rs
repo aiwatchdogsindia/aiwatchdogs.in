@@ -329,8 +329,11 @@ const ENTITY_NAME_AGREEMENT_STOPWORDS: &[&str] = &[
     "commission",
 ];
 
-// Generic institutional/sector nouns excluded from 1-token or generic-only entity matching so
+// Generic structural institutional nouns excluded from 1-token or generic-only entity matching so
 // tokens like "Municipal" or "District" cannot bridge unrelated cities/entities (`VER-07`).
+// Sector/domain nouns (`health`, `housing`, `education`, `power`, `water`, `police`, `rural`,
+// `urban`, `works`) are intentionally kept separate in `ENTITY_SECTOR_NOUNS` so legitimate
+// ministry/department variants agree cleanly while still blocking leading proper-noun bridges.
 const ENTITY_GENERIC_INSTITUTIONAL_NOUNS: &[&str] = &[
     "municipal",
     "municipality",
@@ -338,8 +341,6 @@ const ENTITY_GENERIC_INSTITUTIONAL_NOUNS: &[&str] = &[
     "national",
     "central",
     "public",
-    "rural",
-    "urban",
     "directorate",
     "secretariat",
     "council",
@@ -351,12 +352,6 @@ const ENTITY_GENERIC_INSTITUTIONAL_NOUNS: &[&str] = &[
     "colleges",
     "university",
     "institute",
-    "health",
-    "water",
-    "power",
-    "housing",
-    "police",
-    "education",
     "project",
     "projects",
     "scheme",
@@ -376,9 +371,20 @@ const ENTITY_GENERIC_INSTITUTIONAL_NOUNS: &[&str] = &[
     "nigam",
     "parishad",
     "utility",
-    "works",
     "service",
     "services",
+];
+
+const ENTITY_SECTOR_NOUNS: &[&str] = &[
+    "health",
+    "housing",
+    "education",
+    "power",
+    "water",
+    "police",
+    "rural",
+    "urban",
+    "works",
 ];
 
 const NON_MONETARY_COL_EXACT: &[&str] = &[
@@ -715,7 +721,6 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "paras",
     "paragraph",
     "paragraphs",
-    "audit",
     "audits",
     "audited",
     "inspection",
@@ -734,19 +739,12 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "offenses",
     "challan",
     "challans",
-    "bid",
     "bids",
-    "tender",
     "tenders",
-    "contract",
     "contracts",
-    "work",
     "works",
-    "project",
     "projects",
-    "scheme",
     "schemes",
-    "claim",
     "claims",
     "bed",
     "beds",
@@ -786,7 +784,6 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "prisons",
     "village",
     "villages",
-    "district",
     "districts",
     "block",
     "blocks",
@@ -796,7 +793,6 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "towns",
     "city",
     "cities",
-    "state",
     "states",
     "toilet",
     "toilets",
@@ -845,6 +841,55 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "pumps",
     "pond",
     "ponds",
+    "passenger",
+    "passengers",
+    "production",
+    "output",
+    "coal",
+    "ore",
+    "mineral",
+    "minerals",
+    "grain",
+    "grains",
+    "rice",
+    "wheat",
+    "steel",
+    "cement",
+    "iron",
+    "bauxite",
+    "cargo",
+    "freight",
+    "traffic",
+    "trip",
+    "trips",
+    "journey",
+    "journeys",
+    "flight",
+    "flights",
+    "parcel",
+    "parcels",
+    "user",
+    "users",
+    "subscriber",
+    "subscribers",
+    "card",
+    "cards",
+    "certificate",
+    "certificates",
+    "license",
+    "licenses",
+    "licence",
+    "licences",
+    "permit",
+    "permits",
+    "tree",
+    "trees",
+    "sapling",
+    "saplings",
+    "animal",
+    "animals",
+    "cattle",
+    "livestock",
     "day",
     "days",
     "week",
@@ -876,18 +921,36 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "population",
     "roll",
     "onroll",
-    "planned",
     "assessed",
     "compliant",
     "noncompliant",
-    "required",
-    "available",
     "working",
     "regular",
     "temporary",
-    "pending",
     "persondays",
     "mandays",
+];
+
+// Domain/scope singular nouns and status adjectives that commonly qualify financial stems
+// (e.g. `contract_value_crore`, `tender_value_lakh`, `scheme_allocation_crore`, `audit_loss_crore`,
+// `pending_dues_crore`, `available_balance_crore`, `project_shortfall_crore`). They do NOT block
+// `FINANCIAL_COL_STEMS`, while still preventing unscaled generic combos (`total_pending`,
+// `total_required`, `total_planned`, `total_available`) from entering `inr_pool` (`VER-05`/`VER-06`).
+const SCOPE_OR_STATUS_MODIFIER_TOKENS: &[&str] = &[
+    "contract",
+    "tender",
+    "bid",
+    "work",
+    "project",
+    "scheme",
+    "state",
+    "district",
+    "audit",
+    "claim",
+    "pending",
+    "planned",
+    "required",
+    "available",
 ];
 
 // Unambiguous monetary column stems that remain monetary even alongside entity/time qualifiers
@@ -902,6 +965,7 @@ const STRONG_MONETARY_COL_STEMS: &[&str] = &[
     "capital",
     "spent",
     "spend",
+    "spending",
     "expenditure",
     "exp",
     "disbursed",
@@ -948,52 +1012,63 @@ const STRONG_MONETARY_COL_STEMS: &[&str] = &[
     "invoiced",
     "invoice",
     "salary",
+    "wage",
     "wages",
     "stipend",
 ];
 
-// Ambiguous stems admitted into `inr_pool` ONLY when no non-monetary entity/count/headcount token
-// is present in the column name (e.g., `total`, `sanctioned`, `actual`, `shortfall`, `balance`).
+// Legitimate financial stems that pair cleanly with scope/status modifiers (`contract_value_crore`,
+// `scheme_allocation_crore`, `audit_loss_crore`, `pending_dues_crore`, `available_balance_crore`,
+// `project_shortfall_crore`) while still being disqualified by pure physical/count nouns
+// (`doctors_shortfall`, `teachers_shortfall`, `coal_shortfall_lakh`, `works_shortfall_lakh`).
+const FINANCIAL_COL_STEMS: &[&str] = &[
+    "value",
+    "allocation",
+    "allocated",
+    "loss",
+    "losses",
+    "recovery",
+    "recovered",
+    "unrecovered",
+    "shortfall",
+    "shortfalls",
+    "overrun",
+    "overruns",
+    "dues",
+    "due",
+    "payable",
+    "balance",
+    "outstanding",
+    "saving",
+    "savings",
+    "realised",
+    "realized",
+    "utilisation",
+    "utilization",
+    "utilised",
+    "utilized",
+    "collection",
+    "collected",
+    "provision",
+    "charged",
+    "voted",
+];
+
+// Generic stems admitted into unscaled `inr_pool` ONLY when no physical/count noun AND no
+// scope/status modifier token is present (e.g., `total`, `sanctioned`, `actual`).
 const AMBIGUOUS_MONETARY_COL_STEMS: &[&str] = &[
     "actual",
     "actuals",
     "revised",
     "total",
+    "sanction",
     "sanctioned",
     "released",
-    "allocation",
-    "allocated",
-    "value",
-    "shortfall",
-    "outstanding",
-    "unrecovered",
-    "recovered",
-    "recovery",
-    "loss",
-    "losses",
     "excess",
-    "balance",
     "paid",
-    "payable",
-    "due",
-    "dues",
-    "collected",
-    "collection",
-    "realised",
-    "realized",
-    "provision",
     "estimate",
     "estimates",
-    "overrun",
     "variance",
-    "saving",
-    "savings",
-    "utilised",
-    "utilized",
-    "utilisation",
-    "utilization",
-    "charged",
-    "voted",
     "plan",
 ];
 
@@ -1610,6 +1685,48 @@ fn entity_single_letter_qualifiers(words: &[&str]) -> BTreeSet<char> {
         .collect()
 }
 
+fn is_structural_or_sector_entity_token(tok: &str) -> bool {
+    ENTITY_NAME_AGREEMENT_STOPWORDS.contains(&tok)
+        || ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(&tok)
+        || ENTITY_SECTOR_NOUNS.contains(&tok)
+}
+
+/// Returns `true` when `overlap` contains only structural/sector nouns (no proper noun) AND
+/// either entity begins with an unmatched proper-noun/jurisdiction prefix before the overlap
+/// (e.g. `"Municipal Water"` vs `"Chennai Municipal Water Board"`, or `"Public Works"` vs
+/// `"Assam Public Works Department"`). Legitimate ministry/department variants without a leading
+/// proper-noun mismatch (`"Ministry of Health"` vs `"Ministry of Health and Family Welfare"`,
+/// `"Department of Education"` vs `"Department of School Education"`, `"National Health Mission"`
+/// vs `"National Rural Health Mission"`, `"Public Works Department"` vs `"Public Works Department (Roads)"`)
+/// return `false` (`VER-07`).
+fn has_unmatched_leading_proper_noun_for_sector_overlap(
+    w1: &[&str],
+    w2: &[&str],
+    overlap: &[&str],
+) -> bool {
+    if overlap.is_empty() {
+        return false;
+    }
+    if overlap
+        .iter()
+        .any(|t| !is_structural_or_sector_entity_token(t))
+    {
+        return false;
+    }
+    let has_leading_proper = |words: &[&str]| -> bool {
+        for &w in words {
+            if overlap.contains(&w) {
+                break;
+            }
+            if w.chars().count() >= 3 && !is_structural_or_sector_entity_token(w) {
+                return true;
+            }
+        }
+        false
+    };
+    has_leading_proper(w1) || has_leading_proper(w2)
+}
+
 fn entity_names_agree_normalized(
     raw1: &str,
     raw2: &str,
@@ -1681,19 +1798,22 @@ fn entity_names_agree_normalized(
     if sig1 == sig2 && q1 == q2 && a1 == a2 {
         return true;
     }
-    let has_specific_overlap = sig1
-        .intersection(&sig2)
+    let overlap_toks: Vec<&str> = sig1.intersection(&sig2).copied().collect();
+    let has_specific_overlap = overlap_toks
+        .iter()
         .any(|t| !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(t));
-    if !has_specific_overlap {
+    if !has_specific_overlap
+        || has_unmatched_leading_proper_noun_for_sector_overlap(w1, w2, &overlap_toks)
+    {
         return false;
     }
-    let overlap = sig1.intersection(&sig2).count();
+    let overlap = overlap_toks.len();
     let min_sz = sig1.len().min(sig2.len());
     if overlap == min_sz
         && (min_sz >= 2
-            || sig1.intersection(&sig2).next().is_some_and(|t| {
-                t.chars().count() >= 5 && !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(t)
-            }))
+            || overlap_toks
+                .iter()
+                .any(|t| t.chars().count() >= 5 && !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(t)))
     {
         return true;
     }
@@ -2617,7 +2737,9 @@ pub fn verify_generalized_reading_agreement(
                         // rows by numeric/quote affinity instead of returning an empty pool.
                         let mut fallback: Vec<usize> =
                             unmatched_on_page.into_iter().take(512).collect();
-                        fallback.sort_by_key(|&i2| std::cmp::Reverse(candidate_affinity(i1, i2)));
+                        fallback.sort_by_cached_key(|&i2| {
+                            std::cmp::Reverse(candidate_affinity(i1, i2))
+                        });
                         fallback.truncate(64);
                         fallback
                     }
@@ -2649,7 +2771,8 @@ pub fn verify_generalized_reading_agreement(
                         .filter(|i2| !used_r2.contains(i2))
                         .take(512)
                         .collect();
-                    fallback.sort_by_key(|&i2| std::cmp::Reverse(candidate_affinity(i1, i2)));
+                    fallback
+                        .sort_by_cached_key(|&i2| std::cmp::Reverse(candidate_affinity(i1, i2)));
                     fallback.truncate(64);
                     fallback
                 }
@@ -4124,8 +4247,12 @@ fn norm_quote_matches_row(norm_quote: &str, norm_row: &str) -> bool {
     norm_quote_matches_text(norm_quote, norm_row)
 }
 
-fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
-    let ck = col_key.trim().to_ascii_lowercase();
+/// Parse a lowercased column/metric key's explicit INR or magnitude scale suffix after applying
+/// numeric-threshold bucket guards (e.g. `cases_paid_10_lakh`, `tenders_above_5_crore`,
+/// `bucket_5_lakh_crore`).
+///
+/// Returns `(prefix_parts, candidate_mult, is_compound_scale, has_explicit_currency)`.
+fn parse_col_name_scale_suffix(ck: &str) -> Option<(Vec<&str>, f64, bool, bool)> {
     let parts: Vec<&str> = ck.split('_').filter(|p| !p.is_empty()).collect();
     if parts.len() < 2 {
         return None;
@@ -4224,41 +4351,96 @@ fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
         None
     }?;
 
-    // Pure magnitude suffixes (`_thousand`, `_lakh`, `_crore`, `_million`, `_billion`, `_in_000`)
-    // are used for tonnage, voters, beneficiaries, headcounts, and persondays; never admit them
-    // into INR pools unless an explicit currency token (`rs`/`inr`/`rupee`/`rupees`) or a strong
-    // monetary stem is present (`VER-05`).
     let has_explicit_currency = parts
         .iter()
         .any(|p| matches!(*p, "inr" | "rs" | "rupee" | "rupees"));
-    if !has_explicit_currency {
-        let effective_scale_start =
-            if compound_mult.is_some() || (matches!(last, "000" | "000s") && prev == "in") {
-                parts.len().saturating_sub(2)
-            } else {
-                parts.len().saturating_sub(1)
-            };
-        let prefix_parts = &parts[..effective_scale_start];
-        if prefix_parts
-            .iter()
-            .any(|tok| HARD_NON_MONETARY_COL_TOKENS.contains(tok))
-        {
-            return None;
-        }
-        let has_strong_monetary = prefix_parts
-            .iter()
-            .any(|tok| STRONG_MONETARY_COL_STEMS.contains(tok));
-        if !has_strong_monetary
-            && prefix_parts.iter().any(|tok| {
-                NON_MONETARY_ENTITY_COL_TOKENS.contains(tok)
-                    && !matches!(*tok, "fy" | "year" | "years")
-            })
-        {
-            return None;
-        }
+    let effective_scale_start = if compound_mult.is_some()
+        || (matches!(last, "000" | "000s") && matches!(prev, "rs" | "inr" | "in" | "rupees"))
+    {
+        parts.len().saturating_sub(2)
+    } else {
+        parts.len().saturating_sub(1)
+    };
+    Some((
+        parts[..effective_scale_start].to_vec(),
+        candidate_mult,
+        compound_mult.is_some(),
+        has_explicit_currency,
+    ))
+}
+
+fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
+    let ck = col_key.trim().to_ascii_lowercase();
+    let (prefix_parts, candidate_mult, _is_compound, has_explicit_currency) =
+        parse_col_name_scale_suffix(&ck)?;
+
+    if has_explicit_currency {
+        return Some(candidate_mult);
     }
 
-    Some(candidate_mult)
+    // Pure magnitude suffixes (`_thousand`, `_lakh`, `_crore`, `_million`, `_billion`, `_in_000`,
+    // `_lakh_crore`) require an allowlisted monetary stem (`VER-05`/`VER-06`) so non-monetary
+    // physical/count columns (`production_thousand`, `output_lakh`, `passengers_crore`, `coal_lakh`,
+    // `ore_thousand`, `electors_lakh`, `total_cases_lakh`, `pending_cases_lakh`, `planned_houses_lakh`)
+    // never pollute `inr_pool`, while standard financial schemas (`contract_value_crore`,
+    // `tender_value_lakh`, `scheme_allocation_crore`, `audit_loss_crore`, `pending_dues_crore`,
+    // `available_balance_crore`, `project_shortfall_crore`) are cleanly recognized.
+    if prefix_parts.is_empty()
+        || prefix_parts
+            .iter()
+            .any(|tok| HARD_NON_MONETARY_COL_TOKENS.contains(tok))
+    {
+        return None;
+    }
+    if prefix_parts
+        .iter()
+        .any(|tok| STRONG_MONETARY_COL_STEMS.contains(tok))
+    {
+        return Some(candidate_mult);
+    }
+    if prefix_parts.iter().any(|tok| {
+        NON_MONETARY_ENTITY_COL_TOKENS.contains(tok) && !matches!(*tok, "fy" | "year" | "years")
+    }) {
+        return None;
+    }
+    if prefix_parts
+        .iter()
+        .any(|tok| FINANCIAL_COL_STEMS.contains(tok) || AMBIGUOUS_MONETARY_COL_STEMS.contains(tok))
+    {
+        return Some(candidate_mult);
+    }
+    None
+}
+
+/// Secondary X1 `anomaly_metrics` guard (`VER-05`/`VER-06`): when a metric key carries an explicit
+/// magnitude scale suffix AND a strong/financial stem (or a compound Indian fiscal scale like
+/// `_lakh_crore` with any monetary stem) even alongside a non-monetary count noun, require scaled
+/// INR grounding instead of falling back to unscaled `general_pool`.
+fn metric_key_scaled_monetary_multiplier(mk: &str) -> Option<f64> {
+    let ck = mk.trim().to_ascii_lowercase();
+    let (prefix_parts, candidate_mult, is_compound, has_explicit_currency) =
+        parse_col_name_scale_suffix(&ck)?;
+    if has_explicit_currency {
+        return Some(candidate_mult);
+    }
+    if prefix_parts.is_empty()
+        || prefix_parts
+            .iter()
+            .any(|tok| HARD_NON_MONETARY_COL_TOKENS.contains(tok))
+    {
+        return None;
+    }
+    let has_financial_or_strong = prefix_parts
+        .iter()
+        .any(|tok| STRONG_MONETARY_COL_STEMS.contains(tok) || FINANCIAL_COL_STEMS.contains(tok));
+    let has_ambiguous = prefix_parts
+        .iter()
+        .any(|tok| AMBIGUOUS_MONETARY_COL_STEMS.contains(tok));
+    if has_financial_or_strong || (is_compound && has_ambiguous) {
+        Some(candidate_mult)
+    } else {
+        None
+    }
 }
 
 fn row_is_purely_recovered(row: &Map<String, Value>) -> bool {
@@ -4358,10 +4540,13 @@ fn single_entity_name_matches(submitted: &str, row_entity: &str) -> bool {
         } else {
             &norm_row
         };
+        let shorter_toks = entity_distinctive_tokens(shorter);
+        let shorter_refs: Vec<&str> = shorter_toks.iter().map(String::as_str).collect();
         if shorter.split_whitespace().count() >= 2
-            && entity_distinctive_tokens(shorter)
+            && shorter_refs
                 .iter()
-                .any(|t| !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(&t.as_str()))
+                .any(|t| !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(t))
+            && !has_unmatched_leading_proper_noun_for_sector_overlap(&w_sub, &w_row, &shorter_refs)
         {
             return true;
         }
@@ -4375,13 +4560,19 @@ fn single_entity_name_matches(submitted: &str, row_entity: &str) -> bool {
     if sub_toks == row_toks && q_sub == q_row && a_sub == a_row {
         return true;
     }
-    let has_specific_overlap = sub_toks
+    let overlap_toks: Vec<&str> = sub_toks
         .intersection(&row_toks)
-        .any(|t| !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(&t.as_str()));
-    if !has_specific_overlap {
+        .map(String::as_str)
+        .collect();
+    let has_specific_overlap = overlap_toks
+        .iter()
+        .any(|t| !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(t));
+    if !has_specific_overlap
+        || has_unmatched_leading_proper_noun_for_sector_overlap(&w_sub, &w_row, &overlap_toks)
+    {
         return false;
     }
-    let overlap_cnt = sub_toks.intersection(&row_toks).count();
+    let overlap_cnt = overlap_toks.len();
     if sub_toks.is_subset(&row_toks) || row_toks.is_subset(&sub_toks) {
         return overlap_cnt >= 2 || (sub_toks.len() == 1 && row_toks.len() == 1);
     }
@@ -4558,6 +4749,15 @@ fn is_explicit_monetary_col(col_key: &str) -> bool {
     if tokens
         .iter()
         .any(|tok| *tok == "or" || NON_MONETARY_ENTITY_COL_TOKENS.contains(tok))
+    {
+        return false;
+    }
+    if tokens.iter().any(|tok| FINANCIAL_COL_STEMS.contains(tok)) {
+        return true;
+    }
+    if tokens
+        .iter()
+        .any(|tok| SCOPE_OR_STATUS_MODIFIER_TOKENS.contains(tok))
     {
         return false;
     }
@@ -6294,7 +6494,9 @@ pub fn verify_cross_check_submission(
                 if fval.abs() <= 1e-6 {
                     return true;
                 }
-                let eff_mult = inline_scale.or_else(|| col_name_inr_multiplier(mk));
+                let eff_mult = inline_scale
+                    .or_else(|| col_name_inr_multiplier(mk))
+                    .or_else(|| metric_key_scaled_monetary_multiplier(mk));
                 match eff_mult {
                     Some(mk_mult) => {
                         if !inr_pool.is_empty() {
@@ -6335,8 +6537,10 @@ pub fn verify_cross_check_submission(
                             fval.abs() <= 1e-6 || metric_grounded_in_pool(fval, &general_pool)
                         } else {
                             let eff_inline = inline_scale.or_else(|| {
-                                (had_currency_prefix && col_name_inr_multiplier(mk).is_none())
-                                    .then_some(1.0)
+                                (had_currency_prefix
+                                    && col_name_inr_multiplier(mk).is_none()
+                                    && metric_key_scaled_monetary_multiplier(mk).is_none())
+                                .then_some(1.0)
                             });
                             check_scalar_metric(mk, fval, eff_inline)
                         };
@@ -9222,12 +9426,24 @@ mod tests {
             "tonnes_lakh",
             "count_crore",
             "beneficiaries_lakh",
+            "beneficiaries_crore",
             "voters_crore",
             "students_lakhs",
             "schools_2024_25_lakhs",
             "electors_lakh",
             "population_million",
             "persondays_lakh",
+            "production_thousand",
+            "output_lakh",
+            "passengers_crore",
+            "coal_lakh",
+            "ore_thousand",
+            "total_cases_lakh",
+            "pending_cases_lakh",
+            "planned_houses_lakh",
+            "total_works_lakh",
+            "total_projects_lakh",
+            "doctors_shortfall_thousand",
         ] {
             assert_eq!(
                 col_name_inr_multiplier(scaled_non_mon),
@@ -9239,16 +9455,31 @@ mod tests {
                 "VER-05 is_explicit_monetary_col must reject {scaled_non_mon:?}"
             );
         }
-        // Explicit currency / strong monetary columns with magnitude suffixes still pass.
-        assert_eq!(
-            col_name_inr_multiplier("schools_budget_2024_25_lakhs"),
-            Some(100_000.0)
-        );
-        assert_eq!(
-            col_name_inr_multiplier("project_cost_crore"),
-            Some(10_000_000.0)
-        );
-        assert_eq!(col_name_inr_multiplier("value_rs_000"), Some(1_000.0));
+        // Explicit currency, strong monetary, and financial-stem columns with scope/status
+        // modifiers still resolve to their exact INR multipliers (`VER-05`/`VER-06`).
+        for (mon_col, expected_mult) in [
+            ("schools_budget_2024_25_lakhs", 100_000.0),
+            ("project_cost_crore", 10_000_000.0),
+            ("value_rs_000", 1_000.0),
+            ("contract_value_crore", 10_000_000.0),
+            ("tender_value_lakh", 100_000.0),
+            ("scheme_allocation_crore", 10_000_000.0),
+            ("audit_loss_crore", 10_000_000.0),
+            ("pending_dues_crore", 10_000_000.0),
+            ("available_balance_crore", 10_000_000.0),
+            ("project_shortfall_crore", 10_000_000.0),
+            ("pending_shortfall_lakh_crore", 1_000_000_000_000.0),
+        ] {
+            assert_eq!(
+                col_name_inr_multiplier(mon_col),
+                Some(expected_mult),
+                "VER-05/VER-06 col_name_inr_multiplier must accept {mon_col:?}"
+            );
+            assert!(
+                is_explicit_monetary_col(mon_col),
+                "VER-05/VER-06 is_explicit_monetary_col must accept {mon_col:?}"
+            );
+        }
 
         // 3. ECI voter row must NOT ground monetary_exposure_inr or scaled anomaly_metrics.
         let eci_reading = json!({
@@ -9296,13 +9527,23 @@ mod tests {
 
         let mut eci_scaled_exploit = eci_exploit;
         eci_scaled_exploit["findings"][0]["monetary_exposure_inr"] = json!(0);
-        eci_scaled_exploit["findings"][0]["anomaly_metrics"] =
-            json!({"shortfall_lakh_crore": 250_000.0});
-        assert!(
-            !verify_cross_check_submission(&eci_scaled_exploit, &[eci_reading], &json!({}))
+        for scaled_metric_key in [
+            "shortfall_lakh_crore",
+            "pending_shortfall_lakh_crore",
+            "cases_shortfall_lakh_crore",
+        ] {
+            let mut attempt = eci_scaled_exploit.clone();
+            attempt["findings"][0]["anomaly_metrics"] = json!({scaled_metric_key: 250_000.0});
+            assert!(
+                !verify_cross_check_submission(
+                    &attempt,
+                    std::slice::from_ref(&eci_reading),
+                    &json!({})
+                )
                 .accepted,
-            "VER-05 must reject shortfall_lakh_crore grounded on unitless ECI row"
-        );
+                "VER-05 must reject {scaled_metric_key:?} grounded on unitless ECI row"
+            );
+        }
 
         // 4. Unitless monetary row must NOT accept 10^12x inflation via `budget_lakh_crore`.
         let unitless_budget = json!({
@@ -9396,6 +9637,49 @@ mod tests {
             !verify_cross_check_submission(&mineral_exploit, &[mineral_reading], &json!({}))
                 .accepted,
             "VER-05 must reject monetary_exposure_inr derived from quantity_thousand tonnage"
+        );
+
+        // 6. Standard financial columns with scope/status modifiers (`contract_value_crore`)
+        //    must still populate `inr_pool` and ground legitimate X1 findings (`VER-05`/`VER-06`).
+        let contract_reading = json!({
+            "reading_task_id": "r-contract",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/works.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Karnataka Highways Corp",
+                "label": "Package IV Widening",
+                "contract_value_crore": 5.0,
+                "verbatim_quote": "Karnataka Highways Corp Package IV Widening 5.0 crore"
+            }]
+        });
+        let contract_valid = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Karnataka Highways Corp Rs 5 crore contract variation",
+                "summary": "Karnataka Highways Corp reported Rs 5 crore contract value for Package IV Widening.",
+                "severity": "medium",
+                "entity_name": "Karnataka Highways Corp",
+                "monetary_exposure_inr": 50_000_000.0,
+                "anomaly_metrics": {"contract_value_crore": 5.0},
+                "benign_explanations": [
+                    "Utility shifting and right-of-way compensation adjustments.",
+                    "Price escalation clause linked to wholesale bitumen index."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-contract",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Karnataka Highways Corp Package IV Widening 5.0 crore"
+                }]
+            }]
+        });
+        let res_contract =
+            verify_cross_check_submission(&contract_valid, &[contract_reading], &json!({}));
+        assert!(
+            res_contract.accepted,
+            "VER-05/VER-06 contract_value_crore must populate inr_pool: {:?}",
+            res_contract.errors
         );
     }
 
@@ -9491,6 +9775,11 @@ mod tests {
             ("Municipal Water", "Chennai Municipal Water Board"),
             ("District", "Jaipur District Hospital"),
             ("Public Works", "Assam Public Works Department"),
+            ("Health Department", "Kerala Health Department"),
+            (
+                "Assam Public Works Department",
+                "Public Works Department (Roads)",
+            ),
         ] {
             assert!(
                 !single_entity_name_matches(generic, specific),
@@ -9498,7 +9787,7 @@ mod tests {
             );
         }
 
-        // Legitimate proper-noun variants still pass.
+        // Legitimate proper-noun and sector ministry/department variants still pass.
         assert!(single_entity_name_matches("Chhatisgarh", "Chhattisgarh"));
         assert!(single_entity_name_matches("Tamil Nadu", "Tamilnadu"));
         assert!(single_entity_name_matches(
@@ -9509,6 +9798,24 @@ mod tests {
             "State Health Dept",
             "State Health Department"
         ));
+        for (a, b) in [
+            (
+                "Ministry of Health",
+                "Ministry of Health and Family Welfare",
+            ),
+            ("Department of Education", "Department of School Education"),
+            ("National Health Mission", "National Rural Health Mission"),
+            ("Public Works Department", "Public Works Department (Roads)"),
+        ] {
+            assert!(
+                single_entity_name_matches(a, b),
+                "VER-07 must allow legitimate ministry/department variant: {a:?} vs {b:?}"
+            );
+            assert!(
+                single_entity_name_matches(b, a),
+                "VER-07 must allow symmetric ministry/department variant: {b:?} vs {a:?}"
+            );
+        }
 
         // 3. End-to-end X1 cross-entity exposure inflation via generic "Municipal" must fail.
         let r1 = json!({

@@ -30,7 +30,7 @@ use aiwatchdogs_cli::config::{
     AgentConfig, SavedHubProfileMatch, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL,
     DEFAULT_PAID_MAX_TASKS, ENV_CONFIG_PATH, ENV_HANDLE, ENV_HUB_URL, ENV_INSTANCE_ID,
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use aiwatchdogs_cli::config::{current_process_uid, ensure_private_dir};
 use aiwatchdogs_cli::identity::{
     detect_authoritative_github_handle_async, detect_fuzzy_git_name_async,
@@ -63,8 +63,10 @@ use aiwatchdogs_connectors::formats::{
     extract_pdf_pages_with_fallback, PdfPage, DEFAULT_MAX_PDF_PAGES,
 };
 use aiwatchdogs_connectors::http::{fetch_url, fetch_url_with_validator, FetchOptions};
+#[cfg(test)]
+use aiwatchdogs_connectors::loader::read_pinned_cached_artifact_bytes;
 use aiwatchdogs_connectors::loader::{
-    load_dataset, read_pinned_cached_artifact_bytes, LoadDatasetOptions,
+    load_dataset, read_pinned_cached_artifact, LoadDatasetOptions,
 };
 use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::coding_agents::{
@@ -74,7 +76,8 @@ use aiwatchdogs_core::coding_agents::{
 use aiwatchdogs_core::metrics::{normalize_clearance_metrics, reported_audited_inr};
 use aiwatchdogs_core::rti::{format_inr, generate_rti_draft};
 use aiwatchdogs_core::safety::{
-    compute_sha256, contains_pii_in_value, scan_forbidden_terms, scrub_pii, MAX_VALUE_PII_DEPTH,
+    compute_sha256, contains_pii_in_value, scan_forbidden_terms, scrub_pii,
+    validate_safe_http_url_opts, MAX_VALUE_PII_DEPTH,
 };
 use aiwatchdogs_engines::gigw_matrix::{
     validate_website_submission, verify_website_coverage, website_batch_domains, WebsiteAssignment,
@@ -3634,12 +3637,12 @@ async fn cmd_disconnect(args: DisconnectArgs) -> ExitCode {
 
 const MAX_SCAN_PDF_BYTES: usize = 100 * 1024 * 1024;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn resolve_connectors_cache_dir() -> PathBuf {
     resolve_connectors_cache_dir_in(&std::env::temp_dir())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn resolve_connectors_cache_dir_in(temp_base: &Path) -> PathBuf {
     if let Ok(env_dir) = std::env::var("AIWATCHDOGS_CACHE_DIR") {
         let trimmed = env_dir.trim();
@@ -3658,10 +3661,6 @@ fn resolve_connectors_cache_dir_in(temp_base: &Path) -> PathBuf {
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join(".cache").join("aiwatchdogs");
         }
-    }
-    #[cfg(not(unix))]
-    if let Some(home) = dirs::home_dir().filter(|p| !p.as_os_str().is_empty()) {
-        return home.join(".cache").join("aiwatchdogs");
     }
     let suffix = match current_process_uid() {
         Some(uid) => uid.to_string(),
@@ -3761,25 +3760,59 @@ async fn load_pdf_bytes_for_scan_render(
         .unwrap_or(target_ref)
         .to_string();
     let target_ref_owned = target_ref.to_string();
+    let require_https = !allow_insecure_source_http;
 
-    // CL-20 & CLI-03: Reuse the connector's SHA-256-verified in-memory and locked private disk
-    // cache (honoring `AIWATCHDOGS_DISABLE_CACHE=1`, `0700` dir mode, ancestor symlink checks,
-    // and directory flock) instead of issuing a second redundant HTTP GET.
-    if is_http_url(&eff_url) && exp.len() == 64 {
-        let candidate_urls: Vec<String> = [eff_url.clone(), target_ref_owned]
-            .into_iter()
-            .filter(|u| is_http_url(u))
-            .collect();
-        if !candidate_urls.is_empty() {
+    // CL-20 & CLI-03: Validate URL policy upfront (before checking cache or fetching), then reuse
+    // the connector's SHA-256-verified in-memory and locked private disk cache (honoring
+    // `AIWATCHDOGS_DISABLE_CACHE=1`, `0700` dir mode, ancestor symlink checks, and directory
+    // flock) and re-validate `hit.final_url` against URL policy before returning cached bytes.
+    if is_http_url(&eff_url) {
+        validate_safe_http_url_opts(&eff_url, require_https, allow_private_urls, 2048)
+            .map_err(|e| format!("Refused remote PDF URL for scan rendering: {e}"))?;
+
+        if exp.len() == 64 {
+            let mut candidate_urls = vec![eff_url.clone()];
+            if target_ref_owned != eff_url
+                && is_http_url(&target_ref_owned)
+                && validate_safe_http_url_opts(
+                    &target_ref_owned,
+                    require_https,
+                    allow_private_urls,
+                    2048,
+                )
+                .is_ok()
+            {
+                candidate_urls.push(target_ref_owned);
+            }
             let exp_clone = exp.clone();
             let eff_url_clone = eff_url.clone();
-            let cached_opt = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-                let url_refs: Vec<&str> = candidate_urls.iter().map(String::as_str).collect();
-                read_pinned_cached_artifact_bytes(&url_refs, &exp_clone, MAX_SCAN_PDF_BYTES, None)
-                    .map(|cached_bytes| maybe_decompress_pdf_gzip(cached_bytes, &eff_url_clone))
-            })
-            .await
-            .map_err(|e| format!("Scan render cache task failed: {e}"))?;
+            let cached_opt =
+                tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+                    let url_refs: Vec<&str> = candidate_urls.iter().map(String::as_str).collect();
+                    let Some(hit) = read_pinned_cached_artifact(
+                        &url_refs,
+                        &exp_clone,
+                        MAX_SCAN_PDF_BYTES,
+                        None,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let effective_final = if hit.final_url.is_empty() {
+                        eff_url_clone.as_str()
+                    } else {
+                        hit.final_url.as_str()
+                    };
+                    validate_safe_http_url_opts(
+                        effective_final,
+                        require_https,
+                        allow_private_urls,
+                        2048,
+                    )
+                    .map_err(|e| format!("Refused cached PDF final_url for scan rendering: {e}"))?;
+                    Ok(Some(maybe_decompress_pdf_gzip(hit.bytes, &eff_url_clone)))
+                })
+                .await
+                .map_err(|e| format!("Scan render cache task failed: {e}"))??;
             if let Some(cached_bytes) = cached_opt {
                 return Ok(cached_bytes);
             }
@@ -7098,6 +7131,100 @@ mod tests {
             fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700))
                 .expect("restore 0700");
         }
+
+        // URL policy MUST be enforced BEFORE returning disk-cache hits AND against cached final_url.
+        let write_cache_entry = |entry_url: &str, entry_final_url: &str| {
+            let h = compute_sha256(entry_url.as_bytes());
+            let bp = cache_dir.join(format!("{h}.bin"));
+            let mp = cache_dir.join(format!("{h}.meta.json"));
+            fs::write(&bp, &fake_pdf).expect("write bin");
+            fs::write(
+                &mp,
+                serde_json::to_vec(&json!({
+                    "url": entry_url,
+                    "final_url": entry_final_url,
+                    "content_type": "application/pdf",
+                    "sha256": sha,
+                    "byte_size": fake_pdf.len(),
+                    "fetched_at": "2026-12-27T00:00:00Z",
+                }))
+                .unwrap(),
+            )
+            .expect("write meta");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&bp, fs::Permissions::from_mode(0o600)).expect("chmod bin");
+                fs::set_permissions(&mp, fs::Permissions::from_mode(0o600)).expect("chmod meta");
+            }
+        };
+
+        let private_url = "https://127.0.0.1/private-cached.pdf";
+        write_cache_entry(private_url, private_url);
+        let err_priv = rt
+            .block_on(load_pdf_bytes_for_scan_render(
+                private_url,
+                Some(private_url),
+                &sha,
+                false,
+                None,
+                false,
+                false,
+            ))
+            .expect_err("cached private URL must be refused when allow_private_urls=false");
+        assert!(err_priv.contains("Refused remote PDF URL"), "{err_priv}");
+
+        let http_url = "http://data.gov.in/insecure-cached.pdf";
+        write_cache_entry(http_url, http_url);
+        let err_http = rt
+            .block_on(load_pdf_bytes_for_scan_render(
+                http_url,
+                Some(http_url),
+                &sha,
+                false,
+                None,
+                false,
+                false,
+            ))
+            .expect_err("cached HTTP URL must be refused when allow_insecure_source_http=false");
+        assert!(err_http.contains("Refused remote PDF URL"), "{err_http}");
+
+        let redir_priv_url = "https://data.gov.in/redirected-to-private.pdf";
+        write_cache_entry(redir_priv_url, "https://127.0.0.1/internal.pdf");
+        let err_final_priv = rt
+            .block_on(load_pdf_bytes_for_scan_render(
+                redir_priv_url,
+                Some(redir_priv_url),
+                &sha,
+                false,
+                None,
+                false,
+                false,
+            ))
+            .expect_err("cached hit with private final_url must be refused");
+        assert!(
+            err_final_priv.contains("Refused cached PDF final_url"),
+            "{err_final_priv}"
+        );
+
+        let redir_http_url = "https://data.gov.in/redirected-to-http.pdf";
+        write_cache_entry(redir_http_url, "http://data.gov.in/downgraded.pdf");
+        let err_final_http = rt
+            .block_on(load_pdf_bytes_for_scan_render(
+                redir_http_url,
+                Some(redir_http_url),
+                &sha,
+                false,
+                None,
+                false,
+                false,
+            ))
+            .expect_err("cached hit with insecure HTTP final_url must be refused");
+        assert!(
+            err_final_http.contains("Refused cached PDF final_url"),
+            "{err_final_http}"
+        );
+
         env_guard.restore();
 
         #[cfg(unix)]

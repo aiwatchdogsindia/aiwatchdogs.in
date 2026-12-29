@@ -55,7 +55,7 @@ fn canonical_agent_name(key: &str) -> Option<&'static str> {
 
 fn safe_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9_ .+()/-]").expect("valid safe_re"))
+    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9_ .+()/-]+").expect("valid safe_re"))
 }
 
 fn invisible_re() -> &'static Regex {
@@ -112,7 +112,13 @@ fn bounded_nfkd(raw: &str) -> String {
 
 fn fold_non_ascii_confusable(ch: char) -> char {
     match ch {
-        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{058A}'
+        | '\u{1806}'
+        | '\u{2010}'..='\u{2015}'
+        | '\u{2043}'
+        | '\u{2212}'
+        | '\u{2E3A}'
+        | '\u{2E3B}' => '-',
         c if c.is_ascii() => c,
         c => {
             let folded = crowdsourcecompute::quorum::fold_confusable_char(c);
@@ -162,29 +168,48 @@ fn canonical_key(raw: &str) -> String {
     non_alnum_re().replace_all(&lower, " ").trim().to_string()
 }
 
+fn clean_unsafe_segment(part: &str, underscores_to_hyphens: bool) -> String {
+    let mut cleaned = String::with_capacity(part.len());
+    let mut last = 0usize;
+    for m in safe_re().find_iter(part) {
+        cleaned.push_str(&part[last..m.start()]);
+        let prev = part[..m.start()].chars().next_back();
+        let next = part[m.end()..].chars().next();
+        let prev_alnum = prev.is_some_and(|c| c.is_ascii_alphanumeric());
+        let next_alnum = next.is_some_and(|c| c.is_ascii_alphanumeric());
+        let prev_sep = prev.is_some_and(|c| matches!(c, '-' | '_' | '.' | '/' | '+'));
+        let next_sep = next.is_some_and(|c| matches!(c, '-' | '_' | '.' | '/' | '+'));
+        if prev_alnum && next_alnum {
+            cleaned.push('-');
+        } else if (prev_alnum || prev_sep) && (next_alnum || next_sep) {
+            // Adjacent to an existing safe delimiter (`-`, `_`, `.`, `/`, `+`), so token
+            // separation is already preserved without inserting a duplicate separator.
+        } else {
+            cleaned.push(' ');
+        }
+        last = m.end();
+    }
+    cleaned.push_str(&part[last..]);
+    if underscores_to_hyphens {
+        hyphen_collapse_re().replace_all(&cleaned, "-").into_owned()
+    } else {
+        cleaned
+    }
+}
+
 fn clean_preserving_redactions(text: &str, underscores_to_hyphens: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
 
     for m in redaction_token_re().find_iter(text) {
         let part = &text[last..m.start()];
-        let stripped = safe_re().replace_all(part, "");
-        if underscores_to_hyphens {
-            out.push_str(&hyphen_collapse_re().replace_all(&stripped, "-"));
-        } else {
-            out.push_str(&stripped);
-        }
+        out.push_str(&clean_unsafe_segment(part, underscores_to_hyphens));
         out.push_str(m.as_str());
         last = m.end();
     }
 
     let tail = &text[last..];
-    let stripped = safe_re().replace_all(tail, "");
-    if underscores_to_hyphens {
-        out.push_str(&hyphen_collapse_re().replace_all(&stripped, "-"));
-    } else {
-        out.push_str(&stripped);
-    }
+    out.push_str(&clean_unsafe_segment(tail, underscores_to_hyphens));
 
     ws_re().replace_all(&out, " ").trim().to_string()
 }
@@ -218,6 +243,13 @@ fn scrub_and_clean_preserving_redactions(trimmed: &str, underscores_to_hyphens: 
             if resc != email_pre {
                 cur = resc;
             }
+        }
+    }
+    let stripped_pre = strip_preserving_redactions(&cur, safe_re());
+    if stripped_pre != cur {
+        let resc = scrub_pii(&stripped_pre);
+        if resc != stripped_pre {
+            cur = resc;
         }
     }
     cur = clean_preserving_redactions(&cur, underscores_to_hyphens);
@@ -980,7 +1012,12 @@ mod tests {
         }
 
         // Dash-separated PII continues to be scrubbed cleanly after folding
-        for pii in ["2345\u{2010}6789\u{2010}0124", "98765\u{2013}43210"] {
+        for pii in [
+            "2345\u{2010}6789\u{2010}0124",
+            "98765\u{2013}43210",
+            "2345:6789:0124",
+            "ABCDE:1234F",
+        ] {
             let a = normalize_coding_agent(pii);
             let m = normalize_coding_agent_model(pii);
             assert!(a.contains("[REDACTED_"), "agent leaked PII: {a:?}");
@@ -988,5 +1025,74 @@ mod tests {
             assert!(!crate::safety::contains_pii(&a));
             assert!(!crate::safety::contains_pii(&m));
         }
+
+        // Non-safe separator punctuation (`:`, `,`, `;`, `~`, `=`, `\u{2043}`, `\u{00b7}`,
+        // `\u{058a}`, `\u{2e3a}`) must fold into token separators for exact parity with
+        // `crowdsourcecompute::quorum::norm_model_key` / `norm_harness_key`.
+        for model_variant in [
+            "claude:opus-4-6",
+            "claude,opus;4~6",
+            "claude=opus-4-6",
+            "claude\u{2043}opus-4-6",
+            "claude\u{00b7}opus-4-6",
+            "claude\u{058a}opus-4-6",
+            "claude\u{2e3a}opus-4-6",
+            "claude::opus-4-6",
+        ] {
+            assert_eq!(
+                normalize_coding_agent_model(model_variant),
+                "claude-opus-4-6",
+                "CORE-01/REV-R05 separator mismatch for {model_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_model_key(model_variant),
+                "claude-opus-4-6",
+                "CORE-01/REV-R05 canonical model key mismatch for {model_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_model_key(model_variant),
+                crowdsourcecompute::quorum::norm_model_key(model_variant),
+                "crowdsourcecompute norm_model_key parity mismatch for {model_variant:?}"
+            );
+        }
+
+        for harness_variant in [
+            "My:Custom-Agent",
+            "My,Custom;Agent",
+            "My~Custom=Agent",
+            "My\u{2043}Custom\u{00b7}Agent",
+            "My\u{058a}Custom\u{2e3a}Agent",
+        ] {
+            assert_eq!(
+                normalize_coding_agent(harness_variant),
+                "My-Custom-Agent",
+                "CORE-01/REV-R05 harness separator mismatch for {harness_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_key(harness_variant),
+                "my-custom-agent",
+                "CORE-01/REV-R05 canonical harness key mismatch for {harness_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_key(harness_variant),
+                crowdsourcecompute::quorum::norm_harness_key(harness_variant),
+                "crowdsourcecompute norm_harness_key parity mismatch for {harness_variant:?}"
+            );
+        }
+
+        // Provider prefixes remain preserved while inner separator punctuation folds cleanly
+        assert_eq!(
+            normalize_coding_agent_model("anthropic/claude-opus-4-6"),
+            "anthropic/claude-opus-4-6"
+        );
+        assert_eq!(
+            normalize_coding_agent_model("anthropic/claude:opus-4-6"),
+            "anthropic/claude-opus-4-6"
+        );
+        assert_eq!(
+            canonical_coding_agent_model_key("anthropic/claude:opus-4-6"),
+            "anthropic-claude-opus-4-6"
+        );
+        assert_eq!(canonical_coding_agent_key("AGY+"), "antigravity");
     }
 }

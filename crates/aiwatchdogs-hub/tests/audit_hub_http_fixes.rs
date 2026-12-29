@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+mod common;
+use common::EnvGuard;
+
 const TEST_ADMIN_TOKEN: &str = "test-hub-http-admin-secret-0123456789abcdef";
 
 async fn send_raw(
@@ -98,7 +101,8 @@ async fn make_hub(
 #[tokio::test]
 async fn hub02_editorial_quarantine_and_agent_revoke_disconnect_invalidate_swr_caches_immediately()
 {
-    std::env::set_var("AIWATCHDOGS_ADMIN_SECRET", TEST_ADMIN_TOKEN);
+    let mut env = EnvGuard::write().await;
+    env.set("AIWATCHDOGS_ADMIN_SECRET", TEST_ADMIN_TOKEN);
     let tmp = TempDir::new().expect("tmp");
     let dist_dir = tmp.path().join("dist");
     std::fs::create_dir_all(&dist_dir).unwrap();
@@ -196,7 +200,18 @@ async fn hub02_editorial_quarantine_and_agent_revoke_disconnect_invalidate_swr_c
         "HUB-02: spa_meta_cache must reflect quarantine immediately: {html2}"
     );
 
-    // Revoke agent -> MUST immediately evict /api/contributors & /v1/leaderboard SWR caches!
+    // Warm `/api/missions/{slug}` SWR cache before agent revocation so we can verify
+    // `invalidate_agent_status_caches` evicts project detail leaderboards too.
+    let stale_mission = state
+        .read_cache
+        .get_or_compute("/api/missions/{slug}", "h02-proj", || async {
+            Ok::<Value, aiwatchdogs_hub::HubError>(json!({"version": "stale"}))
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_mission["version"], json!("stale"));
+
+    // Revoke agent -> MUST immediately evict /api/contributors, /api/missions/{slug}, & /v1/leaderboard SWR caches!
     let (st_rev, _, rev_body) = post_json(
         &app,
         "/v1/agents/revoke",
@@ -205,6 +220,19 @@ async fn hub02_editorial_quarantine_and_agent_revoke_disconnect_invalidate_swr_c
     )
     .await;
     assert_eq!(st_rev, StatusCode::OK, "revoke: {rev_body}");
+
+    let fresh_mission = state
+        .read_cache
+        .get_or_compute("/api/missions/{slug}", "h02-proj", || async {
+            Ok::<Value, aiwatchdogs_hub::HubError>(json!({"version": "fresh"}))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh_mission["version"],
+        json!("fresh"),
+        "HUB-02: /api/missions/{{slug}} SWR cache must be evicted on agent revocation"
+    );
 
     let (_, _, c2) = get_json(&app, "/api/contributors").await;
     assert!(
@@ -221,6 +249,7 @@ async fn hub02_editorial_quarantine_and_agent_revoke_disconnect_invalidate_swr_c
 
 #[tokio::test]
 async fn hub03_hub27_leaderboard_limit_dedup_and_matrix_ttl_only_swr() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let (app, state) = make_hub(&tmp, None).await;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -328,6 +357,7 @@ async fn hub03_hub27_leaderboard_limit_dedup_and_matrix_ttl_only_swr() {
 #[tokio::test]
 async fn hub04_hub39_handle_canonicalization_rate_limits_spa_canonicalization_and_dynamic_md_cors()
 {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let dist_dir = tmp.path().join("dist");
     std::fs::create_dir_all(&dist_dir).unwrap();
@@ -457,6 +487,74 @@ async fn hub04_hub39_handle_canonicalization_rate_limits_spa_canonicalization_an
         "HUB-04: uncached /api/ledger?offset=2500 must be rate-limited"
     );
 
+    // HUB-04 / HUB-39 / REV-H04: Content-negotiated ?_fmt=md canonicalizes mixed-case project slugs
+    // under `/md/project`, uses its own `spa_md_req` bucket (separate from `dynamic_md_miss`), and
+    // attaches CORS headers on 429 responses too.
+    let (st_neg_mc, hdr_neg_mc, md_neg_mc) = get_text(&app, "/projects/H04-Proj?_fmt=md").await;
+    assert_eq!(st_neg_mc, StatusCode::OK);
+    assert!(md_neg_mc.contains("H04 Project"));
+    assert!(
+        hdr_neg_mc
+            .get(header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("/projects/h04-proj.md"),
+        "HUB-04: mixed-case ?_fmt=md must canonicalize Link to lowercase slug: {:?}",
+        hdr_neg_mc.get(header::LINK)
+    );
+    let md_proj_hit = state
+        .read_cache
+        .get_or_compute("/md/project", "https://aiwatchdogs.in|h04-proj", || async {
+            Ok::<Value, aiwatchdogs_hub::HubError>(json!({"recomputed": true}))
+        })
+        .await
+        .expect("cached /md/project hit");
+    assert!(
+        md_proj_hit.get("recomputed").is_none(),
+        "HUB-04: /projects/H04-Proj?_fmt=md must populate lowercase /md/project cache key"
+    );
+    let mut neg_429_hdrs: Option<axum::http::HeaderMap> = None;
+    for _ in 0..125 {
+        let (st, hdrs, _) = send_raw(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/projects/h04-proj?_fmt=md")
+                .header("origin", "https://aiwatchdogs.in")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            neg_429_hdrs = Some(hdrs);
+            break;
+        }
+    }
+    let neg_429_hdrs = neg_429_hdrs.expect("HUB-04: spa_md_req bucket must rate-limit at 120/min");
+    assert_eq!(
+        neg_429_hdrs
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://aiwatchdogs.in"),
+        "REV-H04: 429 on dynamic ?_fmt=md must still emit Access-Control-Allow-Origin"
+    );
+    assert!(
+        neg_429_hdrs
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("origin"),
+        "REV-H04: 429 on dynamic ?_fmt=md must still emit Vary: Origin"
+    );
+    // Exhausting `spa_md_req` MUST NOT have drained `dynamic_md_miss` for direct `.md` routes!
+    let (st_direct_after, _, _) = get_text(&app, "/projects/nonexistent-h04-direct.md").await;
+    assert_eq!(
+        st_direct_after,
+        StatusCode::NOT_FOUND,
+        "HUB-04: direct .md dynamic_md_miss bucket must be isolated from spa_md_req"
+    );
+
     // HUB-04 / HUB-39: Random nonexistent SPA finding probes hit 429 after 60 misses.
     let mut spa_429 = false;
     for i in 0..65 {
@@ -474,6 +572,7 @@ async fn hub04_hub39_handle_canonicalization_rate_limits_spa_canonicalization_an
 
 #[tokio::test]
 async fn hub05_editorial_hold_finding_detail_withholds_unredacted_rti_prose() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let (app, state) = make_hub(&tmp, None).await;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -536,6 +635,7 @@ async fn hub05_editorial_hold_finding_detail_withholds_unredacted_rti_prose() {
 
 #[tokio::test]
 async fn hub16_hub17_markdown_and_sitemap_december_review_parity_and_retired_task_exclusion() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let (app, state) = make_hub(&tmp, None).await;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -622,6 +722,7 @@ async fn hub16_hub17_markdown_and_sitemap_december_review_parity_and_retired_tas
 
 #[tokio::test]
 async fn hub18_mcp_search_length_guard_and_rate_limit_before_json_parse() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let (app, _) = make_hub(&tmp, None).await;
 
@@ -693,6 +794,7 @@ async fn hub18_mcp_search_length_guard_and_rate_limit_before_json_parse() {
 
 #[tokio::test]
 async fn hub31_hub34_hub36_hub46_protocol_v1_contracts_and_extractors() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let (app, state) = make_hub(&tmp, None).await;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -759,6 +861,27 @@ async fn hub31_hub34_hub36_hub46_protocol_v1_contracts_and_extractors() {
     let (st_lb_p, hdr_lb_p, _) = get_json(&app, "/v1/leaderboard?project=proto-paused-46").await;
     assert_eq!(st_lb_p, StatusCode::NOT_FOUND);
     assert!(hdr_lb_p.contains_key("x-crowdsourcecompute-protocol"));
+
+    // HUB-46: Warm /v1/leaderboard?project=... hits are 100% cache-served (no pre-cache DB lookup).
+    let _ = state
+        .read_cache
+        .get_or_compute("/v1/leaderboard/project", "all:cached-only-proj", || async {
+            Ok::<Value, aiwatchdogs_hub::HubError>(json!({
+                "slug": "cached-only-proj",
+                "window": "all",
+                "contributors": [{"handle": "warm_bot", "compute_score": 42, "tasks_completed": 1}]
+            }))
+        })
+        .await
+        .expect("seed /v1/leaderboard/project");
+    let (st_lb_warm, _, lb_warm) =
+        get_json(&app, "/v1/leaderboard?project=cached-only-proj&window=all").await;
+    assert_eq!(
+        st_lb_warm,
+        StatusCode::OK,
+        "HUB-46: warm /v1/leaderboard?project=... must serve from ReadCache without pre-cache DB query: {lb_warm}"
+    );
+    assert_eq!(lb_warm["leaderboard"][0]["handle"], json!("warm_bot"));
 
     // HUB-46: Recovery handle error message reflects actual 2..=32 HANDLE_RE.
     let (st_rec, _, b_rec) = post_json(
@@ -947,6 +1070,7 @@ async fn hub31_hub34_hub36_hub46_protocol_v1_contracts_and_extractors() {
 
 #[tokio::test]
 async fn rev_h02_peer_flag_pii_or_legal_quarantine_invalidates_swr_caches_on_desk_and_v1_submit() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let dist_dir = tmp.path().join("dist");
     std::fs::create_dir_all(&dist_dir).unwrap();
@@ -1134,15 +1258,19 @@ async fn rev_h02_peer_flag_pii_or_legal_quarantine_invalidates_swr_caches_on_des
 
 #[tokio::test]
 async fn rev_h03_catalog_sync_invalidation_evicts_all_three_project_summary_swr_routes() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let (_, state) = make_hub(&tmp, None).await;
 
-    let summary_routes = [
+    let synced_routes = [
         "/api/projects/sovereign-lies/summary",
         "/api/projects/auditing-government-exams/summary",
         "/api/projects/innocent-but-locked-up/summary",
+        "/md/project",
+        "/v1/leaderboard/project",
+        "/api/missions/:slug/leaderboard",
     ];
-    for route in summary_routes {
+    for route in synced_routes {
         let v = state
             .read_cache
             .get_or_compute(route, "", || async {
@@ -1155,7 +1283,7 @@ async fn rev_h03_catalog_sync_invalidation_evicts_all_three_project_summary_swr_
 
     aiwatchdogs_hub::invalidate_catalog_sync_caches(&state.read_cache, &state.spa_meta_cache);
 
-    for route in summary_routes {
+    for route in synced_routes {
         let v = state
             .read_cache
             .get_or_compute(route, "", || async {
@@ -1166,13 +1294,14 @@ async fn rev_h03_catalog_sync_invalidation_evicts_all_three_project_summary_swr_
         assert_eq!(
             v["version"],
             json!("fresh"),
-            "REV-H03: background catalog sync invalidation must evict TTL-only summary route {route}"
+            "REV-H03: background catalog sync invalidation must evict route {route}"
         );
     }
 }
 
 #[tokio::test]
 async fn rev_h04_dynamic_and_content_negotiated_md_emit_vary_origin_unconditionally() {
+    let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tmp");
     let dist_dir = tmp.path().join("dist");
     std::fs::create_dir_all(&dist_dir).unwrap();
@@ -1305,5 +1434,13 @@ async fn rev_h04_dynamic_and_content_negotiated_md_emit_vary_origin_unconditiona
             .to_ascii_lowercase()
             .contains("origin"),
         "REV-H04: browser SPA HTML must remain free of Vary: Origin"
+    );
+}
+
+#[test]
+fn meta_every_test_in_file_holds_env_lock() {
+    common::assert_every_test_holds_env_lock(
+        include_str!("audit_hub_http_fixes.rs"),
+        "audit_hub_http_fixes.rs",
     );
 }

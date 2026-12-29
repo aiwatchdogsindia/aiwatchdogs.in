@@ -560,6 +560,20 @@ fn is_meaningful_header(header: &str) -> bool {
     norm.chars().filter(|c| c.is_alphanumeric()).count() >= 2
 }
 
+/// Reject punctuation-only text fields (`"."`, `"/"`, `"-"`, `"_"`, `"%"`, `"₹"`, `"???"`)
+/// whose characters survive `PUNCT_NORM_RE` (`VER-02`). `unit` is exempted for `"₹"` / `"%"`.
+fn has_meaningful_text_for_field(field_name: &str, trimmed: &str) -> bool {
+    if trimmed.is_empty() || norm_text(trimmed).is_empty() {
+        return false;
+    }
+    if field_name == "unit" {
+        return trimmed
+            .chars()
+            .any(|c| c.is_alphanumeric() || matches!(c, '₹' | '%'));
+    }
+    trimmed.chars().any(char::is_alphanumeric)
+}
+
 pub(crate) fn round4(val: f64) -> f64 {
     if !val.is_finite() {
         return val;
@@ -1840,7 +1854,7 @@ fn has_unscaled_currency_figure(text: &str) -> bool {
         }
         let word: String = after
             .chars()
-            .take_while(|c| c.is_alphabetic() || *c == '.')
+            .take_while(|c| c.is_alphabetic() || is_devanagari_combining_mark(*c) || *c == '.')
             .collect();
         let clean_word = word.trim_end_matches('.');
         if !clean_word.is_empty() {
@@ -1856,7 +1870,9 @@ fn has_unscaled_currency_figure(text: &str) -> bool {
                 if after_w1_trimmed.len() < after_w1.len() {
                     let word2: String = after_w1_trimmed
                         .chars()
-                        .take_while(|c| c.is_alphabetic() || *c == '.')
+                        .take_while(|c| {
+                            c.is_alphabetic() || is_devanagari_combining_mark(*c) || *c == '.'
+                        })
                         .collect();
                     let clean_w2 = word2.trim_end_matches('.');
                     let lower_w2 = clean_w2.to_ascii_lowercase();
@@ -3353,7 +3369,7 @@ fn verify_budget_extraction_sanitized(
             .map(str::trim)
             .unwrap_or("");
         let norm_label = norm_text(raw_label);
-        if raw_label.is_empty() || norm_label.is_empty() {
+        if !has_meaningful_text_for_field("label", raw_label) {
             grounded_failed += 1;
             errors.push(format!("rows[{idx}] must include a non-empty 'label'."));
         } else if SUMMARY_LABEL_EXACT.contains(&norm_label.as_str())
@@ -3363,6 +3379,18 @@ fn verify_budget_extraction_sanitized(
             errors.push(format!(
                 "rows[{idx}] label {raw_label:?} looks like a summary/total line rather than a leaf budget entry."
             ));
+        }
+        if let Some(raw_ent) = row
+            .get("entity_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            if !raw_ent.is_empty() && !has_meaningful_text_for_field("entity_name", raw_ent) {
+                grounded_failed += 1;
+                errors.push(format!(
+                    "rows[{idx}] field 'entity_name' must include alphanumeric text."
+                ));
+            }
         }
 
         let (hc, hf, herrs) = check_horizontal_triples(
@@ -3464,7 +3492,10 @@ fn verify_budget_extraction_sanitized(
                 }
             }
         }
-        if quote.is_empty() || norm_q.chars().count() < 6 {
+        if quote.is_empty()
+            || norm_q.chars().count() < 6
+            || !quote.chars().any(char::is_alphanumeric)
+        {
             quote_failed += 1;
             errors.push(format!(
                 "rows[{idx}] must include a non-empty 'verbatim_quote' (>= 6 chars)."
@@ -3704,7 +3735,7 @@ fn verify_budget_extraction_sanitized(
                                 }
                             }
 
-                            if !norm_label.is_empty()
+                            if has_meaningful_text_for_field("label", raw_label)
                                 && !norm_quote_matches_text(&norm_label, &norm_q)
                             {
                                 let label_words: Vec<&str> = norm_label
@@ -4010,7 +4041,7 @@ pub fn verify_document_extraction(
                         }
                         Some(Value::String(s)) => {
                             let trimmed = s.trim();
-                            if trimmed.is_empty() || norm_text(trimmed).is_empty() {
+                            if !has_meaningful_text_for_field(req, trimmed) {
                                 extra_errors
                                     .push(format!("rows[{idx}] missing required field '{req}'."));
                                 true
@@ -4051,7 +4082,7 @@ pub fn verify_document_extraction(
                                 req == "unit" && try_unit_to_inr_multiplier(rv).is_some();
                             if !rv.is_empty() && !is_numeric_str && !is_known_unit {
                                 let nf = norm_text(rv);
-                                if nf.is_empty() {
+                                if !has_meaningful_text_for_field(req, rv) {
                                     extra_grounding_failed = true;
                                     let preview: String = rv.chars().take(60).collect();
                                     extra_errors.push(format!(
@@ -4769,25 +4800,48 @@ pub fn verify_document_extraction(
             default_page
         };
 
+        let raw_label_present = row
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let mut label = row
             .get("label")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        if label.is_empty() || norm_text(&label).is_empty() {
+        if !has_meaningful_text_for_field("label", &label) {
             label.clear();
-            for rf in &opts.required_fields {
-                if let Some(cand) = row.get(rf).and_then(Value::as_str).map(str::trim) {
-                    if !cand.is_empty() && !norm_text(cand).is_empty() {
-                        label = cand.to_string();
-                        break;
+            if !raw_label_present {
+                for rf in &opts.required_fields {
+                    if rf == "unit" {
+                        continue;
+                    }
+                    if let Some(cand) = row.get(rf).and_then(Value::as_str).map(str::trim) {
+                        if has_meaningful_text_for_field("label", cand) {
+                            label = cand.to_string();
+                            break;
+                        }
                     }
                 }
             }
         }
-        if label.is_empty() || norm_text(&label).is_empty() {
+        if !has_meaningful_text_for_field("label", &label) {
             errors.push(format!("rows[{idx}] must include a non-empty 'label'."));
+        }
+        if !opts.required_fields.iter().any(|rf| rf == "entity_name") {
+            if let Some(raw_ent) = row
+                .get("entity_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                if !raw_ent.is_empty() && !has_meaningful_text_for_field("entity_name", raw_ent) {
+                    errors.push(format!(
+                        "rows[{idx}] field 'entity_name' must include alphanumeric text."
+                    ));
+                }
+            }
         }
 
         let is_explicit_null_omitted_numeric = |field: &str| -> bool {
@@ -4809,7 +4863,7 @@ pub fn verify_document_extraction(
                 }
                 Some(Value::String(s)) => {
                     let trimmed = s.trim();
-                    if trimmed.is_empty() || norm_text(trimmed).is_empty() {
+                    if !has_meaningful_text_for_field(rf, trimmed) {
                         errors.push(format!("rows[{idx}] missing required field '{rf}'."));
                     }
                 }
@@ -4850,7 +4904,10 @@ pub fn verify_document_extraction(
             .map(str::trim)
             .unwrap_or("");
         let norm_q = norm_text(quote);
-        if quote.is_empty() || norm_q.chars().count() < 6 {
+        if quote.is_empty()
+            || norm_q.chars().count() < 6
+            || !quote.chars().any(char::is_alphanumeric)
+        {
             quote_failed += 1;
             errors.push(format!(
                 "rows[{idx}] must include a non-empty 'verbatim_quote' (>= 6 chars) from the source document."
@@ -5301,7 +5358,7 @@ pub fn verify_document_extraction(
                                 continue;
                             }
                             let nf = norm_text(fval);
-                            if nf.is_empty() {
+                            if !has_meaningful_text_for_field(fname, fval) {
                                 grounded_failed += 1;
                                 let preview: String = fval.chars().take(60).collect();
                                 errors.push(format!(
@@ -5423,6 +5480,7 @@ pub fn verify_document_extraction(
         let schema_bad = errors.iter().any(|e| {
             e.contains("missing required field")
                 || e.contains("required field '")
+                || e.contains("field 'entity_name' must include alphanumeric text")
                 || e.contains("missing required numeric column")
                 || e.contains("must include a non-empty 'label'")
         });
@@ -8374,6 +8432,21 @@ mod tests {
                 json!("???"),
             ),
             (
+                "PUNCT_NORM_RE-preserved dot label & slash entity",
+                json!("."),
+                json!("/"),
+            ),
+            (
+                "PUNCT_NORM_RE-preserved hyphen label & underscore entity",
+                json!("-"),
+                json!("_"),
+            ),
+            (
+                "PUNCT_NORM_RE-preserved symbol-only label & entity",
+                json!("₹"),
+                json!("%"),
+            ),
+            (
                 "asterisk-only entity",
                 json!("Kerala Infrastructure Board"),
                 json!("***"),
@@ -8416,6 +8489,64 @@ mod tests {
             assert_eq!(res.checks.get("schema_fields"), Some(&json!("fail")));
         }
 
+        // Legitimate symbol-only `unit` values (`"₹"`, `"%"`) must remain accepted (`VER-02`).
+        let mut sym_pages = BTreeMap::new();
+        sym_pages.insert(
+            1,
+            "State Audit Report 2025\n\
+             Kerala Infrastructure Board ₹ 50 allocated (12% utilization)\n"
+                .to_string(),
+        );
+        let rupee_sym_ctx = json!({
+            "document_type": "audit_table",
+            "expected_sha256": SHA_A,
+            "required_fields": ["label", "entity_name", "amount_printed", "unit"],
+            "numeric_fields": ["amount_printed"]
+        });
+        let rupee_sym_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Kerala Infrastructure Board",
+                "entity_name": "Kerala Infrastructure Board",
+                "amount_printed": 50.0,
+                "unit": "₹",
+                "verbatim_quote": "Kerala Infrastructure Board ₹ 50 allocated (12% utilization)"
+            }]
+        });
+        let res_rupee_sym = verify_document_extraction(&rupee_sym_sub, &sym_pages, &rupee_sym_ctx);
+        assert!(
+            res_rupee_sym.accepted,
+            "VER-02 legitimate symbol unit '₹' must pass: {:?}",
+            res_rupee_sym.errors
+        );
+
+        let pct_sym_ctx = json!({
+            "document_type": "audit_table",
+            "expected_sha256": SHA_A,
+            "required_fields": ["label", "entity_name", "utilization_pct", "unit"],
+            "numeric_fields": ["utilization_pct"]
+        });
+        let pct_sym_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Kerala Infrastructure Board",
+                "entity_name": "Kerala Infrastructure Board",
+                "utilization_pct": 12.0,
+                "unit": "%",
+                "verbatim_quote": "Kerala Infrastructure Board ₹ 50 allocated (12% utilization)"
+            }]
+        });
+        let res_pct_sym = verify_document_extraction(&pct_sym_sub, &sym_pages, &pct_sym_ctx);
+        assert!(
+            res_pct_sym.accepted,
+            "VER-02 legitimate symbol unit '%' must pass: {:?}",
+            res_pct_sym.errors
+        );
+
         // SBE dispatch path must also reject punctuation-only and non-string required_fields.
         let mut sbe_pages = BTreeMap::new();
         sbe_pages.insert(
@@ -8434,6 +8565,8 @@ mod tests {
         });
         for (desc, bad_entity) in [
             ("punctuation-only", json!("???")),
+            ("slash-only", json!("/")),
+            ("dot-only", json!(".")),
             ("array", json!(["Fabricated Agency"])),
             ("bool", json!(true)),
         ] {
@@ -8729,6 +8862,35 @@ mod tests {
             !verify_document_extraction(&deflated_hi, &hi_pages, &ctx).accepted,
             "VER-09 100x-deflated 'करोड़' must be rejected when page prints 'सौ करोड़'"
         );
+
+        // VER-09: Devanagari nukta (`U+093C`) in `"हज़ार"` / `"हज़ार करोड़"` must NOT terminate
+        // word scanning in `has_unscaled_currency_figure`, so `unit: "rupees"` cannot bypass
+        // scale checks on `"Rs. 50 हज़ार"` / `"Rs. 50 हज़ार करोड़"`.
+        assert!(!has_unscaled_currency_figure("अनुदान Rs. 50 हज़ार"));
+        assert!(!has_unscaled_currency_figure("अनुदान Rs. 50 हज़ार करोड़"));
+        assert!(has_unscaled_currency_figure("शुल्क Rs. 50 मात्र"));
+
+        for scaled_quote in ["अनुदान Rs. 50 हज़ार", "अनुदान Rs. 50 हज़ार करोड़"]
+        {
+            let mut hazar_pages = BTreeMap::new();
+            hazar_pages.insert(1, format!("वार्षिक समीक्षा 2025\n{scaled_quote}\n"));
+            let rupees_bypass = json!({
+                "document_sha256": SHA_A,
+                "page": 1,
+                "rows": [{
+                    "page": 1,
+                    "label": "अनुदान",
+                    "amount_printed": 50.0,
+                    "unit": "rupees",
+                    "amount_inr": 50.0,
+                    "verbatim_quote": scaled_quote
+                }]
+            });
+            assert!(
+                !verify_document_extraction(&rupees_bypass, &hazar_pages, &ctx).accepted,
+                "VER-09 unit='rupees' must be rejected against {scaled_quote:?}"
+            );
+        }
     }
 
     #[test]

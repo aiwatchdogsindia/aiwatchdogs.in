@@ -582,7 +582,7 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
         "rule_triggered": rule_triggered,
         "engine_version": engine_version,
         "ruleset_version": ruleset_version,
-        "benign_explanations": benign_list,
+        "benign_explanations": benign_val,
         "anomaly_metrics": anomaly_metrics,
         "citations": citations,
         "source_locator": source_locator,
@@ -619,6 +619,7 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
                 }
             }
         }
+        scan_bns_value(&benign_val, "benign_explanations", &mut reasons, 4, 0);
         scan_bns_value(&citations, "citations", &mut reasons, 4, 0);
         scan_bns_value(&anomaly_metrics, "anomaly_metrics", &mut reasons, 4, 0);
         scan_bns_value(&source_locator, "source_locator", &mut reasons, 4, 0);
@@ -4876,7 +4877,45 @@ mod tests {
             "CLI-02: BNS forbidden terms in citations[*].excerpt must match Hub/runner.rs"
         );
 
-        // 5. Deeply nested JSON (> MAX_VALUE_PII_DEPTH) fails closed without stack overflow
+        // 5. Nested PII and BNS Sec 356 forbidden terms inside non-string `benign_explanations_json`
+        //    entries must be detected identically to Hub `finding_row_has_pii_or_forbidden_terms`.
+        let benign_nested_pii = query_row(
+            &db,
+            "SELECT 'Routine variance' AS title, 'Variance observed.' AS summary, \
+             '' AS plain_brief, '' AS plain_detail, '' AS editorial_interpretation, \
+             'Works Dept' AS entity_name, 'Union of India' AS jurisdiction, \
+             '2024-25' AS fiscal_year, 'https://data.gov.in/report.pdf' AS source_url, \
+             '' AS dataset_path, 'Ministry' AS suggested_authority, 'M1' AS rule_triggered, \
+             '0.1.0' AS engine_version, '1.0' AS ruleset_version, \
+             '[\"Benign explanation\", {\"contact\": \"citizen@example.org\"}]' AS benign_explanations_json, \
+             '{}' AS anomaly_metrics_json, '[]' AS citations_json, \
+             '{}' AS source_locator_json, '{}' AS provenance_json, '{}' AS agent_trace_json",
+        )
+        .await;
+        assert!(
+            server_confirms_pii_or_legal_violation(&benign_nested_pii).0,
+            "CLI-02: nested PII inside benign_explanations_json must be confirmed"
+        );
+
+        let benign_nested_bns = query_row(
+            &db,
+            "SELECT 'Routine variance' AS title, 'Variance observed.' AS summary, \
+             '' AS plain_brief, '' AS plain_detail, '' AS editorial_interpretation, \
+             'Works Dept' AS entity_name, 'Union of India' AS jurisdiction, \
+             '2024-25' AS fiscal_year, 'https://data.gov.in/report.pdf' AS source_url, \
+             '' AS dataset_path, 'Ministry' AS suggested_authority, 'M1' AS rule_triggered, \
+             '0.1.0' AS engine_version, '1.0' AS ruleset_version, \
+             '[\"Benign explanation\", {\"detail\": \"Bribe recorded\"}]' AS benign_explanations_json, \
+             '{}' AS anomaly_metrics_json, '[]' AS citations_json, \
+             '{}' AS source_locator_json, '{}' AS provenance_json, '{}' AS agent_trace_json",
+        )
+        .await;
+        assert!(
+            server_confirms_pii_or_legal_violation(&benign_nested_bns).0,
+            "CLI-02: nested BNS forbidden term inside benign_explanations_json must be confirmed"
+        );
+
+        // 6. Deeply nested JSON (> MAX_VALUE_PII_DEPTH) fails closed without stack overflow
         let mut deep = json!("ok");
         for _ in 0..=(MAX_VALUE_PII_DEPTH + 4) {
             deep = json!([deep]);

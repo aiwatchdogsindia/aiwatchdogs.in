@@ -678,7 +678,7 @@ impl DeskService {
         {
             return Ok(None);
         }
-        let existing_hold_id = if let Some(existing) = tx
+        let existing_hold = if let Some(existing) = tx
             .query_opt(
                 "SELECT id, status, word_count, body_text FROM rti_drafts WHERE finding_id = ? LIMIT 1",
                 &[DbValue::from(fid.as_str())],
@@ -688,27 +688,13 @@ impl DeskService {
             let ex_id = existing.get_str("id");
             let ex_st = existing.get_str("status").to_ascii_lowercase();
             if ex_st == "editorial_hold" {
-                let wc = existing.get_i64("word_count");
-                let body = existing.get_str("body_text");
-                if wc == 0 || body.starts_with("[EDITORIAL HOLD") {
-                    // VB-M27: Remove child version rows before deleting placeholder rti_drafts row.
-                    tx.execute(
-                        "DELETE FROM rti_draft_versions WHERE rti_draft_id = ?",
-                        &[DbValue::from(ex_id.as_str())],
-                    )
-                    .await?;
-                    tx.execute(
-                        "DELETE FROM rti_drafts WHERE id = ?",
-                        &[DbValue::from(ex_id.as_str())],
-                    )
-                    .await?;
-                    // Fall through to insert a fresh RTI draft from the verified finding.
-                    None
-                } else {
-                    // HUB-05: Always regenerate held draft fields in-place from the current
-                    // `finding_row` instead of blindly un-holding stale or pre-redaction text.
-                    Some(ex_id)
-                }
+                let is_placeholder = existing.get_i64("word_count") == 0
+                    || existing.get_str("body_text").starts_with("[EDITORIAL HOLD");
+                // HUB-05: Keep ALL existing `editorial_hold` rows intact until
+                // `generate_rti_draft` succeeds so a generation failure can never drop
+                // the `editorial_hold` guard row; regenerate in-place from the current
+                // `finding_row` only after `generate_rti_draft` returns `Ok(...)`.
+                Some((ex_id, is_placeholder))
             } else if ex_st == "quarantined" {
                 return Ok(None);
             } else {
@@ -776,7 +762,17 @@ impl DeskService {
                 return Ok(None);
             }
         };
-        if let Some(ex_id) = existing_hold_id {
+        if let Some((ex_id, is_placeholder)) = existing_hold {
+            if is_placeholder {
+                // VB-M27 + HUB-05: Clear stale pre-revision child versions only after
+                // `generate_rti_draft` succeeds so a failed regeneration never loses the
+                // `editorial_hold` guard row.
+                tx.execute(
+                    "DELETE FROM rti_draft_versions WHERE rti_draft_id = ?",
+                    &[DbValue::from(ex_id.as_str())],
+                )
+                .await?;
+            }
             tx.execute(
                 "UPDATE rti_drafts SET status = 'draft', editorial_notice = '', \
                  public_authority = ?, cpio_designation = ?, rti_portal_url = ?, \
@@ -3014,11 +3010,13 @@ impl DeskService {
                         let keep_open_initial_dispute = eval.qualified_confirms == 0
                             && can_reach_with_tiebreak
                             && eval.effective_votes < req_quorum;
-                        // HUB-06: Keep explicitly reopened multi-dispute (`dispute_count >= 2`)
-                        // slots alive while existing open slots can still reach >= req_quorum and
-                        // >= 75% consensus, without enabling automatic tiebreak spawning on initial
-                        // 2-dispute findings.
-                        let reopened_slots_reachable = eval.dispute_count > 0
+                        // HUB-06: For legacy `required_quorum > 2` findings, keep explicitly
+                        // reopened multi-dispute (`dispute_count >= 2`) slots alive while existing
+                        // open slots can still reach >= req_quorum and >= 75% consensus, without
+                        // enabling automatic tiebreak spawning on initial 2-dispute findings or
+                        // stranding `req_quorum <= 2` findings (which require `dispute_count == 0`).
+                        let reopened_slots_reachable = req_quorum > 2
+                            && eval.dispute_count > 0
                             && open_slots > 0
                             && eval.qualified_confirms.saturating_add(open_slots) >= req_quorum
                             && crate::quorum::meets_consensus_threshold(
