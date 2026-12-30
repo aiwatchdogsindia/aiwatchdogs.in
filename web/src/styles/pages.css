@@ -771,3 +771,89 @@ a.pulse-entity:hover {
     max-width: none;
   }
 }
+
+/* Audit records: one record per row, read top to bottom (the latest verified stay as cards). */
+.pulse-list.pulse-rows {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  border-top: 1px solid var(--rule);
+}
+
+.pulse-rows .pulse-item {
+  padding: 18px 0;
+  border: 0;
+  border-bottom: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+}
+
+.pulse-rows .pulse-headline {
+  font-size: clamp(1.125rem, 1rem + 0.3vw, 1.25rem);
+}
+
+.pulse-rows .pulse-brief {
+  max-width: 72ch;
+}
+
+.pulse-rows .pulse-meta {
+  padding-top: 6px;
+}
+
+@media (min-width: 761px) {
+  .pulse-rows .pulse-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(200px, 26%);
+    column-gap: 40px;
+    align-items: start;
+  }
+
+  .pulse-rows .pulse-top {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    margin-bottom: 8px;
+  }
+
+  .pulse-rows .pulse-copy {
+    grid-column: 1;
+  }
+
+  .pulse-rows .pulse-meta {
+    grid-column: 2;
+    grid-row: 2;
+    flex-direction: column;
+    align-items: flex-start;
+    margin-top: 0;
+    padding-top: 2px;
+  }
+}
+
+.pulse-rows .pulse-cleared-run .pulse-headline {
+  margin: 0;
+  color: var(--ink-2);
+}
+
+.pulse-cleared-details {
+  margin-top: 8px;
+  font-size: 0.9375rem;
+}
+
+.pulse-cleared-details summary {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--navy-ink);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.pulse-cleared-details ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+}
+
+.pulse-cleared-details a {
+  color: var(--ink-2);
+}

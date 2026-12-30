@@ -50,7 +50,11 @@ test('HomePage omits the Projects ledger and MissionsPage renders separate intak
   assert.match(missionsSrc, /splitActiveAndProposalProjects/);
   assert.match(missionsSrc, /id="proposals"/);
   assert.match(missionsSrc, /Open leads/);
-  assert.match(missionsSrc, /\(m\.methodology_code \|\| m\.status !== 'needs_data'\)/);
+  // Project cards no longer show a work-type badge at all, so no bogus "Budget check" can appear.
+  const cardSrc = missionsSrc.slice(missionsSrc.indexOf('const renderProject'), missionsSrc.indexOf('const resultCount'));
+  assert.ok(cardSrc.length > 0, 'renderProject must exist');
+  assert.doesNotMatch(cardSrc, /getWorkTypeTag/);
+  assert.doesNotMatch(cardSrc, /projectCodeFor/);
   assert.match(missionsSrc, /Verified extraction \(JSON\)/);
 });
 
@@ -58,4 +62,12 @@ test('R1 document reading tasks display AI document read work badge', () => {
   const tag = tags.getWorkTypeTag('extract_data', 'R1');
   assert.equal(tag.label, 'AI document read');
   assert.equal(tag.id, 'ai_document_read');
+});
+
+test('Recurring projects show status, not a percentage, and finished one-time audits group as Completed', () => {
+  const missionsSrc = fs.readFileSync(path.join(webDir, 'src/pages/MissionsPage.tsx'), 'utf8');
+  assert.match(missionsSrc, /isRecurring\(m\) \? \(\s*<RecurringStatus/);
+  assert.match(missionsSrc, /'Up to date'/);
+  assert.match(missionsSrc, /Completed\s*<\/h2>/);
+  assert.match(missionsSrc, /<h1>Projects<\/h1>/);
 });

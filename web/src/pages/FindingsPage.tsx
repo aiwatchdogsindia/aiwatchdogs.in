@@ -1,15 +1,15 @@
-import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Search, SlidersHorizontal, ThumbsUp, X } from 'lucide-react';
+import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Search, SlidersHorizontal, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { FindingsCalendar, formatDay, isValidCalendarDate } from '../components/FindingsCalendar';
-import { VoteButtons } from '../components/VoteButtons';
 import { isRecordsView } from '../lib/reports';
-import { FINDING_FILTER_OPTIONS, getFindingDisplayTag } from '../lib/tags';
+import { FINDING_FILTER_OPTIONS, FINDING_TAGS, getFindingDisplayTag } from '../lib/tags';
 import { Link, useRouter } from '../router';
 import type { FindingItem, MissionItem } from '../types';
 import {
   SLUG_PROJECT_CODES,
   formatRelativeTime,
+  isClearedStatus,
   isOfficialGovUrl,
   isProposalMission,
   projectCodeFor,
@@ -24,17 +24,16 @@ interface FindingsPageProps {
 }
 
 const PAGE_SIZE = 30;
-/** How many of the most upvoted findings lead the default view. */
+/** How many of the latest verified findings lead the default view. */
 const FEATURED_COUNT = 3;
 
-type SortKey = 'latest' | 'oldest' | 'most_read' | 'largest' | 'top';
+type SortKey = 'latest' | 'oldest' | 'most_read' | 'largest';
 
 const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
   { value: 'latest', label: 'Latest' },
   { value: 'oldest', label: 'Oldest' },
   { value: 'most_read', label: 'Most read' },
   { value: 'largest', label: 'Largest amount' },
-  { value: 'top', label: 'Most upvoted' },
 ];
 
 const MAX_SEARCH_LENGTH = 120;
@@ -163,7 +162,7 @@ const ACTIVE_REVIEW_STATUSES = new Set([
   'under_review',
 ]);
 
-const VALID_SORT_KEYS = new Set<SortKey>(['latest', 'oldest', 'most_read', 'largest', 'top']);
+const VALID_SORT_KEYS = new Set<SortKey>(['latest', 'oldest', 'most_read', 'largest']);
 
 function parseValidDateParam(qs: string): string {
   const d = new URLSearchParams(qs).get('date') || '';
@@ -197,6 +196,91 @@ function parsePageParam(qs: string): number {
   return Number.isInteger(raw) && raw >= 1 ? raw - 1 : 0;
 }
 
+/** Shorten long SHA-256 hashes in stored text so a summary reads as a sentence. */
+export function shortenHashes(text: string): string {
+  return text.replace(/\b[0-9a-f]{64}\b/gi, (hash) => `${hash.slice(0, 8)}…`);
+}
+
+/** Drop the record-type prefix that the status tag already shows. */
+export function plainHeadline(text: string): string {
+  const stripped = text.replace(/^(public record (variance|observation|anomaly)|cleared audit)\s*:\s*/i, '');
+  return stripped ? stripped.charAt(0).toUpperCase() + stripped.slice(1) : text;
+}
+
+type RecordRow =
+  | { kind: 'one'; finding: FindingItem }
+  | { kind: 'cleared'; findings: FindingItem[] };
+
+/** Runs of 3+ cleared checks from the same source read as one row, so findings stand out. */
+export function groupClearedRuns(findings: FindingItem[], minRun = 3): RecordRow[] {
+  const rows: RecordRow[] = [];
+  let run: FindingItem[] = [];
+  const flush = () => {
+    if (run.length >= minRun) rows.push({ kind: 'cleared', findings: run });
+    else run.forEach((f) => rows.push({ kind: 'one', finding: f }));
+    run = [];
+  };
+  for (const f of findings) {
+    const cleared = isClearedStatus(f.status);
+    if (cleared && (run.length === 0 || (run[0].entity_name || '') === (f.entity_name || ''))) {
+      run.push(f);
+      continue;
+    }
+    flush();
+    if (cleared) run.push(f);
+    else rows.push({ kind: 'one', finding: f });
+  }
+  flush();
+  return rows;
+}
+
+function ClearedRun({
+  findings,
+  onSelect,
+}: {
+  findings: FindingItem[];
+  onSelect: (id: string | number) => void;
+}) {
+  const entity = shortEntity(findings[0].entity_name || '');
+  return (
+    <li className="pulse-item pulse-cleared-run">
+      <div className="pulse-top">
+        <span className={`pulse-status ${FINDING_TAGS.cleared.badgeClass}`} title={FINDING_TAGS.cleared.description}>
+          {FINDING_TAGS.cleared.label}
+        </span>
+        <span className="pulse-when">{formatRelativeTime(findings[0].verified_at || findings[0].created_at)}</span>
+      </div>
+      <div className="pulse-copy">
+        <p className="pulse-headline">
+          {findings.length.toLocaleString('en-IN')} records checked, nothing flagged
+        </p>
+        <details className="pulse-cleared-details">
+          <summary>Show the {findings.length.toLocaleString('en-IN')} records</summary>
+          <ul>
+            {findings.map((f) => (
+              <li key={f.id}>
+                <a
+                  href={`/findings/${encodeURIComponent(String(f.id))}`}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                    e.preventDefault();
+                    onSelect(f.id);
+                  }}
+                >
+                  {plainHeadline(f.headline || clip(f.title, 140))}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </details>
+      </div>
+      <div className="pulse-meta">{entity && <span className="pulse-entity">{entity}</span>}</div>
+    </li>
+  );
+}
+
+export const CLEARED_BRIEF = 'Checked against the published record. Nothing was flagged.';
+
 function PulseItem({
   finding,
   onSelect,
@@ -206,9 +290,12 @@ function PulseItem({
 }) {
   const withheld = Boolean(finding.quarantined || finding.status === 'quarantined');
   // Older API responses carry no headline or brief, so fall back to the stored text.
-  const headline = finding.headline || clip(finding.title, 140);
-  const brief = finding.brief || (withheld ? '' : clip(finding.summary, 220));
+  const headline = plainHeadline(finding.headline || clip(finding.title, 140));
   const status = getFindingDisplayTag(finding);
+  // Cleared checks carry machine notes (hashes, rule codes), so give them one plain line.
+  const brief = isClearedStatus(finding.status)
+    ? CLEARED_BRIEF
+    : shortenHashes(finding.brief || (withheld ? '' : clip(finding.summary, 220)));
   const entity = withheld ? '' : shortEntity(finding.entity_name || '');
   const source = withheld ? undefined : safeExternalUrl(finding.source_url || '');
   const sourceIsOfficial = Boolean(
@@ -268,14 +355,6 @@ function PulseItem({
             {sourceLabel} <ArrowUpRight size={14} aria-hidden="true" />
           </a>
         )}
-      </div>
-      <div className="pulse-votes">
-        <VoteButtons
-          findingId={finding.id}
-          upvotes={finding.upvotes}
-          downvotes={finding.downvotes}
-          disabled={withheld}
-        />
       </div>
     </li>
   );
@@ -427,7 +506,7 @@ export function FindingsPage({
     [syncUrlParams],
   );
 
-  // The default view (no filter, search, day or chosen order) leads with the most upvoted findings.
+  // The default view (no filter, search, day or chosen order) leads with the latest verified findings.
   const defaultView = !status && !topic && !debouncedSearch && !day && sort === 'latest';
 
   useEffect(() => {
@@ -436,7 +515,7 @@ export function FindingsPage({
     const controller = new AbortController();
     api
       .getFindings(
-        { sort: 'top', min_score: 1, limit: FEATURED_COUNT },
+        { status: 'verified', sort: 'latest', limit: FEATURED_COUNT },
         { signal: controller.signal },
       )
       .then((res) => {
@@ -707,8 +786,7 @@ export function FindingsPage({
       {defaultView && !search.trim() && page === 0 && featured.length > 0 && (
         <section className="pulse-featured" aria-labelledby="pulse-featured-title">
           <h2 className="pulse-featured-title" id="pulse-featured-title">
-            <ThumbsUp size={15} aria-hidden="true" />
-            Most upvoted
+            Latest verified findings
           </h2>
           <ul className="pulse-list">
             {featured.map((f) => (
@@ -779,10 +857,14 @@ export function FindingsPage({
 
       {!error && findings.length > 0 && (
         /* Laid out row by row in the chosen order. */
-        <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
-          {findings.map((f) => (
-            <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />
-          ))}
+        <ul className={loading ? 'pulse-list pulse-rows is-loading' : 'pulse-list pulse-rows'}>
+          {groupClearedRuns(findings).map((row) =>
+            row.kind === 'one' ? (
+              <PulseItem key={row.finding.id} finding={row.finding} onSelect={onSelectFinding} />
+            ) : (
+              <ClearedRun key={`run-${row.findings[0].id}`} findings={row.findings} onSelect={onSelectFinding} />
+            ),
+          )}
         </ul>
       )}
 

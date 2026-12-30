@@ -34,16 +34,76 @@ function shortProject(title: string, slug: string): string {
   return (title || slug).split(':')[0].trim();
 }
 
-/** Lead with what tells leads apart: many titles share a long "Category (kind):" prefix. */
-function headlineOf(title: string): string {
-  const clean = (title || '').replace(/\s+/g, ' ').trim();
-  const cut = clean.indexOf(': ');
-  return cut >= 20 && clean.length - cut > 12 ? clean.slice(cut + 2) : clean;
+/** Tidy stored separators: "A||B" joins offices, "(State:X, FY)" is a machine tag. */
+export function tidyText(text: string): string {
+  return (text || '')
+    .replace(/\s*\|\|\s*/g, ', ')
+    .replace(/\(State:\s*/g, '(')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-/** A reason reads better without raw URLs in it; the source link sits in the meta line. */
-function plainReason(text: string): string {
-  return (text || '').replace(/https?:\/\/\S+/g, 'the official source');
+/** Sentence case for a phrase written in Title Case, keeping acronyms such as UP or CAG. */
+function sentenceCase(text: string): string {
+  return text.replace(/(^|[\s-])([A-Z])([a-z]+)/g, (m, sp, first, rest, offset) =>
+    offset === 0 ? m : `${sp}${first.toLowerCase()}${rest}`,
+  );
+}
+
+/** Lead with what tells leads apart: many titles share a long "Category (kind):" prefix. */
+export function headlineOf(title: string): string {
+  const clean = tidyText(title);
+  const cut = clean.indexOf(': ');
+  const body = cut >= 20 && clean.length - cut > 12 ? clean.slice(cut + 2) : clean;
+  // "Repeat-Winner Concentration (8 awards) — Office" → sentence case before the dash only.
+  const dash = body.indexOf(' — ');
+  return dash > 0 ? `${sentenceCase(body.slice(0, dash))}${body.slice(dash)}` : body;
+}
+
+/** Why the lead ended, in plain words; the stored detail is the original claim, not a reason. */
+export function plainReason(entry: Pick<GraveyardEntry, 'cause'>): string {
+  switch (entry.cause) {
+    case 'peer_dispute':
+      return 'Independent checks disagreed, so this lead was set aside.';
+    case 'false_positive':
+      return 'A later check showed the records did not support this lead.';
+    case 'editorial_retraction':
+      return 'An editor retracted this lead after review.';
+    case 'withdrawn_review':
+      return 'Taken down while it is checked again.';
+    default:
+      return 'This lead was set aside.';
+  }
+}
+
+/** Where and when, from the record's own fields. */
+function placeOf(entry: GraveyardEntry): string {
+  return [tidyText(entry.jurisdiction).replace(/^(State|UT):\s*/i, ''), entry.fiscal_year]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+/** The same pattern lead is often filed once per tender; show those as one row. */
+export interface GraveGroup {
+  entry: GraveyardEntry;
+  count: number;
+}
+
+export function groupRepeats(entries: GraveyardEntry[]): GraveGroup[] {
+  const groups: GraveGroup[] = [];
+  const index = new Map<string, GraveGroup>();
+  for (const entry of entries) {
+    const key = `${entry.cause}|${entry.mission_slug}|${tidyText(entry.title)}`;
+    const existing = index.get(key);
+    if (existing) {
+      existing.count += 1;
+      continue;
+    }
+    const group = { entry, count: 1 };
+    index.set(key, group);
+    groups.push(group);
+  }
+  return groups;
 }
 
 function causeTag(entry: GraveyardEntry) {
@@ -51,7 +111,15 @@ function causeTag(entry: GraveyardEntry) {
 }
 
 /** One retired lead: what it claimed, why it ended, and where the evidence is. */
-function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: string) => void }) {
+function GraveItem({
+  entry,
+  count,
+  onSelect,
+}: {
+  entry: GraveyardEntry;
+  count: number;
+  onSelect: (id: string) => void;
+}) {
   const evidence = safeExternalUrl(entry.source_evidence_url);
   const tag = causeTag(entry);
   return (
@@ -71,10 +139,14 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
           onSelect(entry.id);
         }}
       >
-        {clip(headlineOf(entry.title), 90)}
+        {clip(headlineOf(entry.title), 110)}
       </a>
-      {entry.cause_detail && <p className="pulse-brief">{clip(plainReason(entry.cause_detail), 160)}</p>}
+      <p className="pulse-brief">
+        {plainReason(entry)}
+        {count > 1 ? ` The same lead was filed for ${count.toLocaleString('en-IN')} tenders; this shows the latest.` : ''}
+      </p>
       <div className="pulse-meta">
+        {placeOf(entry) && <span>{placeOf(entry)}</span>}
         <Link to={`/projects/${encodeURIComponent(entry.mission_slug)}`} className="pulse-entity">
           {shortProject(entry.project_title, entry.mission_slug)}
         </Link>
@@ -86,6 +158,20 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
       </div>
     </li>
   );
+}
+
+/** Say what the total counts, so it can be read against the totals on other pages. */
+export function countSummary(total: number, counts: Record<string, number>): string {
+  const n = (k: string) => counts[k] ?? 0;
+  const parts = [
+    [n('peer_dispute'), 'disputed'],
+    [n('editorial_retraction') + n('false_positive'), 'retracted'],
+    [n('withdrawn_review'), 'taken down for another check'],
+  ]
+    .filter(([c]) => (c as number) > 0)
+    .map(([c, label]) => `${(c as number).toLocaleString('en-IN')} ${label}`);
+  const head = `${total.toLocaleString('en-IN')} lead${total === 1 ? '' : 's'} set aside`;
+  return parts.length > 0 ? `${head}: ${parts.join(', ')}` : head;
 }
 
 const VALID_CAUSE_KEYS = new Set<string>([
@@ -154,6 +240,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   const [entries, setEntries] = useState<GraveyardEntry[]>([]);
   const [projects, setProjects] = useState<Array<{ slug: string; title: string }>>([]);
   const [total, setTotal] = useState(0);
+  const [counts, setCounts] = useState<Record<string, number>>({});
   const [hasMore, setHasMore] = useState(false);
   const [nextOffset, setNextOffset] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -200,6 +287,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           setEntries(merged);
           setNextOffset(merged.length);
           setTotal(res.total);
+          setCounts(res.counts_by_cause || {});
           setHasMore(merged.length < res.total);
           if (res.projects.length > 0) setProjects(res.projects);
           return;
@@ -212,6 +300,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           return fresh.length > 0 ? [...prev, ...fresh] : prev;
         });
         setTotal(res.total);
+        setCounts(res.counts_by_cause || {});
         setHasMore(Boolean(res.has_more) && (!append || res.entries.length > 0));
         if (res.projects.length > 0) setProjects(res.projects);
       } catch (err) {
@@ -313,7 +402,9 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           ? 'Loading…'
           : error
             ? 'Results unavailable'
-            : `${total.toLocaleString('en-IN')} retired lead${total === 1 ? '' : 's'}${filtered ? ' match' : ''}`}
+            : filtered
+              ? `${total.toLocaleString('en-IN')} lead${total === 1 ? '' : 's'} match`
+              : countSummary(total, counts)}
       </p>
 
       {error && (
@@ -342,8 +433,8 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
 
       {!error && entries.length > 0 && (
         <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
-          {entries.map((entry) => (
-            <GraveItem key={entry.id} entry={entry} onSelect={onSelectFinding} />
+          {groupRepeats(entries).map(({ entry, count }) => (
+            <GraveItem key={entry.id} entry={entry} count={count} onSelect={onSelectFinding} />
           ))}
         </ul>
       )}
