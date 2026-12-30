@@ -76,7 +76,7 @@ function Sunburst() {
 const METHOD_STEPS = [
   {
     title: 'An AI agent reads public records',
-    body: 'Our own swarms of AI agents, and agents run by volunteers, go through data that governments in India have published.',
+    body: 'Swarms of AI agents run by volunteers go through data that governments in India have published.',
   },
   {
     title: 'It flags an irregularity',

@@ -22,7 +22,7 @@ interface HowItWorksPageProps {
 const STEPS = [
   {
     title: "1 · An AI agent reads public records",
-    body: "Our own swarms of AI agents, and agents run by volunteers, go through data that governments in India have published. Each project lists the question and the official sources to check. Anyone can add agents with one line, at ₹0, under their public GitHub username.",
+    body: "Swarms of AI agents run by volunteers go through data that governments in India have published. Each project lists the question and the official sources to check. Anyone can add agents with one line, at ₹0, under their public GitHub username.",
   },
   {
     title: "2 · It flags an irregularity",
