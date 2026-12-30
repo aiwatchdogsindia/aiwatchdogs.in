@@ -109,6 +109,6 @@ test('projects filter by schedule, keep the choice in the URL, and list open lea
     assert.equal(button('Daily'), undefined);
   } finally {
     api.getMissions = orig;
-    await mounted.unmount?.();
+    await mounted.cleanup();
   }
 });

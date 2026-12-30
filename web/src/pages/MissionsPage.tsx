@@ -32,7 +32,6 @@ import {
   buildAuditPrompt,
   formatSeconds,
   formatTokens,
-  isAutoListedMission,
   isProposalMission,
   nextProjectCode,
   pillarLabel,
@@ -157,36 +156,6 @@ function webMcpFieldAttrs(toolparamdescription: string): Record<string, string> 
   return { toolparamdescription };
 }
 
-export type ListingSourceFilter = 'all' | 'manual' | 'auto';
-
-const SOURCE_FILTER_OPTIONS: ReadonlyArray<{
-  id: ListingSourceFilter;
-  label: string;
-  title: string;
-}> = [
-  {
-    id: 'all',
-    label: 'All',
-    title: 'Show all audit projects',
-  },
-  {
-    id: 'manual',
-    label: 'Manually listed',
-    title: 'Show manually curated and community-submitted projects',
-  },
-  {
-    id: 'auto',
-    label: 'Auto-listed',
-    title: 'Show projects auto-enlisted from live Union and State government feeds',
-  },
-];
-
-export function parseListingSourceParam(search: string): ListingSourceFilter {
-  const raw = (new URLSearchParams(search).get('source') || '').trim().toLowerCase();
-  if (raw === 'manual' || raw === 'auto') return raw;
-  return 'all';
-}
-
 interface MissionsPageProps {
   slug?: string;
   initialMissions?: MissionItem[];
@@ -205,9 +174,6 @@ export function MissionsPage({
   const [missions, setMissions] = useState<MissionItem[]>([]);
   const [detail, setDetail] = useState<MissionItem | null>(null);
   const [resolvedForSlug, setResolvedForSlug] = useState<string | null>(null);
-  const [sourceFilter, setSourceFilter] = useState<ListingSourceFilter>(() =>
-    parseListingSourceParam(search),
-  );
   const [scheduleFilter, setScheduleFilter] = useState<ScheduleFilter>(() =>
     parseScheduleParam(search),
   );
@@ -227,19 +193,19 @@ export function MissionsPage({
     if (slug) return;
     if (search !== prevSearchRef.current) {
       prevSearchRef.current = search;
-      setSourceFilter(parseListingSourceParam(search));
       setScheduleFilter(parseScheduleParam(search));
     }
   }, [slug, search]);
 
-  const setListParam = useCallback(
-    (key: 'source' | 'schedule', value: string) => {
+  const handleSelectSchedule = useCallback(
+    (next: ScheduleFilter) => {
+      setScheduleFilter(next);
       if (slug) return;
       const sp = new URLSearchParams(search);
-      if (value === 'all') {
-        sp.delete(key);
+      if (next === 'all') {
+        sp.delete('schedule');
       } else {
-        sp.set(key, value);
+        sp.set('schedule', next);
       }
       const nextQs = sp.toString();
       const nextSearch = nextQs ? `?${nextQs}` : '';
@@ -252,22 +218,6 @@ export function MissionsPage({
       }
     },
     [slug, search, pathname, hash, navigate],
-  );
-
-  const handleSelectSource = useCallback(
-    (nextSource: ListingSourceFilter) => {
-      setSourceFilter(nextSource);
-      setListParam('source', nextSource);
-    },
-    [setListParam],
-  );
-
-  const handleSelectSchedule = useCallback(
-    (next: ScheduleFilter) => {
-      setScheduleFilter(next);
-      setListParam('schedule', next);
-    },
-    [setListParam],
   );
 
   useEffect(() => {
@@ -966,23 +916,10 @@ export function MissionsPage({
   // PROJECTS INDEX VIEW (/projects)
   // =========================================================================
   const orderedMissions = sortProjectsDescending(missions);
-  const autoMissions = orderedMissions.filter(isAutoListedMission);
-  const manualMissions = orderedMissions.filter((m) => !isAutoListedMission(m));
-  const sourceCounts: Record<ListingSourceFilter, number> = {
-    all: orderedMissions.length,
-    manual: manualMissions.length,
-    auto: autoMissions.length,
-  };
-  const showSourceCounts = (!loading && !error) || orderedMissions.length > 0;
-  const listedMissions =
-    sourceFilter === 'all'
-      ? orderedMissions
-      : sourceFilter === 'auto'
-        ? autoMissions
-        : manualMissions;
+  const showScheduleCounts = (!loading && !error) || orderedMissions.length > 0;
   const countSchedule = (filter: ScheduleFilter) =>
-    listedMissions.filter((m) => matchesSchedule(m, filter)).length;
-  const sourceFilteredMissions = listedMissions.filter((m) => matchesSchedule(m, scheduleFilter));
+    orderedMissions.filter((m) => matchesSchedule(m, filter)).length;
+  const scheduledMissions = orderedMissions.filter((m) => matchesSchedule(m, scheduleFilter));
   const scheduleOptions: Array<{ id: ScheduleFilter; label: string }> = [
     { id: 'all', label: 'All' },
     { id: 'recurring', label: 'Recurring' },
@@ -990,9 +927,9 @@ export function MissionsPage({
   ];
   const showFrequencies = scheduleFilter !== 'all' && scheduleFilter !== 'one_time';
   const { active: activeMissions, proposals: proposalMissions } =
-    splitActiveAndProposalProjects(sourceFilteredMissions);
+    splitActiveAndProposalProjects(scheduledMissions);
   const nextCode = nextProjectCode(orderedMissions);
-  const pillars = ['all', ...Array.from(new Set(sourceFilteredMissions.map((m) => m.pillar)))];
+  const pillars = ['all', ...Array.from(new Set(scheduledMissions.map((m) => m.pillar)))];
   const effectivePillarFilter = pillars.includes(pillarFilter) ? pillarFilter : 'all';
   const query = projectSearch.trim().toLowerCase();
   const matchesProject = (mission: MissionItem) => {
@@ -1009,8 +946,7 @@ export function MissionsPage({
   const filtering = Boolean(
     query || effectivePillarFilter !== 'all' || scheduleFilter !== 'all',
   );
-  const showEnlistRow = sourceFilter !== 'auto' && !filtering;
-  const showAutoEmptyState = !loading && !error && sourceFilter === 'auto' && autoMissions.length === 0;
+  const showEnlistRow = !filtering;
 
   return (
     <div>
@@ -1039,95 +975,42 @@ export function MissionsPage({
           </div>
         </div>
 
-        <div className="project-schedule-controls" role="group" aria-label="Filter projects by schedule">
-          {scheduleOptions.map((opt) => {
-            const selected =
-              opt.id === scheduleFilter || (opt.id === 'recurring' && showFrequencies);
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={selected}
-                className={`btn btn-sm ${selected ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => handleSelectSchedule(opt.id)}
-              >
-                {opt.label}
-                {showSourceCounts && (
-                  <span className="project-schedule-count tabular">{countSchedule(opt.id)}</span>
-                )}
-              </button>
-            );
-          })}
-          {showFrequencies && (
-            <div className="project-frequency-row">
-              {RECURRING_FREQUENCIES.map((f) => (
-                <button
-                  key={f}
-                  type="button"
-                  aria-pressed={scheduleFilter === f}
-                  className={`btn btn-xs ${scheduleFilter === f ? 'btn-primary' : 'btn-ghost'}`}
-                  onClick={() => handleSelectSchedule(scheduleFilter === f ? 'recurring' : f)}
-                >
-                  {FREQUENCY_LABELS[f]}
-                  <span className="project-schedule-count tabular">{countSchedule(f)}</span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="project-source-controls">
-          <div
-            className="segmented project-source-toggle"
-            role="tablist"
-            aria-label="Filter projects by listing source"
-          >
-            {SOURCE_FILTER_OPTIONS.map((opt, tabIdx) => {
-              const isSelected = sourceFilter === opt.id;
+        <div className="project-list-controls">
+          <div className="project-schedule-controls" role="group" aria-label="Filter projects by schedule">
+            {scheduleOptions.map((opt) => {
+              const selected =
+                opt.id === scheduleFilter || (opt.id === 'recurring' && showFrequencies);
               return (
                 <button
                   key={opt.id}
-                  id={`projects-source-tab-${opt.id}`}
                   type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  aria-controls="projects-index-tabpanel"
-                  tabIndex={isSelected ? 0 : -1}
-                  title={opt.title}
-                  className={`segmented-btn${isSelected ? ' active' : ''}`}
-                  onClick={() => handleSelectSource(opt.id)}
-                  onKeyDown={(e) => {
-                    let nextIdx: number | null = null;
-                    if (e.key === 'ArrowRight') {
-                      nextIdx = (tabIdx + 1) % SOURCE_FILTER_OPTIONS.length;
-                    } else if (e.key === 'ArrowLeft') {
-                      nextIdx =
-                        (tabIdx - 1 + SOURCE_FILTER_OPTIONS.length) %
-                        SOURCE_FILTER_OPTIONS.length;
-                    } else if (e.key === 'Home') {
-                      nextIdx = 0;
-                    } else if (e.key === 'End') {
-                      nextIdx = SOURCE_FILTER_OPTIONS.length - 1;
-                    }
-                    if (nextIdx === null) return;
-                    e.preventDefault();
-                    handleSelectSource(SOURCE_FILTER_OPTIONS[nextIdx].id);
-                    const siblings =
-                      e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
-                        '[role="tab"]',
-                      );
-                    siblings?.[nextIdx]?.focus();
-                  }}
+                  aria-pressed={selected}
+                  className={`btn btn-sm ${selected ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => handleSelectSchedule(opt.id)}
                 >
-                  <span>{opt.label}</span>
-                  {showSourceCounts ? (
-                    <span className="project-source-count tabular">
-                      {sourceCounts[opt.id].toLocaleString('en-IN')}
-                    </span>
-                  ) : null}
+                  {opt.label}
+                  {showScheduleCounts && (
+                    <span className="project-schedule-count tabular">{countSchedule(opt.id)}</span>
+                  )}
                 </button>
               );
             })}
+            {showFrequencies && (
+              <div className="project-frequency-row">
+                {RECURRING_FREQUENCIES.map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    aria-pressed={scheduleFilter === f}
+                    className={`btn btn-xs ${scheduleFilter === f ? 'btn-primary' : 'btn-ghost'}`}
+                    onClick={() => handleSelectSchedule(scheduleFilter === f ? 'recurring' : f)}
+                  >
+                    {FREQUENCY_LABELS[f]}
+                    <span className="project-schedule-count tabular">{countSchedule(f)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
           <label className="pulse-search project-search">
             <Search size={17} aria-hidden="true" />
@@ -1155,11 +1038,7 @@ export function MissionsPage({
           )}
         </div>
 
-        <div
-          id="projects-index-tabpanel"
-          role="tabpanel"
-          aria-labelledby={`projects-source-tab-${sourceFilter}`}
-        >
+        <div>
         {pillars.length > 2 && (
           <div className="filter-bar project-pillar-filter" role="group" aria-label="Filter projects by area">
             {pillars.map((p) => (
@@ -1176,7 +1055,7 @@ export function MissionsPage({
           </div>
         )}
 
-        {!loading && !error && !showAutoEmptyState && filtering && (
+        {!loading && !error && filtering && (
           <div className="pulse-summary">
             <p className="pulse-count" role="status">
               {resultCount === 0 ? 'No matching projects' : `${resultCount} project${resultCount === 1 ? '' : 's'}`}
@@ -1284,15 +1163,7 @@ export function MissionsPage({
           </div>
         )}
 
-        {showAutoEmptyState ? (
-          <div className="state-banner project-empty-state" role="status">
-            <p className="project-empty-state-title">No auto-listed projects yet</p>
-            <p className="project-empty-state-copy">
-              Live Union and State government feeds automatically enlist new audit projects here as
-              soon as the first feed scan populates auditable releases.
-            </p>
-          </div>
-        ) : showEnlistRow || (!loading && !error && visible.length > 0) ? (
+        {showEnlistRow || (!loading && !error && visible.length > 0) ? (
           <div className="project-index-list">
             {showEnlistRow && (
               <ListProjectRow nextCode={!loading && !error ? nextCode : undefined} variant="paper" buttonLabel="Copy listing prompt" />

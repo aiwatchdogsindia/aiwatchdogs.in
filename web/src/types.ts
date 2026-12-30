@@ -1539,7 +1539,7 @@ export interface MissionItem {
   is_demo_sample?: boolean;
   status: string;
   priority?: number;
-  /** Whether the project was manually listed or auto-enlisted from a live government feed (omitted defaults to 'manual'). */
+  /** Where the hub got the project: a project file ('manual', the default) or a release feed. Not shown to visitors. */
   listing_source?: ProjectListingSource;
   /** How often the audit is worth repeating. Missing on older listings. */
   audit_frequency?: AuditFrequency;
