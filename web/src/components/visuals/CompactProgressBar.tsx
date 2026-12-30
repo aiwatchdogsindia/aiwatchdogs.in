@@ -59,6 +59,13 @@ export function CompactProgressBar({
 
   const recurring = isRecurringAudit({ audit_frequency: auditFrequency });
   const recurringCaughtUp = recurring && !progress.hasIncompleteWork;
+  // A recurring audit never finishes, so say what is waiting instead of a percentage.
+  const recurringWaiting = safeClaimed + openCount;
+  const recurringState = recurringCaughtUp
+    ? 'Up to date'
+    : recurringWaiting > 0
+      ? `${recurringWaiting.toLocaleString('en-IN')} new record${recurringWaiting === 1 ? '' : 's'} to check`
+      : `${progress.reviewsRemaining.toLocaleString('en-IN')} check${progress.reviewsRemaining === 1 ? '' : 's'} in review`;
   const freqWord =
     auditFrequency && auditFrequency !== 'one_time'
       ? FREQUENCY_LABELS[auditFrequency].toLowerCase()
@@ -91,7 +98,7 @@ export function CompactProgressBar({
   }
 
   const tooltipContent = (() => {
-    if (recurringCaughtUp && hovered === 'ring') {
+    if (recurring && hovered === 'ring') {
       return `Ongoing ${freqWord} audit — ${safeDone.toLocaleString('en-IN')} ${safeDone === 1 ? 'check' : 'checks'} completed so far. New tasks are added as records update.`;
     }
     if (hovered === 'completed') {
@@ -123,7 +130,7 @@ export function CompactProgressBar({
         }
       } else {
         parts.push(
-          `${safeDone.toLocaleString('en-IN')} / ${safeTotal.toLocaleString('en-IN')} · ${displayPct} ${recurring ? 'this cycle' : TASK_TAGS.done.label}`,
+          `${safeDone.toLocaleString('en-IN')} / ${safeTotal.toLocaleString('en-IN')} · ${displayPct} ${recurring ? 'tasks so far' : TASK_TAGS.done.label}`,
         );
       }
       if (safeClaimed > 0) {
@@ -159,13 +166,13 @@ export function CompactProgressBar({
       ) : null}
 
       <div className="pv-compact-top">
-        {recurringCaughtUp ? (
+        {recurring ? (
           <span
-            className="pv-compact-ring-pill pv-compact-ring-pill--ongoing"
+            className={`pv-compact-ring-pill pv-compact-ring-pill--ongoing${recurringCaughtUp ? '' : ' is-waiting'}`}
             tabIndex={0}
             role="note"
             aria-describedby={tooltipContent && hovered === 'ring' ? tooltipId : undefined}
-            aria-label={`Up to date — ongoing ${freqWord} audit (${safeDone} ${safeDone === 1 ? 'check' : 'checks'} completed so far)`}
+            aria-label={`${recurringState} — ongoing ${freqWord} audit (${safeDone} ${safeDone === 1 ? 'check' : 'checks'} completed so far)`}
             onMouseEnter={() => setHovered('ring')}
             onFocus={() => setHovered('ring')}
             onBlur={() => setHovered(null)}
@@ -174,7 +181,7 @@ export function CompactProgressBar({
             }}
           >
             <RefreshCw size={13} className="pv-ongoing-icon" aria-hidden="true" />
-            <span className="pv-compact-pct">Up to date</span>
+            <span className="pv-compact-pct">{recurringState}</span>
           </span>
         ) : (
           <span
@@ -184,8 +191,8 @@ export function CompactProgressBar({
             aria-describedby={tooltipContent && hovered === 'ring' ? tooltipId : undefined}
             aria-label={
               progress.hasReviewPhase
-                ? `${displayPct} ${recurring ? 'of current cycle' : TASK_TAGS.done.label} (${safeDone} of ${safeTotal} tasks, ${progress.reviewsDone} of ${progress.reviewsRequired} independent reviews)`
-                : `${displayPct} ${recurring ? 'of current cycle' : TASK_TAGS.done.label} (${safeDone} of ${safeTotal})`
+                ? `${displayPct} ${recurring ? 'of tasks so far' : TASK_TAGS.done.label} (${safeDone} of ${safeTotal} tasks, ${progress.reviewsDone} of ${progress.reviewsRequired} independent reviews)`
+                : `${displayPct} ${recurring ? 'of tasks so far' : TASK_TAGS.done.label} (${safeDone} of ${safeTotal})`
             }
             onMouseEnter={() => setHovered('ring')}
             onFocus={() => setHovered('ring')}
@@ -244,13 +251,9 @@ export function CompactProgressBar({
         <span className="pv-compact-meta tabular">
           {label ? (
             label
-          ) : recurringCaughtUp ? (
-            <>
-              <strong>{safeDone.toLocaleString('en-IN')}</strong> {safeDone === 1 ? 'check' : 'checks'} done
-            </>
           ) : recurring ? (
             <>
-              <strong>{safeDone.toLocaleString('en-IN')}</strong>/{safeTotal.toLocaleString('en-IN')} this cycle
+              <strong>{safeDone.toLocaleString('en-IN')}</strong> {safeDone === 1 ? 'check' : 'checks'} done
             </>
           ) : (
             <>
@@ -271,7 +274,7 @@ export function CompactProgressBar({
         ) : null}
       </div>
 
-      {recurringCaughtUp ? (
+      {recurring ? (
         <div className="pv-compact-ongoing-note">
           Ongoing {freqWord} audit — new checks arrive as public records update
         </div>
@@ -279,7 +282,7 @@ export function CompactProgressBar({
         <div
           className="pv-compact-track"
           role="group"
-          aria-label={`Progress breakdown: ${displayPct} ${recurring ? 'of current cycle' : TASK_TAGS.done.label}${reviewRemainingPct > 0 ? `, ${fmtPct(reviewRemainingPct)} ${FINDING_TAGS.in_review.label}` : ''}${claimedPct > 0 ? `, ${fmtPct(claimedPct)} ${TASK_TAGS.in_progress.label}` : ''}${openPct > 0 ? `, ${fmtPct(openPct)} ${TASK_TAGS.open.label}` : ''}`}
+          aria-label={`Progress breakdown: ${displayPct} ${recurring ? 'of tasks so far' : TASK_TAGS.done.label}${reviewRemainingPct > 0 ? `, ${fmtPct(reviewRemainingPct)} ${FINDING_TAGS.in_review.label}` : ''}${claimedPct > 0 ? `, ${fmtPct(claimedPct)} ${TASK_TAGS.in_progress.label}` : ''}${openPct > 0 ? `, ${fmtPct(openPct)} ${TASK_TAGS.open.label}` : ''}`}
         >
           {donePct > 0 ? (
             <span

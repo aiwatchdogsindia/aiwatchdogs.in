@@ -360,7 +360,7 @@ export function ProjectProgressWidget({
         {/* LEFT: Interactive SVG Donut */}
         <div className="pv-donut-panel">
           <div className="pv-panel-head">
-            <span className="kicker">{recurring ? 'Current cycle' : 'Completion breakdown'}</span>
+            <span className="kicker">{recurring ? 'Work so far' : 'Completion breakdown'}</span>
             <span className="pv-count-pill tabular">
               {recurringCaughtUp
                 ? `${counts.completed.toLocaleString('en-IN')} checked`
@@ -398,7 +398,7 @@ export function ProjectProgressWidget({
               aria-label={
                 recurringCaughtUp
                   ? `Project progress chart: Up to date — ongoing ${freqWord} audit (${counts.completed} checks completed so far)`
-                  : `Project progress chart: ${displayOverallPct} ${recurring ? 'of current cycle' : TASK_TAGS.done.label} (${counts.completed} of ${counts.total} tasks${counts.progress.hasReviewPhase ? `, ${counts.progress.reviewsDone} of ${counts.progress.reviewsRequired} independent reviews` : ''})`
+                  : `Project progress chart: ${displayOverallPct} ${recurring ? 'of tasks so far' : TASK_TAGS.done.label} (${counts.completed} of ${counts.total} tasks${counts.progress.hasReviewPhase ? `, ${counts.progress.reviewsDone} of ${counts.progress.reviewsRequired} independent reviews` : ''})`
               }
             >
               <circle
@@ -485,7 +485,7 @@ export function ProjectProgressWidget({
                       : displayOverallPct}
                   </span>
                   <span className="pv-donut-lbl">
-                    {activeSeg ? activeSeg.label : recurring ? 'This cycle' : TASK_TAGS.done.label}
+                    {activeSeg ? activeSeg.label : recurring ? 'So far' : TASK_TAGS.done.label}
                   </span>
                 </>
               )}
@@ -502,7 +502,7 @@ export function ProjectProgressWidget({
                     : `${activeSeg.count.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')}`
                 : recurringCaughtUp
                   ? `${counts.completed.toLocaleString('en-IN')} ${counts.completed === 1 ? 'check' : 'checks'} done so far · repeats ${freqWord}`
-                  : `${counts.completed.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')} ${recurring ? 'this cycle' : 'tasks'}`}
+                  : `${counts.completed.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')} ${recurring ? 'tasks so far' : 'tasks'}`}
             </span>
             {!activeSeg && counts.progress.hasReviewPhase ? (
               <span className="pv-donut-sub pv-donut-sub--reviews tabular">

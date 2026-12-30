@@ -52,8 +52,10 @@ test('recurring projects never show 100.0% in CompactProgressBar or ProjectProgr
       auditFrequency: 'monthly',
     }),
   );
-  assert.match(midCycleBarHtml, /20\.0%/);
-  assert.match(midCycleBarHtml, /this cycle/);
+  // Recurring audits with open work say what is waiting, never a percentage.
+  assert.match(midCycleBarHtml, /16 new records to check/);
+  assert.match(midCycleBarHtml, /4<\/strong> checks done/);
+  assert.doesNotMatch(midCycleBarHtml, /20\.0%/);
   assert.doesNotMatch(midCycleBarHtml, /100\.0%/);
 
   const oneTimeBarHtml = renderHtml(
@@ -88,7 +90,7 @@ test('recurring projects never show 100.0% in CompactProgressBar or ProjectProgr
   );
   assert.match(recurringWidgetHtml, /Up to date/);
   assert.match(recurringWidgetHtml, /Daily audit/);
-  assert.match(recurringWidgetHtml, /Current cycle/);
+  assert.match(recurringWidgetHtml, /Work so far/);
   assert.doesNotMatch(recurringWidgetHtml, /100\.0%/);
   assertRenderedA11y(recurringWidgetHtml, 'ProjectProgressWidget caught-up recurring');
 });
