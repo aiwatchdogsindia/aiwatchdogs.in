@@ -122,15 +122,29 @@ function clip(text: string | null | undefined, max: number): string {
 /** Pulse names its source in a few words; use a body's own abbreviation when it gives one. */
 function shortEntity(name?: string | null): string {
   const clean = (name || '').replace(/\|\|/g, ', ').replace(/\s+/g, ' ').trim();
+  if (!clean || /^(public authority|official authority)$/i.test(clean)) return '';
   const abbr = clean.match(/\(([A-Z][A-Za-z&.]{1,11}(?:\s[A-Z][A-Za-z&.]{1,11})?)\)$/);
   if (abbr && clean.length > 28) return abbr[1];
   return clip(clean, 90);
+}
+
+function projectNameForSlug(slug?: string | null, lookup?: Map<string, string>): string {
+  const key = (slug || '').trim();
+  if (!key) return '';
+  const found = lookup?.get(key) || TOPIC_LABELS[key];
+  if (found) return found;
+  return key
+    .split('-')
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+    .join(' ');
 }
 
 interface ProjectTrend {
   slug: string;
   code: string;
   label: string;
+  /** Short readable project name without project code prefix. */
+  name: string;
   /** Verified findings, or null when the projects API could not be reached. */
   count: number | null;
 }
@@ -150,7 +164,7 @@ function projectTrends(missions: MissionItem[]): ProjectTrend[] {
     if (!slug || m.status === 'archived' || isProposalMission(m)) continue;
     const name = Object.hasOwn(TOPIC_LABELS, slug) ? TOPIC_LABELS[slug] : (m.title || slug).split(':')[0].trim();
     const code = projectCodeFor(m);
-    out.push({ slug, code, label: code ? `${code} · ${name}` : name, count: Number(m.verified_findings_count || 0) });
+    out.push({ slug, code, name, label: code ? `${code} · ${name}` : name, count: Number(m.verified_findings_count || 0) });
   }
   return out.sort((a, b) => codeNumber(a.code) - codeNumber(b.code) || a.label.localeCompare(b.label));
 }
@@ -199,9 +213,11 @@ function parsePageParam(qs: string): number {
 
 function PulseItem({
   finding,
+  projectName,
   onSelect,
 }: {
   finding: FindingItem;
+  projectName?: string;
   onSelect: (id: string | number) => void;
 }) {
   const withheld = Boolean(finding.quarantined || finding.status === 'quarantined');
@@ -224,25 +240,37 @@ function PulseItem({
       status.id === 'editorially_verified') &&
     Boolean(finding.required_quorum);
   const checks = showQuorum ? ` ${finding.confirm_count ?? 0}/${finding.required_quorum}` : '';
+  const missionSlug = (finding.mission_slug || '').trim();
+  const displayProject = projectName || projectNameForSlug(missionSlug);
 
   return (
     <li className="pulse-item">
       <div className="pulse-top">
-        <span className={`pulse-status ${status.badgeClass}`} title={status.description}>
-          {status.label}
-          {checks}
-        </span>
-        {finding.editorial_notice && finding.status === 'verified' && (
-          <span className="badge">Editorial update</span>
-        )}
-        {finding.is_demo_sample && (
-          <span
-            className="badge badge-demo-sample"
-            title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
-          >
-            Demo / sample
+        <div className="pulse-top-badges">
+          <span className={`pulse-status ${status.badgeClass}`} title={status.description}>
+            {status.label}
+            {checks}
           </span>
-        )}
+          {displayProject && missionSlug && (
+            <Link
+              to={`/projects/${encodeURIComponent(missionSlug)}`}
+              className="pulse-project-link"
+            >
+              {displayProject}
+            </Link>
+          )}
+          {finding.editorial_notice && finding.status === 'verified' && (
+            <span className="badge">Editorial update</span>
+          )}
+          {finding.is_demo_sample && (
+            <span
+              className="badge badge-demo-sample"
+              title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
+            >
+              Demo / sample
+            </span>
+          )}
+        </div>
         <span className="pulse-when">
           {formatRelativeTime(finding.verified_at || finding.created_at)}
         </span>
@@ -261,21 +289,24 @@ function PulseItem({
         </a>
         {brief && <p className="pulse-brief">{brief}</p>}
       </div>
-      <div className="pulse-meta">
-        {entity && <span className="pulse-entity" title={finding.entity_name || undefined}>{entity}</span>}
-        {source && (
-          <a href={source} target="_blank" rel="noopener noreferrer" className="pulse-source">
-            {sourceLabel} <ArrowUpRight size={14} aria-hidden="true" />
-          </a>
-        )}
-      </div>
-      <div className="pulse-votes">
-        <VoteButtons
-          findingId={finding.id}
-          upvotes={finding.upvotes}
-          downvotes={finding.downvotes}
-          disabled={withheld}
-        />
+      <div className="pulse-footer">
+        <div className="pulse-meta">
+          {entity && <span className="pulse-entity" title={finding.entity_name || undefined}>{entity}</span>}
+          {finding.jurisdiction && <span className="pulse-place">{finding.jurisdiction}</span>}
+          {source && (
+            <a href={source} target="_blank" rel="noopener noreferrer" className="pulse-source">
+              {sourceLabel} <ArrowUpRight size={14} aria-hidden="true" />
+            </a>
+          )}
+        </div>
+        <div className="pulse-votes">
+          <VoteButtons
+            findingId={finding.id}
+            upvotes={finding.upvotes}
+            downvotes={finding.downvotes}
+            disabled={withheld}
+          />
+        </div>
       </div>
     </li>
   );
@@ -465,7 +496,7 @@ export function FindingsPage({
       })
       .catch(() => {
         if (!cancelled && !controller.signal.aborted)
-          setProjects(TOPICS.map((t) => ({ ...t, label: `${t.code} · ${t.label}`, count: null })));
+          setProjects(TOPICS.map((t) => ({ ...t, name: t.label, label: `${t.code} · ${t.label}`, count: null })));
       });
     return () => {
       cancelled = true;
@@ -712,7 +743,15 @@ export function FindingsPage({
           </h2>
           <ul className="pulse-list">
             {featured.map((f) => (
-              <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />
+              <PulseItem
+                key={f.id}
+                finding={f}
+                projectName={projectNameForSlug(
+                  f.mission_slug,
+                  new Map(projects.map((p) => [p.slug, p.name])),
+                )}
+                onSelect={onSelectFinding}
+              />
             ))}
           </ul>
         </section>
@@ -778,10 +817,18 @@ export function FindingsPage({
       )}
 
       {!error && findings.length > 0 && (
-        /* Laid out row by row in the chosen order. */
-        <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
+        /* Laid out as a scannable ledger row by row in the chosen order. */
+        <ul className={loading ? 'pulse-list pulse-list--ledger is-loading' : 'pulse-list pulse-list--ledger'}>
           {findings.map((f) => (
-            <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />
+            <PulseItem
+              key={f.id}
+              finding={f}
+              projectName={projectNameForSlug(
+                f.mission_slug,
+                new Map(projects.map((p) => [p.slug, p.name])),
+              )}
+              onSelect={onSelectFinding}
+            />
           ))}
         </ul>
       )}

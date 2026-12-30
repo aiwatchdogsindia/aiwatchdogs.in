@@ -13,6 +13,7 @@ import {
 import {
   FREQUENCY_LABELS,
   RECURRING_FREQUENCIES,
+  isRecurringAudit,
   matchesSchedule,
   parseScheduleParam,
   type ScheduleFilter,
@@ -683,7 +684,11 @@ export function MissionsPage({
                   <div className="pv-summary-pills tabular">
                     <span className="tag-mono">Domain metrics: — (unreported)</span>
                     <span className="tag-mono">
-                      {detail.completed_tasks.toLocaleString('en-IN')} / {detail.total_tasks.toLocaleString('en-IN')} tasks completed
+                      {isRecurringAudit(detail) &&
+                      detail.total_tasks > 0 &&
+                      detail.completed_tasks >= detail.total_tasks
+                        ? `${detail.completed_tasks.toLocaleString('en-IN')} checks done so far (ongoing)`
+                        : `${detail.completed_tasks.toLocaleString('en-IN')} / ${detail.total_tasks.toLocaleString('en-IN')} tasks completed`}
                     </span>
                     {totalProjectFindings > 0 && (
                       <span className="tag-mono">
@@ -1233,6 +1238,7 @@ export function MissionsPage({
                         peerChecksTotal={m.peer_checks_total}
                         peerChecksDone={m.peer_checks_done}
                         peerChecksOpen={m.peer_checks_open}
+                        auditFrequency={m.audit_frequency}
                       />
                     </div>
 
@@ -1383,15 +1389,20 @@ function TaskProgressLine({
   auditsTotal,
   checksDone,
   checksTotal,
+  recurring = false,
 }: {
   auditsDone: number;
   auditsTotal: number;
   checksDone: number;
   checksTotal: number;
+  recurring?: boolean;
 }) {
+  const ongoingCaughtUp = recurring && auditsTotal > 0 && auditsDone >= auditsTotal;
   return (
     <p className="task-progress">
-      {auditsDone.toLocaleString('en-IN')} of {auditsTotal.toLocaleString('en-IN')} audits done
+      {ongoingCaughtUp
+        ? `${auditsDone.toLocaleString('en-IN')} audit ${auditsDone === 1 ? 'check' : 'checks'} completed so far (ongoing)`
+        : `${auditsDone.toLocaleString('en-IN')} of ${auditsTotal.toLocaleString('en-IN')} audits done`}
       {checksTotal > 0
         ? `, ${checksDone.toLocaleString('en-IN')} of ${checksTotal.toLocaleString('en-IN')} peer checks done`
         : ''}
@@ -1621,6 +1632,7 @@ function ClientFilteredTasks({ detail, filterRequest }: ProjectComputeProps) {
           auditsTotal={audits.length}
           checksDone={checks.filter(isDone).length}
           checksTotal={checks.length}
+          recurring={isRecurringAudit(detail)}
         />
       )}
 
@@ -1935,6 +1947,7 @@ function ServerPagedTasks({ detail, filterRequest }: ProjectComputeProps) {
         auditsTotal={sc?.audits_total ?? detail.total_tasks}
         checksDone={sc?.checks_done ?? detail.peer_checks_done ?? 0}
         checksTotal={sc?.checks_total ?? detail.peer_checks_total ?? 0}
+        recurring={isRecurringAudit(detail)}
       />
 
       {/* STATUS TABS + SERVER-SIDE SEARCH (Declarative WebMCP search tool) */}

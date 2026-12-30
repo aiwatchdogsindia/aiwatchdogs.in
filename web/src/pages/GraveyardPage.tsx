@@ -1,3 +1,4 @@
+import { ArrowUpRight } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, normalizeGraveyardCause } from '../api/client';
 import { FINDING_TAGS, getFindingTag } from '../lib/tags';
@@ -21,7 +22,7 @@ const CAUSE_OPTIONS: Array<{ key: '' | GraveyardCause; label: string }> = [
 ];
 
 function clip(text: string, max: number): string {
-  const clean = (text || '').replace(/\s+/g, ' ').trim();
+  const clean = (text || '').replace(/\|\|/g, ', ').replace(/\s+/g, ' ').trim();
   const chars = Array.from(clean);
   if (chars.length <= max) return clean;
   const cut = chars.slice(0, Math.max(1, max - 1)).join('');
@@ -36,14 +37,18 @@ function shortProject(title: string, slug: string): string {
 
 /** Lead with what tells leads apart: many titles share a long "Category (kind):" prefix. */
 function headlineOf(title: string): string {
-  const clean = (title || '').replace(/\s+/g, ' ').trim();
+  const clean = (title || '').replace(/\|\|/g, ', ').replace(/\s+/g, ' ').trim();
   const cut = clean.indexOf(': ');
   return cut >= 20 && clean.length - cut > 12 ? clean.slice(cut + 2) : clean;
 }
 
-/** A reason reads better without raw URLs in it; the source link sits in the meta line. */
+/** A reason reads better without raw URLs or machine delimiters in it. */
 function plainReason(text: string): string {
-  return (text || '').replace(/https?:\/\/\S+/g, 'the official source');
+  return (text || '')
+    .replace(/https?:\/\/\S+/g, 'the official source')
+    .replace(/\|\|/g, ', ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function causeTag(entry: GraveyardEntry) {
@@ -54,33 +59,55 @@ function causeTag(entry: GraveyardEntry) {
 function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: string) => void }) {
   const evidence = safeExternalUrl(entry.source_evidence_url);
   const tag = causeTag(entry);
+  const displayHeadline = clip(entry.headline || headlineOf(entry.title), 115);
+  const groupedCount = entry.grouped_count && entry.grouped_count > 1 ? entry.grouped_count : 0;
+  const cleanEntity = (entry.entity_name || '').replace(/\|\|/g, ', ').replace(/\s+/g, ' ').trim();
+  const showEntity =
+    Boolean(cleanEntity) &&
+    !/^(public authority|official authority)$/i.test(cleanEntity) &&
+    !displayHeadline.toLowerCase().includes(cleanEntity.toLowerCase());
+
   return (
-    <li className="pulse-item" title={entry.title}>
+    <li className="pulse-item" title={entry.headline || entry.title}>
       <div className="pulse-top">
-        <span className={`pulse-status ${tag.badgeClass}`} title={tag.description}>
-          {entry.cause_label || tag.label}
-        </span>
+        <div className="pulse-top-badges">
+          <span className={`pulse-status ${tag.badgeClass}`} title={tag.description}>
+            {entry.cause_label || tag.label}
+          </span>
+          {groupedCount > 1 && (
+            <span
+              className="badge pulse-grouped-badge tabular"
+              title={`${groupedCount.toLocaleString('en-IN')} linked audit records grouped under this retired lead`}
+            >
+              {groupedCount.toLocaleString('en-IN')} linked records
+            </span>
+          )}
+        </div>
         <span className="pulse-when">{formatRelativeTime(entry.ended_at)}</span>
       </div>
-      <a
-        className="pulse-headline"
-        href={`/findings/${encodeURIComponent(entry.id)}`}
-        onClick={(e) => {
-          if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-          e.preventDefault();
-          onSelect(entry.id);
-        }}
-      >
-        {clip(headlineOf(entry.title), 90)}
-      </a>
-      {entry.cause_detail && <p className="pulse-brief">{clip(plainReason(entry.cause_detail), 160)}</p>}
+      <div className="pulse-copy">
+        <a
+          className="pulse-headline"
+          href={`/findings/${encodeURIComponent(entry.id)}`}
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+            e.preventDefault();
+            onSelect(entry.id);
+          }}
+        >
+          {displayHeadline}
+        </a>
+        {entry.cause_detail && <p className="pulse-brief">{clip(plainReason(entry.cause_detail), 240)}</p>}
+      </div>
       <div className="pulse-meta">
-        <Link to={`/projects/${encodeURIComponent(entry.mission_slug)}`} className="pulse-entity">
+        <Link to={`/projects/${encodeURIComponent(entry.mission_slug)}`} className="pulse-project-link">
           {shortProject(entry.project_title, entry.mission_slug)}
         </Link>
+        {showEntity && <span className="pulse-entity">{clip(cleanEntity, 70)}</span>}
+        {entry.jurisdiction && <span className="pulse-place">{entry.jurisdiction}</span>}
         {evidence && (
           <a href={evidence} target="_blank" rel="noopener noreferrer" className="pulse-source">
-            Source evidence
+            Source evidence <ArrowUpRight size={14} aria-hidden="true" />
           </a>
         )}
       </div>
@@ -153,6 +180,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   );
   const [entries, setEntries] = useState<GraveyardEntry[]>([]);
   const [projects, setProjects] = useState<Array<{ slug: string; title: string }>>([]);
+  const [countsByCause, setCountsByCause] = useState<Record<string, number>>({});
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [nextOffset, setNextOffset] = useState(0);
@@ -191,6 +219,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           { signal: controller.signal },
         );
         if (reqId !== requestSeqRef.current) return;
+        setCountsByCause(res.counts_by_cause || {});
         if (preserveLoaded) {
           // Refresh the head page without collapsing already loaded pagination pages.
           const byId = new Map(res.entries.map((x) => [x.id, x]));
@@ -247,6 +276,11 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   }, [loadPage, cause, project, refreshTick]);
 
   const filtered = Boolean(cause || project);
+  const allCausesTotal = Object.values(countsByCause).reduce(
+    (sum, n) => sum + (Number.isFinite(Number(n)) ? Number(n) : 0),
+    0,
+  );
+  const hasCauseCounts = !loading && !error && (allCausesTotal > 0 || total === 0);
 
   return (
     <div className="container pulse-page">
@@ -286,11 +320,15 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
             }}
             aria-label="Filter withdrawn findings by cause"
           >
-            {CAUSE_OPTIONS.map((opt) => (
-              <option key={opt.key || 'all'} value={opt.key}>
-                {opt.label}
-              </option>
-            ))}
+            {CAUSE_OPTIONS.map((opt) => {
+              const count = opt.key ? (countsByCause[opt.key] ?? 0) : allCausesTotal;
+              return (
+                <option key={opt.key || 'all'} value={opt.key}>
+                  {opt.label}
+                  {hasCauseCounts ? ` (${count.toLocaleString('en-IN')})` : ''}
+                </option>
+              );
+            })}
           </select>
           {filtered && (
             <button
@@ -341,7 +379,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
       )}
 
       {!error && entries.length > 0 && (
-        <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
+        <ul className={loading ? 'pulse-list pulse-list--ledger is-loading' : 'pulse-list pulse-list--ledger'}>
           {entries.map((entry) => (
             <GraveItem key={entry.id} entry={entry} onSelect={onSelectFinding} />
           ))}
