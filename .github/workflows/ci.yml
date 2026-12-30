@@ -69,7 +69,7 @@ jobs:
         with:
           key: ${{ hashFiles('.github/ci-cargo.toml') }}
           # Pull requests read main's cache but never write, so they cannot push it out of the 10 GB limit.
-          save-if: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Rust workspace test suite
         run: cargo --config .github/ci-cargo.toml test --locked --workspace
@@ -104,7 +104,7 @@ jobs:
         with:
           key: ${{ hashFiles('.github/ci-cargo.toml') }}
           # Pull requests read main's cache but never write, so they cannot push it out of the 10 GB limit.
-          save-if: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Verify Cargo.lock consistency
         run: cargo fetch --locked
@@ -183,7 +183,7 @@ jobs:
         with:
           key: ${{ hashFiles('.github/ci-cargo.toml') }}
           # Pull requests read main's cache but never write, so they cannot push it out of the 10 GB limit.
-          save-if: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Rust Hub PostgreSQL integration tests
         env:
@@ -858,7 +858,7 @@ jobs:
           tags: ${{ matrix.tag }}
           build-args: ${{ matrix.build-args }}
           cache-from: type=gha,scope=docker-${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=docker-${{ matrix.image }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=docker-{0}', matrix.image) || '' }}
 
       - name: Verify non-root UID 1000
         env:
