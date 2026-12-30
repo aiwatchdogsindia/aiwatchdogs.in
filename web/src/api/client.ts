@@ -40,7 +40,6 @@ import type {
   RecordEvent,
   RtiDraft,
   SponsorItem,
-  SponsorPledgePayload,
   SponsorsResponse,
   TreasuryLedgerEntry,
   TreasuryResponse,
@@ -2109,14 +2108,6 @@ export const api = {
       institutional: asArray<Record<string, unknown>>(raw.institutional).map(normSponsor),
       citizen_backers: asArray<Record<string, unknown>>(raw.citizen_backers).map(normSponsor),
     };
-  },
-
-  async submitSponsorPledge(payload: SponsorPledgePayload): Promise<Record<string, unknown>> {
-    return fetchJson<Record<string, unknown>>('/api/sponsors/pledge', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
   },
 
   async getGraveyard(
