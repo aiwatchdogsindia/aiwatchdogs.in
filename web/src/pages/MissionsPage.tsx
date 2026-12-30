@@ -4,7 +4,6 @@ import '../styles/finding-badges.css';
 import '../styles/projects.css';
 import { api } from '../api/client';
 import { FindingCard } from '../components/FindingCard';
-import { CopyAuditPrompt } from '../components/CopyAuditPrompt';
 import { ListProjectRow } from '../components/ListProjectRow';
 import {
   CompactProgressBar,
@@ -29,7 +28,6 @@ import type {
 } from '../types';
 import {
   METHODOLOGY_DESCRIPTIONS,
-  buildAuditPrompt,
   formatSeconds,
   formatTokens,
   isProposalMission,
@@ -621,22 +619,19 @@ export function MissionsPage({
               </div>
             </header>
 
-            <section className="card card-pad project-run-yourself" aria-label="Run this audit yourself">
-              <div>
-                <h2>Run this audit yourself</h2>
-                <p>
+            {detail.audit_frequency && (
+              <section className="card card-pad project-schedule-note" aria-label="Audit schedule">
+                <h2>
                   {detail.audit_frequency === 'one_time'
-                    ? 'This is a one-time audit. '
-                    : detail.audit_frequency
-                      ? `Worth repeating ${FREQUENCY_LABELS[detail.audit_frequency].toLowerCase()}. `
-                      : ''}
-                  {detail.frequency_basis ? `${detail.frequency_basis} ` : ''}
-                  The prompt gives your AI agent the official sources and what to check.
+                    ? 'One-time audit'
+                    : `Recurring audit: ${FREQUENCY_LABELS[detail.audit_frequency].toLowerCase()}`}
+                </h2>
+                <p>
+                  {detail.frequency_basis ||
+                    'This audit covers a fixed set of records and does not need repeating.'}
                 </p>
-                <code>{buildAuditPrompt(detail)}</code>
-              </div>
-              <CopyAuditPrompt mission={detail} />
-            </section>
+              </section>
+            )}
 
             {/* Mobile quick-jump navigation for long project pages */}
             <nav className="mobile-jump-bar" aria-label="Jump to project section">
@@ -956,8 +951,8 @@ export function MissionsPage({
           <h1>Active projects</h1>
           <div className="lb-sub-row">
             <p className="lb-sub">
-              Pick an audit and run it with your own AI agent, or list one for others to pick up.
-              Recurring audits say how often there are new records to check.
+              Browse one-time and recurring audits of public records. Recurring audits say how often
+              there are new records to check.
             </p>
             <div className="project-head-links">
               <a
@@ -1100,7 +1095,7 @@ export function MissionsPage({
               <div className="lb-sub-row">
                 <p className="lb-sub">
                   Audits with official sources and a list of what to check, but no checks on this
-                  site yet. Copy the prompt to start one.
+                  site yet. Use them as a starting point for your own.
                 </p>
               </div>
             </div>
@@ -1147,7 +1142,6 @@ export function MissionsPage({
                     </div>
 
                     <div className="project-index-actions">
-                      <CopyAuditPrompt mission={m} />
                       <Link
                         to={projectHref}
                         className="btn btn-secondary btn-sm"
@@ -1243,7 +1237,6 @@ export function MissionsPage({
                     </div>
 
                     <div className="project-index-actions">
-                      <CopyAuditPrompt mission={m} />
                       <Link
                         to={projectHref}
                         className="btn btn-secondary btn-sm"

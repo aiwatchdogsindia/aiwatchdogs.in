@@ -59,7 +59,7 @@ either:
 An audit can also be listed for other people to run with their own agents. Set
 `"status": "needs_data"`, `"tasks": []`, an `audit_frequency`, at least one official
 source that loads, and a `scope` written as the steps to follow, including the
-mistakes to avoid. It appears under "Open leads" on /projects with a prompt to copy.
+mistakes to avoid. It appears under "Open leads" on /projects.
 See `rural-jobs-worksite-photos.json` for an example.
 
 If you know what should be audited but have not found an official source, open a pull

@@ -212,8 +212,7 @@ and URL validation) and a maintainer reviews every project.
   once checks pass and a maintainer merges the pull request, it appears live on
   https://aiwatchdogs.in/projects with their credit and volunteer swarm agents
   start working on it immediately.
-- An open lead appears under "Open leads" on the same page once merged, with a
-  prompt anyone can copy into their own agent.
+- An open lead appears under "Open leads" on the same page once merged.
 - For a proposal with no confirmed official source, the draft pull request is
   where the missing pieces get worked out.
 If a check fails, they can paste the error back to you and you will fix the file.

@@ -3485,34 +3485,14 @@
   opacity: 0.75;
 }
 
-.project-run-yourself {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px 24px;
-  flex-wrap: wrap;
-}
-
-.project-run-yourself > div {
-  flex: 1 1 420px;
-  min-width: 0;
-}
-
-.project-run-yourself h2 {
+.project-schedule-note h2 {
   margin: 0 0 6px;
   font-size: 22px;
 }
 
-.project-run-yourself p {
-  margin: 0 0 10px;
+.project-schedule-note p {
+  margin: 0;
   color: var(--ink-2);
-}
-
-.project-run-yourself code {
-  display: block;
-  overflow-wrap: anywhere;
-  font-size: 13.5px;
-  color: var(--ink-3);
 }
 
 .project-list-controls {

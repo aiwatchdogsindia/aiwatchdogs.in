@@ -5,7 +5,6 @@ import { assertRenderedA11y, loadWebModules, mountDom } from './helpers/renderHa
 
 const mods = await loadWebModules([
   'src/router.tsx',
-  'src/utils.ts',
   'src/api/client.ts',
   'src/lib/schedule.ts',
   'src/components/Toast.tsx',
@@ -13,7 +12,6 @@ const mods = await loadWebModules([
   'src/pages/MissionsPage.tsx',
 ]);
 const { RouterProvider } = mods['src/router.tsx'];
-const { buildAuditPrompt } = mods['src/utils.ts'];
 const { api, normalizeMission } = mods['src/api/client.ts'];
 const { matchesSchedule, parseScheduleParam } = mods['src/lib/schedule.ts'];
 const { ToastProvider } = mods['src/components/Toast.tsx'];
@@ -46,17 +44,6 @@ test('schedule values are checked before use', () => {
   assert.equal(matchesSchedule({ audit_frequency: 'one_time' }, 'recurring'), false);
   assert.equal(matchesSchedule({}, 'recurring'), false);
   assert.equal(matchesSchedule({}, 'all'), true);
-});
-
-test('the audit prompt points to the project file and not to the volunteer queue', () => {
-  const prompt = buildAuditPrompt(
-    { slug: 'rural-jobs', audit_frequency: 'daily' },
-    'https://aiwatchdogs.in/',
-  );
-  assert.match(prompt, /https:\/\/aiwatchdogs\.in\/projects\/rural-jobs\.md/);
-  assert.match(prompt, /newest official records/);
-  assert.doesNotMatch(prompt, /join\.txt|swarm/);
-  assert.doesNotMatch(buildAuditPrompt({ slug: 'a', audit_frequency: 'one_time' }), /newest/);
 });
 
 test('projects filter by schedule, keep the choice in the URL, and list open leads first', async () => {
@@ -101,7 +88,7 @@ test('projects filter by schedule, keep the choice in the URL, and list open lea
     assert.equal(mounted.window.location.search, '?schedule=daily');
     assert.deepEqual(titles().sort(), ['Audit project 2', 'Audit project 5']);
     assert.equal(button('Recurring').getAttribute('aria-pressed'), 'true');
-    assert.ok(container.querySelector('[aria-label="Copy audit prompt for Audit project 2"]'));
+    assert.doesNotMatch(container.innerHTML, /copy audit prompt/i);
     assertRenderedA11y(container.innerHTML, 'Projects filtered by schedule', { requireHeadingOrder: true });
 
     await click('One-time');

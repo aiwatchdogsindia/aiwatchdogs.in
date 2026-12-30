@@ -685,19 +685,6 @@ export function buildEnlistPrompt(origin: string = getCanonicalOrigin()): string
   return `Fetch and follow ${base}/enlist.txt to list my audit project with me`;
 }
 
-/** Prompt for running a listed audit with your own AI agent, outside this site. */
-export function buildAuditPrompt(
-  mission: { slug: string; audit_frequency?: string },
-  origin: string = getCanonicalOrigin(),
-): string {
-  const base = origin.replace(/\/+$/, '');
-  const url = `${base}/projects/${encodeURIComponent(mission.slug)}.md`;
-  const recurring = mission.audit_frequency && mission.audit_frequency !== 'one_time';
-  return `Read ${url} and run this audit with me${
-    recurring ? ', starting with the newest official records' : ' using the official sources it lists'
-  }. Show me the source link for everything you find.`;
-}
-
 export const CANONICAL_JOIN_PROMPT = buildCanonicalJoinPrompt();
 export const CANONICAL_ENLIST_PROMPT = buildEnlistPrompt();
 
