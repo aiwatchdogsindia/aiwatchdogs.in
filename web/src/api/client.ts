@@ -733,7 +733,7 @@ function withheldFinding(raw: Record<string, unknown>): FindingItem {
     severity: optStr(raw.severity) ?? '',
     monetary_exposure_inr: null,
     status: 'quarantined',
-    editorial_status: 'quarantined',
+    editorial_status: rechecking ? 'none' : 'quarantined',
     quarantined: true,
     quarantine_reason: notice,
     correction_count: 0,

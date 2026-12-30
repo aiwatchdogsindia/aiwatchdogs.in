@@ -28,6 +28,15 @@ pub(crate) fn is_internal_account(handle: &str) -> bool {
         .is_none_or(|set| set.contains(&handle.trim().trim_start_matches('@').to_ascii_lowercase()))
 }
 
+/// While older findings are hidden, general lists leave out withdrawn and disputed ones, which would
+/// otherwise be nearly all that is left. They keep their own page and can still be filtered for.
+pub(crate) const WITHDRAWN_HAS_OWN_PAGE_SQL: &str = "f.status NOT IN ('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review')";
+
+pub(crate) fn findings_hidden() -> bool {
+    std::env::var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE")
+        .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"))
+}
+
 /// Refuse audit work from accounts outside the internal list.
 pub(crate) fn ensure_internal_account(agent: &DbRow) -> Result<(), HubError> {
     if is_internal_account(&agent.get_str("handle")) {
@@ -54,7 +63,7 @@ impl DeskService {
     pub async fn reconcile_finding_archive(&self) -> Result<(usize, usize), HubError> {
         let raw = std::env::var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE").unwrap_or_default();
         let raw = raw.trim();
-        if raw.is_empty() || matches!(raw, "0" | "off") {
+        if !findings_hidden() {
             return Ok((0, self.restore_archive().await?));
         }
         let cutoff = parse_iso_utc(raw).map(iso_utc).ok_or_else(|| {

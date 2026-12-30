@@ -4429,6 +4429,11 @@ impl DeskService {
         // VB2-AWD-C01 (HR-05): Align `f.id DESC` tie-breaker with Schema v44
         // `idx_findings_recent_order_v44` to eliminate temp B-tree sort, while excluding
         // archived missions and editorial quarantine.
+        let recent_sql = if findings_hidden() {
+            WITHDRAWN_HAS_OWN_PAGE_SQL
+        } else {
+            "1 = 1"
+        };
         let recent_f_rows = read
             .query_all(
                 &format!(
@@ -4436,7 +4441,7 @@ impl DeskService {
                        SELECT f.id FROM findings f \
                        WHERE EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
                          AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
-                         AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+                         AND COALESCE(f.editorial_status, 'none') != 'quarantined' AND {recent_sql} \
                        ORDER BY COALESCE(f.verified_at, f.created_at) DESC, f.id DESC LIMIT 12\
                      ) AS paged \
                      JOIN findings f ON f.id = paged.id \
@@ -4803,6 +4808,9 @@ impl DeskService {
         ];
         let mut qparams: Vec<DbValue> = Vec::new();
 
+        if findings_hidden() && params.status.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            clauses.push(WITHDRAWN_HAS_OWN_PAGE_SQL.to_string());
+        }
         if let Some(st) = params
             .status
             .as_deref()
@@ -5036,6 +5044,9 @@ impl DeskService {
             "f.status != 'quarantined'".to_string(),
             "COALESCE(f.editorial_status, 'none') != 'quarantined'".to_string(),
         ];
+        if findings_hidden() {
+            clauses.push(WITHDRAWN_HAS_OWN_PAGE_SQL.to_string());
+        }
         let mut base_params = Vec::new();
         if let Some(ms) = mission
             .map(|s| self.resolve_slug(s))

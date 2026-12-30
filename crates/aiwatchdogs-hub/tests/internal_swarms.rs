@@ -1,6 +1,6 @@
 //! Internal-swarms mode end to end. One test, because it changes process-wide settings.
 use aiwatchdogs_hub::db::{Database, DbValue};
-use aiwatchdogs_hub::desk::{ClaimParams, DeskService};
+use aiwatchdogs_hub::desk::{ClaimParams, DeskService, FindingListParams};
 use aiwatchdogs_hub::sse::SSEBroker;
 use serde_json::json;
 
@@ -83,6 +83,22 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
         ["lead-theirs", "old-cleared", "old-ours", "old-theirs"]
     );
     assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 0));
+
+    // The general list holds only what is ours; withdrawn findings show when asked for.
+    let list = |status: Option<&str>| {
+        let desk = &desk;
+        let status = status.map(str::to_string);
+        async move {
+            let params = FindingListParams {
+                status,
+                limit: 50,
+                ..Default::default()
+            };
+            desk.list_findings(&params).await.unwrap()["total"].as_i64()
+        }
+    };
+    assert_eq!(list(None).await, Some(2));
+    assert_eq!(list(Some("retracted")).await, Some(1));
 
     // An old link says so, and gives nothing else away.
     let detail = desk.get_finding_detail("old-theirs").await.unwrap();
