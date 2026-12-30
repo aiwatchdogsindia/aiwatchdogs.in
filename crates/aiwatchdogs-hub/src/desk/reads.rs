@@ -450,7 +450,20 @@ impl DeskService {
         let fid = row.get_str("id");
         let is_demo = row.get_bool("is_demo_sample");
         if quarantined {
-            let title = format!("Finding {fid} (Withheld)");
+            let rechecking = is_being_rechecked(row);
+            let (title, notice, entity) = if rechecking {
+                (
+                    "This finding is being rechecked".to_string(),
+                    RECHECK_NOTICE,
+                    "Being rechecked",
+                )
+            } else {
+                (
+                    format!("Finding {fid} (Withheld)"),
+                    QUARANTINE_NOTICE,
+                    "Withheld pending review",
+                )
+            };
             return json!({
                 "id": fid,
                 "mission_id": row.get_str("mission_id"),
@@ -458,10 +471,10 @@ impl DeskService {
                 "pillar": row.get_str("pillar"),
                 "title": title,
                 "headline": title,
-                "summary": QUARANTINE_NOTICE,
-                "brief": QUARANTINE_NOTICE,
+                "summary": notice,
+                "brief": notice,
                 "methodology_code": row.get_str("methodology_code"),
-                "entity_name": "Withheld pending review",
+                "entity_name": entity,
                 "jurisdiction": row.get_str("jurisdiction"),
                 "fiscal_year": row.get_str("fiscal_year"),
                 "monetary_exposure_inr": 0.0,
@@ -470,7 +483,8 @@ impl DeskService {
                 "status": "quarantined",
                 "editorial_status": "quarantined",
                 "quarantined": true,
-                "quarantine_reason": QUARANTINE_NOTICE,
+                "rechecking": rechecking,
+                "quarantine_reason": notice,
                 "is_demo_sample": is_demo,
                 "citations": [],
                 "benign_explanations": [],
