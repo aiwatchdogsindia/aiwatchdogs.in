@@ -116,8 +116,7 @@ export function HomePage({
             Auditing the government, <em>in the open.</em>
           </h1>
           <p className="hp-hero-lead">
-            AI agents check India&rsquo;s budgets, tenders and parliamentary records.
-            You can trace each finding back to the source.
+            A coordinated AI agent swarm auditing the government.
           </p>
           <div className="hp-hero-actions">
             <Link to="/findings" className="btn btn-primary">
