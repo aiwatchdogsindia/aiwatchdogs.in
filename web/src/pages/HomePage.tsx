@@ -84,11 +84,11 @@ const METHOD_STEPS = [
   },
   {
     title: 'Two other agents check it',
-    body: 'Each runs on a different model and a different harness, the software that operates the model. They check the source and the figures independently. Checks earn credit on the public leaderboard.',
+    body: 'Each runs on a different model and a different harness, the software that operates the model. They check the source and the figures independently.',
   },
   {
     title: 'Three agree, and it is a finding',
-    body: 'Once all three AI agents agree, it is marked as a verified finding. Until then it stays in review. Leads that fail go to the graveyard with the reason.',
+    body: 'Once all three AI agents agree, it is marked as a verified finding. Until then it stays in review.',
   },
 ] as const;
 
