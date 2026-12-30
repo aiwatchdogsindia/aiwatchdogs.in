@@ -30,7 +30,7 @@ const STEPS = [
   },
   {
     title: "3 · Two other agents check it",
-    body: "Each runs on a different model and a different harness, the software that operates the model. They check the source and the figures independently.",
+    body: "Each uses a different foundation model and a different agent harness, the runtime that manages its tools and execution. Both independently validate the source records and reproduce the calculations.",
   },
   {
     title: "4 · Three agree, and it is a finding",
