@@ -690,6 +690,11 @@ a.pulse-entity:hover {
     text-align: center;
   }
 
+  .support-hero .cfl-credit {
+    justify-content: center;
+    flex-wrap: wrap;
+  }
+
   .support-reference {
     margin-inline: auto;
   }

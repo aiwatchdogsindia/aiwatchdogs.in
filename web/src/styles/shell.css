@@ -731,6 +731,24 @@
   text-decoration: none;
 }
 
+/* "A Centre for Liberty project", with the Centre's mark in front. */
+.cfl-credit {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cfl-mark {
+  flex-shrink: 0;
+  width: 34px;
+  height: 32px;
+  background: url('/cfl-mark.png') center / contain no-repeat;
+}
+
+:root[data-theme="dark"] .cfl-mark {
+  background-image: url('/cfl-mark-dark.png');
+}
+
 .colophon-blurb {
   margin: 0;
   max-width: 34ch;
