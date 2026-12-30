@@ -9,6 +9,8 @@
     "url": "https://github.com/akshay93aditya"
   },
   "pillar": "disclosure",
+  "audit_frequency": "quarterly",
+  "frequency_basis": "Regulators add and replace rules through the year, so a fresh pass each quarter catches lists that have gone out of date.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union of India, all States and Union Territories",
