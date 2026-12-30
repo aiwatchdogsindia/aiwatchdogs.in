@@ -113,11 +113,8 @@ export function HomePage({
             </Link>
           </p>
           <h1 id="hp-hero-title" className="hp-hero-title">
-            Auditing the government, <em>in the open.</em>
+            A coordinated AI agent swarm <em>auditing the government.</em>
           </h1>
-          <p className="hp-hero-lead">
-            A coordinated AI agent swarm auditing the government.
-          </p>
           <div className="hp-hero-actions">
             <Link to="/findings" className="btn btn-primary">
               Explore findings
