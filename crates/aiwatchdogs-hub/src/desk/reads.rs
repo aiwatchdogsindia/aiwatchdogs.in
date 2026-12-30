@@ -5334,6 +5334,18 @@ impl DeskService {
               WHEN 'disputed' THEN 'peer_dispute' \
               ELSE 'withdrawn_review' \
             END";
+        // The winner sits only in the metrics JSON. Read it as text so a malformed row can
+        // never fail the query, and keep different winners and years apart.
+        let winner_sql = if self.db.is_postgres() {
+            "LOWER(TRIM(split_part(split_part(COALESCE(f.anomaly_metrics_json, ''), '\"normalized_winner_key\":\"', 2), '\"', 1)))"
+        } else {
+            "LOWER(TRIM(CASE WHEN instr(COALESCE(f.anomaly_metrics_json, ''), '\"normalized_winner_key\":\"') > 0 \
+               THEN substr( \
+                 substr(f.anomaly_metrics_json, instr(f.anomaly_metrics_json, '\"normalized_winner_key\":\"') + 25), \
+                 1, \
+                 instr(substr(f.anomaly_metrics_json, instr(f.anomaly_metrics_json, '\"normalized_winner_key\":\"') + 25), '\"') - 1) \
+               ELSE '' END))"
+        };
         let dedup_key_sql = format!(
             "CASE \
                WHEN UPPER(TRIM(COALESCE(f.methodology_code, ''))) = 'P7' \
@@ -5347,6 +5359,8 @@ impl DeskService {
                THEN 'p7rw:' || COALESCE(f.mission_slug, '') || '|' || ({cause_bucket_sql}) \
                     || '|' || LOWER(TRIM(COALESCE(f.title, ''))) \
                     || '|' || LOWER(TRIM(COALESCE(f.entity_name, ''))) \
+                    || '|' || COALESCE(f.fiscal_year, '') \
+                    || '|' || ({winner_sql}) \
                ELSE 'exact:' || COALESCE(f.mission_slug, '') || '|' || ({cause_bucket_sql}) \
                     || '|' || LOWER(TRIM(COALESCE(f.title, ''))) \
                     || '|' || LOWER(TRIM(COALESCE(f.entity_name, ''))) \

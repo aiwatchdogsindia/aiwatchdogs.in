@@ -104,7 +104,11 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
           {shortProject(entry.project_title, entry.mission_slug)}
         </Link>
         {showEntity && <span className="pulse-entity">{clip(cleanEntity, 70)}</span>}
-        {entry.jurisdiction && <span className="pulse-place">{entry.jurisdiction}</span>}
+        {entry.jurisdiction && (
+          <span className="pulse-place">
+            {entry.jurisdiction.replace(/\s*\|\|\s*/g, ', ').replace(/^(State|UT)\s*:\s*/i, '')}
+          </span>
+        )}
         {evidence && (
           <a href={evidence} target="_blank" rel="noopener noreferrer" className="pulse-source">
             Source evidence <ArrowUpRight size={14} aria-hidden="true" />
@@ -113,6 +117,23 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
       </div>
     </li>
   );
+}
+
+/**
+ * Say what the total counts. The hub folds repeat filings of one lead into one row,
+ * so this counts leads, split by why they were set aside.
+ */
+export function countSummary(total: number, counts: Record<string, number>): string {
+  const n = (k: string) => counts[k] ?? 0;
+  const parts = [
+    [n('peer_dispute'), 'disputed'],
+    [n('editorial_retraction') + n('false_positive'), 'retracted'],
+    [n('withdrawn_review'), 'taken down for another check'],
+  ]
+    .filter(([c]) => (c as number) > 0)
+    .map(([c, label]) => `${(c as number).toLocaleString('en-IN')} ${label}`);
+  const head = `${total.toLocaleString('en-IN')} lead${total === 1 ? '' : 's'} set aside`;
+  return parts.length > 0 ? `${head}: ${parts.join(', ')}` : head;
 }
 
 const VALID_CAUSE_KEYS = new Set<string>([
@@ -351,7 +372,9 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           ? 'Loading…'
           : error
             ? 'Results unavailable'
-            : `${total.toLocaleString('en-IN')} retired lead${total === 1 ? '' : 's'}${filtered ? ' match' : ''}`}
+            : filtered
+              ? `${total.toLocaleString('en-IN')} lead${total === 1 ? '' : 's'} match`
+              : countSummary(total, countsByCause)}
       </p>
 
       {error && (

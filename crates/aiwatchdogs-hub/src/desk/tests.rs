@@ -15447,3 +15447,75 @@ async fn graveyard_deduplicates_repeat_winner_cohorts_and_keeps_distinct_tenders
         "distinct single tenders must get distinguishable headlines: {pg_headlines:?}"
     );
 }
+
+#[tokio::test]
+async fn graveyard_keeps_different_winners_and_years_apart_under_one_title() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+    {
+        let mut tx = desk.db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+             VALUES ('project-only-one-bid-round-2', 'only-one-bid-round-2', 'Only One Bid, Round 2', 'd', 'procurement', 'P7', 'States', 'State Portals', 'active', '2026-12-29T00:00:00Z')",
+            &[],
+        )
+        .await
+        .unwrap();
+        // Same title and authority (the title names no winner): two awards to one winner in
+        // FY2018-19, one to another winner in FY2018-19, and one to the first winner in FY2022-23.
+        for (i, (winner, fy)) in [
+            ("jyoti prakash baishya", "FY2018-19"),
+            ("jyoti prakash baishya", "FY2018-19"),
+            ("krishna borah", "FY2018-19"),
+            ("jyoti prakash baishya", "FY2022-23"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let fid = format!("fnd-rw2-{i}");
+            let metrics =
+                json!({ "normalized_winner_key": winner, "tender_id": format!("2018_PWD_{i}") })
+                    .to_string();
+            let ts = format!("2026-12-29T11:00:0{i}Z");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, entity_name, jurisdiction, fiscal_year, methodology_code, rule_triggered, status, anomaly_metrics_json, submitted_by, created_at) \
+                 VALUES (?, 'project-only-one-bid-round-2', 'only-one-bid-round-2', 'procurement', \
+                 'Procurement Pattern Lead: Repeat Winner, Bid Count Not Recorded (3 awards) — Public Works Roads Department', \
+                 ?, 'Public Works Roads Department', 'State:Assam', ?, 'P7', 'P7-PROCESS-GAP', 'disputed', ?, 'gy_verifier', ?)",
+                &[
+                    DbValue::from(fid.as_str()),
+                    DbValue::from(format!("Tender {i} awarded to {winner}.").as_str()),
+                    DbValue::from(*fy),
+                    DbValue::from(metrics.as_str()),
+                    DbValue::from(ts.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    let gy = desk
+        .list_graveyard(None, None, 25, 0)
+        .await
+        .expect("list_graveyard");
+    assert_eq!(
+        gy["total"],
+        json!(3),
+        "one winner per year is one lead: {gy}"
+    );
+    assert_eq!(gy["counts_by_cause"]["peer_dispute"], json!(3));
+    let mut counts: Vec<i64> = gy["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["grouped_count"].as_i64().unwrap_or(0))
+        .collect();
+    counts.sort_unstable();
+    assert_eq!(
+        counts,
+        vec![1, 1, 2],
+        "grouped counts add up to all 4 records: {gy}"
+    );
+}

@@ -209,7 +209,7 @@ test('GraveyardPage displays deduplicated headlines, linked-record badge, and ac
     await settle();
     const html = mounted.container.innerHTML;
     const text = mounted.container.textContent;
-    assert.match(text, /3 retired leads/);
+    assert.match(text, /3 leads set aside: 2 disputed, 1 retracted/);
     assert.match(text, /6 linked records/);
     assert.match(text, /Same winner name listed on 8 Directorate of Local Bodies UP contracts/);
     assert.match(text, /Two cancelled tenders were counted as active awards\./);

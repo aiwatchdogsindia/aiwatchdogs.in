@@ -858,3 +858,35 @@ a.pulse-entity:hover {
     max-width: none;
   }
 }
+
+/* A run of cleared checks from one source, folded into a single ledger row. */
+.pulse-cleared-run .pulse-headline {
+  margin: 0;
+  color: var(--ink-2);
+}
+
+.pulse-cleared-details {
+  margin-top: 8px;
+  font-size: 0.9375rem;
+}
+
+.pulse-cleared-details summary {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--navy-ink);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.pulse-cleared-details ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+}
+
+.pulse-cleared-details a {
+  color: var(--ink-2);
+}

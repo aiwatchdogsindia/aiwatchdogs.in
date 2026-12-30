@@ -4997,3 +4997,16 @@ span.pv-group-foot {
     flex-basis: 100%;
   }
 }
+
+.project-completed {
+  margin-top: 40px;
+}
+
+.project-completed-title {
+  margin: 0;
+}
+
+.project-completed-note {
+  margin: 6px 0 14px;
+  color: var(--ink-3);
+}
