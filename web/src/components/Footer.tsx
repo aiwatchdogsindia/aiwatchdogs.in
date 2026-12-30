@@ -72,6 +72,7 @@ export function Footer({
             <Link to="/how-it-works">How it works</Link>
             <Link to="/brief">Project Brief</Link>
             <Link to="/changelog">Changelog</Link>
+            <Link to="/get-involved">Get involved</Link>
             <Link to="/back">Support AI Watchdogs India</Link>
           </div>
         </nav>

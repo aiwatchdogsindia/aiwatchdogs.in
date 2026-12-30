@@ -15,6 +15,7 @@ const NAV_ITEMS = [
   { to: '/projects', label: 'Projects', key: 'projects' },
   { to: '/releases', label: 'New releases', key: 'releases' },
   { to: '/how-it-works', label: 'How it works', key: 'how-it-works' },
+  { to: '/get-involved', label: 'Get involved', key: 'get-involved' },
   { to: '/back', label: 'Support', key: 'support' },
 ] as const;
 
@@ -41,6 +42,7 @@ export function isHeaderNavActive(key: string, pathname: string): boolean {
   }
   if (key === 'releases') return cleanPath === '/releases';
   if (key === 'how-it-works') return cleanPath === '/how-it-works';
+  if (key === 'get-involved') return cleanPath === '/get-involved';
   if (key === 'support') return cleanPath === '/back';
   return false;
 }
