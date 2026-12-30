@@ -20,8 +20,8 @@ const HOME_CHANGELOG_ITEMS = 6;
 
 // Both layers use the same cached file. The dark theme preserves the original flag colours.
 const PARLIAMENT_ART = {
-  src: '/media/parliament-yellow.webp',
-  srcSet: '/media/parliament-yellow-small.webp 768w, /media/parliament-yellow.webp 1536w',
+  src: '/media/parliament-watchdog.webp',
+  srcSet: '/media/parliament-watchdog-small.webp 768w, /media/parliament-watchdog.webp 1536w',
   sizes: '(max-width: 480px) 100vw, (max-width: 760px) 480px, (min-width: 1608px) 900px, 56vw',
   width: 1536,
   height: 1024,
