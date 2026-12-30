@@ -234,8 +234,8 @@ if [ -n "${SAVE_COPY_AS:-}" ]; then
   export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
   KEY="kept-copies/${SAVE_COPY_AS}.db.zst"
   EXISTING="$(aws s3api list-objects-v2 --endpoint-url "${LITESTREAM_R2_ENDPOINT}" \
-    --bucket "${LITESTREAM_R2_BUCKET}" --prefix "${KEY}" --query 'length(Contents || `[]`)' --output text)"
-  if [ "${EXISTING}" != "0" ]; then
+    --bucket "${LITESTREAM_R2_BUCKET}" --prefix "${KEY}" --query 'Contents[].Key' --output text)"
+  if [ -n "${EXISTING}" ] && [ "${EXISTING}" != "None" ]; then
     notify_failure "a kept copy named ${SAVE_COPY_AS} already exists; it was not replaced"
     exit 1
   fi
