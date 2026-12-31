@@ -108,6 +108,9 @@ struct FindingRecord {
     source_url: String,
     exposure_inr: f64,
     metrics: Value,
+    ruleset_version: String,
+    artifact_sha256: String,
+    cohort_citations: Value,
 }
 
 struct LoadedVisualCorpus {
@@ -909,7 +912,7 @@ async fn load_visual_corpus(
         .query_all(
             &format!("SELECT f.id, f.task_id, f.created_at, f.entity_name, f.jurisdiction, f.title, f.summary, f.status, \
              f.severity, f.fiscal_year, f.rule_triggered, f.source_url, f.monetary_exposure_inr, \
-             f.anomaly_metrics_json \
+             f.anomaly_metrics_json, f.ruleset_version, f.artifact_sha256, CASE WHEN f.methodology_code = 'P7' THEN f.citations_json ELSE NULL END AS cohort_citations \
              FROM findings f \
              WHERE f.mission_id = ? AND {} \
              ORDER BY COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at ASC, f.id ASC", super::reads::PROJECT_RESULT_SQL),
@@ -946,6 +949,9 @@ async fn load_visual_corpus(
             rule_triggered: r.get_str("rule_triggered"),
             source_url: r.get_str("source_url"),
             exposure_inr: public_exposure_inr(method, r.get_f64("monetary_exposure_inr"), &metrics),
+            ruleset_version: r.get_str("ruleset_version"),
+            artifact_sha256: r.get_str("artifact_sha256"),
+            cohort_citations: loads_json(r.get_opt_str("cohort_citations").as_deref(), Value::Null),
             metrics,
         };
         if is_cleared_finding_status(&status) {
@@ -2015,11 +2021,41 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
     let mut flagged_inr = 0.0f64;
     let mut repeat_winners: BTreeMap<String, RepeatWinnerAgg> = BTreeMap::new();
     let mut distinct_winners = HashSet::new();
+    let mut evidence_groups = super::procurement_groups::Groups::default();
+    let group_evidence = super::procurement_groups::enabled();
+    let mut counted_awards = HashSet::new();
     let mut top_leads = Vec::new();
 
     for f in &c.active_findings {
-        flagged_inr += f.exposure_inr;
         let t_opt = task_for_finding(c, f);
+        let payload = t_opt.map(|t| &t.payload).unwrap_or(&Value::Null);
+        if group_evidence {
+            let compatible_source = f.artifact_sha256.is_empty()
+                || payload["expected_sha256"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&f.artifact_sha256));
+            evidence_groups.add(
+                if compatible_source {
+                    payload
+                } else {
+                    &Value::Null
+                },
+                &f.metrics,
+                &f.cohort_citations,
+                &f.ruleset_version,
+                &f.id,
+                &f.task_id,
+                &f.status,
+            );
+        }
+        // Corpus order is descending exposure; retain one deterministic amount
+        // per identified award while keeping every finding and its peer status.
+        let new_award = !group_evidence
+            || super::procurement_groups::award_scope(payload)
+                .map(|award| counted_awards.insert(award))
+                .unwrap_or(true);
+        let amount = if new_award { f.exposure_inr } else { 0.0 };
+        flagged_inr += amount;
         let t_spec = t_opt
             .map(|t| extract_task_ctx(&t.payload, "only_one_bid"))
             .unwrap_or(&Value::Null);
@@ -2028,7 +2064,7 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
             .unwrap_or_else(|| "single_bidder".to_string());
         if let Some(co) = by_cohort.get_mut(&mode) {
             co.leads += 1;
-            co.flagged_inr += f.exposure_inr;
+            co.flagged_inr += amount;
         }
         // WV-02: Strip "FY" prefix before mapping fiscal_year into by_year keys ("2016".."2026").
         let fy = jopt_str(&f.metrics, "fiscal_year")
@@ -2043,14 +2079,14 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
         };
         if let Some(y) = by_year.get_mut(&ykey) {
             y.leads += 1;
-            y.flagged_inr += f.exposure_inr;
+            y.flagged_inr += amount;
         }
         let jur = jopt_str(&f.metrics, "jurisdiction")
             .or_else(|| jopt_str(t_spec, "jurisdiction"))
             .unwrap_or_else(|| f.jurisdiction.clone());
         if let Some(j) = by_jur.get_mut(&jur) {
             j.leads += 1;
-            j.flagged_inr += f.exposure_inr;
+            j.flagged_inr += amount;
         }
         let auth = jopt_str(&f.metrics, "authority")
             .or_else(|| jopt_str(t_spec, "authority"))
@@ -2067,7 +2103,7 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
         }
         if let Some(a) = by_auth.get_mut(&akey) {
             a.leads += 1;
-            a.flagged_inr += f.exposure_inr;
+            a.flagged_inr += amount;
             let f_ver = is_verified_finding_status(&f.status);
             if f_ver {
                 a.verified += 1;
@@ -2423,6 +2459,7 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
         "jurisdictions": jurisdictions_out,
         "top_authorities": top_authorities,
         "top_repeat_winners": top_rw,
+        "evidence_groups": group_evidence.then(|| evidence_groups.finish()),
         "anchor_case": anchor_case,
         "top_leads": top_leads,
         "documents_url": c.documents_url,

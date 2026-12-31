@@ -159,6 +159,7 @@ mod catalog;
 mod editorial;
 mod helpers;
 mod leases;
+mod procurement_groups;
 mod reads;
 mod review_20261226;
 pub(crate) use archive::{

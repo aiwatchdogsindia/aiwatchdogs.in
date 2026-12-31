@@ -1622,7 +1622,7 @@ impl DeskService {
                             "finding.severity '{severity}' is invalid; allowed values: low, medium, high, critical."
                         )));
                     }
-                    let metrics = match rf.get("anomaly_metrics") {
+                    let mut metrics = match rf.get("anomaly_metrics") {
                         None | Some(Value::Null) => json!({}),
                         Some(v) if v.is_object() => v.clone(),
                         Some(_) => {
@@ -1631,6 +1631,13 @@ impl DeskService {
                             ));
                         }
                     };
+                    if method_up == "P7" {
+                        if let Some(awards) = rf.get("evidence").and_then(|e| {
+                            super::procurement_groups::portable_awards(&parent_task_payload, e)
+                        }) {
+                            metrics["complete_award_ids"] = json!(awards);
+                        }
+                    }
                     // VB-H13: Validate every URL key inside anomaly_metrics independently.
                     validate_urls_in_json_value(
                         &metrics,

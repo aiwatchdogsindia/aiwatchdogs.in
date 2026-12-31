@@ -3329,6 +3329,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         da.cmp(&db).then_with(|| ka.cmp(kb))
     });
     let mut related_ids: Vec<String> = Vec::new();
+    let mut complete_awards = BTreeSet::new();
     for r in &sorted_winner_rows {
         let rid = if !r.tender_id.is_empty() {
             r.tender_id.as_str()
@@ -3337,11 +3338,17 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
         if !rid.is_empty() {
             let safe_rid = neutralize_external_text(rid);
-            if !safe_rid.is_empty() && !related_ids.iter().any(|x| x == &safe_rid) {
+            if !safe_rid.is_empty() && sorted_winner_rows.len() <= 1024 {
+                complete_awards.insert(safe_rid.clone());
+            }
+            if !safe_rid.is_empty()
+                && related_ids.len() < 10
+                && !related_ids.iter().any(|x| x == &safe_rid)
+            {
                 related_ids.push(safe_rid);
             }
         }
-        if related_ids.len() >= 10 {
+        if sorted_winner_rows.len() > 1024 && related_ids.len() >= 10 {
             break;
         }
     }
@@ -3758,6 +3765,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         json!(authority_single_bid_rate_pct),
     );
     metrics.insert("related_tender_ids".into(), json!(related_ids));
+    if !complete_awards.is_empty() && complete_awards.len() == winner_total_wins as usize {
+        metrics.insert("complete_award_ids".into(), json!(complete_awards));
+    }
     metrics.insert("governing_instrument".into(), json!(governing));
     metrics.insert("source_locator".into(), json!(source_locator));
     metrics.insert(
