@@ -102,6 +102,29 @@ test('PR #279: normalizeCustodyEvidence aliases legacy stage_4_release_verified 
   assert.equal(legacyReleaseOnly.release_verified, true);
 });
 
+test('FindingDrawer shows pending age, confirmations and reviewer availability', async () => {
+  const original = client.api.getFindingDetail;
+  const originalView = client.api.recordFindingView;
+  client.api.recordFindingView = async () => {};
+  client.api.getFindingDetail = async () => client.normalizeFinding({
+    id: 'queue-test', title: 'Review queue fixture', status: 'peer_review',
+    review_queue: {age_hours: 29, confirmations_remaining: 2, availability: 'no_recent_eligible_worker', as_of: '2026-12-29T00:00:00Z'},
+  });
+  let mounted;
+  try {
+    mounted = await mountDom(() => wrapProviders(React.createElement(FindingDrawer, {findingId: 'queue-test', onClose: () => {}})));
+    await mounted.act(async () => { await flushMicrotasks(6); });
+    const text = mounted.container.textContent || '';
+    assert.match(text, /Filed 29h ago/);
+    assert.match(text, /2 independent confirmation/);
+    assert.match(text, /No eligible idle worker/);
+  } finally {
+    await mounted?.cleanup();
+    client.api.getFindingDetail = original;
+    client.api.recordFindingView = originalView;
+  }
+});
+
 test('PR #279: FindingDrawer sanitizes sparse P10 metrics even when p10Record is null', async () => {
   const origDetail = client.api.getFindingDetail;
   const origView = client.api.recordFindingView;

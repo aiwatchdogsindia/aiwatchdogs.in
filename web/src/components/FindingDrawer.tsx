@@ -1042,6 +1042,23 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                     </div>
                   </div>
 
+                  {finding.review_queue && (
+                    <div className="card card-pad">
+                      <div className="section-kicker">Independent review queue</div>
+                      <p>
+                        {finding.review_queue.age_hours != null && `Filed ${finding.review_queue.age_hours}h ago. `}
+                        {finding.review_queue.confirmations_remaining} independent {finding.review_queue.confirmations_remaining === 1 ? 'confirmation' : 'confirmations'} remaining.
+                        {' '}{({
+                          review_in_progress: 'A reviewer holds an active assignment.',
+                          no_open_slot: 'There is currently no open review assignment.',
+                          eligible_worker_seen: 'A recently active idle worker meets the review requirements.',
+                          no_recent_eligible_worker: 'No eligible idle worker was seen in the last five minutes.',
+                        } as Record<string, string>)[finding.review_queue.availability] ?? 'Reviewer availability is unknown.'}
+                      </p>
+                      <small>Checked <time dateTime={finding.review_queue.as_of}>{finding.review_queue.as_of}</time></small>
+                    </div>
+                  )}
+
                   {/* Neutral Editorial Summary */}
                   {finding.editorial_notice ? (
                     <details className="card card-pad">

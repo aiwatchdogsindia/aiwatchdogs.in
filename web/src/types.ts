@@ -1843,6 +1843,12 @@ export interface FindingItem {
   has_corrections?: boolean;
   corrections?: FindingCorrection[];
   reproduction_summary?: ReproductionSummary | null;
+  review_queue?: {
+    age_hours: number | null;
+    confirmations_remaining: number;
+    availability: string;
+    as_of: string;
+  };
   rule_triggered: string;
   anomaly_metrics: Record<string, unknown>;
   citations: Citation[];

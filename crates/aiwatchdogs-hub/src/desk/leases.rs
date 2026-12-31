@@ -19,6 +19,17 @@ pub(super) const MAX_RELEASE_REASON_CHARS: usize = 64;
 /// Minimum interval (seconds) between lightweight idle-poll heartbeat DB refreshes on 204 claims.
 pub(super) const IDLE_POLL_HEARTBEAT_THROTTLE_SECONDS: i64 = 45;
 
+/// Prefer overdue findings for three completed reviews in every four. Both
+/// age bands remain available when a reviewer cannot serve the preferred band.
+fn review_age_bands(completed: i64) -> [bool; 2] {
+    let overdue_first = completed.rem_euclid(4) != 3;
+    [overdue_first, !overdue_first]
+}
+
+pub(super) fn age_review_queue_enabled() -> bool {
+    std::env::var("AIWATCHDOGS_AGE_REVIEW_QUEUE").is_ok_and(|value| value == "1")
+}
+
 /// Validate and normalize a caller-supplied `release_task` reason slug:
 /// rejects NUL bytes, PII, BNS Sec 356 forbidden terms, oversized text, or non-slug characters (VB-H14).
 pub(super) fn validate_release_reason(raw: &str) -> Result<String, HubError> {
@@ -3050,6 +3061,112 @@ impl DeskService {
             .is_none()
     }
 
+    /// Snapshot using the same eligibility predicate as dispatch. Bound public
+    /// reads and report unknown if the available sample cannot answer the question.
+    pub(super) async fn pending_reviewer_availability(
+        read: &crate::db::DbRead<'_>,
+        finding_id: &str,
+        now_dt: DateTime<Utc>,
+    ) -> Result<&'static str, DbError> {
+        let now = iso_utc(now_dt);
+        let fid = DbValue::from(finding_id);
+        let time = DbValue::from(now.as_str());
+        let active = read
+            .query_opt(
+                "SELECT id FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' \
+             AND status = 'claimed' AND lease_expires_at > ? LIMIT 1",
+                &[fid.clone(), time.clone()],
+            )
+            .await?;
+        if active.is_some() {
+            return Ok("review_in_progress");
+        }
+        let tasks = read.query_all(
+            &format!("SELECT t.* FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                WHERE t.target_finding_id = ? AND t.task_type = 'peer_verify' AND t.status = 'queued' \
+                AND m.status = 'active' AND (t.available_at IS NULL OR t.available_at <= ?) \
+                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} ORDER BY t.id LIMIT 17"),
+            &[fid, time],
+        ).await?;
+        if tasks.is_empty() {
+            return Ok("no_open_slot");
+        }
+        let recent = iso_utc(now_dt - ChronoDuration::minutes(5));
+        let workers = read.query_all(
+            "SELECT i.instance_id, i.coding_agent, i.coding_agent_model, a.handle, \
+             a.github_verified, a.github_user_id, a.registered_ip_hash FROM agent_instances i \
+             JOIN agents a ON a.id = i.agent_id WHERE i.status = 'active' AND a.status != 'revoked' \
+             AND a.revoked_at IS NULL AND COALESCE(i.current_task_id, '') = '' \
+             AND i.last_heartbeat_at >= ? ORDER BY i.last_heartbeat_at DESC, i.instance_id LIMIT 65",
+            &[DbValue::from(recent.as_str())],
+        ).await?;
+        if workers.is_empty() {
+            return Ok("no_recent_eligible_worker");
+        }
+        let mut findings = HashMap::new();
+        let mut upstream = HashMap::new();
+        Self::prefetch_findings_on_read(
+            read,
+            &[finding_id.to_string()],
+            require_github_verified_quorum(),
+            &now,
+            &mut findings,
+        )
+        .await;
+        let mut pairs = HashSet::new();
+        for task in &tasks {
+            if task.get_str("methodology_code").eq_ignore_ascii_case("X1") {
+                let payload = loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
+                if let Some(ids) = paired_cross_check_reading_ids(&payload) {
+                    pairs.extend(ids);
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            Self::prefetch_upstream_tasks_on_read(
+                read,
+                &pairs.into_iter().collect::<Vec<_>>(),
+                &mut upstream,
+            )
+            .await;
+        }
+        for worker in workers.iter().take(64) {
+            let identity = ParticipantIdentity {
+                source_label: "candidate".into(),
+                handle: worker.get_str("handle"),
+                coding_agent: worker.get_str("coding_agent"),
+                coding_agent_model: worker.get_str("coding_agent_model"),
+                github_verified: worker.get_bool("github_verified"),
+                github_user_id: worker.get_str("github_user_id"),
+                registered_ip_hash: worker.get_str("registered_ip_hash"),
+            };
+            let ids = [worker.get_str("instance_id")];
+            if tasks.iter().take(16).any(|task| {
+                Self::task_eligible_for_claim_from_cache(
+                    task,
+                    &identity,
+                    &ids,
+                    &ClaimParams::default(),
+                    None,
+                    None,
+                    None,
+                    &ClaimFilterOptions::default(),
+                    false,
+                    now_dt,
+                    &findings,
+                    &upstream,
+                )
+            }) {
+                return Ok("eligible_worker_seen");
+            }
+        }
+        Ok(if workers.len() > 64 || tasks.len() > 16 {
+            "unknown"
+        } else {
+            "no_recent_eligible_worker"
+        })
+    }
+
     async fn prefetch_findings_on_read(
         read: &crate::db::DbRead<'_>,
         finding_ids: &[String],
@@ -4500,22 +4617,47 @@ impl DeskService {
             let mut upstream_cache: HashMap<String, Option<PrefetchedUpstreamTask>> =
                 HashMap::new();
 
-            'phases: for phase in phase_order {
+            let age_routing = age_review_queue_enabled();
+            let overdue_cutoff = iso_utc(now_dt - ChronoDuration::hours(24));
+            let mut passes = Vec::new();
+            for phase in phase_order {
+                if age_routing && phase == "peer_verify" {
+                    for overdue in review_age_bands(agent.get_i64("verifications_done")) {
+                        passes.push((phase, Some(overdue)));
+                    }
+                } else {
+                    passes.push((phase, None));
+                }
+            }
+            'phases: for (phase, overdue) in passes {
                 let findings_join = if phase == "peer_verify" {
                     " JOIN findings f ON f.id = t.target_finding_id"
                 } else {
                     ""
                 };
+                let sort_time = if overdue.is_some() {
+                    "f.created_at"
+                } else {
+                    "COALESCE(t.available_at, t.created_at)"
+                };
                 let mut base_sql = format!(
                     "SELECT t.*, m.priority AS _claim_sort_prio, \
                      CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END AS _claim_retry_tier, \
-                     COALESCE(t.available_at, t.created_at) AS _claim_sort_avail \
+                     {sort_time} AS _claim_sort_avail \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id{findings_join} \
                      WHERE t.status = 'queued' AND m.status = 'active' \
                      AND (t.available_at IS NULL OR t.available_at <= ?) \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
                 );
                 let mut base_params = vec![DbValue::from(now.as_str())];
+                if let Some(overdue) = overdue {
+                    base_sql.push_str(if overdue {
+                        " AND f.created_at <= ?"
+                    } else {
+                        " AND f.created_at > ?"
+                    });
+                    base_params.push(DbValue::from(overdue_cutoff.as_str()));
+                }
                 if phase == "peer_verify" {
                     base_sql.push_str(&format!(
                         " AND t.task_type = 'peer_verify' AND t.target_finding_id IS NOT NULL \
@@ -4612,35 +4754,44 @@ impl DeskService {
                         ref c_id,
                     )) = cursor
                     {
-                        qparams.push(DbValue::Int(c_prio));
-                        qparams.push(DbValue::Int(c_prio));
-                        qparams.push(DbValue::Int(c_tier));
-                        qparams.push(DbValue::Int(c_prio));
-                        qparams.push(DbValue::Int(c_tier));
-                        qparams.push(DbValue::from(c_avail.as_str()));
-                        qparams.push(DbValue::Int(c_prio));
-                        qparams.push(DbValue::Int(c_tier));
-                        qparams.push(DbValue::from(c_avail.as_str()));
-                        qparams.push(DbValue::Int(c_att));
-                        qparams.push(DbValue::Int(c_prio));
-                        qparams.push(DbValue::Int(c_tier));
-                        qparams.push(DbValue::from(c_avail.as_str()));
-                        qparams.push(DbValue::Int(c_att));
-                        qparams.push(DbValue::from(c_created.as_str()));
-                        qparams.push(DbValue::Int(c_prio));
-                        qparams.push(DbValue::Int(c_tier));
-                        qparams.push(DbValue::from(c_avail.as_str()));
-                        qparams.push(DbValue::Int(c_att));
-                        qparams.push(DbValue::from(c_created.as_str()));
-                        qparams.push(DbValue::from(c_id.as_str()));
-                        " AND (m.priority > ? OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.attempt_count > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.attempt_count = ? AND t.created_at > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.attempt_count = ? AND t.created_at = ? AND t.id > ?))"
+                        if overdue.is_some() {
+                            qparams.push(DbValue::from(c_avail.as_str()));
+                            qparams.push(DbValue::from(c_id.as_str()));
+                            " AND (f.created_at, t.id) > (?, ?)"
+                        } else {
+                            qparams.push(DbValue::Int(c_prio));
+                            qparams.push(DbValue::Int(c_prio));
+                            qparams.push(DbValue::Int(c_tier));
+                            qparams.push(DbValue::Int(c_prio));
+                            qparams.push(DbValue::Int(c_tier));
+                            qparams.push(DbValue::from(c_avail.as_str()));
+                            qparams.push(DbValue::Int(c_prio));
+                            qparams.push(DbValue::Int(c_tier));
+                            qparams.push(DbValue::from(c_avail.as_str()));
+                            qparams.push(DbValue::Int(c_att));
+                            qparams.push(DbValue::Int(c_prio));
+                            qparams.push(DbValue::Int(c_tier));
+                            qparams.push(DbValue::from(c_avail.as_str()));
+                            qparams.push(DbValue::Int(c_att));
+                            qparams.push(DbValue::from(c_created.as_str()));
+                            qparams.push(DbValue::Int(c_prio));
+                            qparams.push(DbValue::Int(c_tier));
+                            qparams.push(DbValue::from(c_avail.as_str()));
+                            qparams.push(DbValue::Int(c_att));
+                            qparams.push(DbValue::from(c_created.as_str()));
+                            qparams.push(DbValue::from(c_id.as_str()));
+                            " AND (m.priority > ? OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.attempt_count > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.attempt_count = ? AND t.created_at > ?) OR (m.priority = ? AND CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.attempt_count = ? AND t.created_at = ? AND t.id > ?))"
+                        }
                     } else {
                         ""
                     };
                     qparams.push(DbValue::Int(CLAIM_BATCH_SIZE as i64));
-                    let sql = format!(
-                        "{base_sql}{cursor_sql} ORDER BY m.priority ASC, CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END ASC, COALESCE(t.available_at, t.created_at) ASC, t.attempt_count ASC, t.created_at ASC, t.id ASC LIMIT ?"
-                    );
+                    let order = if overdue.is_some() {
+                        "f.created_at ASC, t.id ASC"
+                    } else {
+                        "m.priority ASC, CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END ASC, COALESCE(t.available_at, t.created_at) ASC, t.attempt_count ASC, t.created_at ASC, t.id ASC"
+                    };
+                    let sql = format!("{base_sql}{cursor_sql} ORDER BY {order} LIMIT ?");
 
                     let candidates = tx.query_all(&sql, &qparams).await?;
                     let fetched_len = candidates.len();

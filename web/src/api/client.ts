@@ -814,6 +814,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     return ct === 'correction' || ct === 'amendment' || es === 'corrected';
   });
   const repro = asRecord(raw.reproduction_summary);
+  const queue = asRecord(raw.review_queue);
   const confirmCount = reviewCount(repro.computational_confirm_count) ??
     reviewCount(raw.confirm_count) ?? countCurrentConfirms(verifications);
   const required = reviewCount(repro.required_quorum, 1) ?? reviewCount(raw.required_quorum, 1) ?? 2;
@@ -892,6 +893,15 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     verifier_script_hash: String(raw.verifier_script_hash || trace.verifier_script_hash || trace.script_hash || ''),
     verification_score: Number(raw.verification_score ?? 0),
     confirm_count: confirmCount,
+    review_queue: typeof queue.availability === 'string' && typeof queue.as_of === 'string'
+      && reviewCount(queue.confirmations_remaining) !== undefined
+      ? {
+          age_hours: reviewCount(queue.age_hours) ?? null,
+          confirmations_remaining: Number(queue.confirmations_remaining),
+          availability: queue.availability,
+          as_of: queue.as_of,
+        }
+      : undefined,
     required_quorum: required,
     quorum_stale: stale,
     upvotes: Number(raw.upvotes ?? 0),

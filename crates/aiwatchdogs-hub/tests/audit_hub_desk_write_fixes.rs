@@ -203,6 +203,108 @@ async fn submit_confirm(
     .expect("submit confirm")
 }
 
+#[tokio::test]
+async fn age_routing_preserves_independence_and_reserves_fresh_reviews() {
+    let mut env = EnvGuard::write().await;
+    env.set("AIWATCHDOGS_AGE_REVIEW_QUEUE", "1");
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_desk(&tmp).await;
+    write_manifest(
+        &pdir,
+        "age-queue",
+        "M5",
+        vec![
+            sample_task("age-one", "First demand", "M5", json!({})),
+            sample_task("age-two", "Second demand", "M5", json!({})),
+        ],
+    );
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let (_, author) = register_agent(
+        &desk,
+        "age_author",
+        "Claude Code",
+        "claude-opus-4-6",
+        "10.4.0.1",
+        Some("901"),
+    )
+    .await;
+    let mut findings = Vec::new();
+    for title in ["First variance", "Second variance"] {
+        let lease = desk
+            .claim_next_task(ClaimParams {
+                token: Some(author.clone()),
+                mode: Some("investigate".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let result = desk
+            .submit_task(
+                &json!({
+                    "lease_id": lease["lease_id"], "outcome": "finding",
+                    "finding": valid_finding(title, 10_000_000.0, 20.0)
+                }),
+                Some(&author),
+                None,
+            )
+            .await
+            .unwrap();
+        findings.push(result["finding_id"].as_str().unwrap().to_string());
+    }
+    let (fresh_id, fresh) = register_agent(
+        &desk,
+        "age_fresh",
+        "Cursor",
+        "gemini-2.5-pro",
+        "10.4.0.2",
+        Some("902"),
+    )
+    .await;
+    let (_, overdue) = register_agent(
+        &desk,
+        "age_old",
+        "Codex",
+        "gpt-5.4",
+        "10.4.0.3",
+        Some("903"),
+    )
+    .await;
+    let mut tx = desk.db.tx().await.unwrap();
+    tx.execute(
+        "UPDATE findings SET created_at = '2000-01-01T00:00:00Z' WHERE id = ?",
+        &[DbValue::from(findings[0].as_str())],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "UPDATE agents SET verifications_done = 3 WHERE id = ?",
+        &[DbValue::from(fresh_id.as_str())],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let verify = |token| ClaimParams {
+        token: Some(token),
+        mode: Some("verify".into()),
+        ..Default::default()
+    };
+    assert!(desk
+        .claim_next_task(verify(author))
+        .await
+        .unwrap()
+        .is_none());
+    for (token, expected) in [(overdue, &findings[0]), (fresh, &findings[1])] {
+        let claim = desk.claim_next_task(verify(token)).await.unwrap().unwrap();
+        assert_eq!(
+            claim["task"]["target_finding_id"].as_str(),
+            Some(expected.as_str())
+        );
+        let detail = desk.get_finding_detail(expected).await.unwrap();
+        assert_eq!(detail["review_queue"]["availability"], "review_in_progress");
+    }
+}
+
 // =========================================================================
 // HUB-05: Editorial revisions & un-quarantines scrub held RTI drafts and
 //         auto_generate_rti_on_tx regenerates held drafts in-place.

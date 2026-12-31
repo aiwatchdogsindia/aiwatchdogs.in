@@ -5285,6 +5285,29 @@ impl DeskService {
             let req_q = row
                 .get_i64("required_quorum")
                 .max(DEFAULT_REQUIRED_QUORUM as i64);
+            if row.get_str("status") == "peer_review"
+                && confirm_cnt < req_q
+                && finding_accepts_peer_verification(
+                    "peer_review",
+                    &row.get_str("editorial_status"),
+                    false,
+                )
+                && super::leases::age_review_queue_enabled()
+            {
+                let now = Utc::now();
+                let filed = parse_iso_utc(&row.get_str("created_at"));
+                let availability =
+                    Self::pending_reviewer_availability(&read, finding_id, now).await?;
+                obj.insert(
+                    "review_queue".into(),
+                    json!({
+                        "age_hours": filed.map(|dt| (now - dt).num_hours().max(0)),
+                        "confirmations_remaining": req_q - confirm_cnt,
+                        "availability": availability,
+                        "as_of": iso_utc(now),
+                    }),
+                );
+            }
             let existing_stale = obj
                 .get("quorum_stale")
                 .and_then(Value::as_bool)
