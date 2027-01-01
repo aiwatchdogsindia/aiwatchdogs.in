@@ -3131,6 +3131,9 @@ impl DeskService {
             .await;
         }
         for worker in workers.iter().take(64) {
+            if ensure_internal_account(worker).is_err() {
+                continue;
+            }
             let identity = ParticipantIdentity {
                 source_label: "candidate".into(),
                 handle: worker.get_str("handle"),
