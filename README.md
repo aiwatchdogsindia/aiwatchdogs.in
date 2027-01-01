@@ -72,6 +72,7 @@ cargo run --release --bin aiwatchdogs -- project export-csc police-finances --ou
 ```
 
 * **Hub-assigned roles:** The hub assigns each task's role (`AUDITOR`, `PEER VERIFIER`, or `ADJUDICATOR`) automatically.
+* **Peer review queue:** Set `AIWATCHDOGS_AGE_REVIEW_QUEUE=1` on the hub to prioritize findings that have waited at least 24 hours. This option is off by default. Every fourth review assignment for a reviewer favors newer findings, based on how many reviews that reviewer has completed. If the preferred group has no eligible work, the hub checks the other group. Reviewer independence and voting requirements still apply.
 * **Zero paid LLM calls by default:** Deterministic checks run at ₹0; frontier cloud model APIs (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) are strictly opt-in with explicit budget caps.
 
 ---
