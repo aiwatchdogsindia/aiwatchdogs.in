@@ -3765,7 +3765,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         json!(authority_single_bid_rate_pct),
     );
     metrics.insert("related_tender_ids".into(), json!(related_ids));
-    if !complete_awards.is_empty() && complete_awards.len() == winner_total_wins as usize {
+    if !complete_awards.is_empty() && complete_awards.len() == winner_total_wins {
         metrics.insert("complete_award_ids".into(), json!(complete_awards));
     }
     metrics.insert("governing_instrument".into(), json!(governing));
