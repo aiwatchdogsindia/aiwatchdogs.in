@@ -801,6 +801,7 @@ export interface VisualOnlyOneBid {
       award_ids: string[];
       members: { finding_id: string; task_id: string; tender_id: string; status: string }[];
     }[];
+    overlapping_award_count?: number;
     overlapping_awards: { portal: string; buyer: string; award_id: string; group_ids: string[] }[];
   };
   hook?: string;

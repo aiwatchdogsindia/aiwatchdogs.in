@@ -1224,6 +1224,9 @@ export function OnlyOneBidVisualiser({
           {evidence.ungrouped_finding_count > 0 && (
             <p>{fmtCount(evidence.ungrouped_finding_count)} findings lack the evidence needed for grouping.</p>
           )}
+          {evidence.groups.length < evidence.group_count && (
+            <p>Showing the {fmtCount(evidence.groups.length)} groups with the most findings.</p>
+          )}
           {evidence.groups.map(group => (
             <details key={group.id}>
               <summary>
@@ -1243,7 +1246,7 @@ export function OnlyOneBidVisualiser({
           ))}
           {evidence.overlapping_awards.length > 0 && (
             <details>
-              <summary>Awards appearing in multiple groups ({fmtCount(evidence.overlapping_awards.length)})</summary>
+              <summary>Awards appearing in multiple groups ({fmtCount(evidence.overlapping_award_count ?? evidence.overlapping_awards.length)})</summary>
               <ul>
                 {evidence.overlapping_awards.map(award => (
                   <li key={JSON.stringify([award.portal, award.buyer, award.award_id])}>

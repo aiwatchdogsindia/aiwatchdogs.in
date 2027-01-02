@@ -3,6 +3,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_AWARDS: usize = 1024;
+/// Groups and shared awards sent to the page. The totals still cover all of them.
+const MAX_GROUPS_SHOWN: usize = 50;
+const MAX_OVERLAPS_SHOWN: usize = 100;
 
 pub(super) fn enabled() -> bool {
     !std::env::var("AIWATCHDOGS_P7_EVIDENCE_GROUPS").is_ok_and(|v| v == "0")
@@ -206,7 +209,12 @@ impl Groups {
 
     pub(super) fn finish(self) -> Value {
         let award_count = self.awards.len();
-        let overlaps: Vec<_> = self
+        let group_count = self.groups.len();
+        let mut groups: Vec<Value> = self.groups.into_values().collect();
+        // Groups with the most findings first; ties keep their ID order.
+        groups.sort_by_key(|g| std::cmp::Reverse(g["members"].as_array().map_or(0, Vec::len)));
+        groups.truncate(MAX_GROUPS_SHOWN);
+        let mut overlaps: Vec<_> = self
             .awards
             .into_iter()
             .filter(|(_, groups)| groups.len() > 1)
@@ -216,9 +224,12 @@ impl Groups {
                 })
             })
             .collect();
-        json!({"tender_count": self.tenders.len(), "group_count": self.groups.len(),
+        let overlap_count = overlaps.len();
+        overlaps.truncate(MAX_OVERLAPS_SHOWN);
+        json!({"tender_count": self.tenders.len(), "group_count": group_count,
             "award_count": award_count, "ungrouped_finding_count": self.ungrouped,
-            "groups": self.groups.into_values().collect::<Vec<_>>(), "overlapping_awards": overlaps})
+            "groups": groups, "overlapping_award_count": overlap_count,
+            "overlapping_awards": overlaps})
     }
 }
 
@@ -273,6 +284,42 @@ mod tests {
             shared["members"][0]["status"],
             shared["members"][1]["status"]
         );
+    }
+
+    #[test]
+    fn page_lists_are_capped_but_totals_are_not() {
+        let mut g = Groups::default();
+        for i in 0..120 {
+            let tender = i.to_string();
+            let awards = json!({"complete_award_ids": [tender, "shared"]});
+            let payload = task("b", &format!("s{i}"), &tender, 'a');
+            g.add(
+                &payload,
+                &awards,
+                &Value::Null,
+                "v1",
+                &tender,
+                &tender,
+                "verified",
+            );
+        }
+        // One more finding in an existing group puts that group first.
+        let payload = task("b", "s119", "shared", 'a');
+        let awards = json!({"complete_award_ids": ["119", "shared"]});
+        g.add(
+            &payload,
+            &awards,
+            &Value::Null,
+            "v1",
+            "extra",
+            "t",
+            "verified",
+        );
+        let out = g.finish();
+        assert_eq!(out["group_count"], 120);
+        assert_eq!(out["groups"].as_array().unwrap().len(), MAX_GROUPS_SHOWN);
+        assert_eq!(out["groups"][0]["members"].as_array().unwrap().len(), 2);
+        assert_eq!(out["overlapping_award_count"], 1);
     }
 
     #[test]
