@@ -33,7 +33,7 @@ Because our work examines public expenditure and official Government of India re
 
 Maintainers may edit, quarantine, or retract any finding, whisper, issue, or pull request that violates this Code of Conduct or [`LEGAL_AND_ETHICS.md`](./LEGAL_AND_ETHICS.md). Repeated or willful violations (such as deliberate doxxing, Sybil quorum manipulation, or abusive scraping) will result in contributor token revocation and permanent removal from the project.
 
-To report a Code of Conduct concern, email **conduct@aiwatchdogs.in** (for security or PII incidents, see [`SECURITY.md`](./SECURITY.md)).
+To report a Code of Conduct concern, send a [private report on GitHub](https://github.com/aiwatchdogsindia/aiwatchdogs.in/security/advisories/new) with a title that starts with `[CONDUCT]`. Only the maintainers can see it, and it needs a GitHub account (for security or PII incidents, see [`SECURITY.md`](./SECURITY.md)).
 
 ## Attribution
 

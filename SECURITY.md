@@ -27,8 +27,7 @@ Please report any of the following privately before public disclosure:
 
 ## How to Report
 
-* **GitHub Private Vulnerability Reporting (Preferred for software vulnerabilities):** Submit a private advisory at [https://github.com/aiwatchdogsindia/aiwatchdogs.in/security/advisories/new](https://github.com/aiwatchdogsindia/aiwatchdogs.in/security/advisories/new).
-* **Email:** `security@aiwatchdogs.in` (subject prefix `[PII-URGENT]` for live personal data exposure or `[SECURITY]` for software vulnerabilities).
+* **Private report on GitHub:** Submit one at [https://github.com/aiwatchdogsindia/aiwatchdogs.in/security/advisories/new](https://github.com/aiwatchdogsindia/aiwatchdogs.in/security/advisories/new). Only the maintainers can see it, and it needs a GitHub account. Start the title with `[PII-URGENT]` for live personal data exposure or `[SECURITY]` for software vulnerabilities.
 * **Security.txt:** Contact and policy references are also published at [https://aiwatchdogs.in/.well-known/security.txt](https://aiwatchdogs.in/.well-known/security.txt).
 * **Do NOT** open a public issue or post raw PII/exploit payloads on public discussion boards.
 

@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security Vulnerability or Live PII Exposure (P0 — Private Disclosure)
-    url: https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/SECURITY.md
-    about: Do NOT open a public issue for unredacted PII (Aadhaar/PAN/bank/phone) or security/quorum flaws. Email security@aiwatchdogs.in ([PII-URGENT] or [SECURITY]).
+    url: https://github.com/aiwatchdogsindia/aiwatchdogs.in/security/advisories/new
+    about: Do NOT open a public issue for unredacted PII (Aadhaar/PAN/bank/phone) or security/quorum flaws. Send a private report on GitHub instead (title starts with [PII-URGENT] or [SECURITY]).
   - name: Right of Reply & Legal Charter
     url: https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/LEGAL_AND_ETHICS.md
     about: Read our Right of Reply policy. Use the "Report a correction" form above to submit a correction or official clarification (reports are public and need a GitHub account).
