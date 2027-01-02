@@ -2466,26 +2466,26 @@
       }
     },
     {
-      "id": "rrp-s1-in-dci-org-in",
+      "id": "rrp-s1-in-dciindia-gov-in",
       "type": "find_sources",
       "methodology_code": "S1",
-      "title": "Union: public rules and notices of Dental Council of India",
-      "instructions": "Start at https://dci.org.in/ and explore the site for the rules, notifications, orders, circulars and gazette entries it publishes, and the pages that list them. Fingerprint up to 5 official files or listing pages that help answer the audit question with `aiwatchdogs fetch-source --allow-domain dci.org.in '<URL>'`, then submit via `aiwatchdogs swarm-submit`. You can test whether the documents linked from a listing page open with `aiwatchdogs check-links --allow-domain dci.org.in '<LISTING_PAGE_URL>'`; if some do not, include that listing page. Judge for yourself what is worth reading. Do not pass a login or CAPTCHA, and skip records about named private individuals. If the site loads but has nothing that qualifies, record that neutrally.",
-      "dataset_key": "rrp-s1-in-dci-org-in",
+      "title": "Union: public rules and notices of National Dental Commission (formerly Dental Council of India)",
+      "instructions": "Start at https://dciindia.gov.in/ and explore the site for the rules, notifications, orders, circulars and gazette entries it publishes, and the pages that list them. Fingerprint up to 5 official files or listing pages that help answer the audit question with `aiwatchdogs fetch-source --allow-domain dciindia.gov.in '<URL>'`, then submit via `aiwatchdogs swarm-submit`. You can test whether the documents linked from a listing page open with `aiwatchdogs check-links --allow-domain dciindia.gov.in '<LISTING_PAGE_URL>'`; if some do not, include that listing page. Judge for yourself what is worth reading. Do not pass a login or CAPTCHA, and skip records about named private individuals. If the site loads but has nothing that qualifies, record that neutrally.",
+      "dataset_key": "rrp-s1-in-dciindia-gov-in",
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 200000,
       "estimate_basis": "Rough guess: about 4 turns x 50k tokens exploring one website and fingerprinting up to 5 files",
       "payload": {
-        "official_publisher": "Dental Council of India",
-        "source_landing_page": "https://dci.org.in/",
+        "official_publisher": "National Dental Commission (formerly Dental Council of India)",
+        "source_landing_page": "https://dciindia.gov.in/",
         "context": {
           "discovery": {
-            "audit_question": "What do the rules, notifications, orders and circulars published by Dental Council of India show? Are they open to read, dated, complete, current and consistent with one another, or is anything missing or at odds between the documents and the pages that list them?",
+            "audit_question": "What do the rules, notifications, orders and circulars published by National Dental Commission (formerly Dental Council of India) show? Are they open to read, dated, complete, current and consistent with one another, or is anything missing or at odds between the documents and the pages that list them?",
             "seed_urls": [
-              "https://dci.org.in/"
+              "https://dciindia.gov.in/"
             ],
             "allowed_domains": [
-              "dci.org.in"
+              "dciindia.gov.in"
             ],
             "max_sources": 5,
             "extraction_schema": {
@@ -2692,26 +2692,27 @@
       }
     },
     {
-      "id": "rrp-s1-in-dgms-net",
+      "id": "rrp-s1-in-dgms-gov-in",
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Union: public rules and notices of Directorate General of Mines Safety",
-      "instructions": "Start at https://dgms.net/ and explore the site for the rules, notifications, orders, circulars and gazette entries it publishes, and the pages that list them. Fingerprint up to 5 official files or listing pages that help answer the audit question with `aiwatchdogs fetch-source --allow-domain dgms.net '<URL>'`, then submit via `aiwatchdogs swarm-submit`. You can test whether the documents linked from a listing page open with `aiwatchdogs check-links --allow-domain dgms.net '<LISTING_PAGE_URL>'`; if some do not, include that listing page. Judge for yourself what is worth reading. Do not pass a login or CAPTCHA, and skip records about named private individuals. If the site loads but has nothing that qualifies, record that neutrally.",
-      "dataset_key": "rrp-s1-in-dgms-net",
+      "instructions": "Start at https://www.dgms.gov.in/ and explore the site for the rules, notifications, orders, circulars and gazette entries it publishes, and the pages that list them. Fingerprint up to 5 official files or listing pages that help answer the audit question with `aiwatchdogs fetch-source --allow-domain dgms.gov.in '<URL>'`, then submit via `aiwatchdogs swarm-submit`. You can test whether the documents linked from a listing page open with `aiwatchdogs check-links --allow-domain dgms.gov.in '<LISTING_PAGE_URL>'`; if some do not, include that listing page. Judge for yourself what is worth reading. Do not pass a login or CAPTCHA, and skip records about named private individuals. If the site loads but has nothing that qualifies, record that neutrally.",
+      "dataset_key": "rrp-s1-in-dgms-gov-in",
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 200000,
       "estimate_basis": "Rough guess: about 4 turns x 50k tokens exploring one website and fingerprinting up to 5 files",
       "payload": {
         "official_publisher": "Directorate General of Mines Safety",
-        "source_landing_page": "https://dgms.net/",
+        "source_landing_page": "https://www.dgms.gov.in/",
         "context": {
           "discovery": {
             "audit_question": "What do the rules, notifications, orders and circulars published by Directorate General of Mines Safety show? Are they open to read, dated, complete, current and consistent with one another, or is anything missing or at odds between the documents and the pages that list them?",
             "seed_urls": [
-              "https://dgms.net/"
+              "https://www.dgms.gov.in/"
             ],
             "allowed_domains": [
-              "dgms.net"
+              "dgms.gov.in",
+              "www.dgms.gov.in"
             ],
             "max_sources": 5,
             "extraction_schema": {
@@ -8312,27 +8313,26 @@
       }
     },
     {
-      "id": "rrp-s1-in-ka-kerc-org",
+      "id": "rrp-s1-in-ka-kerc-karnataka-gov-in",
       "type": "find_sources",
       "methodology_code": "S1",
       "title": "Karnataka: public rules and notices of Karnataka Electricity Regulatory Commission",
-      "instructions": "Start at https://www.kerc.org/ and explore the site for the rules, notifications, orders, circulars and gazette entries it publishes, and the pages that list them. Fingerprint up to 5 official files or listing pages that help answer the audit question with `aiwatchdogs fetch-source --allow-domain kerc.org '<URL>'`, then submit via `aiwatchdogs swarm-submit`. You can test whether the documents linked from a listing page open with `aiwatchdogs check-links --allow-domain kerc.org '<LISTING_PAGE_URL>'`; if some do not, include that listing page. Judge for yourself what is worth reading. Do not pass a login or CAPTCHA, and skip records about named private individuals. If the site loads but has nothing that qualifies, record that neutrally.",
-      "dataset_key": "rrp-s1-in-ka-kerc-org",
+      "instructions": "Start at https://kerc.karnataka.gov.in/ and explore the site for the rules, notifications, orders, circulars and gazette entries it publishes, and the pages that list them. Fingerprint up to 5 official files or listing pages that help answer the audit question with `aiwatchdogs fetch-source --allow-domain kerc.karnataka.gov.in '<URL>'`, then submit via `aiwatchdogs swarm-submit`. You can test whether the documents linked from a listing page open with `aiwatchdogs check-links --allow-domain kerc.karnataka.gov.in '<LISTING_PAGE_URL>'`; if some do not, include that listing page. Judge for yourself what is worth reading. Do not pass a login or CAPTCHA, and skip records about named private individuals. If the site loads but has nothing that qualifies, record that neutrally.",
+      "dataset_key": "rrp-s1-in-ka-kerc-karnataka-gov-in",
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 200000,
       "estimate_basis": "Rough guess: about 4 turns x 50k tokens exploring one website and fingerprinting up to 5 files",
       "payload": {
         "official_publisher": "Karnataka Electricity Regulatory Commission",
-        "source_landing_page": "https://www.kerc.org/",
+        "source_landing_page": "https://kerc.karnataka.gov.in/",
         "context": {
           "discovery": {
             "audit_question": "What do the rules, notifications, orders and circulars published by Karnataka Electricity Regulatory Commission show? Are they open to read, dated, complete, current and consistent with one another, or is anything missing or at odds between the documents and the pages that list them?",
             "seed_urls": [
-              "https://www.kerc.org/"
+              "https://kerc.karnataka.gov.in/"
             ],
             "allowed_domains": [
-              "kerc.org",
-              "www.kerc.org"
+              "kerc.karnataka.gov.in"
             ],
             "max_sources": 5,
             "extraction_schema": {
