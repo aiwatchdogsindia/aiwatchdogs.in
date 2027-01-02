@@ -650,7 +650,7 @@ impl DeskService {
                             .is_some();
                         if !exact_other_exists {
                             return Err(HubError::conflict(format!(
-                                "Presented API token belongs to existing profile '@{fh}', not '@{raw_handle}'. Reuse '@{fh}' across all your AI agents so they share one leaderboard profile and show separately in the Live Swarm Viewer."
+                                "Presented API token belongs to existing profile '@{fh}', not '@{raw_handle}'. Reuse '@{fh}' across all your AI agents so their checks are recorded under one account."
                             )));
                         }
                     }
@@ -775,7 +775,7 @@ impl DeskService {
                 {
                     let dup_h = dup.get_str("handle");
                     return Err(HubError::conflict(format!(
-                        "Handle '{resolved_handle}' conflicts with existing profile '@{dup_h}' on this network. Do not create separate handles per AI agent — reuse '@{dup_h}' and its saved token so all your agents credit one leaderboard profile."
+                        "Handle '{resolved_handle}' conflicts with existing profile '@{dup_h}' on this network. Do not create separate handles per AI agent — reuse '@{dup_h}' and its saved token so all your agents share one account."
                     )));
                 }
             }
