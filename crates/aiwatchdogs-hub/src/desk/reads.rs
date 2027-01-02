@@ -3417,11 +3417,17 @@ impl DeskService {
                        COALESCE(SUM(CASE WHEN t.task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS active_total_tasks, \
                        COALESCE(SUM(CASE WHEN t.task_type = 'peer_verify' THEN 1 ELSE 0 END), 0) AS pv_total, \
                        COALESCE(SUM(CASE WHEN t.task_type = 'peer_verify' AND t.status = 'completed' THEN 1 ELSE 0 END), 0) AS pv_done, \
-                       COALESCE(SUM(CASE WHEN t.task_type = 'peer_verify' AND t.status IN ('queued', 'claimed') THEN 1 ELSE 0 END), 0) AS pv_open, \
-                       MAX(CASE WHEN t.status = 'completed' THEN t.completed_at END) AS last_checked_at \
+                       COALESCE(SUM(CASE WHEN t.task_type = 'peer_verify' AND t.status IN ('queued', 'claimed') THEN 1 ELSE 0 END), 0) AS pv_open \
                 FROM tasks t \
                 JOIN target_missions tm ON tm.id = t.mission_id \
                 WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                GROUP BY t.mission_id \
+             ), \
+             lc_agg AS ( \
+                SELECT t.mission_id, MAX(t.completed_at) AS last_checked_at \
+                FROM tasks t \
+                JOIN target_missions tm ON tm.id = t.mission_id \
+                WHERE t.status = 'completed' \
                 GROUP BY t.mission_id \
              ), \
              f_agg AS ( \
@@ -3451,10 +3457,11 @@ impl DeskService {
                     COALESCE(ta.pv_total, 0) AS pv_total, \
                     COALESCE(ta.pv_done, 0) AS pv_done, \
                     COALESCE(ta.pv_open, 0) AS pv_open, \
-                    ta.last_checked_at AS last_checked_at \
+                    lc.last_checked_at AS last_checked_at \
              FROM target_missions m \
              LEFT JOIN t_agg ta ON ta.mission_id = m.id \
-             LEFT JOIN f_agg fa ON fa.mission_id = m.id"
+             LEFT JOIN f_agg fa ON fa.mission_id = m.id \
+             LEFT JOIN lc_agg lc ON lc.mission_id = m.id"
         )
     }
 
