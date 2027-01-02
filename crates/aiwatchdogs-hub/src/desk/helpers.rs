@@ -654,6 +654,12 @@ pub fn check_reproduced_metrics_consistency(
         Ok(leaves) => leaves,
         Err(reason) => return (false, vec![reason.to_string()]),
     };
+    // The hub adds these award IDs itself. They are labels, even when all digits,
+    // so a reviewer is not asked to reproduce them as figures.
+    let leaves: Vec<_> = leaves
+        .into_iter()
+        .filter(|leaf| leaf.root != "complete_award_ids")
+        .collect();
     // Legacy findings store all metrics as strings. In a typed finding,
     // ordinary labels and identifiers such as fiscal years are not metrics.
     let legacy = !leaves.iter().any(|leaf| leaf.value.is_number());
@@ -1586,6 +1592,18 @@ mod hub_desk_write_helper_tests {
             assert!(
                 validate_urls_in_json_value(&ok, "test", None).is_ok(),
                 "HUB-37: {key} must accept valid public HTTPS URL"
+            );
+        }
+    }
+
+    #[test]
+    fn award_ids_are_labels_not_metrics_to_reproduce() {
+        let repro = json!({"winner_total_wins": "2"});
+        for ids in [json!(["101", "102"]), json!(["2024_PWD_1", "2024_PWD_2"])] {
+            let finding = json!({"winner_total_wins": "2", "complete_award_ids": ids});
+            assert_eq!(
+                check_reproduced_metrics_consistency(&finding, &repro),
+                (true, vec![])
             );
         }
     }

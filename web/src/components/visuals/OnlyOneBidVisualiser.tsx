@@ -64,6 +64,7 @@ export function OnlyOneBidVisualiser({
   onFilterTasks?: (text: string) => void;
 }) {
   const p7 = visualSummary?.only_one_bid;
+  const evidence = p7?.evidence_groups;
   const workTag = getWorkTypeTag(undefined, mission.methodology_code);
   const slugPath = encodeURIComponent(mission.slug);
 
@@ -1211,6 +1212,52 @@ export function OnlyOneBidVisualiser({
         )}
       </div>
 
+      {evidence && evidence.group_count > 0 && (
+        <section className="pv-ub-leads" aria-label="Repeat-winner evidence groups">
+          <div className="pv-chart-subhead">
+            <h3>Repeat-winner evidence groups</h3>
+            <span className="pv-chart-note">
+              {fmtCount(evidence.tender_count)} tenders · {fmtCount(evidence.group_count)} groups ·{' '}
+              {fmtCount(evidence.award_count)} distinct awards
+            </span>
+          </div>
+          {evidence.ungrouped_finding_count > 0 && (
+            <p>{fmtCount(evidence.ungrouped_finding_count)} findings lack the evidence needed for grouping.</p>
+          )}
+          {evidence.groups.length < evidence.group_count && (
+            <p>Showing the {fmtCount(evidence.groups.length)} groups with the most findings.</p>
+          )}
+          {evidence.groups.map(group => (
+            <details key={group.id}>
+              <summary>
+                {group.buyer} · {group.supplier_name_key} · {fmtCount(group.award_ids.length)} awards
+              </summary>
+              <p>Supplier names are normalized for comparison. Each tender has its own review history.</p>
+              <ul>
+                {group.members.map(member => (
+                  <li key={member.finding_id}>
+                    <a href={`/findings/${encodeURIComponent(member.finding_id)}`}>{member.tender_id}</a>
+                    {' · '}{getFindingTag(member.status).label}
+                  </li>
+                ))}
+              </ul>
+              <p>Award IDs · {group.award_ids.join(', ')}</p>
+            </details>
+          ))}
+          {evidence.overlapping_awards.length > 0 && (
+            <details>
+              <summary>Awards appearing in multiple groups ({fmtCount(evidence.overlapping_award_count ?? evidence.overlapping_awards.length)})</summary>
+              <ul>
+                {evidence.overlapping_awards.map(award => (
+                  <li key={JSON.stringify([award.portal, award.buyer, award.award_id])}>
+                    {award.portal} · {award.buyer} · {award.award_id} · {fmtCount(award.group_ids.length)} groups
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </section>
+      )}
       {/* Reported Procurement Pattern Leads Table */}
       <div className="pv-ub-leads">
         <div className="pv-chart-subhead">
