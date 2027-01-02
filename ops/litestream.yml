@@ -8,8 +8,8 @@
 #     L0 sweep LIST + daily multipart L9 snapshot PUT) to ~205K/month (~20.5% of Free Tier).
 #   - Top-level `snapshot:` (native v0.5 config) takes one daily L9 snapshot (~1.2 GB compressed
 #     for a 2.5 GB DB) and retains 72h (~3.6 GB total, comfortably within the 10 GB Free Tier).
-#   - `checkpoint-interval: 5m` pairs with `AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT=0` /
-#     `CSC_SQLITE_WAL_AUTOCHECKPOINT=0` on `hub` so Litestream owns WAL checkpoints cleanly
+#   - `checkpoint-interval: 5m` pairs with `AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT=0`
+#     on `hub` so Litestream owns WAL checkpoints cleanly
 #     without SQLite's default 1000-page auto-checkpoint contending on WAL frames.
 #   - Loopback Prometheus metrics (`127.0.0.1:9090/metrics`) back the container healthcheck.
 

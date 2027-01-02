@@ -9,7 +9,7 @@ workspace = true
 
 [dependencies]
 aiwatchdogs-core.workspace = true
-crowdsourcecompute.workspace = true
+aiwatchdogs-runtime.workspace = true
 chrono.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true

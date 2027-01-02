@@ -1,12 +1,12 @@
 //! Dual-backend database layer (Neon PostgreSQL via `sqlx` + SQLite WAL via `rusqlite`)
-//! powered directly by `crowdsourcecompute::db`, paired with AI Watchdogs India's Schema v47
+//! powered directly by `aiwatchdogs_runtime::db`, paired with AI Watchdogs India's Schema v47
 //! idempotent bootstrap and migrations.
 
 #[cfg(all(test, feature = "postgres"))]
-use crowdsourcecompute::db::bind_pg_query;
+use aiwatchdogs_runtime::db::bind_pg_query;
 #[cfg(test)]
-use crowdsourcecompute::db::ensure_sqlite_wal_sidecars_mode_0600;
-pub use crowdsourcecompute::db::{
+use aiwatchdogs_runtime::db::ensure_sqlite_wal_sidecars_mode_0600;
+pub use aiwatchdogs_runtime::db::{
     dumps_json, is_postgres_url, loads_json, redact_database_url, resolve_database_url,
     sanitize_pg_connect_url_for_sqlx, split_sql_statements, strip_nul_chars,
     translate_sql_for_postgres, utc_now_iso, validate_postgres_url, DbBackend, DbError, DbPolicy,
@@ -22,7 +22,7 @@ pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
 
-/// AI Watchdogs India database policy for the shared `crowdsourcecompute::db` dual-backend engine.
+/// AI Watchdogs India database policy for the shared `aiwatchdogs_runtime::db` dual-backend engine.
 pub const AWD_DB_POLICY: DbPolicy = DbPolicy::custom(
     "AIWATCHDOGS",
     "aiwatchdogs",
@@ -40,7 +40,7 @@ fn enforce_pg_sslmode_with_flags(
     allow_insecure: bool,
     strict_prod: bool,
 ) -> Result<String, DbError> {
-    crowdsourcecompute::db::enforce_pg_sslmode_with_flags(
+    aiwatchdogs_runtime::db::enforce_pg_sslmode_with_flags(
         url,
         allow_insecure,
         strict_prod,
@@ -924,14 +924,14 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// Database Handle (backed by crowdsourcecompute::db::Database + Schema v45)
+// Database Handle (backed by aiwatchdogs_runtime::db::Database + Schema v45)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-pub struct Database(crowdsourcecompute::db::Database);
+pub struct Database(aiwatchdogs_runtime::db::Database);
 
 impl Deref for Database {
-    type Target = crowdsourcecompute::db::Database;
+    type Target = aiwatchdogs_runtime::db::Database;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -948,7 +948,7 @@ impl Database {
         read_only: bool,
         require_postgres: bool,
     ) -> Result<Self, DbError> {
-        let inner = crowdsourcecompute::db::Database::open_with_policy(
+        let inner = aiwatchdogs_runtime::db::Database::open_with_policy(
             AWD_DB_POLICY,
             db_path,
             database_url,
@@ -1204,7 +1204,7 @@ impl Database {
         // - Sync pre-v35 historical `release_items` rows on non-automatable RBI/GOIR hosts (or
         //   linked to quarantined tasks) from `new`/`queued` -> `manual_only` so `/api/releases`
         //   never displays `queued` for quarantined items.
-        // - Clear post-v35 stale cooldowns caused by pre-v2.5.0 `crowdsourcecompute` 30s timeouts
+        // - Clear post-v35 stale cooldowns caused by 30s timeouts
         //   on slow `.gov.in` portals (`tsk-sw-r1-80b7156110c5` ESIC) and pre-deploy S1 release
         //   (`prj-swdm-s1-rs-2024`).
         let already_v36 = tx
@@ -1952,8 +1952,8 @@ async fn apply_v36_release_items_hygiene_migration(
         }
     }
 
-    // 2. Clear transient/pre-v2.5.0 cooldowns on the ESIC R1 task (which hit crowdsourcecompute
-    //    v2.4.0's 30s timeout and protocol.rs's old `source_unavailable -> source_http_forbidden`
+    // 2. Clear transient cooldowns on the ESIC R1 task (which hit an old worker's
+    //    30s timeout and protocol.rs's old `source_unavailable -> source_http_forbidden`
     //    24h mapping) and the S1 Rajya Sabha task released by pre-deploy sessions.
     tx.execute(
         "UPDATE tasks SET handle_cooldowns_json = '{}', available_at = NULL, updated_at = ? \

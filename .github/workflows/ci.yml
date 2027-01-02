@@ -667,7 +667,7 @@ jobs:
           EXPECTED_IGNORES = {"RUSTSEC-2026-0543"}
           RESOLVED_ADVISORIES = {
               "RUSTSEC-2026-0459",  # libsqlite3-sys < 0.39 (resolved by rusqlite 0.43 / libsqlite3-sys 0.40)
-              "RUSTSEC-2023-0071",  # rsa 0.9 (resolved by sqlx 0.9 / crowdsourcecompute 2.9.0)
+              "RUSTSEC-2023-0071",  # rsa 0.9 (resolved by sqlx 0.9)
               "RUSTSEC-2026-0192",  # ttf-parser (resolved by lopdf 0.47)
           }
 
@@ -886,7 +886,7 @@ jobs:
         if: matrix.image == 'vercel'
         run: docker run --rm --entrypoint sh aiwatchdogs-hub:vercel-ci -c 'test -s /app/projects/_catalog_index.json'
 
-      - name: Boot hardened Option B VPS container (Dockerfile.vps) and verify /health?live=1, /join.sh & CrowdsourceCompute endpoints
+      - name: Boot hardened Option B VPS container (Dockerfile.vps) and verify /health?live=1, /join.sh & protocol endpoints
         if: matrix.image == 'vps'
         shell: bash
         run: |
@@ -896,7 +896,7 @@ jobs:
             -v /app/data \
             aiwatchdogs-hub:vps-ci
 
-      - name: Boot hardened self-host container and verify /health, /join.sh & CrowdsourceCompute endpoints
+      - name: Boot hardened self-host container and verify /health, /join.sh & protocol endpoints
         if: matrix.image == 'selfhost'
         shell: bash
         run: |
@@ -906,7 +906,7 @@ jobs:
             -v /app/data \
             aiwatchdogs-hub:ci
 
-      - name: Boot hardened Vercel container (Dockerfile.vercel) as non-root and verify /health, /join.sh & CrowdsourceCompute endpoints
+      - name: Boot hardened Vercel container (Dockerfile.vercel) as non-root and verify /health, /join.sh & protocol endpoints
         if: matrix.image == 'vercel'
         shell: bash
         run: |

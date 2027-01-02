@@ -1,6 +1,6 @@
-//! Native `crowdsourcecompute/1.0` protocol router (`/v1/*` and `/.well-known/crowdsourcecompute.json`).
+//! Native `aiwatchdogs/1.0` protocol router (`/v1/*` and `/.well-known/aiwatchdogs.json`).
 //!
-//! Reuses `crowdsourcecompute::{PROTOCOL_ID, PROTOCOL_VERSION, MIN_CLIENT_VERSION, DATA_BOUNDARY_HEADER}`,
+//! Reuses `aiwatchdogs_runtime::{PROTOCOL_ID, PROTOCOL_VERSION, MIN_CLIENT_VERSION, DATA_BOUNDARY_HEADER}`,
 //! enforces strict ASCII version & integer validation, SSRF-safe input URL filtering,
 //! `422 unsupported_field` rejections, active-only `/v1/projects`, windowed `/v1/leaderboard`,
 //! handleless `Idempotency-Key` recovery, `other` -> `protocol_other` release mapping, and
@@ -30,6 +30,10 @@ use aiwatchdogs_core::safety::{
 };
 use aiwatchdogs_core::usage::{UsageReport, MAX_DURATION_SECONDS, MAX_TOKENS};
 use aiwatchdogs_projects::KNOWN_METHODOLOGIES;
+use aiwatchdogs_runtime::models::{make_pseudonym, LiveAgentInstance, LiveSnapshot};
+use aiwatchdogs_runtime::{
+    DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION,
+};
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, FromRequest, Path, Query, Request, State};
@@ -38,8 +42,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, SecondsFormat};
-use crowdsourcecompute::models::{make_pseudonym, LiveAgentInstance, LiveSnapshot};
-use crowdsourcecompute::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
 use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -254,7 +256,7 @@ fn protocol_non_r1_submission_template(
                 "outcome": "discovery",
                 "discovered_sources": [{
                     "url": "<exact official https:// PDF/CSV/JSON/HTML document URL>",
-                    "sha256": "<64-char lowercase SHA-256 from `crowdsourcecompute fingerprint`>",
+                    "sha256": "<64-char lowercase SHA-256 from `aiwatchdogs fetch-source`>",
                     "byte_length": 0,
                     "content_type": "application/pdf",
                     "title": "<neutral descriptive title of this official document>",
@@ -380,15 +382,15 @@ fn strict_ascii_int_re() -> &'static Regex {
 pub fn protocol_headers(cache_control: Option<&str>) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(
-        "x-crowdsourcecompute-protocol",
+        "x-aiwatchdogs-protocol",
         HeaderValue::from_static(PROTOCOL_ID),
     );
     h.insert(
-        "x-crowdsourcecompute-version",
+        "x-aiwatchdogs-version",
         HeaderValue::from_static(PROTOCOL_VERSION),
     );
     h.insert(
-        "x-crowdsourcecompute-data-boundary",
+        "x-aiwatchdogs-data-boundary",
         HeaderValue::from_static(DATA_BOUNDARY_HEADER),
     );
     if let Some(cc) = cache_control {
@@ -439,7 +441,7 @@ pub fn protocol_error_response(err: HubError) -> Response {
 }
 
 /// HUB-46: Convert Axum `JsonRejection` into a protocol-enveloped JSON error carrying
-/// `X-CrowdsourceCompute-*` headers instead of Axum's stock `text/plain` response.
+/// `X-AIWatchdogs-*` headers instead of Axum's stock `text/plain` response.
 fn protocol_json_rejection(rej: JsonRejection) -> Response {
     let (status, code) = match &rej {
         JsonRejection::JsonDataError(_) => (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
@@ -556,14 +558,14 @@ fn version_lt(raw: &str, min_ver: &str) -> Result<bool, ()> {
 }
 
 fn require_protocol_version(headers: &HeaderMap, base_url: &str) -> Result<(), HubError> {
-    let Some(hv) = headers.get("x-crowdsourcecompute-version") else {
+    let Some(hv) = headers.get("x-aiwatchdogs-version") else {
         return Ok(());
     };
     let Ok(raw_str) = hv.to_str() else {
         return Err(HubError::with_code(
             StatusCode::BAD_REQUEST,
             "invalid_version",
-            "Invalid X-CrowdsourceCompute-Version header; expected dot-separated ASCII numeric version (e.g. 1.2.0).",
+            "Invalid X-AIWatchdogs-Version header; expected dot-separated ASCII numeric version (e.g. 1.2.0).",
         ));
     };
     let raw = raw_str.trim();
@@ -574,7 +576,7 @@ fn require_protocol_version(headers: &HeaderMap, base_url: &str) -> Result<(), H
         Err(()) => Err(HubError::with_code(
             StatusCode::BAD_REQUEST,
             "invalid_version",
-            "Invalid X-CrowdsourceCompute-Version header; expected dot-separated ASCII numeric version (e.g. 1.2.0).",
+            "Invalid X-AIWatchdogs-Version header; expected dot-separated ASCII numeric version (e.g. 1.2.0).",
         )),
         Ok(true) => Err(HubError {
             status: StatusCode::UPGRADE_REQUIRED,
@@ -1093,7 +1095,7 @@ fn unsupported_field_error(field: &str, msg: &str) -> HubError {
 // Route Handlers
 // ---------------------------------------------------------------------------
 
-async fn well_known_csc(
+async fn well_known_hub_card(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
@@ -1428,7 +1430,7 @@ async fn v1_register(
         "handle": raw_handle_in,
         "allow_autogenerated_handle": raw_handle_in.is_empty(),
         "provider": "rule-engine",
-        "model": "crowdsourcecompute-v1",
+        "model": "aiwatchdogs-v1",
         "coding_agent": harness,
         "coding_agent_model": model,
         "mode": "auto",
@@ -2299,7 +2301,7 @@ async fn v1_claim(
             h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
         }
         if let Ok(v) = HeaderValue::from_str(&open_units.to_string()) {
-            h.insert("x-crowdsourcecompute-open-units", v);
+            h.insert("x-aiwatchdogs-open-units", v);
         }
         if let Some(hint) = diagnostics.get("hint").and_then(Value::as_str) {
             let clean_hint: String = hint
@@ -2309,7 +2311,7 @@ async fn v1_claim(
                 .collect();
             if !clean_hint.is_empty() {
                 if let Ok(v) = HeaderValue::from_str(&clean_hint) {
-                    h.insert("x-crowdsourcecompute-queue-hint", v);
+                    h.insert("x-aiwatchdogs-queue-hint", v);
                 }
             }
         }
@@ -2369,12 +2371,6 @@ async fn v1_claim(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if instructions_str.contains("`aiwatchdogs swarm-submit`") {
-        instructions_str = instructions_str.replace(
-            "`aiwatchdogs swarm-submit`",
-            "`crowdsourcecompute submit` (or `aiwatchdogs swarm-submit`)",
-        );
-    }
     let method_upper = method_str.trim().to_ascii_uppercase();
     // VB-M50: Only attach primary R1/S1 empty-settlement instructions and primary R1 extraction
     // templates to non-review units; peer_verify/adjudicate units must receive verification templates.
@@ -4302,7 +4298,7 @@ async fn v1_not_found() -> Response {
     )
 }
 
-/// Build the complete `crowdsourcecompute/1.0` sub-router mounted on the Hub.
+/// Build the complete `aiwatchdogs/1.0` sub-router mounted on the Hub.
 pub fn protocol_router(state: HubState) -> Router<HubState> {
     let v1_routes = Router::new()
         .route("/v1/agents/register", post(v1_register))
@@ -4335,7 +4331,7 @@ pub fn protocol_router(state: HubState) -> Router<HubState> {
         ));
 
     Router::new()
-        .route("/.well-known/crowdsourcecompute.json", get(well_known_csc))
+        .route("/.well-known/aiwatchdogs.json", get(well_known_hub_card))
         .merge(v1_routes)
 }
 
@@ -5680,7 +5676,7 @@ mod tests {
         assert!(ok_json["unit"]["instructions"]
             .as_str()
             .unwrap_or("")
-            .contains("crowdsourcecompute submit"));
+            .contains("aiwatchdogs swarm-submit"));
 
         // 6. Claiming S1 unit extracts real `seed_urls` from `/context/source_discovery/seed_urls`!
         let (st_s1, _, _, s1_json) = send(
@@ -5887,7 +5883,7 @@ mod tests {
                     "coding_agent": "claude-code",
                     "coding_agent_model": "claude-sonnet-4-6",
                     "provider": "rule-engine",
-                    "model": "crowdsourcecompute-v1",
+                    "model": "aiwatchdogs-v1",
                     "current_task_id": "t-1",
                     "current_task_title": "Read Budget",
                     "current_project_slug": "proj-a",
@@ -5914,7 +5910,7 @@ mod tests {
                     "coding_agent": "codex",
                     "coding_agent_model": "gpt-5.4",
                     "provider": "rule-engine",
-                    "model": "crowdsourcecompute-v1",
+                    "model": "aiwatchdogs-v1",
                     "current_task_id": null,
                     "progress_pct": null,
                     "tasks_completed": 1,
@@ -5938,7 +5934,7 @@ mod tests {
                     "coding_agent": "gemini-cli",
                     "coding_agent_model": "gemini-2.5-pro",
                     "provider": "rule-engine",
-                    "model": "crowdsourcecompute-v1",
+                    "model": "aiwatchdogs-v1",
                     "current_task_id": null,
                     "progress_pct": null,
                     "tasks_completed": 0,
@@ -6041,7 +6037,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
-                    .uri("/.well-known/crowdsourcecompute.json")
+                    .uri("/.well-known/aiwatchdogs.json")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -6085,8 +6081,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn csc_integration_faults_w1_difficulties_deadlines_leaderboard_region_and_hints() {
-        use crowdsourcecompute::models::LeaderboardEntry;
+    async fn worker_integration_faults_w1_difficulties_deadlines_leaderboard_region_and_hints() {
+        use aiwatchdogs_runtime::models::LeaderboardEntry;
 
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let pdir = tmp.path().join("projects");
@@ -6097,7 +6093,7 @@ mod tests {
         std::fs::write(w1_dir.join("batch-0001.csv"), csv_bytes).expect("write batch csv");
 
         let (app, state) = crate::create_hub(crate::HubConfig {
-            db_path: Some(tmp.path().join("csc_int.db")),
+            db_path: Some(tmp.path().join("ext_int.db")),
             database_url: None,
             projects_dir: Some(pdir),
             web_dist: None,
@@ -6165,7 +6161,7 @@ mod tests {
             }
         };
 
-        // 1. Fault 7a: Register with blank region "" (crowdsourcecompute CLI default) -> defaults to "IN"
+        // 1. Fault 7a: Register with blank region "" (a worker default) -> defaults to "IN"
         let (st_reg, _, reg) = send(
             Request::builder()
                 .method(Method::POST)
@@ -6173,7 +6169,7 @@ mod tests {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "handle": "csc_int_worker",
+                        "handle": "ext_int_worker",
                         "region": "",
                         "agent": {"harness": "Claude Code", "model": "claude-sonnet-4-6"}
                     })
@@ -6188,7 +6184,7 @@ mod tests {
             let read = state.desk.db.read().await;
             let row = read
                 .query_opt(
-                    "SELECT region FROM agents WHERE handle = 'csc_int_worker'",
+                    "SELECT region FROM agents WHERE handle = 'ext_int_worker'",
                     &[],
                 )
                 .await
@@ -6197,7 +6193,7 @@ mod tests {
             assert_eq!(
                 row.get_str("region"),
                 "IN",
-                "blank region from CSC CLI must default to IN"
+                "blank region must default to IN"
             );
         }
 
@@ -6218,7 +6214,7 @@ mod tests {
             "recovery handle error must match HANDLE_RE: {rec_msg}"
         );
 
-        // 3. Fault 2 + Fault 3 + Fault 1a: Claim with canonical CSC difficulty "warmup" gets W1 unit,
+        // 3. Fault 2 + Fault 3 + Fault 1a: Claim with canonical difficulty "warmup" gets W1 unit,
         //    emits W1 submission_template, and includes lease.issued_at + lease.hard_deadline_at
         let (st_w1, _, c_w1) = send(
             Request::builder()
@@ -6235,7 +6231,7 @@ mod tests {
         assert_eq!(
             c_w1["unit"]["submission_template"]["outcome"],
             json!("result"),
-            "W1 claim must emit W1 submission_template with canonical CSC outcome 'result': {c_w1}"
+            "W1 claim must emit W1 submission_template with canonical outcome 'result': {c_w1}"
         );
         let w1_lease_id = c_w1["lease"]["lease_id"].as_str().expect("lease_id");
         let issued_at = c_w1["lease"]["issued_at"]
@@ -6288,7 +6284,7 @@ mod tests {
         assert_eq!(beat["issued_at"], json!(issued_at));
         assert_eq!(beat["hard_deadline_at"], json!(hard_deadline));
 
-        // 4. Fault 1b: Submit W1 using canonical crowdsourcecompute outcome="result" + observations array
+        // 4. Fault 1b: Submit W1 using canonical outcome="result" + observations array
         let mut checks = Map::new();
         for &k in aiwatchdogs_verifiers::gigw_matrix::W1_CHECKS {
             checks.insert(k.to_string(), json!("not_observed"));
@@ -6343,7 +6339,7 @@ mod tests {
         .expect("payload");
         assert_eq!(explicit_finding["outcome"], json!("finding"));
 
-        // 5. Fault 2b: Claim with canonical CSC difficulty "open" gets the hard R1 unit
+        // 5. Fault 2b: Claim with canonical difficulty "open" gets the hard R1 unit
         let (st_open, _, c_open) = send(
             Request::builder()
                 .method(Method::POST)
@@ -6361,7 +6357,7 @@ mod tests {
         );
         assert_eq!(c_open["unit"]["id"], json!("t-r1-1"));
 
-        // 6. Fault 7c: Empty claim emits X-CrowdsourceCompute-Queue-Hint header matching diagnostics.hint
+        // 6. Fault 7c: Empty claim emits X-AIWatchdogs-Queue-Hint header matching diagnostics.hint
         let (st_empty, hdr_empty, empty_body) = send(
             Request::builder()
                 .method(Method::POST)
@@ -6382,11 +6378,11 @@ mod tests {
         {
             if !hint.is_empty() {
                 let hdr_hint = hdr_empty
-                    .get("x-crowdsourcecompute-queue-hint")
+                    .get("x-aiwatchdogs-queue-hint")
                     .and_then(|v| v.to_str().ok());
                 assert!(
                     hdr_hint.is_some_and(|h| !h.is_empty()),
-                    "empty /v1/desk/claim must emit X-CrowdsourceCompute-Queue-Hint when diagnostics.hint is non-empty: {empty_body}"
+                    "empty /v1/desk/claim must emit X-AIWatchdogs-Queue-Hint when diagnostics.hint is non-empty: {empty_body}"
                 );
             }
         }
@@ -6409,8 +6405,8 @@ mod tests {
             });
         let worker_entry = entries
             .iter()
-            .find(|e| e.handle == "csc_int_worker")
-            .expect("csc_int_worker must appear in /v1/leaderboard");
+            .find(|e| e.handle == "ext_int_worker")
+            .expect("ext_int_worker must appear in /v1/leaderboard");
         assert!(!worker_entry.pseudonym.is_empty());
         assert!(
             worker_entry
@@ -6424,7 +6420,7 @@ mod tests {
         let (st_prof, _, prof) = send(
             Request::builder()
                 .method(Method::GET)
-                .uri("/v1/contributors/csc_int_worker")
+                .uri("/v1/contributors/ext_int_worker")
                 .body(Body::empty())
                 .unwrap(),
         )

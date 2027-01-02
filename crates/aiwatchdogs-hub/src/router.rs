@@ -717,7 +717,7 @@ fn build_cors_layer() -> CorsLayer {
         header::AUTHORIZATION,
         HeaderName::from_static("x-agent-token"),
         HeaderName::from_static("x-agent-instance-id"),
-        HeaderName::from_static("x-crowdsourcecompute-version"),
+        HeaderName::from_static("x-aiwatchdogs-version"),
         HeaderName::from_static("idempotency-key"),
         HeaderName::from_static("last-event-id"),
         HeaderName::from_static("mcp-protocol-version"),
@@ -728,11 +728,11 @@ fn build_cors_layer() -> CorsLayer {
         HeaderName::from_static("mcp-protocol-version"),
         header::LINK,
         header::RETRY_AFTER,
-        HeaderName::from_static("x-crowdsourcecompute-protocol"),
-        HeaderName::from_static("x-crowdsourcecompute-version"),
-        HeaderName::from_static("x-crowdsourcecompute-data-boundary"),
-        HeaderName::from_static("x-crowdsourcecompute-open-units"),
-        HeaderName::from_static("x-crowdsourcecompute-queue-hint"),
+        HeaderName::from_static("x-aiwatchdogs-protocol"),
+        HeaderName::from_static("x-aiwatchdogs-version"),
+        HeaderName::from_static("x-aiwatchdogs-data-boundary"),
+        HeaderName::from_static("x-aiwatchdogs-open-units"),
+        HeaderName::from_static("x-aiwatchdogs-queue-hint"),
     ];
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _parts| {
@@ -5407,7 +5407,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
 <p>Build the frontend with <code>cd web &amp;&amp; npm ci &amp;&amp; npm run build</code>.</p>\
 <ul><li><a href='/health'>/health</a></li><li><a href='/api/head'>/api/head</a></li>\
 <li><a href='/llms.txt'>/llms.txt</a></li><li><a href='/mcp'>/mcp</a></li>\
-<li><a href='/.well-known/crowdsourcecompute.json'>/.well-known/crowdsourcecompute.json</a></li></ul>\
+<li><a href='/.well-known/aiwatchdogs.json'>/.well-known/aiwatchdogs.json</a></li></ul>\
 </body></html>";
     let (final_html, entity_found) = if norm_path.is_empty() || !known_route {
         (dev_html.to_string(), known_route)
@@ -5628,7 +5628,7 @@ pub fn build_router(state: HubState) -> Router {
         .route("/back.md", get(md_back))
         .route("/sponsors.md", get(md_back))
         .route("/ledger.md", get(md_back))
-        // Merge native crowdsourcecompute/1.0 protocol surface
+        // Merge native aiwatchdogs/1.0 protocol surface
         .merge(protocol_router(state.clone()))
         // VB-L10: Inner -> outer on API/protocol/feed/MCP routes:
         // CliVersion -> MaxBodySize -> ReadOnly (rejects writes BEFORE buffering body)
@@ -6622,7 +6622,7 @@ mod tests {
         )
         .await;
         assert_eq!(st_v1s, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(h_v1s.contains_key("x-crowdsourcecompute-protocol"));
+        assert!(h_v1s.contains_key("x-aiwatchdogs-protocol"));
         let v1s_json: Value = serde_json::from_slice(&b_v1s).expect("json");
         assert!(v1s_json.get("error").is_some());
         assert!(v1s_json.get("message").is_some());
@@ -6693,7 +6693,7 @@ mod tests {
             )
             .await;
             if st_f == StatusCode::TOO_MANY_REQUESTS {
-                assert!(h_f.contains_key("x-crowdsourcecompute-protocol"));
+                assert!(h_f.contains_key("x-aiwatchdogs-protocol"));
                 let j: Value = serde_json::from_slice(&b_f).expect("json");
                 assert!(j.get("error").is_some());
                 got_sse_auth_429 = true;

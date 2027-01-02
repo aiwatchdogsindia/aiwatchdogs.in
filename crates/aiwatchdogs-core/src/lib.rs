@@ -69,8 +69,8 @@ pub use usage::{
 const SOURCE_FINGERPRINT_ENTRIES: &[(&str, &str)] = &[
     ("Cargo.toml", include_str!("../Cargo.toml")),
     (
-        "crowdsourcecompute:protocol_id",
-        crowdsourcecompute::PROTOCOL_ID,
+        "aiwatchdogs-runtime:protocol_id",
+        aiwatchdogs_runtime::PROTOCOL_ID,
     ),
     ("evidence.rs", include_str!("evidence.rs")),
     ("models.rs", include_str!("models.rs")),

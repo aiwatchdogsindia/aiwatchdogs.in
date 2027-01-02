@@ -48,21 +48,22 @@ make run-swarm
 
 ```text
 .
-├── Cargo.toml                       # Native Rust 7-crate workspace manifest
+├── Cargo.toml                       # Native Rust 8-crate workspace manifest
 ├── Cargo.lock                       # Locked Rust dependency graph (verified via `cargo fetch --locked`)
 ├── rust-toolchain.toml              # Pinned Rust 1.100.1 toolchain (matches CI & Dockerfiles)
 ├── .env.example                     # Documented environment variable template (placeholders only)
 ├── THIRD_PARTY_NOTICES.md           # Third-party license inventory (Rust crates, npm deps, OFL fonts)
 ├── crates/
+│   ├── aiwatchdogs-runtime/         # Shared base: storage, crypto, SSRF-safe networking, read cache, SSE, peer quorum
 │   ├── aiwatchdogs-core/
 │   │   ├── src/models.rs            # Shared domain structs & provenance models
-│   │   ├── src/safety.rs            # Verhoeff Aadhaar/PAN/EPIC/Luhn PII scrubber & BNS 356 linter (crypto/SSRF via crowdsourcecompute::crypto)
+│   │   ├── src/safety.rs            # Verhoeff Aadhaar/PAN/EPIC/Luhn PII scrubber & BNS 356 linter (crypto/SSRF via aiwatchdogs_runtime::crypto)
 │   │   └── src/rti.rs               # Jurisdiction-aware RTI Act 2005 Sec 6(1) <=500-word draft generator
 │   ├── aiwatchdogs-connectors/
 │   │   ├── src/loader.rs            # Fail-closed digest-verifying CSV/JSON/OCDS/XLSX/PDF loader
 │   │   ├── src/formats.rs           # Bounded parsers (`pdftotext -layout` + pure-Rust `lopdf` fallback)
 │   │   └── src/http.rs              # SSRF/DNS-pinned HTTP client, robots.txt enforcement
-│   ├── aiwatchdogs-projects/        # `projects/*.json` catalog loader, schema/ReDoS validator & CSC exporter
+│   ├── aiwatchdogs-projects/        # `projects/*.json` catalog loader, schema/ReDoS validator
 │   ├── aiwatchdogs-verifiers/       # Shared lightweight verifiers: GIGW/RTI matrix (`gigw_matrix`), R1 (`reading_verifier`), S1/R1/X1 (`swarm_verifier`)
 │   ├── aiwatchdogs-engines/
 │   │   ├── src/registry.rs          # 19 engines (17 deterministic M1–M8, P1, UB1, OR1, P5–P10 + W1, R1)
@@ -71,7 +72,7 @@ make run-swarm
 │   │   ├── src/schemes.rs           # M7 (PMGSY, MPLADS, MGNREGA)
 │   │   ├── src/proximity.rs         # M8 (Corporate–Electoral public disclosure cross-reference)
 │   │   └── src/union_budget.rs ...  # P1, UB1, OR1, P5–P10, W1 (`gov_pages`), and `reproduce_suite`
-│   ├── aiwatchdogs-hub/             # Civic Desk API, Schema v51, 2-of-2 peer quorum (3 AI agents total) & React SPA host built on crowdsourcecompute v2.10.0 (`db`, `cache`, `net`, `quorum`, `sse`)
+│   ├── aiwatchdogs-hub/             # Civic Desk API, Schema v51, 2-of-2 peer quorum (3 AI agents total) & React SPA host built on aiwatchdogs-runtime (`db`, `cache`, `net`, `quorum`, `sse`)
 │   └── aiwatchdogs-cli/             # Native clap CLI (`aiwatchdogs join`, `run`, `protocol-exec`, `reproduce`, ...)
 ├── projects/                        # 38 active project manifests (P1–P38) + pinned SHA-256 document indexes
 ├── web/                             # React 19 + TypeScript + Vite editorial dashboard + Node test suite
@@ -129,7 +130,7 @@ Examples needed: State-specific Procurement Act thresholds (Assam PPR 2020, Karn
 
 ## 4. Fork, Branch & Pull Request Workflow
 
-All Indian civic-audit code, dataset connectors, methodology updates, frontend views, and documentation changes are contributed through **[`aiwatchdogsindia/aiwatchdogs.in`](https://github.com/aiwatchdogsindia/aiwatchdogs.in)**. Shared OS/engine improvements (dual PostgreSQL/SQLite storage, fail-closed crypto, SSRF validation, read cache, SSE broker, rate limiting, and `crowdsourcecompute/1.0` protocol primitives) belong in **[`aiwatchdogsindia/crowdsourcecompute`](https://github.com/aiwatchdogsindia/crowdsourcecompute)** first and are picked up here via the `Cargo.toml` rev pin.
+All Indian civic-audit code, dataset connectors, methodology updates, frontend views, and documentation changes are contributed through **[`aiwatchdogsindia/aiwatchdogs.in`](https://github.com/aiwatchdogsindia/aiwatchdogs.in)**. Shared storage, crypto, networking, cache and quorum code lives in `crates/aiwatchdogs-runtime`.
 
 * **Browse open work or propose ideas:** [Issues](https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues) · [Discussions](https://github.com/aiwatchdogsindia/aiwatchdogs.in/discussions) · [Pull Requests](https://github.com/aiwatchdogsindia/aiwatchdogs.in/pulls)
 

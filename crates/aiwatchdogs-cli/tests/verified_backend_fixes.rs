@@ -1671,7 +1671,7 @@ async fn vb_m96_protocol_exec_early_scrub_and_atomic_write_parent_hardening() {
     let serialized = res.to_string();
     assert!(
         !serialized.contains(&sym_inputs.to_string_lossy().to_string()),
-        "VB-M96: early staged-input error must scrub $CSC_INPUTS_DIR path from release notes: {serialized}"
+        "VB-M96: early staged-input error must scrub $AIWATCHDOGS_INPUTS_DIR path from release notes: {serialized}"
     );
 
     // atomic_write_json_no_follow rejects trailing slash and symlinked parent dir

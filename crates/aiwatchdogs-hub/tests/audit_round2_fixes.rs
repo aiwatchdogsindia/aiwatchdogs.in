@@ -7,10 +7,10 @@ use aiwatchdogs_hub::db::Database;
 use aiwatchdogs_hub::sse::SSEBroker;
 use aiwatchdogs_hub::templates::normalize_base_url;
 use aiwatchdogs_hub::{create_hub, create_hub_for_serving, HubConfig};
+use aiwatchdogs_runtime::models::LiveSnapshot;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
-use crowdsourcecompute::models::LiveSnapshot;
 use serde_json::{json, Value};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -132,7 +132,7 @@ async fn aw001_well_known_discovery_and_v1_live_separate_working_vs_waiting_with
     .expect("create_hub");
 
     // 1. Discovery includes live_url and endpoints.live
-    let (st_wk, _, wk) = get_json(&app, "/.well-known/crowdsourcecompute.json").await;
+    let (st_wk, _, wk) = get_json(&app, "/.well-known/aiwatchdogs.json").await;
     assert_eq!(st_wk, StatusCode::OK);
     assert_eq!(wk["live_url"], json!("http://127.0.0.1:8787/v1/live"));
     assert_eq!(
@@ -300,8 +300,8 @@ async fn aw002_ipv6_loopback_cors_origin_and_protocol_url_normalization() {
         );
     }
 
-    // 2. /.well-known/crowdsourcecompute.json and /v1/projects treat [::1]:8000 as local (trust_anchor = null)
-    let (st_wk, _, wk) = get_json(&app, "/.well-known/crowdsourcecompute.json").await;
+    // 2. /.well-known/aiwatchdogs.json and /v1/projects treat [::1]:8000 as local (trust_anchor = null)
+    let (st_wk, _, wk) = get_json(&app, "/.well-known/aiwatchdogs.json").await;
     assert_eq!(st_wk, StatusCode::OK);
     assert_eq!(wk["hub_url"], json!("http://[::1]:8000"));
     assert_eq!(wk["live_url"], json!("http://[::1]:8000/v1/live"));

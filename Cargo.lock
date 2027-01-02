@@ -72,10 +72,10 @@ dependencies = [
  "aiwatchdogs-engines",
  "aiwatchdogs-hub",
  "aiwatchdogs-projects",
+ "aiwatchdogs-runtime",
  "axum",
  "chrono",
  "clap",
- "crowdsourcecompute",
  "dirs",
  "fs2",
  "futures-util",
@@ -131,8 +131,8 @@ name = "aiwatchdogs-core"
 version = "1.8.0"
 dependencies = [
  "aes-gcm",
+ "aiwatchdogs-runtime",
  "chrono",
- "crowdsourcecompute",
  "hex",
  "hkdf",
  "hmac",
@@ -172,6 +172,7 @@ version = "1.8.0"
 dependencies = [
  "aiwatchdogs-core",
  "aiwatchdogs-projects",
+ "aiwatchdogs-runtime",
  "aiwatchdogs-verifiers",
  "anyhow",
  "axum",
@@ -179,7 +180,6 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
- "crowdsourcecompute",
  "csv",
  "hex",
  "ipnet",
@@ -211,13 +211,43 @@ name = "aiwatchdogs-projects"
 version = "1.8.0"
 dependencies = [
  "aiwatchdogs-core",
+ "aiwatchdogs-runtime",
  "chrono",
- "crowdsourcecompute",
  "percent-encoding",
  "regex",
  "serde",
  "serde_json",
  "tempfile",
+ "url",
+]
+
+[[package]]
+name = "aiwatchdogs-runtime"
+version = "1.8.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "chrono",
+ "dirs",
+ "hex",
+ "hkdf",
+ "hmac",
+ "ipnet",
+ "parking_lot",
+ "percent-encoding",
+ "rand 0.8.8",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
  "url",
 ]
 
@@ -725,46 +755,6 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
-
-[[package]]
-name = "crowdsourcecompute"
-version = "2.10.0"
-source = "git+https://github.com/aiwatchdogsindia/crowdsourcecompute.git?rev=947028ee90a5d3f159d7ff3a715e19fe6530af5e#947028ee90a5d3f159d7ff3a715e19fe6530af5e"
-dependencies = [
- "aes-gcm",
- "axum",
- "base64 0.22.1",
- "chrono",
- "clap",
- "dirs",
- "futures-util",
- "hex",
- "hkdf",
- "hmac",
- "ipnet",
- "parking_lot",
- "percent-encoding",
- "rand 0.8.8",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-stream",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "unicode-normalization",
- "url",
- "uuid",
-]
 
 [[package]]
 name = "crypto-common"
@@ -3279,17 +3269,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "uuid"
-version = "1.29.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
-dependencies = [
- "getrandom 0.4.3",
- "js-sys",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "valuable"

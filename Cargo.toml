@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/aiwatchdogs-runtime",
     "crates/aiwatchdogs-core",
     "crates/aiwatchdogs-connectors",
     "crates/aiwatchdogs-projects",
@@ -19,7 +20,7 @@ license = "MIT"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-crowdsourcecompute = { git = "https://github.com/aiwatchdogsindia/crowdsourcecompute.git", rev = "947028ee90a5d3f159d7ff3a715e19fe6530af5e", default-features = false }
+aiwatchdogs-runtime = { path = "crates/aiwatchdogs-runtime" }
 
 aiwatchdogs-core = { path = "crates/aiwatchdogs-core" }
 aiwatchdogs-connectors = { path = "crates/aiwatchdogs-connectors" }

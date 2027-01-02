@@ -267,8 +267,7 @@ fn recv_pipe_bounded(
     }
 }
 
-/// Safe process-group cleanup guard (mirrors `crowdsourcecompute::verifiers::ProcessGroupGuard`)
-/// so timeout, cancellation, or pipe-reader deadline expiry kills the entire child process group
+/// Safe process-group cleanup guard so timeout, cancellation, or pipe-reader deadline expiry kills the entire child process group
 /// (`-pgid`) and closes grandchild pipe write-ends immediately without `unsafe` code (`VB2-AWD-M50`).
 struct ProcessGroupGuard {
     pgid: Option<u32>,

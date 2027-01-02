@@ -24,6 +24,7 @@ WORKDIR /app
 ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 
 COPY Cargo.toml Cargo.lock ./
+COPY crates/aiwatchdogs-runtime/Cargo.toml crates/aiwatchdogs-runtime/Cargo.toml
 COPY crates/aiwatchdogs-core/Cargo.toml crates/aiwatchdogs-core/Cargo.toml
 COPY crates/aiwatchdogs-connectors/Cargo.toml crates/aiwatchdogs-connectors/Cargo.toml
 COPY crates/aiwatchdogs-projects/Cargo.toml crates/aiwatchdogs-projects/Cargo.toml
@@ -33,6 +34,7 @@ COPY crates/aiwatchdogs-hub/Cargo.toml crates/aiwatchdogs-hub/Cargo.toml
 COPY crates/aiwatchdogs-cli/Cargo.toml crates/aiwatchdogs-cli/Cargo.toml
 
 RUN mkdir -p \
+        crates/aiwatchdogs-runtime/src \
         crates/aiwatchdogs-core/src \
         crates/aiwatchdogs-connectors/src \
         crates/aiwatchdogs-projects/src \
@@ -40,6 +42,7 @@ RUN mkdir -p \
         crates/aiwatchdogs-engines/src \
         crates/aiwatchdogs-hub/src \
         crates/aiwatchdogs-cli/src \
+    && : > crates/aiwatchdogs-runtime/src/lib.rs \
     && : > crates/aiwatchdogs-core/src/lib.rs \
     && : > crates/aiwatchdogs-connectors/src/lib.rs \
     && : > crates/aiwatchdogs-projects/src/lib.rs \
@@ -51,6 +54,7 @@ RUN mkdir -p \
     && printf 'fn main() {}\n' > crates/aiwatchdogs-cli/src/main.rs \
     && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \
     && cargo clean --release \
+        -p aiwatchdogs-runtime \
         -p aiwatchdogs-core \
         -p aiwatchdogs-connectors \
         -p aiwatchdogs-projects \

@@ -382,50 +382,22 @@ fn verifiers_source_sha256() -> &'static str {
     .as_str()
 }
 
-// Cargo can resolve a new shared protocol revision without changing its
-// version. Restrict this input to the resolved package identity fields
-// (name, version, source, checksum) so unrelated workspace dependency updates
-// that re-disambiguate `dependencies = [...]` cannot invalidate peer checks.
-// If Cargo changes the lockfile format, retain provenance by falling back to
-// the complete lock.
-fn protocol_dependency_digest(lock: &str) -> String {
-    let lock = lock.replace("\r\n", "\n");
-    let mut packages: Vec<String> = Vec::new();
-    for section in lock.split("[[package]]").skip(1) {
-        let mut identity: Vec<&str> = Vec::new();
-        let mut is_protocol = false;
-        for raw_line in section.lines() {
-            let line = raw_line.trim();
-            if line.starts_with('[') {
-                break;
-            }
-            if line == r#"name = "crowdsourcecompute""# {
-                is_protocol = true;
-            }
-            if line.starts_with("name = ")
-                || line.starts_with("version = ")
-                || line.starts_with("source = ")
-                || line.starts_with("checksum = ")
-            {
-                identity.push(line);
-            }
-        }
-        if is_protocol && identity.len() >= 2 {
-            packages.push(identity.join("\n"));
-        }
-    }
-    if packages.is_empty() {
-        compute_sha256(lock.as_bytes())
-    } else {
-        packages.sort();
-        compute_sha256(packages.join("\n\n").as_bytes())
-    }
-}
-
-fn protocol_dependency_sha256() -> &'static str {
+// The crypto and name-normalizing code that engine results pass through.
+fn runtime_source_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| protocol_dependency_digest(include_str!("../../../Cargo.lock")))
-        .as_str()
+    HASH.get_or_init(|| {
+        source_digest(&[
+            (
+                "crypto.rs",
+                include_str!("../../aiwatchdogs-runtime/src/crypto.rs"),
+            ),
+            (
+                "quorum.rs",
+                include_str!("../../aiwatchdogs-runtime/src/quorum.rs"),
+            ),
+        ])
+    })
+    .as_str()
 }
 
 fn registry_source_sha256() -> &'static str {
@@ -921,8 +893,8 @@ pub fn get_engine_fingerprint(
         Value::String(verifiers_sha256.to_string()),
     );
     core_map.insert(
-        "crowdsourcecompute_sha256".into(),
-        Value::String(protocol_dependency_sha256().to_string()),
+        "runtime_sha256".into(),
+        Value::String(runtime_source_sha256().to_string()),
     );
     core_map.insert("config_hash".into(), Value::String(config_hash));
     core_map.insert(
@@ -1786,37 +1758,6 @@ pub fn run_engine(
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn only_the_protocol_dependency_pin_affects_its_digest() {
-        let pinned = include_str!("../../../Cargo.lock");
-        let hash = protocol_dependency_digest(pinned);
-        assert_ne!(hash, compute_sha256(pinned.as_bytes()));
-        assert_eq!(
-            hash,
-            protocol_dependency_digest(&pinned.replace('\n', "\r\n"))
-        );
-        let edited = pinned.replace(
-            "crowdsourcecompute.git?rev=",
-            "crowdsourcecompute.git?rev=other",
-        );
-        assert_ne!(hash, protocol_dependency_digest(&edited));
-        let unrelated =
-            format!("{pinned}\n[[package]]\nname = \"unrelated\"\nversion = \"0.1.0\"\n");
-        assert_eq!(hash, protocol_dependency_digest(&unrelated));
-        // Unrelated workspace dep disambiguation inside crowdsourcecompute's dependencies
-        // array or trailing non-package TOML tables must not churn the protocol digest.
-        let disambiguated_deps = pinned.replace("\"base64 0.22.1\"", "\"base64\"");
-        assert_ne!(disambiguated_deps, pinned);
-        assert_eq!(hash, protocol_dependency_digest(&disambiguated_deps));
-        let trailing_table = format!("{pinned}\n[metadata]\nfoo = \"bar\"\n");
-        assert_eq!(hash, protocol_dependency_digest(&trailing_table));
-        let unknown = "unrecognized lock format";
-        assert_eq!(
-            protocol_dependency_digest(unknown),
-            compute_sha256(unknown.as_bytes())
-        );
-    }
 
     #[test]
     fn list_engines_returns_all_19_and_supported_matches_17() {

@@ -103,7 +103,6 @@ services:
       # Disable SQLite's default 1000-page auto-checkpoint so Litestream owns 5m WAL checkpoints
       # cleanly without checkpoint contention or forced full L9 re-snapshots on restarts.
       AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT: ${AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT:-0}
-      CSC_SQLITE_WAL_AUTOCHECKPOINT: ${CSC_SQLITE_WAL_AUTOCHECKPOINT:-0}
       AIWATCHDOGS_REQUIRE_POSTGRES: 0
       DATABASE_URL: ""
       POSTGRES_URL: ""

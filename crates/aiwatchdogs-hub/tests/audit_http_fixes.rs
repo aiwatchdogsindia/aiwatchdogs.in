@@ -938,13 +938,13 @@ async fn vb_h26_m42_m50_m52_l28_l31_l32_l34_protocol_hardening_and_readonly() {
         );
     }
 
-    // VB-L34: Non-UTF-8 `X-CrowdsourceCompute-Version` returns 400
+    // VB-L34: Non-UTF-8 `X-AIWatchdogs-Version` returns 400
     let bad_hdr = axum::http::HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap();
     let (st_bad_ver, _, _) = send_raw(
         &app,
         Request::builder()
             .uri("/v1/head")
-            .header("x-crowdsourcecompute-version", bad_hdr)
+            .header("x-aiwatchdogs-version", bad_hdr)
             .body(Body::empty())
             .unwrap(),
     )

@@ -4095,7 +4095,7 @@ fn process_primary_bytes(
         digest_verified = Some(true);
     }
 
-    // Preserve canonical source URL for staged extensionless local paths (e.g. $CSC_INPUTS_DIR/primary-source)
+    // Preserve canonical source URL for staged extensionless local paths (e.g. $AIWATCHDOGS_INPUTS_DIR/primary-source)
     let mut canonical_url_hint = opts
         .source_url_hint
         .as_deref()

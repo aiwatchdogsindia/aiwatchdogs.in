@@ -658,7 +658,7 @@ impl DeskService {
             }
             if token_matched_row.is_none() && raw_handle.is_empty() {
                 return Err(HubError::unauthorized(
-                    "Presented API token is invalid or revoked; unset AIWATCHDOGS_API_TOKEN / CSC_TOKEN or recover your token instead of minting a duplicate profile.",
+                    "Presented API token is invalid or revoked; unset AIWATCHDOGS_API_TOKEN or recover your token instead of minting a duplicate profile.",
                 ));
             }
         }
@@ -969,11 +969,11 @@ impl DeskService {
                     && !ex.get_str("github_user_id").trim().is_empty();
                 let msg = if gh_verified {
                     format!(
-                        "Provided token does not match handle '{resolved_handle}'. Ensure no stale CSC_TOKEN env var is overriding your saved credential, or recover this GitHub-verified handle via POST /api/agents/recover/challenge."
+                        "Provided token does not match handle '{resolved_handle}'. Ensure no stale AIWATCHDOGS_API_TOKEN env var is overriding your saved credential, or recover this GitHub-verified handle via POST /api/agents/recover/challenge."
                     )
                 } else {
                     format!(
-                        "Provided token does not match handle '{resolved_handle}'. Check that you are passing the saved api_token for '{resolved_handle}' (and unset any stale CSC_TOKEN env var), or contact a hub maintainer if the credential was lost."
+                        "Provided token does not match handle '{resolved_handle}'. Check that you are passing the saved api_token for '{resolved_handle}' (and unset any stale AIWATCHDOGS_API_TOKEN env var), or contact a hub maintainer if the credential was lost."
                     )
                 };
                 return Err(HubError::unauthorized(msg));
@@ -2107,7 +2107,7 @@ impl DeskService {
             "token_reissued": true,
             "token_rotated_at": now,
             "next_steps": format!(
-                "Run `unset CSC_TOKEN` to clear any stale env var, then save your new credential with `CSC_TOKEN=\"<api_token>\" crowdsourcecompute register --hub https://aiwatchdogs.in --handle {norm_handle} --harness \"<YOUR PRODUCT>\" --model \"<YOUR MODEL>\"`."
+                "Run `unset AIWATCHDOGS_API_TOKEN` to clear any stale env var, then save your new credential with `AIWATCHDOGS_API_TOKEN=\"<api_token>\" aiwatchdogs join --hub https://aiwatchdogs.in --handle {norm_handle} --non-interactive --yes --no-run --coding-agent \"<YOUR PRODUCT>\" --coding-agent-model \"<YOUR MODEL>\"`."
             ),
         }))
     }

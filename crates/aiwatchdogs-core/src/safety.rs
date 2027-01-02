@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
-use crowdsourcecompute::crypto::CryptoPolicy;
+use aiwatchdogs_runtime::crypto::CryptoPolicy;
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
@@ -14,9 +14,9 @@ use unicode_normalization::UnicodeNormalization;
 use crate::models::NeutralityResult;
 
 /// Minimum length in characters for production cryptographic secrets.
-pub const MIN_CRYPTO_SECRET_LENGTH: usize = crowdsourcecompute::crypto::MIN_CRYPTO_SECRET_LENGTH;
+pub const MIN_CRYPTO_SECRET_LENGTH: usize = aiwatchdogs_runtime::crypto::MIN_CRYPTO_SECRET_LENGTH;
 
-/// AI Watchdogs India cryptographic policy wired onto the shared `crowdsourcecompute::crypto` OS engine.
+/// AI Watchdogs India cryptographic policy wired onto the shared `aiwatchdogs_runtime::crypto` OS engine.
 /// Preserves 100% byte-for-byte compatibility with existing production Neon token/IP/seal digests.
 pub const AWD_CRYPTO: CryptoPolicy =
     CryptoPolicy::custom("AIWATCHDOGS", "awd", "aiwatchdogs-finding-votes-v1")
@@ -3860,21 +3860,21 @@ pub fn lint_lead_neutrality(
 }
 
 // ============================================================================
-// SSRF & Safe Public HTTP(S) URL Validation (delegated to crowdsourcecompute::crypto)
+// SSRF & Safe Public HTTP(S) URL Validation (delegated to aiwatchdogs_runtime::crypto)
 // ============================================================================
 
 /// Return `true` only when `ip` is strictly globally routable (rejecting private,
 /// loopback, link-local, multicast, unspecified, CGNAT, metadata, documentation,
 /// and embedded non-public IPv4-mapped / NAT64 addresses).
 pub fn is_public_ip(ip: IpAddr) -> bool {
-    crowdsourcecompute::crypto::is_public_ip(ip)
+    aiwatchdogs_runtime::crypto::is_public_ip(ip)
 }
 
 /// Validate and return a clean HTTP(S) URL rejecting dangerous schemes, userinfo (`@`),
 /// IPv6 zone IDs (`%`), non-canonical numeric hosts, and private/internal/metadata targets
 /// unless `allow_private` is `true`.
 pub fn validate_safe_http_url(url: &str, allow_private: bool) -> Result<String, String> {
-    crowdsourcecompute::crypto::validate_safe_http_url(url, allow_private)
+    aiwatchdogs_runtime::crypto::validate_safe_http_url(url, allow_private)
 }
 
 /// Validate an HTTP(S) URL with explicit HTTPS enforcement and max-length options.
@@ -3884,7 +3884,7 @@ pub fn validate_safe_http_url_opts(
     allow_private: bool,
     max_length: usize,
 ) -> Result<String, String> {
-    crowdsourcecompute::crypto::validate_safe_http_url_opts(
+    aiwatchdogs_runtime::crypto::validate_safe_http_url_opts(
         url,
         require_https,
         allow_private,
@@ -3898,7 +3898,7 @@ pub fn validate_safe_http_url_opts(
 
 /// Truncate `text` to at most `max_len` Unicode characters without bisecting any `[REDACTED_...]` token.
 pub fn truncate_preserving_redaction_tokens(text: &str, max_len: usize) -> String {
-    crowdsourcecompute::crypto::truncate_preserving_redaction_tokens(text, max_len)
+    aiwatchdogs_runtime::crypto::truncate_preserving_redaction_tokens(text, max_len)
 }
 
 /// Bounded fixed-point `scrub_pii` + `truncate_preserving_redaction_tokens` loop so
@@ -3974,21 +3974,21 @@ pub fn validate_strict_single_line_text(
 
 /// Neutralize Excel/CSV formula injection triggers (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`).
 pub fn sanitize_csv_cell(cell: &str) -> String {
-    crowdsourcecompute::crypto::sanitize_csv_cell(cell)
+    aiwatchdogs_runtime::crypto::sanitize_csv_cell(cell)
 }
 
 /// Defense-in-depth inline Markdown sanitizer for untrusted/legacy DB strings.
 pub fn sanitize_markdown_inline(value: &str, max_len: usize) -> String {
-    crowdsourcecompute::crypto::sanitize_markdown_inline(value, max_len)
+    aiwatchdogs_runtime::crypto::sanitize_markdown_inline(value, max_len)
 }
 
 /// Escape SQL LIKE wildcard characters (`\`, `%`, `_`) for use with `ESCAPE '\\'`.
 pub fn escape_like(value: &str) -> String {
-    crowdsourcecompute::crypto::escape_like(value)
+    aiwatchdogs_runtime::crypto::escape_like(value)
 }
 
 // ============================================================================
-// Production Cryptography & Secrets (Fail-Closed — delegated to crowdsourcecompute::crypto)
+// Production Cryptography & Secrets (Fail-Closed — delegated to aiwatchdogs_runtime::crypto)
 // ============================================================================
 
 /// Return `true` when running in a hosted/production environment (Vercel or `AIWATCHDOGS_ENV=production`).
@@ -4022,7 +4022,7 @@ pub fn validate_production_crypto_secrets_opts(strict: bool) -> Result<(), Strin
 
 /// Compute a lowercase hexadecimal SHA-256 digest.
 pub fn compute_sha256(data: &[u8]) -> String {
-    crowdsourcecompute::crypto::compute_sha256(data)
+    aiwatchdogs_runtime::crypto::compute_sha256(data)
 }
 
 /// Compute a keyed HMAC-SHA256 digest (`hmac:<hex>`) using `AIWATCHDOGS_TOKEN_PEPPER`,

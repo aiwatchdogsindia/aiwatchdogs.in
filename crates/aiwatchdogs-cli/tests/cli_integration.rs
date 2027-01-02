@@ -2,7 +2,7 @@
 //! Comprehensive integration tests for the native Rust `aiwatchdogs` CLI (`crates/aiwatchdogs-cli`).
 //!
 //! Covers:
-//! 1. `project validate` & `project export-csc` on real `projects/` (29 manifests).
+//! 1. `project validate` on real `projects/` (29 manifests).
 //! 2. `reproduce` on real `projects/` (19 engines, active projects, pinned bundles, deterministic
 //!    hashes, plus non-zero failure on missing/empty/invalid directory).
 //! 3. `protocol-exec` sandboxed LFI blocking, symlink rejection, extensionless staged CSV sniffing,
@@ -188,7 +188,7 @@ fn repo_project_counts() -> (usize, usize) {
 }
 
 #[test]
-fn project_validate_and_export_csc_on_real_projects() {
+fn project_validate_on_real_projects() {
     let pdir = repo_projects_dir();
     assert!(pdir.is_dir(), "expected checked-in projects/ dir");
     let (expected_valid, _) = repo_project_counts();
@@ -209,26 +209,6 @@ fn project_validate_and_export_csc_on_real_projects() {
         stdout.contains(&expected_summary),
         "expected '{expected_summary}', got:\n{stdout}"
     );
-
-    let tmp = TempDir::new().expect("tmp");
-    let csc_out = tmp.path().join("police-finances.csc.json");
-    let exp = Command::new(cli_bin())
-        .args(["project", "export-csc", "police-finances", "--dir"])
-        .arg(&pdir)
-        .args(["--max-units", "3", "--out"])
-        .arg(&csc_out)
-        .output()
-        .expect("run project export-csc");
-    assert!(
-        exp.status.success(),
-        "export-csc failed: {}",
-        String::from_utf8_lossy(&exp.stderr)
-    );
-    let exported: Value =
-        serde_json::from_str(&fs::read_to_string(&csc_out).expect("read csc")).expect("json");
-    assert_eq!(exported["protocol"], "crowdsourcecompute/1.0");
-    assert_eq!(exported["slug"], "police-finances");
-    assert!(exported["units"].as_array().map(Vec::len).unwrap_or(0) <= 3);
 }
 
 #[test]
@@ -370,7 +350,7 @@ fn protocol_exec_blocks_lfi_and_symlinks_sniffs_extensionless_csv_scrubs_paths_a
     assert_eq!(lfi_doc["release_reason"], "source_unavailable");
     assert!(!lfi_doc.to_string().contains("root:x:0:0"));
 
-    // B) Symlink staged primary-source inside CSC_INPUTS_DIR must be refused
+    // B) Symlink staged primary-source inside AIWATCHDOGS_INPUTS_DIR must be refused
     #[cfg(unix)]
     {
         let secret = tmp.path().join("secret.csv");
@@ -2003,10 +1983,10 @@ fn protocol_exec_checks_worker_ids_before_writing_results() {
         fs::write(&path, doc.to_string()).unwrap();
         let output = Command::new(cli_bin())
             .arg("protocol-exec")
-            .env("CSC_UNIT_PATH", &path)
-            .env("CSC_OUTPUT_PATH", &result)
-            .env("CSC_UNIT_ID", worker_unit)
-            .env("CSC_LEASE_ID", worker_lease)
+            .env("AIWATCHDOGS_UNIT_PATH", &path)
+            .env("AIWATCHDOGS_OUTPUT_PATH", &result)
+            .env("AIWATCHDOGS_UNIT_ID", worker_unit)
+            .env("AIWATCHDOGS_LEASE_ID", worker_lease)
             .output()
             .unwrap();
         assert_eq!(output.status.success(), success, "{output:?}");
@@ -2040,9 +2020,9 @@ fn verify_submission_reads_a_claimed_w1_unit_and_checks_its_assignment() {
             .arg(&artifact)
             .arg("--base-dir")
             .arg(tmp.path())
-            .env_remove("CSC_OUTCOME")
-            .env_remove("CSC_PROJECT_SLUG")
-            .env_remove("CSC_SUBMISSION_PATH")
+            .env_remove("AIWATCHDOGS_OUTCOME")
+            .env_remove("AIWATCHDOGS_PROJECT_SLUG")
+            .env_remove("AIWATCHDOGS_SUBMISSION_PATH")
             .output()
             .unwrap()
             .status
@@ -2063,9 +2043,9 @@ fn verify_submission_reads_a_claimed_w1_unit_and_checks_its_assignment() {
         .arg(&file)
         .arg("--artifact-path")
         .arg(&artifact)
-        .env("CSC_PROJECT_SLUG", "another-project")
-        .env_remove("CSC_OUTCOME")
-        .env_remove("CSC_SUBMISSION_PATH")
+        .env("AIWATCHDOGS_PROJECT_SLUG", "another-project")
+        .env_remove("AIWATCHDOGS_OUTCOME")
+        .env_remove("AIWATCHDOGS_SUBMISSION_PATH")
         .output()
         .unwrap();
     assert!(!wrong_project.status.success(), "{wrong_project:?}");
@@ -2160,15 +2140,15 @@ fn m6_f016_verify_submission_and_protocol_exec_fallback_w1() {
     let ok_json: Value = serde_json::from_slice(&ok_res.stdout).expect("verdict json");
     assert_eq!(ok_json["verdict"], "accepted");
 
-    // 2. `protocol-exec` WITHOUT `--output-path` falls back to verifier when CSC_ARTIFACT_PATH + CSC_SUBMISSION_PATH are set
+    // 2. `protocol-exec` WITHOUT `--output-path` falls back to verifier when AIWATCHDOGS_ARTIFACT_PATH + AIWATCHDOGS_SUBMISSION_PATH are set
     let fb_res = Command::new(cli_bin())
         .args(["protocol-exec"])
-        .env("CSC_UNIT_PATH", &unit_path)
-        .env("CSC_ARTIFACT_PATH", &art_ok)
-        .env("CSC_SUBMISSION_PATH", &sub_path)
-        .env("CSC_OUTCOME", "observations")
-        .env("CSC_PROJECT_SLUG", "gov-pages")
-        .env("CSC_BASE_DIR", &base_dir)
+        .env("AIWATCHDOGS_UNIT_PATH", &unit_path)
+        .env("AIWATCHDOGS_ARTIFACT_PATH", &art_ok)
+        .env("AIWATCHDOGS_SUBMISSION_PATH", &sub_path)
+        .env("AIWATCHDOGS_OUTCOME", "observations")
+        .env("AIWATCHDOGS_PROJECT_SLUG", "gov-pages")
+        .env("AIWATCHDOGS_BASE_DIR", &base_dir)
         .output()
         .expect("protocol-exec fallback");
     assert!(
@@ -2232,8 +2212,8 @@ fn m6_f016_verify_submission_and_protocol_exec_fallback_w1() {
     let bad_lang_json: Value = serde_json::from_slice(&bad_lang.stdout).expect("json");
     assert_eq!(bad_lang_json["verdict"], "rejected");
 
-    // 5. Canonical crowdsourcecompute/1.0 execute outcome ('result') must ALSO be accepted for W1
-    //    so exported `gov-in-public-information` manifests do not deadlock against CSC Hub OUTCOMES.
+    // 5. Canonical aiwatchdogs/1.0 execute outcome ('result') must ALSO be accepted for W1
+    //    so exported `gov-in-public-information` manifests do not deadlock against Hub OUTCOMES.
     let sub_result = tmp.path().join("sub_result.json");
     fs::write(
         &sub_result,
@@ -2261,7 +2241,7 @@ fn m6_f016_verify_submission_and_protocol_exec_fallback_w1() {
         .expect("verify W1 with outcome=result");
     assert!(
         res_ok.status.success(),
-        "verify-submission must accept W1 with CSC outcome='result':\nstdout={}\nstderr={}",
+        "verify-submission must accept W1 with outcome='result':\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&res_ok.stdout),
         String::from_utf8_lossy(&res_ok.stderr)
     );

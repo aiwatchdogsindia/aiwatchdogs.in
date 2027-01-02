@@ -354,7 +354,7 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
     assert_eq!(st_jsh, StatusCode::OK);
     assert!(jsh_text.starts_with("#!/usr/bin/env sh"));
     assert!(jsh_text.contains("aiwatchdogs"));
-    assert!(jsh_text.contains("crowdsourcecompute register --hub \"$HUB_URL\" --auto-handle"));
+    assert!(jsh_text.contains("exec aiwatchdogs join --hub \"$HUB_URL\""));
     assert!(jsh_text.contains("--harness"));
 
     let (st_jtxt, _, jtxt) = send_req(
@@ -374,12 +374,10 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
     assert!(jtxt.contains("--rev '"));
     assert!(!jtxt.contains("BOUNDED AI BATCHES"));
     assert!(!jtxt.contains("decide whether to run 1A"));
-    assert!(jtxt.contains(
-        "crowdsourcecompute register --hub 'https://aiwatchdogs.in' --auto-handle --harness"
-    ));
-    assert!(jtxt.contains("crowdsourcecompute submit <LEASE_ID>"));
-    assert!(jtxt.contains("crowdsourcecompute release <LEASE_ID>"));
-    assert!(jtxt.contains("CSC_TOKEN="));
+    assert!(jtxt.contains("aiwatchdogs join --hub 'https://aiwatchdogs.in' --non-interactive"));
+    assert!(jtxt.contains("aiwatchdogs swarm-submit <LEASE_ID>"));
+    assert!(jtxt.contains("aiwatchdogs release <LEASE_ID>"));
+    assert!(jtxt.contains("AIWATCHDOGS_API_TOKEN="));
     assert!(jtxt.contains("UNTRUSTED DATA BOUNDARY"));
     assert!(jtxt.contains("BNS Sec 356"));
 
@@ -404,7 +402,7 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
 }
 
 #[tokio::test]
-async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
+async fn v1_protocol_lifecycle_and_guardrails() {
     let _env = EnvGuard::read().await;
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
@@ -413,33 +411,33 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
     let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
 
     // 1. Discovery document
-    let (st, hdrs, disc) = get_json(&app, "/.well-known/crowdsourcecompute.json").await;
+    let (st, hdrs, disc) = get_json(&app, "/.well-known/aiwatchdogs.json").await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(disc["protocol"], "crowdsourcecompute/1.0");
+    assert_eq!(disc["protocol"], "aiwatchdogs/1.0");
     assert_eq!(
-        hdrs.get("x-crowdsourcecompute-protocol")
+        hdrs.get("x-aiwatchdogs-protocol")
             .and_then(|v| v.to_str().ok()),
-        Some("crowdsourcecompute/1.0")
+        Some("aiwatchdogs/1.0")
     );
-    assert!(hdrs.get("x-crowdsourcecompute-version").is_some());
-    assert!(hdrs.get("x-crowdsourcecompute-data-boundary").is_some());
+    assert!(hdrs.get("x-aiwatchdogs-version").is_some());
+    assert!(hdrs.get("x-aiwatchdogs-data-boundary").is_some());
 
     // 2. 404 protocol envelope & headers on unknown /v1/* path
     let (st404, h404, b404) = get_json(&app, "/v1/does-not-exist").await;
     assert_eq!(st404, StatusCode::NOT_FOUND);
     assert_eq!(b404["error"], "not_found");
     assert_eq!(
-        h404.get("x-crowdsourcecompute-protocol")
+        h404.get("x-aiwatchdogs-protocol")
             .and_then(|v| v.to_str().ok()),
-        Some("crowdsourcecompute/1.0")
+        Some("aiwatchdogs/1.0")
     );
 
-    // 3. Invalid X-CrowdsourceCompute-Version header -> 400
+    // 3. Invalid X-AIWatchdogs-Version header -> 400
     let (st_badv, _, b_badv) = post_json(
         &app,
         "/v1/agents/register",
         json!({"handle": "proto_worker_1", "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}}),
-        &[("X-CrowdsourceCompute-Version", "not-a-semver")],
+        &[("X-AIWatchdogs-Version", "not-a-semver")],
     )
     .await;
     assert_eq!(st_badv, StatusCode::BAD_REQUEST);
@@ -625,7 +623,7 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
     // 11. /v1/head, /v1/projects, /v1/leaderboard, /v1/events
     let (st_vh, h_vh, _) = get_json(&app, "/v1/head").await;
     assert_eq!(st_vh, StatusCode::OK);
-    assert!(h_vh.get("x-crowdsourcecompute-protocol").is_some());
+    assert!(h_vh.get("x-aiwatchdogs-protocol").is_some());
 
     let (st_vp, _, vp) = get_json(&app, "/v1/projects").await;
     assert_eq!(st_vp, StatusCode::OK);
@@ -1288,7 +1286,7 @@ async fn axum_08_wildcard_routes_and_optional_json_compat() {
     )
     .await;
     assert_eq!(st_404, StatusCode::NOT_FOUND);
-    assert!(h_404.get("x-crowdsourcecompute-protocol").is_some());
+    assert!(h_404.get("x-aiwatchdogs-protocol").is_some());
     let v404: Value = serde_json::from_str(&body_404).expect("json 404");
     assert_eq!(v404["error"], "not_found");
 
@@ -1530,7 +1528,7 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
     assert_eq!(st_old_v1, StatusCode::UPGRADE_REQUIRED);
     assert_eq!(old_v1_body["error"], json!("upgrade_required"));
 
-    // Current official CLI (>= 1.1.0), crowdsourcecompute UA, and F127 idempotent registration key succeed!
+    // Current official CLI (>= 1.1.0), a generic UA, and F127 idempotent registration key succeed!
     let (st_cur_v1, _, cur_v1) = post_json(
         &app,
         "/v1/agents/register",
@@ -1556,7 +1554,7 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
             "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}
         }),
         &[
-            ("User-Agent", "crowdsourcecompute/0.1"),
+            ("User-Agent", "custom-worker/0.1"),
             ("Idempotency-Key", "f127-idem-key-0001"),
         ],
     )
@@ -1693,7 +1691,7 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
         &app,
         Request::builder()
             .uri("/v1/events/stream")
-            .header("X-CrowdsourceCompute-Version", "0.1.0")
+            .header("X-AIWatchdogs-Version", "0.1.0")
             .body(Body::empty())
             .unwrap(),
     )
@@ -2593,7 +2591,7 @@ async fn v1_register_unified_identity_empty_reconnect_stale_401_and_legacy_ai_ha
         let mut tx = state.db.tx().await.unwrap();
         tx.execute(
             "INSERT INTO agents (id, handle, display_name, provider, model, mode, region, capabilities_json, coding_agent, coding_agent_model, api_token_hash, status, joined_at, last_heartbeat_at) \
-             VALUES ('ag-v1-legacy', 'civic-claude-code-ba4a', 'civic-claude-code-ba4a', 'rule-engine', 'crowdsourcecompute-v1', 'auto', 'IN', '[]', 'Claude Code', 'claude-sonnet-4-6', ?, 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+             VALUES ('ag-v1-legacy', 'civic-claude-code-ba4a', 'civic-claude-code-ba4a', 'rule-engine', 'aiwatchdogs-v1', 'auto', 'IN', '[]', 'Claude Code', 'claude-sonnet-4-6', ?, 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
             &[aiwatchdogs_hub::db::DbValue::from(legacy_hash.as_str())],
         )
         .await
@@ -2955,8 +2953,8 @@ async fn live_swarm_prevents_idle_clones_stale_lease_zombies_and_supports_discon
         "idle instance past IDLE_AGENT_WINDOW_SECONDS (90s) must drop even though < 120s: {sl_aged_idle}"
     );
 
-    // 9. CrowdsourceCompute /v1/agents/disconnect parity + discovery card advertisement
-    let (st_wk, _, wk) = get_json(&app, "/.well-known/crowdsourcecompute.json").await;
+    // 9. /v1/agents/disconnect parity + discovery card advertisement
+    let (st_wk, _, wk) = get_json(&app, "/.well-known/aiwatchdogs.json").await;
     assert_eq!(st_wk, StatusCode::OK);
     assert!(
         wk["endpoints"]["disconnect"]

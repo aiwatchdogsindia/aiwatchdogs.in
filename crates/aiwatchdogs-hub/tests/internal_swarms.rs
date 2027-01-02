@@ -239,7 +239,7 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
     .unwrap();
     for (path, full) in [
         ("/join.txt", "QUICKSTART"),
-        ("/join.sh", "CSC_INSTALL_SHA256"),
+        ("/join.sh", "Installing the aiwatchdogs CLI"),
     ] {
         for (token, sees_all) in [
             (None, false),
@@ -252,7 +252,7 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
             assert_eq!(body.contains("discord.gg"), !sees_all);
         }
     }
-    let card = get(&app, "/.well-known/crowdsourcecompute.json", None).await;
+    let card = get(&app, "/.well-known/aiwatchdogs.json", None).await;
     assert!(card.contains("\"accepting_contributors\":false"));
     assert!(!card.contains("/v1/agents/register"));
     let md = get(&app, "/get-involved.md", None).await;

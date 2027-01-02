@@ -1,13 +1,13 @@
-//! Pluggable deterministic civic-audit executor (`aiwatchdogs protocol-exec`) for the
-//! CrowdsourceCompute (`crowdsourcecompute/1.0`) worker (`crowdsourcecompute run --runner-cmd`).
+//! Pluggable deterministic civic-audit executor (`aiwatchdogs protocol-exec`) that
+//! runs one staged `aiwatchdogs/1.0` task unit.
 //!
 //! Security guardrails enforced:
 //! - Bounded JSON unit read (`MAX_PROTOCOL_UNIT_BYTES = 8 MiB`), rejecting symlinks & non-regular files.
-//! - Atomic symlink-safe `0600` JSON output write to `$CSC_OUTPUT_PATH`.
+//! - Atomic symlink-safe `0600` JSON output write to `$AIWATCHDOGS_OUTPUT_PATH`.
 //! - Interactive `S1`/`R1`/`X1` (non-`peer_verify`) mapped to `release_reason: "ruleset_mismatch"`.
 //! - Task context ALWAYS sanitized via `runner::build_task_context` (stripping forbidden keys
 //!   `secondary_path`, `use_cache`, `allow_local_files`, `secondary_records`, clamping limits).
-//! - Local staged reads strictly confined to verified non-symlink regular files inside `$CSC_INPUTS_DIR`
+//! - Local staged reads strictly confined to verified non-symlink regular files inside `$AIWATCHDOGS_INPUTS_DIR`
 //!   checked via canonical `starts_with` AND SHA-256 verification + `LoadDatasetOptions::allowed_local_dir` (zero LFI).
 //! - Preserves canonical `source_url_hint` so extensionless `primary-source` sniffs CSV/XLSX/JSON/PDF
 //!   and preserves OCDS state jurisdiction; prefers verified staged `secondary-source` over re-downloading.
@@ -217,7 +217,7 @@ pub fn atomic_write_json_no_follow(
 
 /// Resolve, open (`O_NOFOLLOW | O_NONBLOCK`), regular-file-check, and SHA-256-verify a staged file
 /// strictly contained inside `base_inputs`, returning both its canonical path and verified bytes so
-/// callers never re-open untrusted paths inside `$CSC_INPUTS_DIR`.
+/// callers never re-open untrusted paths inside `$AIWATCHDOGS_INPUTS_DIR`.
 pub(crate) fn read_verified_staged_file(
     base_inputs: &Path,
     filename: &str,
@@ -418,7 +418,7 @@ pub fn scrub_local_paths_in_value(
     scrub_local_path_pairs_in_value(val, &pairs)
 }
 
-/// Map internal runner release reasons to CrowdsourceCompute protocol release reasons.
+/// Map internal runner release reasons to protocol release reasons.
 /// Unknown reasons map to `"other"`, which maps to exclude-releaser `"protocol_other"` on Hub.
 pub fn map_protocol_release_reason(reason: &str) -> &'static str {
     match reason {
@@ -831,7 +831,7 @@ pub fn protocol_task(envelope: &Value, worker_unit_id: Option<&str>) -> Result<V
     Ok(resolved)
 }
 
-/// Execute one CrowdsourceCompute protocol unit and write the verified outcome JSON atomically.
+/// Execute one protocol unit and write the verified outcome JSON atomically.
 pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, ProtocolExecError> {
     let raw_hub = args
         .hub_url
@@ -851,12 +851,15 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     .map_err(ProtocolExecError::InvalidArgs)?;
 
     let envelope = Value::Object(envelope);
-    let task_obj = protocol_task(&envelope, std::env::var("CSC_UNIT_ID").ok().as_deref())
-        .map_err(ProtocolExecError::InvalidArgs)?;
+    let task_obj = protocol_task(
+        &envelope,
+        std::env::var("AIWATCHDOGS_UNIT_ID").ok().as_deref(),
+    )
+    .map_err(ProtocolExecError::InvalidArgs)?;
     consistent_id(
         "project",
         [task_obj.get("mission_slug")],
-        std::env::var("CSC_PROJECT_SLUG").ok().as_deref(),
+        std::env::var("AIWATCHDOGS_PROJECT_SLUG").ok().as_deref(),
     )
     .map_err(ProtocolExecError::InvalidArgs)?;
     let lease_id = consistent_id(
@@ -865,7 +868,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
             envelope.pointer("/lease/lease_id"),
             envelope.get("lease_id"),
         ],
-        std::env::var("CSC_LEASE_ID").ok().as_deref(),
+        std::env::var("AIWATCHDOGS_LEASE_ID").ok().as_deref(),
     )
     .map_err(ProtocolExecError::InvalidArgs)?
     .unwrap_or("lse-exec")
@@ -897,7 +900,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
         let out_doc = json!({
             "release_reason": "ruleset_mismatch",
             "notes": format!(
-                "Interactive AI swarm task ({method_code}) requires a coding agent via `crowdsourcecompute claim --bundle-dir` or `aiwatchdogs swarm-claim`."
+                "Interactive AI swarm task ({method_code}) requires a coding agent via `aiwatchdogs swarm-claim`."
             ),
         });
         let out_path_clone = args.output_path.clone();
@@ -924,7 +927,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| {
-            std::env::var("CSC_HANDLE")
+            std::env::var("AIWATCHDOGS_HANDLE")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -946,7 +949,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| {
-            std::env::var("CSC_CODING_AGENT")
+            std::env::var("AIWATCHDOGS_CODING_AGENT")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -968,7 +971,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| {
-            std::env::var("CSC_CODING_AGENT_MODEL")
+            std::env::var("AIWATCHDOGS_CODING_AGENT_MODEL")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1010,11 +1013,11 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
             let eff_method = method_code_for_loader.clone();
 
             Box::pin(async move {
-                // Always try verified staged files inside $CSC_INPUTS_DIR first (strictly sandboxed!)
+                // Always try verified staged files inside $AIWATCHDOGS_INPUTS_DIR first (strictly sandboxed!)
                 if let Some(in_dir) = inputs_dir {
                     let clean_in_dir = strip_trailing_path_separators(&in_dir);
                     // Populate staged-dir scrub prefixes immediately so even early staged-input
-                    // validation errors never leak `$CSC_INPUTS_DIR` into release notes.
+                    // validation errors never leak `$AIWATCHDOGS_INPUTS_DIR` into release notes.
                     {
                         let mut early_pairs: Vec<(String, String)> = Vec::new();
                         for raw_prefix in [
@@ -1305,7 +1308,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                             };
 
                             // Finding #44, VB-H51, & CONN-01: Never re-open anything inside
-                            // $CSC_INPUTS_DIR and never materialize raw unscrubbed staged bytes
+                            // $AIWATCHDOGS_INPUTS_DIR and never materialize raw unscrubbed staged bytes
                             // onto `/tmp`. Pass verified bytes in-memory with full primary and
                             // secondary URL/format hints.
                             if needs_secondary {
@@ -1441,7 +1444,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                     })?;
                 if !is_http_url(&target_ref) {
                     return Err(ConnectorError::AccessDenied(format!(
-                        "Local file path '{target_ref}' is blocked in protocol-exec mode (outside verified CSC_INPUTS_DIR)."
+                        "Local file path '{target_ref}' is blocked in protocol-exec mode (outside verified AIWATCHDOGS_INPUTS_DIR)."
                     )));
                 }
                 let sec_url = extract_secondary_url(&payload, false, allow_finding_fallback);
@@ -1673,17 +1676,17 @@ mod tests {
     fn scrubs_local_prefixes_recursively() {
         let _env = crate::test_env::EnvGuard::read_blocking();
         let prefixes = vec![
-            "/tmp/csc-work/inputs/primary-source".to_string(),
-            "/tmp/csc-work/inputs".to_string(),
+            "/tmp/unit-work/inputs/primary-source".to_string(),
+            "/tmp/unit-work/inputs".to_string(),
         ];
         let val = json!({
-            "source_ref": "/tmp/csc-work/inputs/primary-source",
-            "citations": [{"locator": "/tmp/csc-work/inputs/primary-source#row=5"}],
-            "nested": {"dir": "/tmp/csc-work/inputs"}
+            "source_ref": "/tmp/unit-work/inputs/primary-source",
+            "citations": [{"locator": "/tmp/unit-work/inputs/primary-source#row=5"}],
+            "nested": {"dir": "/tmp/unit-work/inputs"}
         });
         let scrubbed = scrub_local_paths_in_value(val, &prefixes, "https://data.gov.in/file.csv");
         let serialized = serde_json::to_string(&scrubbed).expect("serialize");
-        assert!(!serialized.contains("/tmp/csc-work"));
+        assert!(!serialized.contains("/tmp/unit-work"));
         assert!(serialized.contains("https://data.gov.in/file.csv#row=5"));
     }
 
@@ -1710,21 +1713,24 @@ mod tests {
         let _env = crate::test_env::EnvGuard::read_blocking();
         let pairs = vec![
             (
-                "/tmp/csc/inputs/secondary-source".to_string(),
+                "/tmp/unit/inputs/secondary-source".to_string(),
                 "https://data.gov.in/secondary.csv".to_string(),
             ),
             (
-                "/tmp/csc/inputs/primary-source".to_string(),
+                "/tmp/unit/inputs/primary-source".to_string(),
                 "https://data.gov.in/primary.csv".to_string(),
             ),
-            ("/tmp/csc/inputs".to_string(), "[staged-inputs]".to_string()),
+            (
+                "/tmp/unit/inputs".to_string(),
+                "[staged-inputs]".to_string(),
+            ),
         ];
         let val = json!({
             "citations": [
-                {"role": "primary", "source_url": "/tmp/csc/inputs/primary-source#row=1"},
-                {"role": "secondary", "source_url": "/tmp/csc/inputs/secondary-source#row=9"}
+                {"role": "primary", "source_url": "/tmp/unit/inputs/primary-source#row=1"},
+                {"role": "secondary", "source_url": "/tmp/unit/inputs/secondary-source#row=9"}
             ],
-            "dir": "/tmp/csc/inputs"
+            "dir": "/tmp/unit/inputs"
         });
         let scrubbed = scrub_local_path_pairs_in_value(val, &pairs);
         assert_eq!(
@@ -1806,8 +1812,8 @@ mod tests {
         let out = {
             let _guard = crate::test_env::EnvGuard::set(&[
                 ("OLLAMA_HOST", Some(&ollama_url)),
-                ("CSC_PROVIDER", Some("ollama")),
-                ("CSC_MODEL", Some("llama3.2")),
+                ("AIWATCHDOGS_PROVIDER", Some("ollama")),
+                ("AIWATCHDOGS_MODEL", Some("llama3.2")),
             ]);
             rt.block_on(run_protocol_exec(ProtocolExecArgs {
                 unit_path,
@@ -1823,7 +1829,7 @@ mod tests {
         assert_eq!(
             llm_hits.load(Ordering::SeqCst),
             0,
-            "CL-05: protocol-exec must NEVER contact an LLM provider requested by untrusted unit.json or CSC_PROVIDER; out={out}"
+            "CL-05: protocol-exec must NEVER contact an LLM provider requested by untrusted unit.json or AIWATCHDOGS_PROVIDER; out={out}"
         );
     }
 
@@ -1974,7 +1980,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_43_blank_json_fields_do_not_shadow_unit_stage_or_csc_env_vars() {
+    fn audit_43_blank_json_fields_do_not_shadow_unit_stage_or_env_vars() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2005,9 +2011,9 @@ mod tests {
 
         let res_r1 = {
             let _guard = crate::test_env::EnvGuard::set(&[
-                ("CSC_HANDLE", Some("env-auditor")),
-                ("CSC_CODING_AGENT", Some("Claude Code")),
-                ("CSC_CODING_AGENT_MODEL", Some("claude-sonnet-4")),
+                ("AIWATCHDOGS_HANDLE", Some("env-auditor")),
+                ("AIWATCHDOGS_CODING_AGENT", Some("Claude Code")),
+                ("AIWATCHDOGS_CODING_AGENT_MODEL", Some("claude-sonnet-4")),
             ]);
             rt.block_on(run_protocol_exec(ProtocolExecArgs {
                 unit_path: unit_r1,
@@ -2025,7 +2031,7 @@ mod tests {
         );
 
         // 2. Blank `format: ""` falls back to `file_format: "csv"`, and blank `agent.*`/`lease_id`
-        //    fall back to `CSC_*` env vars cleanly!
+        //    fall back to `AIWATCHDOGS_*` env vars cleanly!
         let inputs = tmp.path().join("inputs");
         fs::create_dir_all(&inputs).unwrap();
         let csv_bytes = b"tender_id,buyer_name,vendor_name,procurement_method,bid_count,award_amount_inr,fiscal_year,jurisdiction,bid_window_days\n\
@@ -2107,9 +2113,9 @@ TND-2025-006,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,202
         }
         let res_m1 = {
             let _guard = crate::test_env::EnvGuard::set(&[
-                ("CSC_HANDLE", Some("env-auditor")),
-                ("CSC_CODING_AGENT", Some("Codex")),
-                ("CSC_CODING_AGENT_MODEL", Some("gpt-5")),
+                ("AIWATCHDOGS_HANDLE", Some("env-auditor")),
+                ("AIWATCHDOGS_CODING_AGENT", Some("Codex")),
+                ("AIWATCHDOGS_CODING_AGENT_MODEL", Some("gpt-5")),
             ]);
             rt.block_on(run_protocol_exec(ProtocolExecArgs {
                 unit_path: unit_m1,
@@ -2154,7 +2160,7 @@ TND-2025-006,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,202
         let _ = fs::remove_file(&fifo_path);
 
         // 2. Staged primary + staged secondary materializes into process-private 0700 TempDir and
-        //    scrubs BOTH $CSC_INPUTS_DIR and the private staging dir from the emitted artifact!
+        //    scrubs BOTH $AIWATCHDOGS_INPUTS_DIR and the private staging dir from the emitted artifact!
         let csv_primary = b"tender_id,buyer_name,vendor_name,procurement_method,bid_count,award_amount_inr,fiscal_year,jurisdiction,bid_window_days\n\
 TND-2025-001,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
 TND-2025-002,Public Works Division Alpha,Apex Infra Builders,open,1,25000000,2024-25,Union of India,5\n\
@@ -2211,7 +2217,7 @@ TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,202
         );
         assert!(
             !serialized.contains(&inputs.to_string_lossy().to_string()),
-            "CSC_INPUTS_DIR path must be scrubbed from output: {serialized}"
+            "AIWATCHDOGS_INPUTS_DIR path must be scrubbed from output: {serialized}"
         );
     }
 

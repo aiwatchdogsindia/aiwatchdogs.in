@@ -9252,7 +9252,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protocol_capture_maps_native_outcomes_to_canonical_csc_outcomes() {
+    async fn protocol_capture_maps_native_outcomes_to_canonical_outcomes() {
         let _env = crate::test_env::EnvGuard::read_async().await;
         let cap: Arc<Mutex<Option<ProtocolCapture>>> = Arc::new(Mutex::new(None));
         let cfg = AgentConfig::new("proto_cap_test", "https://aiwatchdogs.in");
@@ -9266,7 +9266,7 @@ mod tests {
         )
         .expect("runner");
 
-        for (native, expected_csc) in [
+        for (native, expected) in [
             ("finding", "result"),
             ("observations", "result"),
             ("reading_extraction", "extraction"),
@@ -9296,12 +9296,12 @@ mod tests {
             match captured {
                 ProtocolCapture::Submit { outcome, .. } => {
                     assert_eq!(
-                        outcome, expected_csc,
-                        "native outcome '{native}' must map to canonical CSC outcome '{expected_csc}'"
+                        outcome, expected,
+                        "native outcome '{native}' must map to canonical outcome '{expected}'"
                     );
                     assert!(
-                        crowdsourcecompute::models::OUTCOMES.contains(&outcome.as_str()),
-                        "captured outcome '{outcome}' must be in crowdsourcecompute::models::OUTCOMES"
+                        aiwatchdogs_runtime::models::OUTCOMES.contains(&outcome.as_str()),
+                        "captured outcome '{outcome}' must be in aiwatchdogs_runtime::models::OUTCOMES"
                     );
                 }
                 other => panic!("expected ProtocolCapture::Submit, got {other:?}"),
