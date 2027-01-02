@@ -122,6 +122,8 @@ services:
       # Withholds the withdrawn and disputed records of these projects, which name detainees and their
       # relatives (nothing is deleted). Only "off" publishes them again.
       AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN: ${AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN:-innocent-but-locked-up}
+      # Groups repeat-winner findings that cite the same awards. Set to 0 to turn it off.
+      AIWATCHDOGS_P7_EVIDENCE_GROUPS: ${AIWATCHDOGS_P7_EVIDENCE_GROUPS:-1}
     depends_on:
       litestream-restore:
         condition: service_completed_successfully

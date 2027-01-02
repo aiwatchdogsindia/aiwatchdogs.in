@@ -4601,6 +4601,7 @@ impl DeskService {
                 // row locks (preventing 204 starvation) and lock `findings` BEFORE locking only the single
                 // chosen `tasks` row (`agents -> findings -> tasks` lock order, eliminating 40P01 deadlocks).
                 let mut cursor: Option<(i64, i64, String, i64, String, String)> = None;
+                let mut active_p7_cohorts = None;
                 for _ in 0..MAX_CLAIM_SCAN_BATCHES {
                     let mut qparams = base_params.clone();
                     let cursor_sql = if let Some((
@@ -4642,8 +4643,57 @@ impl DeskService {
                         "{base_sql}{cursor_sql} ORDER BY m.priority ASC, CASE WHEN t.attempt_count < 3 THEN 0 ELSE 1 END ASC, COALESCE(t.available_at, t.created_at) ASC, t.attempt_count ASC, t.created_at ASC, t.id ASC LIMIT ?"
                     );
 
-                    let candidates = tx.query_all(&sql, &qparams).await?;
+                    let mut candidates = tx.query_all(&sql, &qparams).await?;
                     let fetched_len = candidates.len();
+                    // Keep the SQL tail for keyset pagination even when a P7
+                    // page is reordered to diversify concurrent assignments.
+                    let next_cursor = candidates.last().map(|row| {
+                        (
+                            row.get_i64("_claim_sort_prio"),
+                            row.get_i64("_claim_retry_tier"),
+                            row.get_str("_claim_sort_avail"),
+                            row.get_i64("attempt_count"),
+                            row.get_str("created_at"),
+                            row.get_str("id"),
+                        )
+                    });
+                    if phase == "primary"
+                        && super::procurement_groups::enabled()
+                        && candidates
+                            .iter()
+                            .any(|r| r.get_str("methodology_code") == "P7")
+                    {
+                        if active_p7_cohorts.is_none() {
+                            let rows = tx.query_all(
+                                "SELECT payload_json FROM tasks WHERE status = 'claimed' AND methodology_code = 'P7' AND lease_expires_at > ? ORDER BY lease_started_at DESC, id LIMIT 500",
+                                &[DbValue::from(now.as_str())]).await?;
+                            active_p7_cohorts = Some(
+                                rows.iter()
+                                    .filter_map(|row| {
+                                        super::procurement_groups::dispatch_cohort(&loads_json(
+                                            row.get_opt_str("payload_json").as_deref(),
+                                            Value::Null,
+                                        ))
+                                    })
+                                    .collect::<HashSet<_>>(),
+                            );
+                        }
+                        if let Some(active) = active_p7_cohorts.as_ref().filter(|a| !a.is_empty()) {
+                            candidates.sort_by_cached_key(|row| {
+                                let overlaps = row.get_str("methodology_code") == "P7"
+                                    && super::procurement_groups::dispatch_cohort(&loads_json(
+                                        row.get_opt_str("payload_json").as_deref(),
+                                        Value::Null,
+                                    ))
+                                    .is_some_and(|cohort| active.contains(&cohort));
+                                (
+                                    row.get_i64("_claim_sort_prio"),
+                                    row.get_i64("_claim_retry_tier"),
+                                    overlaps,
+                                )
+                            });
+                        }
+                    }
                     // VB-H17: Batch-prefetch finding participants / upstream tasks once per batch.
                     if !candidates.is_empty() {
                         if phase == "peer_verify" {
@@ -4721,17 +4771,8 @@ impl DeskService {
                             }
                         }
                     }
-                    let mut next_cursor: Option<(i64, i64, String, i64, String, String)> = None;
                     for row in candidates {
                         let cand_tid = row.get_str("id");
-                        next_cursor = Some((
-                            row.get_i64("_claim_sort_prio"),
-                            row.get_i64("_claim_retry_tier"),
-                            row.get_str("_claim_sort_avail"),
-                            row.get_i64("attempt_count"),
-                            row.get_str("created_at"),
-                            cand_tid.clone(),
-                        ));
                         // Fast cached unlocked pre-check (zero N+1 queries on skipped candidates)
                         if !Self::task_eligible_for_claim_from_cache(
                             &row,

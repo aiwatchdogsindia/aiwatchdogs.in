@@ -92,6 +92,35 @@ async function flushMicrotasks(rounds = 8) {
    WV-01: Mission CSV/JSON download links reject legacy `/projects/{slug}` paths
    ============================================================================ */
 
+test('P7 evidence groups link each tender to its independent review status', () => {
+  const html = renderHtml(wrapProviders(React.createElement(OnlyOneBidVisualiser, {
+    mission: { slug: 'only-one-bid', title: 'P7', methodology_code: 'P7' },
+    visualSummary: { only_one_bid: { evidence_groups: {
+      tender_count: 2, group_count: 1, award_count: 2, ungrouped_finding_count: 0,
+      overlapping_awards: [],
+      groups: [{ id: 'g1', buyer: 'PWD', supplier_name_key: 'supplier a',
+        award_ids: ['a', 'b'], members: [
+          { finding_id: 'f1', tender_id: 'a', status: 'peer_review' },
+          { finding_id: 'f2', tender_id: 'b', status: 'verified' },
+        ],
+      }],
+    } } },
+  })));
+  assert.match(html, /href="\/findings\/f1">a<\/a>.*?review/i);
+  assert.match(html, /href="\/findings\/f2">b<\/a>.*?verified/i);
+});
+
+test('P7 evidence groups stay off the page when there is nothing to group', () => {
+  const html = renderHtml(wrapProviders(React.createElement(OnlyOneBidVisualiser, {
+    mission: { slug: 'only-one-bid', title: 'P7', methodology_code: 'P7' },
+    visualSummary: { only_one_bid: { evidence_groups: {
+      tender_count: 0, group_count: 0, award_count: 0, ungrouped_finding_count: 0,
+      overlapping_awards: [], groups: [],
+    } } },
+  })));
+  assert.doesNotMatch(html, /Repeat-winner evidence groups/);
+});
+
 test('WV-01: resolveMissionDataUrl rejects bare /projects/<slug> page paths and preserves valid CSV/JSON endpoints', () => {
   const csvFallback = '/api/missions/union-budget-unspent-funds/documents.csv';
   const jsonFallback = '/api/missions/union-budget-unspent-funds/coverage.json';
