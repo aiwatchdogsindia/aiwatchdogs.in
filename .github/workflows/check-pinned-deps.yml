@@ -1,16 +1,14 @@
-name: Check Pinned Upstream Dependencies
+name: Check Installer Pin
 
-# Dependabot Cargo cannot bump immutable git commit `rev = "..."` pins in Cargo.toml
-# or installer commit pins in `crates/aiwatchdogs-hub/src/templates.rs`.
-# This weekly check tracks upstream `aiwatchdogsindia/crowdsourcecompute` HEAD,
-# latest release tag, and `PINNED_AIWATCHDOGS_GIT_REV` lag against `main`.
+# `/join.sh` installs the `aiwatchdogs` CLI from an immutable commit of this repository.
+# This weekly check reports how far `PINNED_AIWATCHDOGS_GIT_REV` lags `main`.
 on:
   schedule:
     - cron: "0 4 * * 1"
   workflow_dispatch:
     inputs:
       fail_on_drift:
-        description: "Fail the workflow if pinned crowdsourcecompute rev or PINNED_AIWATCHDOGS_GIT_REV lags main"
+        description: "Fail the workflow if PINNED_AIWATCHDOGS_GIT_REV lags main"
         required: false
         type: boolean
         default: false
@@ -23,8 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check-crowdsourcecompute-pin:
-    name: Check Pinned crowdsourcecompute & Installer Git SHA Drift
+  check-installer-pin:
+    name: Check Installer Git SHA Drift
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -33,7 +31,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compare pinned crowdsourcecompute and installer commits against main
+      - name: Compare the installer commit against main
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -49,20 +47,7 @@ jobs:
           import sys
 
           repo = os.environ["REPO"].strip()
-          cargo_toml = open("Cargo.toml", encoding="utf-8").read()
-          m_cargo = re.search(
-              r'crowdsourcecompute\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]{40})"',
-              cargo_toml,
-          )
-          if not m_cargo:
-              print("ERROR: could not find 40-char crowdsourcecompute rev in Cargo.toml", file=sys.stderr)
-              sys.exit(1)
-          cargo_rev = m_cargo.group(1)
-
           templates_rs = open("crates/aiwatchdogs-hub/src/templates.rs", encoding="utf-8").read()
-          m_tpl = re.search(r'CSC_INSTALL_COMMIT:\s*&str\s*=\s*"([0-9a-f]{40})"', templates_rs)
-          tpl_rev = m_tpl.group(1) if m_tpl else None
-
           m_awd_pin = re.search(
               r'PINNED_AIWATCHDOGS_GIT_REV:\s*&str\s*=\s*"([0-9a-f]{40})"',
               templates_rs,
@@ -75,18 +60,6 @@ jobs:
           def gh_api(endpoint):
               out = subprocess.check_output(["gh", "api", endpoint], text=True)
               return json.loads(out)
-
-          head_commit = gh_api("repos/aiwatchdogsindia/crowdsourcecompute/commits/main")
-          upstream_sha = head_commit["sha"]
-          upstream_date = head_commit["commit"]["committer"]["date"]
-          upstream_msg = head_commit["commit"]["message"].splitlines()[0]
-
-          latest_tag = "none"
-          try:
-              rel = gh_api("repos/aiwatchdogsindia/crowdsourcecompute/releases/latest")
-              latest_tag = rel.get("tag_name") or "none"
-          except subprocess.CalledProcessError:
-              pass
 
           repo_main_commit = gh_api(f"repos/{repo}/commits/main")
           repo_main_sha = repo_main_commit["sha"]
@@ -103,29 +76,14 @@ jobs:
               except subprocess.CalledProcessError:
                   awd_pin_status = "compare_failed"
 
-          csc_drift = cargo_rev != upstream_sha
           awd_pin_drift = pinned_awd_rev != repo_main_sha
 
           summary_lines = [
-              "### Pinned Upstream Dependency & Installer Pin Check",
+              "### Installer Pin Check",
               "",
-              f"- `Cargo.toml` pinned `crowdsourcecompute` rev: `{cargo_rev}`",
-              f"- `templates.rs` `CSC_INSTALL_COMMIT`: `{tpl_rev or 'not found'}`",
-              f"- Upstream `crowdsourcecompute` `main` HEAD: `{upstream_sha}` ({upstream_date}) — {upstream_msg}",
-              f"- Upstream latest release tag: `{latest_tag}`",
               f"- `templates.rs` `PINNED_AIWATCHDOGS_GIT_REV`: `{pinned_awd_rev}`",
               f"- Local `{repo}` `main` HEAD: `{repo_main_sha}` (status=`{awd_pin_status}`, lag=`{awd_pin_lag}` commit(s))",
           ]
-
-          if csc_drift:
-              summary_lines.append("")
-              summary_lines.append(
-                  f"> **Update available:** `Cargo.toml` pin `{cargo_rev[:12]}` lags upstream `main` `{upstream_sha[:12]}`."
-              )
-              print(f"::warning::crowdsourcecompute pin {cargo_rev[:12]} lags upstream main {upstream_sha[:12]}")
-          else:
-              summary_lines.append("")
-              summary_lines.append("`Cargo.toml` pin matches upstream `crowdsourcecompute` `main` HEAD.")
 
           if awd_pin_drift:
               lag_note = f" ({awd_pin_lag} commit(s) behind)" if awd_pin_lag is not None else ""
@@ -141,11 +99,6 @@ jobs:
               summary_lines.append("")
               summary_lines.append("`PINNED_AIWATCHDOGS_GIT_REV` matches `main` HEAD.")
 
-          if tpl_rev and tpl_rev != cargo_rev:
-              summary_lines.append(
-                  f"- Note: `CSC_INSTALL_COMMIT` (`{tpl_rev[:12]}`) differs from `Cargo.toml` rev (`{cargo_rev[:12]}`)."
-              )
-
           summary_text = "\n".join(summary_lines) + "\n"
           print(summary_text)
           step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -153,6 +106,6 @@ jobs:
               with open(step_summary, "a", encoding="utf-8") as fh:
                   fh.write(summary_text)
 
-          if (csc_drift or awd_pin_drift) and os.environ.get("FAIL_ON_DRIFT", "").lower() == "true":
+          if awd_pin_drift and os.environ.get("FAIL_ON_DRIFT", "").lower() == "true":
               sys.exit(1)
           PY

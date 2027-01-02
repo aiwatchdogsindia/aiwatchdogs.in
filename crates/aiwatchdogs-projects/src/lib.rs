@@ -1,5 +1,5 @@
 //! Project manifest validation, ReDoS analysis, GitHub commit-SHA immutability checks,
-//! catalog loading, and CrowdsourceCompute (`crowdsourcecompute/1.0`) export.
+//! and catalog loading.
 
 pub mod catalog;
 pub mod police;
@@ -9,8 +9,7 @@ pub mod schema;
 pub mod udise;
 
 pub use catalog::{
-    canonical_project_code, default_projects_dir, export_csc_manifest,
-    export_csc_manifest_with_limit, files_fingerprint, list_active_project_headers,
+    canonical_project_code, default_projects_dir, files_fingerprint, list_active_project_headers,
     list_project_headers, load_projects, project_codes_by_slug, project_paths, slug_aliases,
     try_files_fingerprint, try_fingerprint_and_headers, try_load_projects, try_project_paths,
     write_catalog_index, CatalogIndex, CatalogIndexFileMeta, CatalogLoadResult, InvalidProjectFile,
@@ -20,7 +19,6 @@ pub use catalog::{
     ONLY_ONE_BID_PROJECT_SLUG, PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG, POLICE_FINANCES_PROJECT_SLUG,
     SOVEREIGN_LIES_PROJECT_SLUG, TRUST_ANCHOR_REPO_URL, UNION_BUDGET_PROJECT_SLUG,
 };
-pub use crowdsourcecompute::models::ProjectManifest;
 pub use redos::{is_unsafe_regex, MAX_PATTERN_LEN};
 pub use schema::{
     decode_url_path_checked, decode_url_path_fully, filter_completed_ub_payload, former_slugs,
@@ -356,24 +354,6 @@ mod tests {
             !unique_patterns.is_empty(),
             "Expected non-empty unique patterns in police-finances.json"
         );
-
-        // Verify CSC manifest export + crowdsourcecompute::manifest::validate_manifest across ALL 29 real projects!
-        for pf in &result.valid {
-            let exported = export_csc_manifest(pf, "https://aiwatchdogs.in", 50)
-                .unwrap_or_else(|e| panic!("CSC export failed for {}: {e}", pf.slug()));
-            assert_eq!(exported.slug, pf.slug());
-            assert_eq!(exported.lease_defaults.max_concurrent_per_agent, 50);
-            assert!(exported.policies.scrub_pii);
-            assert!(exported.policies.neutral_language);
-            assert_eq!(exported.units.len(), pf.task_count());
-            if pf.methodology_code().as_deref() == Some("W1") {
-                assert_eq!(exported.verification.profile, "deterministic");
-            } else if matches!(pf.methodology_code().as_deref(), Some("S1" | "R1" | "X1")) {
-                assert_eq!(exported.verification.profile, "staged_pipeline");
-            } else {
-                assert_eq!(exported.verification.profile, "peer_quorum");
-            }
-        }
     }
 
     #[test]
@@ -778,30 +758,6 @@ mod tests {
     }
 
     #[test]
-    fn export_csc_rejects_ssrf_and_invalid_hub_urls() {
-        let mut p = make_valid_project("csc-ssrf-test", "M5", "active");
-        p["tasks"][0]["payload"]["secondary_url"] =
-            json!("http://169.254.169.254/latest/meta-data/");
-        p["tasks"][0]["payload"]["secondary_expected_sha256"] = json!(SHA_B);
-
-        let pf = ProjectFile {
-            path: PathBuf::from("csc-ssrf-test.json"),
-            data: p,
-            errors: Vec::new(),
-        };
-
-        // Invalid non-HTTPS external hub URL rejected.
-        assert!(export_csc_manifest(&pf, "http://evil.example", 50).is_err());
-
-        // Safe export drops SSRF secondary_url from inputs while preserving safe primary URL.
-        let exported = export_csc_manifest(&pf, "https://aiwatchdogs.in", 50)
-            .expect("export with safe hub_url succeeds");
-        assert_eq!(exported.units.len(), 1);
-        assert_eq!(exported.units[0].inputs.len(), 1);
-        assert_eq!(exported.units[0].inputs[0].name, "primary-source");
-    }
-
-    #[test]
     fn police_comparisons_reject_bad_thresholds_and_repeated_pairs() {
         let mut project = make_valid_project("police-comparisons", "P1", "active");
         let valid = json!({"a":"re","b":"be","threshold_pct":10.0});
@@ -1136,45 +1092,6 @@ mod tests {
             validate_project(&p5, Some("p5-year-span")),
             Vec::<String>::new()
         );
-    }
-
-    #[test]
-    fn f122_f016_f041_csc_export_contracts() {
-        let w1 = ProjectFile {
-            path: PathBuf::from("w1-check.json"),
-            data: make_valid_project("w1-check", "W1", "active"),
-            errors: Vec::new(),
-        };
-        let err = export_csc_manifest_with_limit(&w1, "https://aiwatchdogs.in", 50, Some(0))
-            .expect_err("max_units = Some(0) must be rejected");
-        assert!(err.contains("max_units must be >= 1"), "{err}");
-
-        let w1_manifest =
-            export_csc_manifest_with_limit(&w1, "https://aiwatchdogs.in", 50, Some(1))
-                .expect("max_units = Some(1) succeeds");
-        assert_eq!(w1_manifest.units.len(), 1);
-        assert_eq!(w1_manifest.verification.profile, "deterministic");
-        assert_eq!(
-            w1_manifest.verification.command.as_deref(),
-            Some(["aiwatchdogs".to_string(), "verify-submission".to_string()].as_slice())
-        );
-
-        let r1 = ProjectFile {
-            path: PathBuf::from("r1-check.json"),
-            data: make_valid_project("r1-check", "R1", "active"),
-            errors: Vec::new(),
-        };
-        let r1_manifest =
-            export_csc_manifest(&r1, "https://aiwatchdogs.in", 50).expect("R1 export succeeds");
-        assert_eq!(r1_manifest.verification.profile, "staged_pipeline");
-        let r1_stage = r1_manifest
-            .verification
-            .stages
-            .iter()
-            .find(|s| s.stage == "R1")
-            .expect("R1 pipeline stage must exist");
-        assert_eq!(r1_stage.next_stage.as_deref(), Some("X1"));
-        assert_eq!(r1_stage.verification.as_deref(), Some("peer_quorum"));
     }
 
     #[test]
@@ -1719,7 +1636,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_catalog_symlinks_headers_csc_sanitization_and_stages_cp16_cp17_ve05_ve08() {
+    fn enforces_catalog_symlinks_and_headers_cp16_ve08() {
         let tmp = TempDir::new().expect("tmp");
         let pdir = tmp.path();
 
@@ -1772,79 +1689,6 @@ mod tests {
         let active_headers = list_active_project_headers(pdir);
         let active_slugs: Vec<&str> = active_headers.iter().map(|h| h.slug.as_str()).collect();
         assert_eq!(active_slugs, vec!["alpha-active"]);
-
-        // CP-17 + VE-05: CSC export strips unsafe URLs from payload & context, extracts context.secondary_url,
-        // and does not emit invalid stage: Some("M6") in mixed S1 project.
-        let mut mixed = make_valid_project("mixed-stage", "S1", "active");
-        mixed["tasks"] = json!([
-            {
-                "id": "mixed-stage-s1",
-                "title": "Discovery pass",
-                "instructions": "Verify source table.",
-                "dataset_key": "mixed-ds1",
-                "financial_quantity_type": "budget_and_treasury_expenditure",
-                "estimated_tokens": 50000,
-                "estimate_basis": "Single pass",
-                "methodology_code": "S1",
-                "payload": {
-                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/a.csv"),
-                    "expected_sha256": SHA_A,
-                    "fallback_urls": ["http://127.0.0.1/secret", "https://data.gov.in/ok.csv"],
-                    "official_publisher": "Ministry of Finance",
-                    "source_landing_page": "https://www.indiabudget.gov.in/",
-                    "context": {
-                        "secondary_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/b.csv"),
-                        "secondary_expected_sha256": SHA_B,
-                        "archive_url": "http://169.254.169.254/latest/meta-data/"
-                    }
-                }
-            },
-            {
-                "id": "mixed-stage-m6",
-                "title": "Non-staged task in S1 project",
-                "instructions": "Verify secondary dataset.",
-                "dataset_key": "mixed-ds2",
-                "financial_quantity_type": "budget_and_treasury_expenditure",
-                "estimated_tokens": 50000,
-                "estimate_basis": "Single pass",
-                "methodology_code": "M6",
-                "payload": {
-                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/c.csv"),
-                    "expected_sha256": SHA_A,
-                    "official_publisher": "Ministry of Finance",
-                    "source_landing_page": "https://www.indiabudget.gov.in/"
-                }
-            }
-        ]);
-        let pf = ProjectFile {
-            path: pdir.join("mixed-stage.json"),
-            data: mixed,
-            errors: Vec::new(),
-        };
-        let manifest =
-            export_csc_manifest(&pf, "https://aiwatchdogs.in", 50).expect("export mixed manifest");
-        assert_eq!(manifest.units.len(), 2);
-
-        let u0 = &manifest.units[0];
-        assert_eq!(u0.stage.as_deref(), Some("S1"));
-        assert!(
-            u0.inputs
-                .iter()
-                .any(|i| i.url.as_deref().is_some_and(|u| u.ends_with("/b.csv"))),
-            "context.secondary_url must be extracted into inputs"
-        );
-        let u0_fbs = u0.payload["fallback_urls"].as_array().unwrap();
-        assert_eq!(u0_fbs, &vec![json!("https://data.gov.in/ok.csv")]);
-        assert!(
-            u0.payload["context"].get("archive_url").is_none(),
-            "unsafe private URL in payload.context must be stripped"
-        );
-
-        let u1 = &manifest.units[1];
-        assert_eq!(
-            u1.stage, None,
-            "M6 task must not emit invalid stage: Some(\"M6\")"
-        );
     }
 
     #[test]
@@ -2223,7 +2067,7 @@ mod tests {
         let form_dup_errs = validate_project(&p_form, Some("f06-formerly"));
         assert!(form_dup_errs.iter().any(|e| e.contains("same slug twice")));
 
-        // Finding #15: 1- and 2-char slugs rejected; 3-char slugs pass validate_project & export_csc_manifest
+        // Finding #15: 1- and 2-char slugs rejected; 3-char slugs pass validate_project
         for short_slug in ["a", "p1", "ub"] {
             assert!(!SLUG_RE.is_match(short_slug));
             let p_short = make_valid_project(short_slug, "M5", "active");
@@ -2240,129 +2084,11 @@ mod tests {
                 validate_project(&p_min, Some(min_slug)),
                 Vec::<String>::new()
             );
-            let pf = ProjectFile {
-                path: PathBuf::from(format!("{min_slug}.json")),
-                data: p_min,
-                errors: Vec::new(),
-            };
-            let exported = export_csc_manifest(&pf, "https://aiwatchdogs.in", 50)
-                .expect("3-char valid slug must export cleanly to CSC");
-            assert_eq!(exported.slug, min_slug);
         }
     }
 
     #[test]
-    fn audit_catalog_findings_12_to_14_regressions() {
-        // Finding #12: protocol-relative // SSRF stripping, deep nested sanitization,
-        // trailing-dot localhost origin_host, and secondary_url precedence over secondary_dataset_url.
-        let mut p = make_valid_project("f12-csc-deep", "S1", "active");
-        p["tasks"][0]["payload"] = json!({
-            "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/main.csv"),
-            "expected_sha256": SHA_A,
-            "secondary_dataset_url": "http://169.254.169.254/latest/meta-data/",
-            "secondary_url": format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/sec.csv"),
-            "secondary_expected_sha256": SHA_B,
-            "fallback_urls": [
-                "//169.254.169.254/latest/meta-data/",
-                "/\\169.254.169.254/bypass",
-                "https://data.gov.in/safe.csv"
-            ],
-            "provenance": {
-                "secondary_url": "http://169.254.169.254/prov"
-            },
-            "official_publisher": "Ministry of Finance",
-            "source_landing_page": "https://www.indiabudget.gov.in/",
-            "context": {
-                "discovery": {
-                    "seed_urls": [
-                        "http://169.254.169.254/",
-                        "//169.254.169.254/proto-rel",
-                        "https://cag.gov.in/reports"
-                    ]
-                },
-                "budget_lines": [
-                    {
-                        "key": "l1",
-                        "references": {
-                            "r1": { "source_url": "http://127.0.0.1/private" }
-                        }
-                    }
-                ],
-                "parliaments_to_do_list": {
-                    "portal_url": "http://169.254.169.254/portal"
-                },
-                "only_one_bid": {
-                    "record_selector": {
-                        "record_url": "//169.254.169.254/rec"
-                    }
-                }
-            }
-        });
-        let pf = ProjectFile {
-            path: PathBuf::from("f12-csc-deep.json"),
-            data: p,
-            errors: Vec::new(),
-        };
-        let exported = export_csc_manifest(&pf, "https://aiwatchdogs.in", 50).expect("export");
-        let u0 = &exported.units[0];
-        // Safe secondary_url must NOT be shadowed by unsafe secondary_dataset_url
-        assert!(
-            u0.inputs.iter().any(|i| i.name == "secondary-source"
-                && i.url.as_deref().is_some_and(|u| u.ends_with("/sec.csv"))),
-            "Valid secondary_url must not be shadowed by unsafe secondary_dataset_url: {:?}",
-            u0.inputs
-        );
-        // Protocol-relative // and /\ URLs must be stripped from fallback_urls
-        assert_eq!(
-            u0.payload["fallback_urls"],
-            json!(["https://data.gov.in/safe.csv"])
-        );
-        // Nested URLs across context.* and provenance.* must be stripped
-        assert_eq!(
-            u0.payload["context"]["discovery"]["seed_urls"],
-            json!(["https://cag.gov.in/reports"])
-        );
-        assert!(u0.payload["context"]["budget_lines"][0]["references"]["r1"]
-            .get("source_url")
-            .is_none());
-        assert!(u0.payload["context"]["parliaments_to_do_list"]
-            .get("portal_url")
-            .is_none());
-        assert!(u0.payload["context"]["only_one_bid"]["record_selector"]
-            .get("record_url")
-            .is_none());
-        assert!(u0.payload["provenance"].get("secondary_url").is_none());
-        assert!(u0.payload.get("secondary_dataset_url").is_none());
-
-        // Protocol-relative // in retrieval_url must be dropped from inputs (never mangled with origin)
-        let mut p_proto = make_valid_project("f12-proto-rel", "M5", "active");
-        p_proto["tasks"][0]["payload"]["retrieval_url"] = json!("//169.254.169.254/evil.csv");
-        let pf_proto = ProjectFile {
-            path: PathBuf::from("f12-proto-rel.json"),
-            data: p_proto,
-            errors: Vec::new(),
-        };
-        let exp_proto =
-            export_csc_manifest(&pf_proto, "https://aiwatchdogs.in", 50).expect("export proto");
-        assert!(exp_proto.units[0].inputs.is_empty());
-        assert!(exp_proto.units[0].payload.get("retrieval_url").is_none());
-
-        // Trailing-dot dev origin_host (`http://localhost.:8000`) preserves dev relative input
-        let mut p_dev = make_valid_project("f12-dev-dot", "M5", "active");
-        p_dev["tasks"][0]["payload"]["retrieval_url"] = json!("/static/dev-sample.csv");
-        let pf_dev = ProjectFile {
-            path: PathBuf::from("f12-dev-dot.json"),
-            data: p_dev,
-            errors: Vec::new(),
-        };
-        let exp_dev =
-            export_csc_manifest(&pf_dev, "http://localhost.:8000", 50).expect("export dev");
-        assert_eq!(exp_dev.units[0].inputs.len(), 1);
-        assert_eq!(
-            exp_dev.units[0].inputs[0].url.as_deref(),
-            Some("http://localhost.:8000/static/dev-sample.csv")
-        );
-
+    fn audit_catalog_findings_13_to_14_regressions() {
         // Finding #13: read_header_file & list_project_headers validate header fields & strip collisions
         let tmp = TempDir::new().expect("tmp13");
         let pdir = tmp.path();
@@ -2814,7 +2540,7 @@ mod tests {
     }
 
     #[test]
-    fn stack01_catalog_index_header_nulls_and_csc_export_regressions() {
+    fn stack01_catalog_index_header_nulls_regressions() {
         let tmp = TempDir::new().expect("tmp");
         let pdir = tmp.path();
         let mut good = make_valid_project("valid-real", "M5", "active");
@@ -2845,30 +2571,6 @@ mod tests {
         .unwrap();
         let (recomputed_fp, _) = try_fingerprint_and_headers(pdir).expect("fallback recompute");
         assert_eq!(recomputed_fp, written.fingerprint_hex);
-
-        // VB-M64: hub_url with query/fragment rejected; testserver relative URLs preserved & resolved
-        let mut p_rel = make_valid_project("csc-rel-test", "M5", "active");
-        p_rel["tasks"][0]["payload"]["retrieval_url"] = json!("/static/data.csv");
-        let pf = ProjectFile {
-            path: PathBuf::from("csc-rel-test.json"),
-            data: p_rel,
-            errors: Vec::new(),
-        };
-        assert!(export_csc_manifest(&pf, "https://aiwatchdogs.in?x=1", 50).is_err());
-        assert!(export_csc_manifest(&pf, "https://aiwatchdogs.in#frag", 50).is_err());
-        let exp_ts =
-            export_csc_manifest(&pf, "http://testserver", 50).expect("testserver dev export");
-        assert_eq!(
-            exp_ts.units[0].inputs[0].url.as_deref(),
-            Some("http://testserver/static/data.csv")
-        );
-        assert_eq!(
-            exp_ts.units[0]
-                .payload
-                .get("retrieval_url")
-                .and_then(Value::as_str),
-            Some("http://testserver/static/data.csv")
-        );
     }
 
     #[test]
@@ -2959,7 +2661,7 @@ mod tests {
     }
 
     #[test]
-    fn wave3_w3_awd_h09_top_level_payload_urls_and_csc_type_mismatch_strip() {
+    fn wave3_w3_awd_h09_top_level_payload_urls() {
         // W3-AWD-H09: top-level tasks[i].payload.{seed_urls, portal_url, record_url} must
         // enforce public https:// validation instead of falling through to term-only scanning.
         let mut p_top = make_valid_project("top-url-test", "M5", "active");
@@ -3004,41 +2706,6 @@ mod tests {
         assert!(
             ok_errs.is_empty(),
             "Valid public https:// top-level URLs must pass: {ok_errs:?}"
-        );
-
-        // W3-AWD-H09 catalog sanitization: type-mismatched URL keys must be stripped fail-closed.
-        let mut proj_csc = make_valid_project("csc-url-mismatch", "M5", "active");
-        proj_csc["tasks"][0]["payload"]["seed_urls"] = json!("http://127.0.0.1:8080/internal");
-        proj_csc["tasks"][0]["payload"]["portal_url"] = json!(["http://127.0.0.1/portal"]);
-        proj_csc["tasks"][0]["payload"]["record_url"] = json!({"inner": "http://127.0.0.1/rec"});
-        proj_csc["tasks"][0]["payload"]["secondary_url"] = Value::Null;
-        let pf = ProjectFile {
-            path: PathBuf::from("csc-url-mismatch.json"),
-            data: proj_csc,
-            errors: Vec::new(),
-        };
-        let bundle = export_csc_manifest(&pf, "https://aiwatchdogs.in", 50)
-            .expect("CSC bundle should build");
-        let u0 = &bundle.units[0];
-        assert!(
-            u0.payload.get("seed_urls").is_none(),
-            "type-mismatched string seed_urls must be stripped: {:?}",
-            u0.payload
-        );
-        assert!(
-            u0.payload.get("portal_url").is_none(),
-            "type-mismatched array portal_url must be stripped: {:?}",
-            u0.payload
-        );
-        assert!(
-            u0.payload.get("record_url").is_none(),
-            "type-mismatched object record_url must be stripped: {:?}",
-            u0.payload
-        );
-        assert_eq!(
-            u0.payload.get("secondary_url"),
-            Some(&Value::Null),
-            "null optional URL field should remain untouched"
         );
     }
 

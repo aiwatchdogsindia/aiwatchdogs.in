@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = ["postgres"]
-postgres = ["crowdsourcecompute/postgres"]
+postgres = ["aiwatchdogs-runtime/postgres"]
 
 [lints]
 workspace = true
@@ -19,7 +19,7 @@ workspace = true
 aiwatchdogs-core.workspace = true
 aiwatchdogs-projects.workspace = true
 aiwatchdogs-verifiers.workspace = true
-crowdsourcecompute.workspace = true
+aiwatchdogs-runtime.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true

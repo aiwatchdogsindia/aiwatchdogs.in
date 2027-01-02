@@ -4,7 +4,7 @@
 //! Exports configuration & atomic spend ledger (`config`), handle sanitization (`identity`),
 //! streaming-capped LLM providers & rupee-unit validation (`providers`), reading & swarm
 //! prompt/bundle builders (`reading`), Desk coordination runner (`runner`), sandboxed
-//! CrowdsourceCompute executor (`protocol_exec`), destructive-guarded vote reconciliation
+//! sandboxed unit executor (`protocol_exec`), destructive-guarded vote reconciliation
 //! (`reconcile`), and changelog/usage helpers.
 
 pub mod config;

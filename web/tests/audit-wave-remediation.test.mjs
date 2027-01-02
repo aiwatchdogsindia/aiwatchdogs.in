@@ -51,7 +51,7 @@ test('G1-G2: vite.config.ts scopes /.well-known proxies (never shadows security.
   // Must NOT proxy bare '/.well-known' which shadows web/public/.well-known/security.txt
   assert.equal('/.well-known' in proxy, false);
   for (const route of [
-    '/.well-known/crowdsourcecompute.json',
+    '/.well-known/aiwatchdogs.json',
     '/v1',
     '/llms-full.txt',
     '/robots.txt',

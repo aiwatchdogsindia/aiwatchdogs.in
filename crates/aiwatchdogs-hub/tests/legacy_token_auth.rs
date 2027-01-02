@@ -54,7 +54,7 @@ async fn post_json(
     (status, val)
 }
 
-/// Issue #192: Bodyless POST with NO `Content-Type` header (exact `crowdsourcecompute rotate-token` wire format).
+/// Issue #192: Bodyless POST with NO `Content-Type` header (bare token-rotation wire format).
 async fn post_empty_with_headers(
     app: &Router,
     uri: &str,
@@ -552,13 +552,13 @@ async fn strict_production_migration_mode_unblocks_legacy_uuid_tokens_and_r1_sub
     assert_eq!(stored_hash_a, expected_hmac_a);
 
     // 3. Agent B can directly rotate its legacy UUID token to a fresh awd_... token via bodyless
-    //    POST /v1/agents/rotate-token (exact `crowdsourcecompute rotate-token` wire format).
+    //    POST /v1/agents/rotate-token (bare token-rotation wire format).
     let (st_rot, rot_hdrs, rot_body) = post_empty_with_headers(
         &app,
         "/v1/agents/rotate-token",
         &[
             ("Authorization", &format!("Bearer {legacy_uuid_b}")),
-            ("X-CrowdsourceCompute-Version", "1.2.1"),
+            ("X-AIWatchdogs-Version", "1.2.1"),
         ],
     )
     .await;
@@ -830,7 +830,7 @@ async fn issue_192_bearer_routes_bodyless_rotate_recovery_and_admin_reset() {
         "/v1/agents/rotate-token",
         &[
             ("Authorization", &format!("Bearer {rotated_v1_in}")),
-            ("X-CrowdsourceCompute-Version", "1.2.1"),
+            ("X-AIWatchdogs-Version", "1.2.1"),
         ],
     )
     .await;
@@ -901,7 +901,7 @@ async fn issue_192_bearer_routes_bodyless_rotate_recovery_and_admin_reset() {
         &app,
         "/v1/agents/recover/challenge",
         json!({"handle": "verified_192"}),
-        &[("X-CrowdsourceCompute-Version", "1.2.1")],
+        &[("X-AIWatchdogs-Version", "1.2.1")],
     )
     .await;
     assert_eq!(
@@ -915,7 +915,7 @@ async fn issue_192_bearer_routes_bodyless_rotate_recovery_and_admin_reset() {
             .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
-    assert!(rec_v1_hdrs.contains_key("x-crowdsourcecompute-protocol"));
+    assert!(rec_v1_hdrs.contains_key("x-aiwatchdogs-protocol"));
     let chal_2 = rec_v1_body["challenge_token"]
         .as_str()
         .expect("challenge_token 2")
@@ -968,7 +968,7 @@ async fn issue_192_bearer_routes_bodyless_rotate_recovery_and_admin_reset() {
             "gist_url": "https://gist.github.com/verified_192/abcdef0123456789",
             "recovery_secret": "short"
         }),
-        &[("X-CrowdsourceCompute-Version", "1.2.1")],
+        &[("X-AIWatchdogs-Version", "1.2.1")],
     )
     .await;
     assert_eq!(st_confirm_bad_sec_v1, StatusCode::UNPROCESSABLE_ENTITY);

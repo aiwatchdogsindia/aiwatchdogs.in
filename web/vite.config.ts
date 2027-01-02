@@ -68,7 +68,7 @@ export const HUB_PROXY_PATHS = [
   '/sitemap.xml',
   '/mcp',
   // Proxy only backend-owned .well-known endpoints so web/public/.well-known/security.txt is served directly.
-  '/.well-known/crowdsourcecompute.json',
+  '/.well-known/aiwatchdogs.json',
   '/.well-known/api-catalog',
   '/.well-known/mcp.json',
   '/.well-known/mcp/server-card.json',

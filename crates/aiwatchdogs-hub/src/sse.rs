@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tokio_stream::Stream;
 
-use crowdsourcecompute::sse::GapTracker;
-pub use crowdsourcecompute::sse::{sanitize_json_value, SseLimitError};
+use aiwatchdogs_runtime::sse::GapTracker;
+pub use aiwatchdogs_runtime::sse::{sanitize_json_value, SseLimitError};
 
 pub const DEFAULT_MAX_SUBSCRIBERS: usize = 100;
 pub const DEFAULT_MAX_PER_CLIENT: usize = 2;
@@ -91,7 +91,7 @@ pub fn sanitize_event_type(event_type: &str) -> String {
 /// Collapse IPv6 client addresses to their `/64` prefix so an IPv6 `/64` holder cannot bypass
 /// per-client SSE connection limits by rotating interface identifiers.
 pub fn collapse_client_ip_for_sse(raw_ip: &str) -> String {
-    crowdsourcecompute::net::collapse_client_ip_for_sse(raw_ip)
+    aiwatchdogs_runtime::net::collapse_client_ip_for_sse(raw_ip)
 }
 
 #[derive(Clone, Copy)]

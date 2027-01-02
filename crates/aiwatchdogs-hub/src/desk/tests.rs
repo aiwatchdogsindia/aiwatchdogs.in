@@ -6945,8 +6945,8 @@ async fn issue192_admin_reset_and_reconnect_401_vs_409() {
         wrong_tok_ver.message
     );
     assert!(
-        wrong_tok_ver.message.contains("CSC_TOKEN"),
-        "wrong-token 401 should mention CSC_TOKEN: {}",
+        wrong_tok_ver.message.contains("AIWATCHDOGS_API_TOKEN"),
+        "wrong-token 401 should mention AIWATCHDOGS_API_TOKEN: {}",
         wrong_tok_ver.message
     );
 
@@ -6962,8 +6962,8 @@ async fn issue192_admin_reset_and_reconnect_401_vs_409() {
         .expect_err("wrong reconnect token for unverified handle must return 401");
     assert_eq!(wrong_tok_unver.status, axum::http::StatusCode::UNAUTHORIZED);
     assert!(
-        wrong_tok_unver.message.contains("CSC_TOKEN"),
-        "unverified wrong-token 401 should mention CSC_TOKEN: {}",
+        wrong_tok_unver.message.contains("AIWATCHDOGS_API_TOKEN"),
+        "unverified wrong-token 401 should mention AIWATCHDOGS_API_TOKEN: {}",
         wrong_tok_unver.message
     );
     assert!(

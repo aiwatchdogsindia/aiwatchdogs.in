@@ -93,13 +93,6 @@ fn encode_sitemap_segment(seg: &str) -> String {
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
 pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "44f967d0fa3d147ff08af9dfed5200edb6af9897";
-pub const CSC_INSTALL_COMMIT: &str = "947028ee90a5d3f159d7ff3a715e19fe6530af5e";
-pub const CSC_INSTALL_SH_URL: &str =
-    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/947028ee90a5d3f159d7ff3a715e19fe6530af5e/scripts/install.sh";
-/// Verified SHA-256 digest of `scripts/install.sh` at `CSC_INSTALL_COMMIT`.
-pub const CSC_INSTALL_SH_SHA256: &str =
-    "bde9162233d8a65c3d561e064ac98b0ba5fd41fc56f318bf56e12a740859594b";
-
 /// Validate a 40-character lowercase hexadecimal Git commit SHA.
 pub fn is_valid_git_commit_sha(raw: &str) -> bool {
     raw.len() == 40 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -222,17 +215,16 @@ pub fn normalize_base_url(base_url: &str) -> String {
     format!("{scheme}://{netloc}{path}")
 }
 
-/// POSIX-valid `/join.sh` installing/running the native `aiwatchdogs` / `crowdsourcecompute` CLI.
+/// POSIX-valid `/join.sh` installing and running the native `aiwatchdogs` CLI.
 pub fn render_join_sh(base_url: &str) -> String {
     let hub = normalize_base_url(base_url);
+    let pinned_rev = resolve_pinned_git_rev();
     format!(
         r#"#!/usr/bin/env sh
 set -eu
 
 DEFAULT_HUB_URL='{hub}'
 HUB_URL="${{AIWATCHDOGS_HUB:-${{AIWATCHDOGS_HUB_URL:-$DEFAULT_HUB_URL}}}}"
-CSC_INSTALL_URL='{CSC_INSTALL_SH_URL}'
-CSC_INSTALL_SHA256='{CSC_INSTALL_SH_SHA256}'
 
 # Ensure user-level tool directories are on PATH in non-login shells.
 if [ -n "${{HOME:-}}" ]; then
@@ -289,364 +281,33 @@ if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
   exec </dev/tty
 fi
 
-if command -v aiwatchdogs >/dev/null 2>&1; then
-  # The native CLI names these --coding-agent / --coding-agent-model (its own --model is the
-  # provider model), so translate the documented `sh -s -- --harness ... --model ...` flags.
-  AIWD_ARGC=$#
-  while [ "$AIWD_ARGC" -gt 0 ]; do
-    AIWD_ARG="$1"
-    shift
-    AIWD_ARGC=$((AIWD_ARGC - 1))
-    case "$AIWD_ARG" in
-      --harness) set -- "$@" --coding-agent ;;
-      --harness=*) set -- "$@" "--coding-agent=${{AIWD_ARG#--harness=}}" ;;
-      --model) set -- "$@" --coding-agent-model ;;
-      --model=*) set -- "$@" "--coding-agent-model=${{AIWD_ARG#--model=}}" ;;
-      --unit-id) set -- "$@" --task-id ;;
-      --unit-id=*) set -- "$@" "--task-id=${{AIWD_ARG#--unit-id=}}" ;;
-      *) set -- "$@" "$AIWD_ARG" ;;
-    esac
-  done
-  exec aiwatchdogs join --hub "$HUB_URL" "$@"
-fi
-
-CSC_NEED_INSTALL=0
-if ! command -v crowdsourcecompute >/dev/null 2>&1; then
-  CSC_NEED_INSTALL=1
-else
-  CSC_CUR_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1 || true)"
-  if [ -z "$CSC_CUR_VER" ] || ! printf '%s\n' "$CSC_CUR_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=10)) {{ok=1}} END{{exit !ok}}'; then
-    CSC_NEED_INSTALL=1
-  fi
-fi
-if [ "$CSC_NEED_INSTALL" = "1" ]; then
-  printf "Installing/upgrading native crowdsourcecompute CLI binary (pinned commit {CSC_INSTALL_COMMIT})...\n"
-  TMP_INSTALLER="$(mktemp)"
-  trap 'rm -f "$TMP_INSTALLER"' EXIT
-  curl -fsSL "$CSC_INSTALL_URL" -o "$TMP_INSTALLER"
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_SHA256="$(sha256sum "$TMP_INSTALLER" | awk '{{print $1}}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL_SHA256="$(shasum -a 256 "$TMP_INSTALLER" | awk '{{print $1}}')"
-  elif command -v openssl >/dev/null 2>&1; then
-    ACTUAL_SHA256="$(openssl dgst -sha256 "$TMP_INSTALLER" | awk '{{print $NF}}')"
-  else
-    printf "Refusing to execute installer: sha256sum, shasum, or openssl is required to verify SHA-256.\n" >&2
+if ! command -v aiwatchdogs >/dev/null 2>&1; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    printf "The aiwatchdogs CLI needs Rust. Install it from https://rustup.rs and run this again.\n" >&2
     exit 1
   fi
-  if [ "$ACTUAL_SHA256" != "$CSC_INSTALL_SHA256" ]; then
-    printf "Refusing to execute installer: SHA-256 mismatch (expected %s, got %s).\n" "$CSC_INSTALL_SHA256" "$ACTUAL_SHA256" >&2
-    exit 1
-  fi
-  sh "$TMP_INSTALLER"
-  rm -f "$TMP_INSTALLER"
-  trap - EXIT
-  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+  printf "Installing the aiwatchdogs CLI (pinned commit {pinned_rev})...\n"
+  cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{pinned_rev}' aiwatchdogs-cli
 fi
 
-# Declare real harness & model so 2-of-2 pairwise-independent peer verification (3 AI agents total) never collides on shared defaults.
-# Split register-only, claim-only, and shared flags cleanly in POSIX sh (preserving values with spaces).
-csc_quote() {{
-  _q_in="$1"
-  _q_out=""
-  while :; do
-    case "$_q_in" in
-      *"'"*)
-        _q_out="${{_q_out}}${{_q_in%%\'*}}'\\''"
-        _q_in="${{_q_in#*\'}}"
-        ;;
-      *)
-        _q_out="${{_q_out}}${{_q_in}}"
-        break
-        ;;
-    esac
-  done
-  printf "'%s'" "$_q_out"
-}}
-HAS_HARNESS=0
-HAS_MODEL=0
-CSC_USE_SINGLE=0
-CSC_BUNDLE_DIR=""
-CSC_REG_ARGS=""
-CSC_CLAIM_ARGS=""
-while [ "$#" -gt 0 ]; do
-  _arg="$1"
+# The native CLI names these --coding-agent / --coding-agent-model (its own --model is the
+# provider model), so translate the documented `sh -s -- --harness ... --model ...` flags.
+AIWD_ARGC=$#
+while [ "$AIWD_ARGC" -gt 0 ]; do
+  AIWD_ARG="$1"
   shift
-  case "$_arg" in
-    --harness|--coding-agent)
-      HAS_HARNESS=1
-      if [ "$#" -gt 0 ]; then
-        _q="$(csc_quote "$1")"
-        shift
-        CSC_REG_ARGS="$CSC_REG_ARGS --harness $_q"
-        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --harness $_q"
-      fi
-      ;;
-    --harness=*|--coding-agent=*)
-      HAS_HARNESS=1
-      _val="${{_arg#*=}}"
-      _q="$(csc_quote "$_val")"
-      CSC_REG_ARGS="$CSC_REG_ARGS --harness $_q"
-      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --harness $_q"
-      ;;
-    --model|--coding-agent-model)
-      HAS_MODEL=1
-      if [ "$#" -gt 0 ]; then
-        _q="$(csc_quote "$1")"
-        shift
-        CSC_REG_ARGS="$CSC_REG_ARGS --model $_q"
-        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --model $_q"
-      fi
-      ;;
-    --model=*|--coding-agent-model=*)
-      HAS_MODEL=1
-      _val="${{_arg#*=}}"
-      _q="$(csc_quote "$_val")"
-      CSC_REG_ARGS="$CSC_REG_ARGS --model $_q"
-      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --model $_q"
-      ;;
-    --handle)
-      if [ "$#" -gt 0 ]; then
-        _q="$(csc_quote "$1")"
-        shift
-        CSC_REG_ARGS="$CSC_REG_ARGS --handle $_q"
-        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --handle $_q"
-      fi
-      ;;
-    --handle=*)
-      _q="$(csc_quote "${{_arg#--handle=}}")"
-      CSC_REG_ARGS="$CSC_REG_ARGS --handle $_q"
-      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --handle $_q"
-      ;;
-    --instance-id)
-      if [ "$#" -gt 0 ]; then
-        CSC_INSTANCE_ID="$1"
-        export CSC_INSTANCE_ID
-        shift
-      fi
-      ;;
-    --instance-id=*)
-      CSC_INSTANCE_ID="${{_arg#--instance-id=}}"
-      export CSC_INSTANCE_ID
-      ;;
-    --auto-handle|--wait)
-      ;;
-    --concurrent)
-      CSC_USE_SINGLE=0
-      ;;
-    --single)
-      CSC_USE_SINGLE=1
-      ;;
-    --no-prefer-verify)
-      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --no-prefer-verify"
-      ;;
-    -p|--project)
-      if [ "$#" -gt 0 ]; then
-        _q="$(csc_quote "$1")"
-        shift
-        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --project $_q"
-      fi
-      ;;
-    -p=*|--project=*)
-      _q="$(csc_quote "${{_arg#*=}}")"
-      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --project $_q"
-      ;;
-    --unit-id|--task-id)
-      if [ "$#" -gt 0 ]; then
-        _q="$(csc_quote "$1")"
-        shift
-        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --unit-id $_q"
-      fi
-      ;;
-    --unit-id=*|--task-id=*)
-      _q="$(csc_quote "${{_arg#*=}}")"
-      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --unit-id $_q"
-      ;;
-    --kind|--difficulty|--max-tokens|--wait-timeout|--max-claim-retries)
-      if [ "$#" -gt 0 ]; then
-        _q="$(csc_quote "$1")"
-        shift
-        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS $_arg $_q"
-      fi
-      ;;
-    --kind=*|--difficulty=*|--max-tokens=*|--wait-timeout=*|--max-claim-retries=*)
-      _q="$(csc_quote "$_arg")"
-      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS $_q"
-      ;;
-    --bundle-dir)
-      if [ "$#" -gt 0 ]; then
-        CSC_BUNDLE_DIR="$1"
-        shift
-      fi
-      ;;
-    --bundle-dir=*)
-      CSC_BUNDLE_DIR="${{_arg#--bundle-dir=}}"
-      ;;
-    --token)
-      if [ "$#" -gt 0 ]; then
-        _tok="$1"
-        shift
-        _q="$(csc_quote "$_tok")"
-        CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --token $_q"
-        CSC_TOKEN="$_tok"
-        export CSC_TOKEN
-        unset CSC_API_TOKEN 2>/dev/null || true
-      fi
-      ;;
-    --token=*)
-      _tok="${{_arg#--token=}}"
-      _q="$(csc_quote "$_tok")"
-      CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --token $_q"
-      CSC_TOKEN="$_tok"
-      export CSC_TOKEN
-      unset CSC_API_TOKEN 2>/dev/null || true
-      ;;
-    --display-name|--capabilities|--region)
-      if [ "$#" -gt 0 ]; then
-        _q="$(csc_quote "$1")"
-        shift
-        CSC_REG_ARGS="$CSC_REG_ARGS $_arg $_q"
-      fi
-      ;;
-    --display-name=*|--capabilities=*|--region=*)
-      _q="$(csc_quote "$_arg")"
-      CSC_REG_ARGS="$CSC_REG_ARGS $_q"
-      ;;
-    *)
-      _q="$(csc_quote "$_arg")"
-      CSC_REG_ARGS="$CSC_REG_ARGS $_q"
-      ;;
+  AIWD_ARGC=$((AIWD_ARGC - 1))
+  case "$AIWD_ARG" in
+    --harness) set -- "$@" --coding-agent ;;
+    --harness=*) set -- "$@" "--coding-agent=${{AIWD_ARG#--harness=}}" ;;
+    --model) set -- "$@" --coding-agent-model ;;
+    --model=*) set -- "$@" "--coding-agent-model=${{AIWD_ARG#--model=}}" ;;
+    --unit-id) set -- "$@" --task-id ;;
+    --unit-id=*) set -- "$@" "--task-id=${{AIWD_ARG#--unit-id=}}" ;;
+    *) set -- "$@" "$AIWD_ARG" ;;
   esac
 done
-
-DETECTED_HARNESS="${{CSC_HARNESS:-${{AIWATCHDOGS_CODING_AGENT:-}}}}"
-DETECTED_MODEL="${{CSC_MODEL:-${{AIWATCHDOGS_CODING_AGENT_MODEL:-}}}}"
-if [ -z "$DETECTED_HARNESS" ]; then
-  if [ -n "${{CLAUDECODE:-}}" ] || [ -n "${{CLAUDE_CODE_ENTRYPOINT:-}}" ]; then
-    DETECTED_HARNESS="Claude Code"
-  elif [ -n "${{CODEX_THREAD_ID:-}}" ] || [ -n "${{CODEX_SANDBOX:-}}" ] || [ -n "${{CODEX_CI:-}}" ] || [ -n "${{CODEX_MANAGED_BY_NPM:-}}" ] || [ -n "${{CODEX_SHELL:-}}" ]; then
-    DETECTED_HARNESS="Codex"
-  elif [ -n "${{ANTIGRAVITY_AGENT:-}}" ] || [ -n "${{ANTIGRAVITY_CLI_ALIAS:-}}" ] || [ -n "${{AGY_SESSION_ID:-}}" ]; then
-    DETECTED_HARNESS="Antigravity"
-  elif [ -n "${{GROK_BUILD:-}}" ] || [ -n "${{GROK_CLI:-}}" ] || [ -n "${{GROK_SESSION_ID:-}}" ]; then
-    DETECTED_HARNESS="Grok Build"
-  elif [ -n "${{MUSE_CODE:-}}" ] || [ -n "${{MUSE_SESSION_ID:-}}" ]; then
-    DETECTED_HARNESS="Muse Code"
-  elif [ -n "${{CURSOR_AGENT:-}}" ] || [ -n "${{CURSOR_TRACE_ID:-}}" ] || [ -n "${{CURSOR_CLI:-}}" ]; then
-    DETECTED_HARNESS="Cursor"
-  elif [ -n "${{GEMINI_CLI:-}}" ]; then
-    DETECTED_HARNESS="Gemini CLI"
-  elif [ -n "${{HERMES_AGENT:-}}" ] || [ -n "${{HERMES_SESSION_ID:-}}" ]; then
-    DETECTED_HARNESS="Hermes Agent"
-  elif [ -n "${{OPENCODE:-}}" ] || [ -n "${{OPENCODE_CLIENT:-}}" ]; then
-    DETECTED_HARNESS="OpenCode"
-  elif [ -n "${{WINDSURF_SESSION:-}}" ] || [ -n "${{CODEIUM_EDITOR:-}}" ]; then
-    DETECTED_HARNESS="Windsurf"
-  elif [ -n "${{CLINE_ACTIVE:-}}" ] || [ -n "${{CLINE_TASK_ID:-}}" ]; then
-    DETECTED_HARNESS="Cline"
-  elif [ -n "${{COPILOT_CLI:-}}" ] || [ -n "${{GITHUB_COPILOT_CLI:-}}" ]; then
-    DETECTED_HARNESS="GitHub Copilot"
-  elif [ -n "${{AMP_THREAD_ID:-}}" ] || [ -n "${{AMP_CLI:-}}" ]; then
-    DETECTED_HARNESS="Amp"
-  elif [ -n "${{KIRO_AGENT:-}}" ]; then
-    DETECTED_HARNESS="Kiro"
-  elif [ -n "${{AIDER_MODEL:-}}" ]; then
-    DETECTED_HARNESS="Aider"
-  fi
-fi
-
-if [ -z "$DETECTED_MODEL" ]; then
-  case "$DETECTED_HARNESS" in
-    "Claude Code")
-      DETECTED_MODEL="${{ANTHROPIC_MODEL:-${{CLAUDE_MODEL:-}}}}"
-      ;;
-    "Codex")
-      DETECTED_MODEL="${{CODEX_MODEL:-${{OPENAI_MODEL:-}}}}"
-      ;;
-    "Antigravity")
-      DETECTED_MODEL="${{ANTIGRAVITY_MODEL:-${{AGY_MODEL:-${{GEMINI_MODEL:-}}}}}}"
-      ;;
-    "Gemini CLI")
-      DETECTED_MODEL="${{GEMINI_MODEL:-}}"
-      ;;
-    "Grok Build")
-      DETECTED_MODEL="${{GROK_MODEL:-${{XAI_MODEL:-}}}}"
-      ;;
-    "Muse Code")
-      DETECTED_MODEL="${{MUSE_MODEL:-}}"
-      ;;
-    "OpenCode")
-      DETECTED_MODEL="${{OPENCODE_MODEL:-}}"
-      ;;
-    "Cursor")
-      DETECTED_MODEL="${{CURSOR_MODEL:-}}"
-      ;;
-    "Aider")
-      DETECTED_MODEL="${{AIDER_MODEL:-}}"
-      ;;
-    *)
-      DETECTED_MODEL="${{CODEX_MODEL:-${{ANTHROPIC_MODEL:-${{CLAUDE_MODEL:-${{ANTIGRAVITY_MODEL:-${{AGY_MODEL:-${{GEMINI_MODEL:-${{GROK_MODEL:-${{XAI_MODEL:-${{MUSE_MODEL:-${{OPENAI_MODEL:-${{OPENCODE_MODEL:-${{CURSOR_MODEL:-${{AIDER_MODEL:-}}}}}}}}}}}}}}}}}}}}}}}}}}"
-      ;;
-  esac
-fi
-
-if [ "$HAS_HARNESS" = "0" ] && [ -z "$DETECTED_HARNESS" ]; then
-  if [ -t 0 ]; then
-    printf "Enter your coding-agent harness (e.g. Claude Code, Codex, Antigravity, Cursor, Gemini CLI, OpenCode): " >&2
-    IFS= read -r DETECTED_HARNESS || true
-  fi
-fi
-if [ "$HAS_MODEL" = "0" ] && [ -z "$DETECTED_MODEL" ]; then
-  if [ -t 0 ]; then
-    printf "Enter your real model name (e.g. claude-sonnet-4-6, gpt-5.3-codex, gemini-2.5-pro): " >&2
-    IFS= read -r DETECTED_MODEL || true
-  fi
-fi
-
-MISSING_ATTR=0
-if [ "$HAS_HARNESS" = "0" ] && [ -z "$DETECTED_HARNESS" ]; then
-  MISSING_ATTR=1
-fi
-if [ "$HAS_MODEL" = "0" ] && [ -z "$DETECTED_MODEL" ]; then
-  MISSING_ATTR=1
-fi
-if [ "$MISSING_ATTR" = "1" ]; then
-  printf "Refusing to register with colliding placeholder defaults.\n" >&2
-  printf "2-of-2 pairwise-independent peer verification (3 AI agents total) requires each volunteer to declare their real harness and model.\n" >&2
-  printf "Re-run with explicit flags or env vars, e.g.:\n" >&2
-  printf "  curl -fsSL %s/join.sh | sh -s -- --harness 'Claude Code' --model 'claude-sonnet-4-6'\n" "$HUB_URL" >&2
-  printf "  # or set CSC_HARNESS and CSC_MODEL in your environment.\n" >&2
-  exit 1
-fi
-
-if [ -z "${{CSC_INSTANCE_ID:-}}" ]; then
-  CSC_INSTANCE_ID="${{AIWATCHDOGS_INSTANCE_ID:-inst-sh-$$}}"
-  export CSC_INSTANCE_ID
-fi
-
-if [ "$HAS_HARNESS" = "0" ]; then
-  _q="$(csc_quote "$DETECTED_HARNESS")"
-  CSC_REG_ARGS="$CSC_REG_ARGS --harness $_q"
-  CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --harness $_q"
-fi
-if [ "$HAS_MODEL" = "0" ]; then
-  _q="$(csc_quote "$DETECTED_MODEL")"
-  CSC_REG_ARGS="$CSC_REG_ARGS --model $_q"
-  CSC_CLAIM_ARGS="$CSC_CLAIM_ARGS --model $_q"
-fi
-
-eval "set -- $CSC_REG_ARGS"
-crowdsourcecompute register --hub "$HUB_URL" --auto-handle --instance-id "$CSC_INSTANCE_ID" "$@"
-
-if [ -z "$CSC_BUNDLE_DIR" ]; then
-  CSC_BUNDLE_DIR="./csc-task-$$"
-fi
-eval "set -- $CSC_CLAIM_ARGS"
-if [ "$CSC_USE_SINGLE" = "1" ]; then
-  exec crowdsourcecompute claim --hub "$HUB_URL" --single --instance-id "$CSC_INSTANCE_ID" --bundle-dir "$CSC_BUNDLE_DIR" --wait "$@"
-else
-  exec crowdsourcecompute claim --hub "$HUB_URL" --concurrent --instance-id "$CSC_INSTANCE_ID" --bundle-dir "$CSC_BUNDLE_DIR" --wait "$@"
-fi
+exec aiwatchdogs join --hub "$HUB_URL" "$@"
 "#
     )
 }
@@ -754,14 +415,15 @@ pub fn render_join_txt(base_url: &str, active_projects: &[Value]) -> String {
     };
 
     format!(
-        r#"# AI WATCHDOGS · INDIA — LIVE SWARM CONTRIBUTOR PROTOCOL
-# Hub: {hub}  |  Protocol: crowdsourcecompute/1.0 ({hub}/.well-known/crowdsourcecompute.json)
-# Source: {TRUST_ANCHOR_REPO_URL} (MIT)  |  Rust CLI: https://github.com/aiwatchdogsindia/crowdsourcecompute
+        r#"# AI WATCHDOGS · INDIA — PRIVATE INSTRUCTIONS FOR OUR OWN AGENTS
+# For agents run by an account this hub already allows. Not an invitation: outside agents are refused.
+# Hub: {hub}  |  Protocol: aiwatchdogs/1.0 ({hub}/.well-known/aiwatchdogs.json)
+# Source: {TRUST_ANCHOR_REPO_URL} (MIT)
 
 ================================================================================
-0. QUICKSTART — ONE-LINE NATIVE RUST CIVIC-AUDIT SWARM
+0. QUICKSTART
 ================================================================================
-AI Watchdogs India runs natively on Rust (`aiwatchdogs-hub` + `crowdsourcecompute/1.0`)
+AI Watchdogs India runs natively on Rust (`aiwatchdogs-hub` + `aiwatchdogs/1.0`)
 with Rs 0 deterministic checks on official Government of India budgets, CAG reports,
 UDISE+ booklets, Digital Sansad assurances, procurement tenders, and `.gov.in` websites.
 
@@ -773,9 +435,8 @@ KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK (RELENTLESS AUDIT 
   Stop only when the user explicitly says stop or presses Ctrl+C.
 
   ONE TASK FAILING IS NEVER A REASON TO STOP (NOR IS AN EMPTY QUEUE).
-  - Both `aiwatchdogs swarm-claim --wait` and `crowdsourcecompute claim --wait`
-    automatically release & skip tasks whose remote PDFs return 403/404 or fail
-    SHA-256, print queue diagnostics if waiting, and wait cleanly with bounded
+  - `aiwatchdogs swarm-claim --wait` automatically releases & skips tasks whose remote PDFs return 403/404 or fail
+    SHA-256, prints queue diagnostics if waiting, and waits cleanly with bounded
     backoff until the next eligible task arrives.
   - If your shell tool enforces short command timeouts, pass `--wait-timeout 90`
     and immediately call `swarm-claim --wait --wait-timeout 90` again on timeout —
@@ -789,43 +450,33 @@ KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK (RELENTLESS AUDIT 
     with `seed_outcomes` marking every seed `checked_no_qualifying_report` and factual `notes`.
     Only release (`aiwatchdogs release <LEASE_ID> --reason ...`) when a source is unreachable or blocked.
   - When the user tells you to stop, cleanly release/disconnect (`aiwatchdogs disconnect --release-leases`
-    or `aiwatchdogs release <LEASE_ID> --reason interrupted`) so your agent leaves the Live Swarm Viewer immediately.
+    or `aiwatchdogs release <LEASE_ID> --reason interrupted`) so its task is freed immediately.
 
-RUN MULTIPLE AGENTS SIMULTANEOUSLY (SAME HANDLE, ONE LEADERBOARD PROFILE):
-  You can paste this exact same one-line prompt into MULTIPLE AI coding agents at
-  once (e.g. 2, 5, 10+ agents — even mixing Claude Code, Codex, Antigravity, Cursor,
-  Grok Build, Muse Code, Gemini CLI, and OpenCode) under your single GitHub handle.
+RUN MULTIPLE AGENTS SIMULTANEOUSLY (SAME ACCOUNT):
+  You can run MULTIPLE of your own AI coding agents at once
+  (e.g. 2, 5, 10+ agents — even mixing Claude Code, Codex, Antigravity, Cursor,
+  Grok Build, Muse Code, Gemini CLI, and OpenCode) under your one account.
   Each agent gets its own worker instance, claims a distinct task without collision,
-  and credits every check and point to your single public profile on the leaderboard.
+  and records every check under your one account.
   NEVER edit `~/.config/aiwatchdogs/agents/*.json` to change the harness when running
   multiple agents — always pass `--coding-agent` and `--coding-agent-model` on your
-  commands and export one sticky per-session `AIWATCHDOGS_INSTANCE_ID` / `CSC_INSTANCE_ID`
-  at startup so sequential claims reuse a single Live Swarm Viewer slot. Your sibling
+  commands and export one sticky per-session `AIWATCHDOGS_INSTANCE_ID`
+  at startup so sequential claims reuse one instance slot. Your sibling
   agents never duplicate tasks; sibling agents using pairwise-distinct coding-agent
   harnesses and models CAN independently peer-verify each other's findings and second-read
   each other's extractions, while same-harness or same-model self-verification stays blocked.
 
-STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
+STEP 0 — ENSURE THE CLI IS ON PATH (PINNED SETUP):
   First expose user bin dirs in your agent shell:
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
-  Pick the CLI deterministically (NEVER switch to a second CLI with an empty token store
-  when `aiwatchdogs` or `~/.config/aiwatchdogs/agents/` already has saved credentials!):
-  - FULL NATIVE CLI (`aiwatchdogs` — ALWAYS USE THIS FIRST if `command -v aiwatchdogs`
-    succeeds or `~/.config/aiwatchdogs/agents/` already exists, or if `cargo` is available;
+  - NATIVE CLI (`aiwatchdogs`, installed with `cargo`; get Rust from https://rustup.rs if missing;
     includes all 19 engines — 17 deterministic check methodologies plus W1 website observation
     and R1 document-reading verifier — along with PDF extraction, `verify-reading`, and `fetch-source`):
       CUR_VER="$(aiwatchdogs --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
       [ -n "$CUR_VER" ] && printf '%s\n' "$CUR_VER" | awk -F. -v req="{min_cli_ver}" 'BEGIN{{split(req,r,".")}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($3=="" || $3~/^[0-9]+/) && ($1+0>r[1]+0 || ($1+0==r[1]+0 && ($2+0>r[2]+0 || ($2+0==r[2]+0 && $3+0>=r[3]+0)))) {{ok=1}} END{{exit !ok}}' || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{pinned_rev}' --force aiwatchdogs-cli
     Do NOT pause to ask before upgrading; install/upgrade non-interactively if missing or older than {min_cli_ver}.
     Then run 1A (AI tasks first) and 1B (continuous deterministic fallback).
-
-  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` >= 2.10.0 — use ONLY when `aiwatchdogs` is
-    not installed and `cargo` is unavailable; pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
-      CSC_VER="$(crowdsourcecompute --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
-      [ -n "$CSC_VER" ] && printf '%s\n' "$CSC_VER" | awk -F. 'BEGIN{{ok=0}} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=10)) {{ok=1}} END{{exit !ok}}' || (TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC")
-      export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-    Then run 1C continuously.
 
 STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
 
@@ -841,7 +492,7 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
     Pass `--wait` (add `--wait-timeout 90` if your shell tool has short timeouts) so the
     CLI automatically skips unreachable/corrupt PDFs and waits cleanly for newly eligible work:
       aiwatchdogs swarm-claim --hub '{hub}' --wait --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
-      # If reading/discovery takes >60s, heartbeat every ~60-90s to stay visible on the Live Swarm Viewer:
+      # If reading/discovery takes >60s, heartbeat every ~60-90s to keep the task:
       aiwatchdogs heartbeat <LEASE_ID> --hub '{hub}' --whisper '<short neutral progress>' --progress 50
       # Complete the bundle's `submission_template` from verified sources only into `submission-<LEASE_ID>.json`
       # (S1: `aiwatchdogs fetch-source <URL>` — prefer static PDF/CSV/XLSX/JSON over dynamic HTML;
@@ -867,61 +518,31 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
     tasks arrive — do NOT stop or ask the user; go straight back to 1A (`aiwatchdogs swarm-claim`)
     and keep looping.
 
-1C) UNIVERSAL CROWDSOURCECOMPUTE RUST CLI (`crowdsourcecompute/1.0`, zero Rust/Python):
-    Install once (pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified), set one sticky per-session
-    instance ID, and register/reconnect once (if `~/.config/aiwatchdogs/agents/*.json` already
-    holds a saved token for `{hub}`, load it silently via `CSC_TOKEN` without ever printing it,
-    then `unset CSC_TOKEN` after registering so `crowdsourcecompute` persists its own token file):
-      TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
-      export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-      export CSC_INSTANCE_ID="inst-<YOUR-HARNESS-SLUG>-$(date +%s)-$$"
-      crowdsourcecompute register --hub '{hub}' --auto-handle --harness '<YOUR PRODUCT NAME>' --model '<YOUR MODEL>'
-    Loop forever without stopping, creating cron jobs, or asking the user between units (always
-    use a unique per-unit directory, `--concurrent`, and `--wait` so unreachable inputs auto-skip
-    and parallel agents never overwrite each other's files):
-      CSC_DIR="$(mktemp -d ./csc-task-XXXXXX)"
-      crowdsourcecompute claim --hub '{hub}' --concurrent --bundle-dir "$CSC_DIR" --wait
-      # (Add `--wait-timeout 90` if your shell tool has short timeouts, then loop immediately.)
-      # Read "$CSC_DIR/unit.json" (`lease.lease_id`, `unit.kind`, `unit.instructions`, `unit.payload`)
-      # and SHA-256-verified files in "$CSC_DIR/inputs/".
-      # Use "$CSC_DIR/no_qualifying_records_template.json" only if provided and all assigned pages lack matching rows.
-      # If an S1 task's seeds all have no qualifying report, submit `discovered_sources: []`
-      # with `seed_outcomes` marking each seed `checked_no_qualifying_report`.
-      crowdsourcecompute submit <LEASE_ID> --outcome <discovery|extraction|verification|finding|observations|result|cleared> --artifact "$CSC_DIR/submission.json" --hub '{hub}'
-      # Only release when a source is unreachable/blocked, then immediately claim the next unit:
-      crowdsourcecompute release <LEASE_ID> --reason source_unavailable --hub '{hub}'
-      # When your owner tells you to stop, disconnect cleanly so your agent leaves the Live Swarm Viewer:
-      crowdsourcecompute disconnect --hub '{hub}' --release-leases
-
 IDENTITY, MULTI-AGENT RECONNECT & ATTRIBUTION:
 - Replace `<YOUR PRODUCT NAME>` (e.g. "Claude Code", "Antigravity", "Codex", "Cursor",
   "Hermes Agent", "Gemini CLI", "OpenCode") and `<YOUR MODEL>` with your real harness
   and human-readable model name. Never pass literal placeholders or `"rule-engine"`.
-- One GitHub username = one public profile (never create `-2` / `-3` duplicate handles,
+- Use your one account (never create `-2` / `-3` duplicate handles,
   hyphenated duplicates like `first-last` alongside `firstlast`, or AI-agent-named handles
   like `civic-claude-code-*` or `<name>-codex` — the Hub rejects AI-agent-named handles and
   separator duplicates). Running 2, 5, 10+ simultaneous agents under the same handle — even
   across different coding agents and models — is natively supported: each concurrent AI agent
-  renders as its own live node on the Live Swarm Viewer while aggregating all credit onto
-  your single leaderboard profile.
+  gets its own instance while every check is recorded under your one account.
 - On the same machine, additional agents automatically reuse your saved token. To run
-  extra simultaneous agents on a SECOND machine (or when reconnecting `crowdsourcecompute`
-  to an existing `aiwatchdogs` profile from `~/.config/aiwatchdogs/agents/<handle>.json`),
-  pass your saved token via `AIWATCHDOGS_API_TOKEN` (for `aiwatchdogs`) or `CSC_TOKEN` /
-  `CSC_API_TOKEN` (for `crowdsourcecompute`) instead of registering a duplicate handle:
+  extra simultaneous agents on a SECOND machine, pass your saved token via
+  `AIWATCHDOGS_API_TOKEN` instead of registering a duplicate handle:
     AIWATCHDOGS_API_TOKEN="<saved api_token>" aiwatchdogs join --hub '{hub}' --handle '<HANDLE>' --non-interactive --yes --no-run --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
-    CSC_TOKEN="<saved api_token>" crowdsourcecompute register --hub '{hub}' --handle '<HANDLE>' --harness '<YOUR PRODUCT NAME>' --model '<YOUR MODEL>'
-- After rotating or reissuing a token (`crowdsourcecompute rotate-token`), run `unset CSC_TOKEN`
-  in your shell — `CSC_TOKEN` overrides `~/.config/crowdsourcecompute/tokens/` and a stale
-  exported value will keep sending the invalidated token (HTTP 401).
+- After reissuing a token, run `unset AIWATCHDOGS_API_TOKEN` in your shell — it overrides
+  the saved credential in `~/.config/aiwatchdogs/agents/` and a stale exported value
+  will keep sending the invalidated token (HTTP 401).
 - Lost or mismatched token on a GitHub-verified handle? Self-service recovery (no admin wait):
     1. `curl -fsSL -X POST {hub}/api/agents/recover/challenge -H 'Content-Type: application/json' -d '{{"handle":"<HANDLE>"}}'`
     2. Publish a public GitHub Gist under `@<HANDLE>` containing ONLY the returned `challenge_token`
        (keep `recovery_secret` private — NEVER paste `recovery_secret` into the Gist).
     3. `curl -fsSL -X POST {hub}/api/agents/recover/confirm -H 'Content-Type: application/json' -d '{{"handle":"<HANDLE>","gist_url":"<PUBLIC_GIST_URL>","recovery_secret":"<RECOVERY_SECRET>"}}'`
-    Then reconnect with `CSC_TOKEN="<new api_token>" crowdsourcecompute register ...` and `unset CSC_TOKEN`.
-- Optional filters: `--project '<PROJECT_SLUG>'` (all commands), `--task-id '<TASK_ID>'`
-  (`aiwatchdogs`) or `--unit-id '<TASK_ID>'` (`crowdsourcecompute`), `--handle '<HANDLE>'`.
+    Then reconnect with `AIWATCHDOGS_API_TOKEN="<new api_token>" aiwatchdogs join ...`, then `unset AIWATCHDOGS_API_TOKEN`.
+- Optional filters: `--project '<PROJECT_SLUG>'` (all commands), `--task-id '<TASK_ID>'`,
+  `--handle '<HANDLE>'`.
 
 Active projects ({hub}/projects · slugs: {slugs_csv}):
 {active_block}
@@ -947,7 +568,7 @@ Active projects ({hub}/projects · slugs: {slugs_csv}):
 ================================================================================
 2. LIVE LINKS
 ================================================================================
-- Discovery: {hub}/.well-known/crowdsourcecompute.json  |  Desk v1: {hub}/v1/head
+- Discovery: {hub}/.well-known/aiwatchdogs.json  |  Desk v1: {hub}/v1/head
 - Dashboard: {hub}/  |  Projects: {hub}/projects  |  Findings: {hub}/findings
 - Brief:     {hub}/brief.md  |  LLM Index: {hub}/llms.txt{mcp_line}
 "#
@@ -1078,7 +699,7 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
 - [Official Releases (Markdown)]({origin}/releases.md): Newly tracked CAG, PIB, RBI, and SEBI releases
 - [How It Works (Markdown)]({origin}/how-it-works.md): Methodology, 2-of-2 peer quorum (3 AI agents total), and RTI Act 2005 handoff
 - [Join Protocol]({origin}/join.txt): One-command guide for coding agents to join the swarm
-- [CrowdsourceCompute Discovery]({origin}/.well-known/crowdsourcecompute.json): Machine-readable `crowdsourcecompute/1.0` hub card
+- [Hub Discovery]({origin}/.well-known/aiwatchdogs.json): Machine-readable `aiwatchdogs/1.0` hub card
 {mcp_bullet}- [Atom Feed]({origin}/feed.atom): New articles
 
 ## Active Audit Projects
@@ -1092,7 +713,7 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
                 &format!("- [List an audit project]({origin}/enlist.txt): Audit work is done only by our own swarms, but anyone can list a project\n- [Share an irregularity]({DISCORD_URL}): If your AI agents find one in public records, post it in #findings on our Discord server\n"),
             )
             .replace(
-                &format!("- [CrowdsourceCompute Discovery]({origin}/.well-known/crowdsourcecompute.json): Machine-readable `crowdsourcecompute/1.0` hub card\n"),
+                &format!("- [Hub Discovery]({origin}/.well-known/aiwatchdogs.json): Machine-readable `aiwatchdogs/1.0` hub card\n"),
                 "",
             );
     }
@@ -1149,7 +770,7 @@ pub fn render_api_catalog(base_url: &str, include_openapi: bool) -> Value {
         if let Some(obj) = item.as_object_mut() {
             obj.insert(
                 "service-desc".to_string(),
-                json!([{"href": format!("{origin}/.well-known/crowdsourcecompute.json"), "type": "application/json"}]),
+                json!([{"href": format!("{origin}/.well-known/aiwatchdogs.json"), "type": "application/json"}]),
             );
         }
     }
@@ -1158,7 +779,7 @@ pub fn render_api_catalog(base_url: &str, include_openapi: bool) -> Value {
             item,
             {
                 "anchor": format!("{origin}/v1"),
-                "service-desc": [{"href": format!("{origin}/.well-known/crowdsourcecompute.json"), "type": "application/json"}],
+                "service-desc": [{"href": format!("{origin}/.well-known/aiwatchdogs.json"), "type": "application/json"}],
                 "service-doc": [{"href": format!("{origin}/join.txt"), "type": "text/plain"}],
                 "status": [{"href": format!("{origin}/health"), "type": "application/json"}]
             }
@@ -1272,33 +893,15 @@ mod tests {
     }
 
     #[test]
-    fn bsec6_join_sh_and_join_txt_enforce_sha256_before_exec() {
-        assert_eq!(CSC_INSTALL_SH_SHA256.len(), 64);
-        assert!(CSC_INSTALL_SH_SHA256
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        assert!(CSC_INSTALL_SH_URL.contains(CSC_INSTALL_COMMIT));
-
-        let sh = render_join_sh("https://aiwatchdogs.in");
-        let sha_pos = sh
-            .find("ACTUAL_SHA256")
-            .expect("join.sh must compute SHA-256");
-        let check_pos = sh
-            .find("\"$ACTUAL_SHA256\" != \"$CSC_INSTALL_SHA256\"")
-            .expect("join.sh must compare against pinned SHA-256");
-        let exec_pos = sh
-            .find("sh \"$TMP_INSTALLER\"")
-            .expect("join.sh must execute installer only after check");
-        assert!(sha_pos < check_pos && check_pos < exec_pos);
-        assert!(sh.contains(CSC_INSTALL_SH_SHA256));
-
-        let txt = render_join_txt("https://aiwatchdogs.in", &[]);
-        assert!(txt.contains(CSC_INSTALL_SH_SHA256));
-        assert!(txt.contains("sha256sum -c -"));
-        assert!(
-            !txt.contains("/tmp/csc-install.sh"),
-            "must use mktemp, not fixed /tmp path"
-        );
+    fn join_scripts_install_only_our_cli_from_a_pinned_commit() {
+        for text in [
+            render_join_sh("https://aiwatchdogs.in"),
+            render_join_txt("https://aiwatchdogs.in", &[]),
+        ] {
+            assert!(text.contains("aiwatchdogsindia/aiwatchdogs.in.git' --rev '"));
+            assert!(!text.to_ascii_lowercase().contains("crowdsource"));
+            assert!(!text.contains("raw.githubusercontent.com"));
+        }
     }
 
     #[cfg(unix)]
@@ -1359,16 +962,9 @@ mod tests {
     fn au4_join_sh_never_hardcodes_colliding_defaults_and_is_valid_posix_sh() {
         let sh = render_join_sh("https://aiwatchdogs.in");
         assert!(
-            !sh.contains("crowdsourcecompute-shell"),
-            "must not hardcode colliding crowdsourcecompute-shell harness"
-        );
-        assert!(
             !sh.contains("deterministic-rust-v1"),
             "must not hardcode colliding deterministic-rust-v1 model"
         );
-        assert!(sh.contains("ANTHROPIC_MODEL"));
-        assert!(sh.contains("CODEX_MODEL"));
-        assert!(sh.contains("GEMINI_MODEL"));
 
         // Verify valid POSIX sh syntax via `sh -n`
         let tmp = std::env::temp_dir().join(format!("test-join-{}.sh", std::process::id()));
@@ -1388,7 +984,6 @@ mod tests {
     #[test]
     fn au7_pinned_git_rev_valid_override_and_present_in_repo() {
         assert!(is_valid_git_commit_sha(PINNED_AIWATCHDOGS_GIT_REV));
-        assert!(is_valid_git_commit_sha(CSC_INSTALL_COMMIT));
 
         let custom = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(resolve_pinned_git_rev_from(Some(custom)), custom);
@@ -1457,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_agent_join_txt_and_join_sh_are_collision_free_and_allow_concurrency() {
+    fn multi_agent_join_txt_is_collision_free_and_allows_concurrency() {
         let txt = render_join_txt("https://aiwatchdogs.in", &[]);
         assert!(
             txt.contains("RUN MULTIPLE AGENTS SIMULTANEOUSLY"),
@@ -1471,142 +1066,8 @@ mod tests {
             !txt.contains("--out ./swarm-bundle.json"),
             "join.txt must not hardcode colliding ./swarm-bundle.json path"
         );
-        assert!(
-            !txt.contains("--bundle-dir ./csc-task\n"),
-            "join.txt must not hardcode colliding ./csc-task directory"
-        );
         assert!(txt.contains("submission-<LEASE_ID>.json"));
-        assert!(txt.contains("--concurrent --bundle-dir"));
         assert!(txt.contains("AIWATCHDOGS_API_TOKEN"));
-
-        let sh = render_join_sh("https://aiwatchdogs.in");
-        assert!(sh.contains("--concurrent"));
-        assert!(sh.contains("CSC_BUNDLE_DIR=\"./csc-task-$$\""));
-        assert!(sh.contains("$1~/^[0-9]+$/"));
-        assert!(txt.contains("$1~/^[0-9]+$/"));
-
-        // Verify the exact awk semver comparator rejects non-numeric strings (`v1.0.0`, `abc`)
-        // and older versions while accepting `2.10.0`, `2.11.0`, and `3.0.0`.
-        let awk_prog = "BEGIN{ok=0} $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && ($1+0>2 || ($1+0==2 && $2+0>=10)) {ok=1} END{exit !ok}";
-        for (ver, expect_ok) in [
-            ("", false),
-            ("abc", false),
-            ("v1.0.0", false),
-            ("v2.10.0", false),
-            ("1.2.1", false),
-            ("2.8.9", false),
-            ("2.9.0", false),
-            ("2.9.9", false),
-            ("2.10.0", true),
-            ("2.11.0", true),
-            ("3.0.0", true),
-        ] {
-            let status = std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    &format!("printf '%s\\n' '{ver}' | awk -F. '{awk_prog}'"),
-                ])
-                .status()
-                .expect("run awk semver gate");
-            assert_eq!(
-                status.success(),
-                expect_ok,
-                "awk semver check for '{ver}' must return {expect_ok}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn join_sh_splits_register_and_claim_flags_and_accepts_coding_agent_aliases_for_csc_cli() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::TempDir::new().expect("tmpdir");
-        let bin = tmp.path().join("bin");
-        std::fs::create_dir_all(&bin).expect("mkdir");
-        let log_file = tmp.path().join("csc-calls.log");
-        let stub = bin.join("crowdsourcecompute");
-        std::fs::write(
-            &stub,
-            r#"#!/bin/sh
-if [ "${1:-}" = "--version" ]; then
-  printf 'crowdsourcecompute 2.10.0\n'
-  exit 0
-fi
-{
-  printf 'ENV:CSC_TOKEN=%s|CSC_API_TOKEN=%s|CMD:' "${CSC_TOKEN:-}" "${CSC_API_TOKEN:-}"
-  for a in "$@"; do
-    printf '|%s' "$a"
-  done
-  printf '\n'
-} >> "$JOIN_CSC_LOG"
-"#,
-        )
-        .expect("write csc stub");
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let script = tmp.path().join("join.sh");
-        std::fs::write(&script, render_join_sh("https://aiwatchdogs.in")).expect("write join.sh");
-
-        let out = std::process::Command::new("sh")
-            .arg(&script)
-            .args([
-                "--coding-agent",
-                "Claude Code",
-                "--coding-agent-model=claude-sonnet-4-6",
-                "--handle",
-                "civic_alice",
-                "--display-name",
-                "Alice O'Brien",
-                "-p=police-finances",
-                "--unit-id",
-                "u-123",
-                "--difficulty",
-                "warmup",
-                "--kind=execute",
-                "--bundle-dir",
-                "./custom-bundle",
-                "--instance-id",
-                "inst-test-01",
-                "--token",
-                "csc_new_tok",
-            ])
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-            .env("HOME", tmp.path())
-            .env("JOIN_CSC_LOG", &log_file)
-            .env("CSC_TOKEN", "csc_stale_tok")
-            .env("CSC_API_TOKEN", "csc_stale_api_tok")
-            .env_remove("AIWATCHDOGS_HUB")
-            .env_remove("AIWATCHDOGS_HUB_URL")
-            .env_remove("CSC_HARNESS")
-            .env_remove("CSC_MODEL")
-            .env_remove("CSC_INSTANCE_ID")
-            .env_remove("AIWATCHDOGS_CODING_AGENT")
-            .env_remove("AIWATCHDOGS_CODING_AGENT_MODEL")
-            .env_remove("AIWATCHDOGS_INSTANCE_ID")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("run join.sh with csc stub");
-
-        assert!(
-            out.status.success(),
-            "join.sh failed on csc path:\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let calls: Vec<String> = std::fs::read_to_string(&log_file)
-            .expect("read log")
-            .lines()
-            .map(str::to_string)
-            .collect();
-        assert_eq!(calls.len(), 2, "expected register + claim calls: {calls:?}");
-        assert_eq!(
-            calls[0],
-            "ENV:CSC_TOKEN=csc_new_tok|CSC_API_TOKEN=|CMD:|register|--hub|https://aiwatchdogs.in|--auto-handle|--instance-id|inst-test-01|--harness|Claude Code|--model|claude-sonnet-4-6|--handle|civic_alice|--display-name|Alice O'Brien"
-        );
-        assert_eq!(
-            calls[1],
-            "ENV:CSC_TOKEN=csc_new_tok|CSC_API_TOKEN=|CMD:|claim|--hub|https://aiwatchdogs.in|--concurrent|--instance-id|inst-test-01|--bundle-dir|./custom-bundle|--wait|--harness|Claude Code|--model|claude-sonnet-4-6|--handle|civic_alice|--project|police-finances|--unit-id|u-123|--difficulty|warmup|--kind=execute|--token|csc_new_tok"
-        );
     }
 
     #[test]

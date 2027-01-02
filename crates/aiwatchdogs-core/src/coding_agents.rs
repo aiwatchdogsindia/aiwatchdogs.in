@@ -50,7 +50,7 @@ const PLACEHOLDER_MODELS: &[&str] = &[
 ];
 
 fn canonical_agent_name(key: &str) -> Option<&'static str> {
-    crowdsourcecompute::quorum::canonical_coding_agent_alias(key)
+    aiwatchdogs_runtime::quorum::canonical_coding_agent_alias(key)
 }
 
 fn safe_re() -> &'static Regex {
@@ -121,7 +121,7 @@ fn fold_non_ascii_confusable(ch: char) -> char {
         | '\u{2E3B}' => '-',
         c if c.is_ascii() => c,
         c => {
-            let folded = crowdsourcecompute::quorum::fold_confusable_char(c);
+            let folded = aiwatchdogs_runtime::quorum::fold_confusable_char(c);
             if c.is_uppercase() {
                 folded.to_ascii_uppercase()
             } else {
@@ -162,7 +162,7 @@ fn canonical_key(raw: &str) -> String {
     let stripped = strip_invisible(&nfkd);
     let folded: String = stripped
         .chars()
-        .map(crowdsourcecompute::quorum::fold_confusable_char)
+        .map(aiwatchdogs_runtime::quorum::fold_confusable_char)
         .collect();
     let lower = folded.to_lowercase();
     non_alnum_re().replace_all(&lower, " ").trim().to_string()
@@ -380,26 +380,26 @@ pub fn normalize_coding_agent_model(raw: &str) -> String {
 /// Canonical independence key for a coding-agent harness.
 ///
 /// Validates non-empty, non-placeholder, PII-scrubbed attribution via [`normalize_coding_agent`]
-/// before delegating to `crowdsourcecompute::quorum::norm_harness_key`.
+/// before delegating to `aiwatchdogs_runtime::quorum::norm_harness_key`.
 pub fn canonical_coding_agent_key(raw: &str) -> String {
     let normalized = normalize_coding_agent(raw);
     if normalized.is_empty() {
         return String::new();
     }
-    crowdsourcecompute::quorum::norm_harness_key(&normalized)
+    aiwatchdogs_runtime::quorum::norm_harness_key(&normalized)
 }
 
 /// Canonical independence key for a coding-agent model.
 ///
 /// Validates non-empty, non-placeholder, PII-scrubbed attribution via
 /// [`normalize_coding_agent_model`] before delegating to
-/// `crowdsourcecompute::quorum::norm_model_key`.
+/// `aiwatchdogs_runtime::quorum::norm_model_key`.
 pub fn canonical_coding_agent_model_key(raw: &str) -> String {
     let normalized = normalize_coding_agent_model(raw);
     if normalized.is_empty() {
         return String::new();
     }
-    crowdsourcecompute::quorum::norm_model_key(&normalized)
+    aiwatchdogs_runtime::quorum::norm_model_key(&normalized)
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -416,12 +416,10 @@ fn env_nonempty(name: &str) -> bool {
 
 /// Best-effort detection of the active coding agent from non-secret environment variables.
 pub fn detect_coding_agent() -> String {
-    for explicit_key in ["AIWATCHDOGS_CODING_AGENT", "CSC_HARNESS"] {
-        if let Ok(explicit_raw) = env::var(explicit_key) {
-            let explicit = normalize_coding_agent(&explicit_raw);
-            if !explicit.is_empty() {
-                return explicit;
-            }
+    if let Ok(explicit_raw) = env::var("AIWATCHDOGS_CODING_AGENT") {
+        let explicit = normalize_coding_agent(&explicit_raw);
+        if !explicit.is_empty() {
+            return explicit;
         }
     }
     if env_truthy("CLAUDECODE") || env_nonempty("CLAUDE_CODE_ENTRYPOINT") {
@@ -511,12 +509,10 @@ fn detect_coding_agent_model_with_lookup<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    for explicit_key in ["AIWATCHDOGS_CODING_AGENT_MODEL", "CSC_MODEL"] {
-        if let Some(raw) = lookup(explicit_key) {
-            let candidate = normalize_coding_agent_model(&raw);
-            if !candidate.is_empty() {
-                return candidate;
-            }
+    if let Some(raw) = lookup("AIWATCHDOGS_CODING_AGENT_MODEL") {
+        let candidate = normalize_coding_agent_model(&raw);
+        if !candidate.is_empty() {
+            return candidate;
         }
     }
 
@@ -992,7 +988,7 @@ mod tests {
             );
         }
 
-        // Non-alias custom harnesses also preserve separator parity with crowdsourcecompute
+        // Non-alias custom harnesses also preserve separator parity with aiwatchdogs-runtime
         for harness_variant in [
             "My\u{2010}Custom-Agent",
             "My-Custom\u{2013}Agent",
@@ -1028,7 +1024,7 @@ mod tests {
 
         // Non-safe separator punctuation (`:`, `,`, `;`, `~`, `=`, `\u{2043}`, `\u{00b7}`,
         // `\u{058a}`, `\u{2e3a}`) must fold into token separators for exact parity with
-        // `crowdsourcecompute::quorum::norm_model_key` / `norm_harness_key`.
+        // `aiwatchdogs_runtime::quorum::norm_model_key` / `norm_harness_key`.
         for model_variant in [
             "claude:opus-4-6",
             "claude,opus;4~6",
@@ -1051,8 +1047,8 @@ mod tests {
             );
             assert_eq!(
                 canonical_coding_agent_model_key(model_variant),
-                crowdsourcecompute::quorum::norm_model_key(model_variant),
-                "crowdsourcecompute norm_model_key parity mismatch for {model_variant:?}"
+                aiwatchdogs_runtime::quorum::norm_model_key(model_variant),
+                "runtime norm_model_key parity mismatch for {model_variant:?}"
             );
         }
 
@@ -1075,8 +1071,8 @@ mod tests {
             );
             assert_eq!(
                 canonical_coding_agent_key(harness_variant),
-                crowdsourcecompute::quorum::norm_harness_key(harness_variant),
-                "crowdsourcecompute norm_harness_key parity mismatch for {harness_variant:?}"
+                aiwatchdogs_runtime::quorum::norm_harness_key(harness_variant),
+                "runtime norm_harness_key parity mismatch for {harness_variant:?}"
             );
         }
 

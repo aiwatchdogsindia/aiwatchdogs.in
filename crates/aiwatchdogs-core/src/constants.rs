@@ -1,4 +1,4 @@
-//! Canonical shared constants across CLI, Hub Desk, and CrowdsourceCompute protocol.
+//! Canonical shared constants across CLI, Hub Desk, and worker protocol.
 //!
 //! Keeping reserved handles, generic AI agent handles, handle validation, and
 //! exclude-releaser task release reasons in one module prevents divergence

@@ -1611,11 +1611,9 @@ pub fn resolve_or_generate_instance_id(explicit: Option<&str>) -> String {
     if let Some(id) = explicit.and_then(clean) {
         return id;
     }
-    for env_key in [ENV_INSTANCE_ID, "CSC_INSTANCE_ID"] {
-        if let Ok(env_id) = env::var(env_key) {
-            if let Some(id) = clean(&env_id) {
-                return id;
-            }
+    if let Ok(env_id) = env::var(ENV_INSTANCE_ID) {
+        if let Some(id) = clean(&env_id) {
+            return id;
         }
     }
     let mut rand_bytes = [0u8; 8];
@@ -1642,7 +1640,7 @@ const CODING_AGENT_SESSION_ENV_KEYS: &[&str] = &[
     "CURSOR_TRACE_ID",
 ];
 
-/// Return an explicit, env-configured (`AIWATCHDOGS_INSTANCE_ID` / `CSC_INSTANCE_ID`), or
+/// Return an explicit, env-configured (`AIWATCHDOGS_INSTANCE_ID`), or
 /// coding-agent-session-derived sticky `instance_id`, or `None` when running in a plain shell
 /// without any session identity.
 pub fn resolve_explicit_or_session_instance_id(explicit: Option<&str>) -> Option<String> {
@@ -1658,11 +1656,9 @@ pub fn resolve_explicit_or_session_instance_id(explicit: Option<&str>) -> Option
     if let Some(id) = explicit.and_then(clean) {
         return Some(id);
     }
-    for env_key in [ENV_INSTANCE_ID, "CSC_INSTANCE_ID"] {
-        if let Ok(env_id) = env::var(env_key) {
-            if let Some(id) = clean(&env_id) {
-                return Some(id);
-            }
+    if let Ok(env_id) = env::var(ENV_INSTANCE_ID) {
+        if let Some(id) = clean(&env_id) {
+            return Some(id);
         }
     }
     for key in CODING_AGENT_SESSION_ENV_KEYS {
@@ -2742,7 +2738,8 @@ pub enum SavedHubProfileMatch {
     None,
 }
 
-/// Securely read a `crowdsourcecompute` JSON token file with the exact same `O_NOFOLLOW`,
+/// Securely read a token file saved by the retired `crowdsourcecompute` CLI, so agents that signed
+/// in with it before it was dropped keep their account. Reads with the exact same `O_NOFOLLOW`,
 /// regular-file, Unix owner-uid, and strict `0600` (no group/other bits) fail-closed checks
 /// enforced by [`load_config`].
 fn read_csc_token_json_secure(path: &Path) -> Option<serde_json::Value> {
@@ -2984,7 +2981,7 @@ fn csc_token_matches_target_origin(v: &Value, target_origin: &str) -> bool {
 ///    - If 2+ distinct canonical handles exist on disk for `hub_url` -> `SavedHubProfileMatch::Ambiguous`
 ///      (fail closed; never pick another contributor's token silently).
 ///    - If all saved profiles for `hub_url` share ONE canonical key -> return the cleanest profile.
-/// 3. Cross-CLI reuse: securely read `crowdsourcecompute` token (`<hub_key>-<gh>.json` /
+/// 3. Older logins: securely read `crowdsourcecompute` token (`<hub_key>-<gh>.json` /
 ///    `<hub_key>-default.json`) with owner-uid + `0600` + `O_NOFOLLOW` + hub-origin validation.
 pub fn find_best_saved_config_for_hub(
     hub_url: &str,
@@ -3108,7 +3105,7 @@ pub fn find_best_saved_config_for_hub(
         }
     }
 
-    // 3. Cross-CLI reuse: securely probe `crowdsourcecompute` token files for this hub
+    // 3. Older logins: securely probe `crowdsourcecompute` token files for this hub
     //    (matching both normalized origin and legacy raw hub URL keys, handle-scoped then default).
     let hub_keys = csc_candidate_hub_keys(hub_url, &target_origin);
     if auth_canon.is_none() {
@@ -4570,7 +4567,6 @@ mod tests {
     fn coding_agent_session_instance_id_is_sticky_within_session_and_distinct_across_sessions() {
         let clear_all = [
             (ENV_INSTANCE_ID, None),
-            ("CSC_INSTANCE_ID", None),
             ("CODEX_THREAD_ID", None),
             ("ANTIGRAVITY_CONVERSATION_ID", None),
             ("ANTIGRAVITY_TRAJECTORY_ID", None),
@@ -4610,11 +4606,11 @@ mod tests {
 
         {
             let mut vars = clear_all.to_vec();
-            vars.push(("CSC_INSTANCE_ID", Some("csc-sticky-1")));
+            vars.push((ENV_INSTANCE_ID, Some("sticky-1")));
             let _g = crate::test_env::EnvGuard::set(&vars);
             assert_eq!(
                 resolve_explicit_or_session_instance_id(None).as_deref(),
-                Some("csc-sticky-1")
+                Some("sticky-1")
             );
         }
 

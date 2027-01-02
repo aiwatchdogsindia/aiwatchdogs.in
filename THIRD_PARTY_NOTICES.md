@@ -10,7 +10,7 @@ third-party open-source software and font assets listed below.
 
 | Ecosystem | Locked Packages | Primary Licenses | Source of Truth |
 |---|---:|---|---|
-| **Rust (`Cargo.lock`)** | 364 external crates (+ 7 workspace crates) | MIT, Apache-2.0, MPL-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0, Zlib | [`Cargo.lock`](./Cargo.lock) |
+| **Rust (`Cargo.lock`)** | 362 external crates (+ 8 workspace crates) | MIT, Apache-2.0, MPL-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0, Zlib | [`Cargo.lock`](./Cargo.lock) |
 | **Web / npm (`web/package-lock.json`)** | 78 packages (3 direct runtime, 6 direct dev) | MIT, MPL-2.0, Apache-2.0, ISC, BSD-3-Clause | [`web/package-lock.json`](./web/package-lock.json) |
 | **Bundled Web Fonts (`web/public/fonts/`)** | 7 `.woff2` font files (4 families) | SIL Open Font License 1.1 (`OFL-1.1`) | [`web/public/fonts/OFL-*.txt`](./web/public/fonts/) |
 
@@ -134,15 +134,15 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ---
 
-## 2. Rust Dependencies (`Cargo.lock` — 364 External Crates)
+## 2. Rust Dependencies (`Cargo.lock` — 362 External Crates)
 
 ### License Distribution
 
 | License Expression | Crate Count |
 |---|---:|
 | `MIT OR Apache-2.0` | 200 |
-| `MIT` | 62 |
-| `Apache-2.0 OR MIT` | 23 |
+| `MIT` | 61 |
+| `Apache-2.0 OR MIT` | 22 |
 | `Unicode-3.0` | 18 |
 | `MIT/Apache-2.0` | 13 |
 | `MPL-2.0` | 5 |
@@ -181,6 +181,11 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 - `dtoa-short` `0.3.5` (`MPL-2.0`) — https://github.com/upsuper/dtoa-short
 - `option-ext` `0.2.0` (`MPL-2.0`) — https://github.com/soc/option-ext.git
 - `selectors` `0.41.0` (`MPL-2.0`) — https://github.com/servo/stylo
+
+### Code Bundled in This Repository
+
+Parts of `crates/aiwatchdogs-runtime` were copied from `crowdsourcecompute` 2.10.0, released under the MIT License:
+Copyright (c) 2026 Piyush Bodaa and CrowdsourceCompute Contributors. The MIT permission notice is the same text as in [`LICENSE`](./LICENSE).
 
 ### Complete External Rust Crate Inventory
 
@@ -247,7 +252,6 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-queue` | `0.3.14` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
-| `crowdsourcecompute` | `2.10.0` | `MIT` | https://github.com/aiwatchdogsindia/crowdsourcecompute |
 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `crypto-common` | `0.2.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `cssparser` | `0.38.0` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
@@ -493,7 +497,6 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `utf8_iter` | `1.1.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf8_iter |
 | `utf8parse` | `0.2.2` | `Apache-2.0 OR MIT` | https://github.com/alacritty/vte |
 | `utf_types` | `1.0.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf_types |
-| `uuid` | `1.29.3` | `Apache-2.0 OR MIT` | https://github.com/uuid-rs/uuid |
 | `valuable` | `0.1.1` | `MIT` | https://github.com/tokio-rs/valuable |
 | `vcpkg` | `0.2.15` | `MIT/Apache-2.0` | https://github.com/mcgoo/vcpkg-rs |
 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | https://github.com/SergioBenitez/version_check |

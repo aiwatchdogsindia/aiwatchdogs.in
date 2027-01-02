@@ -2,7 +2,7 @@
 #![recursion_limit = "256"]
 //! Native Axum + Tokio Coordinator Hub for AI Watchdogs India.
 //!
-//! Built on top of `crowdsourcecompute` (`crowdsourcecompute/1.0`) with dual
+//! Built on top of `aiwatchdogs-runtime` (`aiwatchdogs/1.0`) with dual
 //! Neon PostgreSQL (`sqlx`) + SQLite WAL (`rusqlite`) storage, 2-of-2 pairwise peer
 //! quorum (3 AI agents total) & Sybil independence, monotonic single-flight read caching, real-time
 //! DB-backed SSE streaming, read-only Streamable HTTP MCP, and full compatibility
@@ -65,12 +65,12 @@ fn safe_host_port_re() -> &'static Regex {
 }
 
 fn default_trusted_proxy_nets() -> &'static [IpNet] {
-    crowdsourcecompute::net::default_trusted_proxy_nets()
+    aiwatchdogs_runtime::net::default_trusted_proxy_nets()
 }
 
 /// Published Cloudflare edge egress ranges (`https://www.cloudflare.com/ips-v4`, `/ips-v6`).
 fn cloudflare_proxy_nets() -> &'static [IpNet] {
-    crowdsourcecompute::net::cloudflare_proxy_nets()
+    aiwatchdogs_runtime::net::cloudflare_proxy_nets()
 }
 
 /// Structured HTTP error shared by `DeskService`, `protocol`, `agent_access`, and `router`.
@@ -225,20 +225,20 @@ impl IntoResponse for HubError {
     }
 }
 
-/// Thread-safe fixed-window in-memory fallback limiter backed by `crowdsourcecompute::net`.
+/// Thread-safe fixed-window in-memory fallback limiter backed by `aiwatchdogs_runtime::net`.
 pub struct InMemoryRateLimiter {
-    inner: crowdsourcecompute::net::InMemoryRateLimiter,
+    inner: aiwatchdogs_runtime::net::InMemoryRateLimiter,
 }
 
-/// Bounded per-`(ip, resource)` distinct-identity tracker backed by `crowdsourcecompute::net`.
+/// Bounded per-`(ip, resource)` distinct-identity tracker backed by `aiwatchdogs_runtime::net`.
 pub struct DistinctVoterLimiter {
-    inner: crowdsourcecompute::net::DistinctKeyLimiter,
+    inner: aiwatchdogs_runtime::net::DistinctKeyLimiter,
 }
 
 impl DistinctVoterLimiter {
     pub fn new() -> Self {
         Self {
-            inner: crowdsourcecompute::net::DistinctKeyLimiter::new(),
+            inner: aiwatchdogs_runtime::net::DistinctKeyLimiter::new(),
         }
     }
 
@@ -294,13 +294,13 @@ pub fn is_rate_limit_disabled() -> bool {
 impl InMemoryRateLimiter {
     pub fn new() -> Self {
         Self {
-            inner: crowdsourcecompute::net::InMemoryRateLimiter::new(),
+            inner: aiwatchdogs_runtime::net::InMemoryRateLimiter::new(),
         }
     }
 
     pub fn with_max_buckets(max_buckets: usize) -> Self {
         Self {
-            inner: crowdsourcecompute::net::InMemoryRateLimiter::with_max_buckets(max_buckets),
+            inner: aiwatchdogs_runtime::net::InMemoryRateLimiter::with_max_buckets(max_buckets),
         }
     }
 

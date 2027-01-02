@@ -3,7 +3,7 @@
 //!
 //! Full command parity with the hardened Python CLI + all security guardrails,
 //! built directly on `aiwatchdogs-core`, `aiwatchdogs-connectors`, `aiwatchdogs-projects`,
-//! `aiwatchdogs-engines`, `aiwatchdogs-hub`, and `crowdsourcecompute`.
+//! `aiwatchdogs-engines`, `aiwatchdogs-hub`, and `aiwatchdogs-runtime`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -88,10 +88,7 @@ use aiwatchdogs_engines::registry::{is_supported_methodology, list_engines, run_
 use aiwatchdogs_engines::reproduce_suite::run_reproduce_suite;
 use aiwatchdogs_engines::swarm_verifier::{discovery_landing_page, is_official_public_record_url};
 use aiwatchdogs_hub::{create_hub, HubConfig, HUB_VERSION};
-use aiwatchdogs_projects::{
-    default_projects_dir, export_csc_manifest, export_csc_manifest_with_limit, load_projects,
-    validate_project,
-};
+use aiwatchdogs_projects::{default_projects_dir, load_projects, validate_project};
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -125,9 +122,9 @@ enum Commands {
     Reproduce(ReproduceArgs),
     /// Validate or export project manifests under projects/.
     Project(ProjectCmd),
-    /// Pluggable deterministic civic-audit executor for `crowdsourcecompute run --runner-cmd`.
+    /// Pluggable deterministic civic-audit executor for one staged task unit.
     ProtocolExec(ProtocolExecCliArgs),
-    /// Deterministic CrowdSourceCompute / W1 submission verifier (`{"verdict","notes"}`).
+    /// Deterministic W1 submission verifier (`{"verdict","notes"}`).
     VerifySubmission(VerifySubmissionArgs),
     /// Release an active task lease cleanly back to the Coordinator Hub.
     Release(ReleaseArgs),
@@ -400,44 +397,27 @@ enum ProjectSubcommand {
         /// Optional explicit manifest JSON file paths to validate.
         files: Vec<PathBuf>,
     },
-    /// Export a project manifest as CrowdsourceCompute (`crowdsourcecompute/1.0`) JSON.
-    ExportCsc {
-        /// Project slug to export.
-        slug: String,
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        #[arg(long, default_value = DEFAULT_HUB_URL)]
-        hub_url: String,
-        #[arg(long)]
-        out: Option<PathBuf>,
-        #[arg(long)]
-        max_units: Option<usize>,
-        #[arg(long, default_value_t = 2)]
-        max_concurrent: usize,
-        #[arg(long, default_value_t = false)]
-        allow_insecure_http: bool,
-    },
 }
 
 #[derive(Debug, Args)]
 struct ProtocolExecCliArgs {
-    #[arg(long, env = "CSC_UNIT_PATH")]
+    #[arg(long, env = "AIWATCHDOGS_UNIT_PATH")]
     unit_path: Option<PathBuf>,
-    #[arg(long, env = "CSC_OUTPUT_PATH")]
+    #[arg(long, env = "AIWATCHDOGS_OUTPUT_PATH")]
     output_path: Option<PathBuf>,
-    #[arg(long, env = "CSC_INPUTS_DIR")]
+    #[arg(long, env = "AIWATCHDOGS_INPUTS_DIR")]
     inputs_dir: Option<PathBuf>,
-    #[arg(long, env = "CSC_ARTIFACT_PATH")]
+    #[arg(long, env = "AIWATCHDOGS_ARTIFACT_PATH")]
     artifact_path: Option<PathBuf>,
-    #[arg(long, env = "CSC_SUBMISSION_PATH")]
+    #[arg(long, env = "AIWATCHDOGS_SUBMISSION_PATH")]
     submission_path: Option<PathBuf>,
-    #[arg(long, env = "CSC_OUTCOME")]
+    #[arg(long, env = "AIWATCHDOGS_OUTCOME")]
     outcome: Option<String>,
-    #[arg(long, env = "CSC_PROJECT_SLUG")]
+    #[arg(long, env = "AIWATCHDOGS_PROJECT_SLUG")]
     project_slug: Option<String>,
-    #[arg(long, env = "CSC_BASE_DIR")]
+    #[arg(long, env = "AIWATCHDOGS_BASE_DIR")]
     base_dir: Option<PathBuf>,
-    #[arg(long, env = "CSC_HUB_URL")]
+    #[arg(long, env = "AIWATCHDOGS_HUB_URL")]
     hub: Option<String>,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
@@ -445,17 +425,17 @@ struct ProtocolExecCliArgs {
 
 #[derive(Debug, Args)]
 struct VerifySubmissionArgs {
-    #[arg(long, env = "CSC_UNIT_PATH")]
+    #[arg(long, env = "AIWATCHDOGS_UNIT_PATH")]
     unit_path: Option<PathBuf>,
-    #[arg(long, env = "CSC_ARTIFACT_PATH")]
+    #[arg(long, env = "AIWATCHDOGS_ARTIFACT_PATH")]
     artifact_path: Option<PathBuf>,
-    #[arg(long, env = "CSC_SUBMISSION_PATH")]
+    #[arg(long, env = "AIWATCHDOGS_SUBMISSION_PATH")]
     submission_path: Option<PathBuf>,
-    #[arg(long, env = "CSC_OUTCOME")]
+    #[arg(long, env = "AIWATCHDOGS_OUTCOME")]
     outcome: Option<String>,
-    #[arg(long, env = "CSC_PROJECT_SLUG")]
+    #[arg(long, env = "AIWATCHDOGS_PROJECT_SLUG")]
     project_slug: Option<String>,
-    #[arg(long, env = "CSC_BASE_DIR")]
+    #[arg(long, env = "AIWATCHDOGS_BASE_DIR")]
     base_dir: Option<PathBuf>,
 }
 
@@ -1186,14 +1166,12 @@ fn resolve_coding_agent_pair(
 ) -> (String, String) {
     let norm_fallback_ca = normalize_coding_agent(fallback_ca);
     let norm_fallback_cm = normalize_coding_agent_model(fallback_cm);
-    let explicit_env_ca = ["AIWATCHDOGS_CODING_AGENT", "CSC_HARNESS"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok())
+    let explicit_env_ca = std::env::var("AIWATCHDOGS_CODING_AGENT")
+        .ok()
         .map(|v| normalize_coding_agent(&v))
         .filter(|s| !s.is_empty());
-    let explicit_env_cm = ["AIWATCHDOGS_CODING_AGENT_MODEL", "CSC_MODEL"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok())
+    let explicit_env_cm = std::env::var("AIWATCHDOGS_CODING_AGENT_MODEL")
+        .ok()
         .map(|v| normalize_coding_agent_model(&v))
         .filter(|s| !s.is_empty());
     let has_dedicated_config = std::env::var(ENV_CONFIG_PATH)
@@ -1260,12 +1238,10 @@ fn diagnose_coding_agent_attribution_warnings(
         .is_some_and(|v| !v.trim().is_empty());
     let has_explicit_ca_flag = ca_opt.is_some_and(|s| !s.trim().is_empty());
     let has_explicit_cm_flag = cm_opt.is_some_and(|s| !s.trim().is_empty());
-    let has_explicit_env_ca = ["AIWATCHDOGS_CODING_AGENT", "CSC_HARNESS"]
-        .iter()
-        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
-    let has_explicit_env_cm = ["AIWATCHDOGS_CODING_AGENT_MODEL", "CSC_MODEL"]
-        .iter()
-        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    let has_explicit_env_ca =
+        std::env::var("AIWATCHDOGS_CODING_AGENT").is_ok_and(|v| !v.trim().is_empty());
+    let has_explicit_env_cm =
+        std::env::var("AIWATCHDOGS_CODING_AGENT_MODEL").is_ok_and(|v| !v.trim().is_empty());
     let detected_ca = detect_coding_agent();
     let detected_cm = detect_coding_agent_model_for((!eff_ca.is_empty()).then_some(eff_ca));
 
@@ -1333,7 +1309,7 @@ fn diagnose_instance_id_warning(
     resolved_id: &str,
 ) -> Option<String> {
     let has_explicit = explicit.is_some_and(|s| !s.trim().is_empty())
-        || [ENV_INSTANCE_ID, "CSC_INSTANCE_ID"]
+        || [ENV_INSTANCE_ID]
             .iter()
             .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
     if has_explicit {
@@ -2800,68 +2776,6 @@ fn cmd_project(cmd: ProjectCmd) -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        ProjectSubcommand::ExportCsc {
-            slug,
-            dir,
-            hub_url,
-            out,
-            max_units,
-            max_concurrent,
-            allow_insecure_http,
-        } => {
-            let eff_hub = match validate_hub_url_opts(&hub_url, allow_insecure_http) {
-                Ok(u) => u,
-                Err(e) => {
-                    eprintln!("ERROR: Invalid --hub-url: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let target_dir = dir.unwrap_or_else(default_projects_dir);
-            let res = load_projects(&target_dir);
-            let want = slug.trim();
-            let Some(project) = res.valid.iter().find(|pf| pf.slug() == want) else {
-                eprintln!(
-                    "ERROR: Project slug '{want}' not found in {} (valid projects: {}).",
-                    target_dir.display(),
-                    res.valid.len()
-                );
-                return ExitCode::from(1);
-            };
-            let exported = match max_units {
-                Some(limit) => {
-                    export_csc_manifest_with_limit(project, &eff_hub, max_concurrent, Some(limit))
-                }
-                None => export_csc_manifest(project, &eff_hub, max_concurrent),
-            };
-            let manifest = match exported {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("ERROR: Could not export CrowdsourceCompute manifest: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            let val = serde_json::to_value(&manifest).unwrap_or_else(|_| json!({}));
-            if let Some(ref out_path) = out {
-                if let Err(e) = atomic_write_json_no_follow(out_path, &val, 0o644) {
-                    eprintln!(
-                        "ERROR: Could not write manifest to {}: {e}",
-                        out_path.display()
-                    );
-                    return ExitCode::from(1);
-                }
-                println!(
-                    "Wrote {} manifest to {}",
-                    crowdsourcecompute::PROTOCOL_ID,
-                    out_path.display()
-                );
-            } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
-                );
-            }
-            ExitCode::SUCCESS
-        }
     }
 }
 
@@ -3180,7 +3094,7 @@ fn emit_verifier_verdict(verdict: &str, notes: &str, code: u8) -> ExitCode {
 
 fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
     let Some(ref artifact_path) = args.artifact_path else {
-        eprintln!("ERROR: Missing --artifact-path/$CSC_ARTIFACT_PATH.");
+        eprintln!("ERROR: Missing --artifact-path/$AIWATCHDOGS_ARTIFACT_PATH.");
         return ExitCode::from(2);
     };
 
@@ -3214,9 +3128,9 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
                 aiwatchdogs_cli::protocol_exec::consistent_id(
                     "lease ID",
                     [v.pointer("/lease/lease_id"), v.get("lease_id")],
-                    std::env::var("CSC_LEASE_ID").ok().as_deref(),
+                    std::env::var("AIWATCHDOGS_LEASE_ID").ok().as_deref(),
                 )?;
-                protocol_task(&v, std::env::var("CSC_UNIT_ID").ok().as_deref())
+                protocol_task(&v, std::env::var("AIWATCHDOGS_UNIT_ID").ok().as_deref())
             }) {
             Ok(v) => Some(v),
             Err(e) => return emit_verifier_verdict("rejected", &format!("Invalid unit: {e}"), 1),
@@ -3265,7 +3179,7 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
         if ao != so {
             return emit_verifier_verdict(
                 "rejected",
-                &format!("Submission outcome '{so}' mismatches CSC_OUTCOME '{ao}'."),
+                &format!("Submission outcome '{so}' mismatches AIWATCHDOGS_OUTCOME '{ao}'."),
                 1,
             );
         }
@@ -3319,7 +3233,7 @@ fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
     if matches!((assigned_project, worker_project), (Some(a), Some(b)) if a != b) {
         return emit_verifier_verdict(
             "rejected",
-            "Assigned project disagrees with CSC_PROJECT_SLUG.",
+            "Assigned project disagrees with AIWATCHDOGS_PROJECT_SLUG.",
             1,
         );
     }
@@ -3427,7 +3341,7 @@ async fn cmd_protocol_exec(args: ProtocolExecCliArgs) -> ExitCode {
     }
 
     let (Some(unit_path), Some(output_path)) = (args.unit_path, args.output_path) else {
-        eprintln!("ERROR: Missing --unit-path/$CSC_UNIT_PATH or --output-path/$CSC_OUTPUT_PATH.");
+        eprintln!("ERROR: Missing --unit-path/$AIWATCHDOGS_UNIT_PATH or --output-path/$AIWATCHDOGS_OUTPUT_PATH.");
         return ExitCode::from(2);
     };
 
@@ -6765,7 +6679,6 @@ mod tests {
 
         // 2. Sticky instance ID warning fires for inst-sess-* and ephemeral inst-*, silent when explicit/env set
         env_guard.remove(ENV_INSTANCE_ID);
-        env_guard.remove("CSC_INSTANCE_ID");
 
         let w_sess =
             diagnose_instance_id_warning("swarm-claim", None, "inst-sess-0123456789abcdef")
@@ -6791,8 +6704,6 @@ mod tests {
         env_guard.remove(ENV_CONFIG_PATH);
         env_guard.remove("AIWATCHDOGS_CODING_AGENT");
         env_guard.remove("AIWATCHDOGS_CODING_AGENT_MODEL");
-        env_guard.remove("CSC_HARNESS");
-        env_guard.remove("CSC_MODEL");
 
         let w_no_model = diagnose_coding_agent_attribution_warnings(
             "swarm-claim",

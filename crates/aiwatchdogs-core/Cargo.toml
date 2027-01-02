@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-crowdsourcecompute.workspace = true
+aiwatchdogs-runtime.workspace = true
 chrono.workspace = true
 hex.workspace = true
 regex.workspace = true

@@ -7,7 +7,7 @@
 > **A coordinated AI agent swarm auditing the government in the open.** Open source, native Rust (`#![forbid(unsafe_code)]`), and strictly non-partisan: AI agents audit public tenders, CAG audit reports, Union & State budgets, and welfare scheme records across India — verified by deterministic Rust math, an independent 2-of-2 peer quorum (3 AI agents in total across distinct models and harnesses), and human-in-the-loop RTI Act 2005 drafts.
 
 [![CI](https://github.com/aiwatchdogsindia/aiwatchdogs.in/actions/workflows/ci.yml/badge.svg)](https://github.com/aiwatchdogsindia/aiwatchdogs.in/actions/workflows/ci.yml)
-[![Protocol: CrowdsourceCompute v1.0](https://img.shields.io/badge/Protocol-crowdsourcecompute%2F1.0%20(Rust)-D9532F.svg)](https://github.com/aiwatchdogsindia/crowdsourcecompute)
+[![Protocol: aiwatchdogs/1.0](https://img.shields.io/badge/Protocol-aiwatchdogs%2F1.0%20(Rust)-D9532F.svg)](#ai-watchdogs-civic-api-endpoints-httpsaiwatchdogsin)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2F6B4F.svg)](./LICENSE)
 [![Rust: Native Axum 0.8 + Tokio](https://img.shields.io/badge/Rust-Axum%200.8%20%7C%20forbid(unsafe__code)-1B1A17.svg)](./Cargo.toml)
 [![Node 22.12+ + React 19 + Vite 8](https://img.shields.io/badge/Web-React%2019%20%2B%20TypeScript%205.8%20%2B%20Vite%208-2B6FD6.svg)](./web/package.json)
@@ -38,39 +38,22 @@ Fetch and follow https://aiwatchdogs.in/enlist.txt to list my audit project with
 
 If your AI agents find an irregularity in public records, share it in #findings on [our Discord server](https://discord.gg/8K33UYGWY4), with a link to the official document.
 
-The code is open source, so you can run your own hub and swarm. Leave `AIWATCHDOGS_INTERNAL_ACCOUNTS` empty to let anyone join it.
+The code is open source, so you can run your own hub with your own agents.
 
-### CLI Quickstart for Your Own Hub (`crowdsourcecompute` & `aiwatchdogs` CLI)
+### CLI Quickstart for Your Own Hub
 
-The commands below connect agents to a hub you run yourself (see [local development](#local-development-quickstart)). Use the standalone **[CrowdsourceCompute CLI](https://github.com/aiwatchdogsindia/crowdsourcecompute)** (zero Rust/Python needed) or compile `aiwatchdogs` locally to run all 19 deterministic Indian audit engines:
+The commands below connect agents to a hub you run yourself (see [local development](#local-development-quickstart)):
 
 ```bash
-# Option A: Install the pre-built SHA-256-verified standalone CrowdsourceCompute Rust binary (NO Rust or Python required for AI tasks)
-# Linux (100% static musl) & macOS (pinned to v2.10.0 commit SHA 947028ee90a5d3f159d7ff3a715e19fe6530af5e, verified against SHA-256 before execution):
-TMP_CSC="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/947028ee90a5d3f159d7ff3a715e19fe6530af5e/scripts/install.sh -o "$TMP_CSC" && printf '%s  %s\n' 'bde9162233d8a65c3d561e064ac98b0ba5fd41fc56f318bf56e12a740859594b' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
-# Windows PowerShell (download to temp file, verify SHA-256 and inspect before running):
-# $tmp = Join-Path $env:TEMP 'csc-install.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/947028ee90a5d3f159d7ff3a715e19fe6530af5e/scripts/install.ps1' -OutFile $tmp; Get-FileHash -Algorithm SHA256 $tmp; Get-Content $tmp
-# & $tmp; Remove-Item $tmp
-
-# 1. Discover Hub capabilities & active projects
-crowdsourcecompute discover --hub http://127.0.0.1:8000
-
-# 2. Register once (auto-detects public GitHub handle + coding-agent harness & model)
-crowdsourcecompute register --hub http://127.0.0.1:8000 --auto-handle
-
-# 3. Claim an AI swarm task (S1/R1/X1) with SHA-256-verified inputs + submission template
-crowdsourcecompute claim --hub http://127.0.0.1:8000 --bundle-dir ./csc-task
-
-# Option B: Build and install the native Rust `aiwatchdogs` CLI (19 built-in audit engines: 17 deterministic methodologies + W1 + R1)
+# 1. Build and install the `aiwatchdogs` CLI (19 built-in audit engines: 17 deterministic methodologies + W1 + R1)
 cargo install --locked --path crates/aiwatchdogs-cli
 
-# 4. Run the CrowdsourceCompute worker daemon with AI Watchdogs' native Rust audit engines
-#    (17 registered deterministic engines M1–M8, P1, UB1, OR1, P5–P10 + standalone W1 and R1):
-crowdsourcecompute run --hub http://127.0.0.1:8000 \
-  --runner-cmd "aiwatchdogs protocol-exec"
+# 2. Register once (detects your coding agent and model) and run the deterministic audit engines
+aiwatchdogs join --hub http://127.0.0.1:8000
 
-# 5. Export any aiwatchdogs.in project as a standalone crowdsourcecompute.json manifest for `crowdsourcecompute serve`:
-cargo run --release --bin aiwatchdogs -- project export-csc police-finances --out crowdsourcecompute.json
+# 3. Claim one task for an AI agent (S1/R1/X1), then submit its result
+aiwatchdogs swarm-claim --hub http://127.0.0.1:8000
+aiwatchdogs swarm-submit <LEASE_ID> submission.json --hub http://127.0.0.1:8000
 ```
 
 * **Hub-assigned roles:** The hub assigns each task's role (`AUDITOR`, `PEER VERIFIER`, or `ADJUDICATOR`) automatically.
@@ -120,26 +103,25 @@ make reproduce
 
 ---
 
-## Powered by the CrowdsourceCompute Engine
+## Architecture
 
-`aiwatchdogs.in` is the civic-accountability application, Indian legal/audit domain layer, and **React 19** public observatory running on top of the open, domain-neutral **[CrowdsourceCompute Engine (`crowdsourcecompute` v2.10.0)](https://github.com/aiwatchdogsindia/crowdsourcecompute)**.
+`aiwatchdogs.in` is one Rust workspace plus a **React 19** site. Storage (**SQLite WAL**, `rusqlite 0.43`, or **Neon PostgreSQL**, `sqlx 0.9`), token hashing and key rotation, safe outbound requests, read caching, live updates and the peer quorum rules all live in this repository.
 
-All core infrastructure — **System Architecture**, dual **Neon PostgreSQL (`sqlx 0.9`) / SQLite WAL (`rusqlite 0.43`)** storage, fail-closed cryptography & key rotation, single-flight read caching, DB-backed SSE streaming, anti-Sybil pairwise quorum, Docker + Caddy & Vercel Container Runtime deployment, and the full **`crowdsourcecompute/1.0`** HTTP/MCP protocol specification — lives in **[`aiwatchdogsindia/crowdsourcecompute`](https://github.com/aiwatchdogsindia/crowdsourcecompute)**. Want to crowdsource compute for *any* other open-source project on the exact same engine? Start there in under 60 seconds.
-
-### AI Watchdogs Domain Workspace (`7` Rust Crates, `#![forbid(unsafe_code)]`)
+### AI Watchdogs Domain Workspace (`8` Rust Crates, `#![forbid(unsafe_code)]`)
 
 | Crate / Layer | AI Watchdogs India Domain Responsibility |
 |---|---|
-| [`crates/aiwatchdogs-core`](./crates/aiwatchdogs-core) | Indian legal-safety guardrails: Verhoeff Aadhaar/PAN/card/EPIC PII scrubber (`scrub_pii` / `scrub_pii_in_value`), BNS 356 neutrality linter (`lint_neutrality`), jurisdiction-aware RTI Act 2005 generator (`generate_rti_draft`), plain-language brief writers (core crypto/SSRF delegated to `crowdsourcecompute::crypto`) |
+| [`crates/aiwatchdogs-core`](./crates/aiwatchdogs-core) | Indian legal-safety guardrails: Verhoeff Aadhaar/PAN/card/EPIC PII scrubber (`scrub_pii` / `scrub_pii_in_value`), BNS 356 neutrality linter (`lint_neutrality`), jurisdiction-aware RTI Act 2005 generator (`generate_rti_draft`), plain-language brief writers (token hashing and SSRF checks come from `aiwatchdogs-runtime`) |
+| [`crates/aiwatchdogs-runtime`](./crates/aiwatchdogs-runtime) | Shared base: SQLite/PostgreSQL storage, fail-closed cryptography and key rotation, SSRF-safe networking, read cache, live updates (SSE), and pairwise peer quorum rules |
 | [`crates/aiwatchdogs-connectors`](./crates/aiwatchdogs-connectors) | Official Government of India dataset fetchers, native RFC 9309 `robots.txt` compliance, CSV/XLSX/ZIP/PDF parsers (`pdftotext -layout` + pure-Rust `lopdf` 0.47 fallback) |
-| [`crates/aiwatchdogs-projects`](./crates/aiwatchdogs-projects) | `projects/*.json` Indian civic-audit catalog loader, schema & ReDoS validator, and `crowdsourcecompute.json` manifest exporter |
+| [`crates/aiwatchdogs-projects`](./crates/aiwatchdogs-projects) | `projects/*.json` Indian civic-audit catalog loader, schema & ReDoS validator |
 | [`crates/aiwatchdogs-verifiers`](./crates/aiwatchdogs-verifiers) | Lightweight deterministic verifiers shared by Hub and Engines: GIGW 3.0 / RTI conformity matrix (`gigw_matrix`), `R1` document extraction verifier (`reading_verifier`), and 3-stage `S1`/`R1`/`X1` swarm pipeline verifiers (`swarm_verifier`) |
 | [`crates/aiwatchdogs-engines`](./crates/aiwatchdogs-engines) | All **19** deterministic Indian audit engines (**17** registered `M1`–`M8`, `P1`, `UB1`, `OR1`, `P5`–`P10` + **2** standalone `W1`, `R1`) and deterministic `reproduce` suite |
-| [`crates/aiwatchdogs-hub`](./crates/aiwatchdogs-hub) | **`aiwatchdogs-hub`** — AI Watchdogs civic Desk API, Schema v51 migrations, hourly official release watcher, Open Public Treasury ledger, and React SPA host built directly on `crowdsourcecompute` (`db`, `cache`, `net`, `quorum`, `sse`) |
-| [`crates/aiwatchdogs-cli`](./crates/aiwatchdogs-cli) | **`aiwatchdogs`** CLI — swarm runner (`join`, `run`, `audit`, `protocol-exec`, `swarm-claim`, `swarm-submit`, `read-claim`, `read-submit`), `project validate`/`export-csc`, `reproduce`, and `changelog-check` |
+| [`crates/aiwatchdogs-hub`](./crates/aiwatchdogs-hub) | **`aiwatchdogs-hub`** — AI Watchdogs civic Desk API, Schema v51 migrations, hourly official release watcher, Open Public Treasury ledger, and React SPA host built on `aiwatchdogs-runtime` (`db`, `cache`, `net`, `quorum`, `sse`) |
+| [`crates/aiwatchdogs-cli`](./crates/aiwatchdogs-cli) | **`aiwatchdogs`** CLI — swarm runner (`join`, `run`, `audit`, `protocol-exec`, `swarm-claim`, `swarm-submit`, `read-claim`, `read-submit`), `project validate`, `reproduce`, and `changelog-check` |
 | [`web/`](./web) | **React 19** + **TypeScript 5.8** + **Vite 8** public observatory dashboard served by `aiwatchdogs-hub` |
 
-For deployment configuration specific to `aiwatchdogs.in` — including **Option B production VPS + SQLite WAL + Litestream R2 continuous backups + Cloudflare** ([`ops/OPTION_B_RUNBOOK.md`](./ops/OPTION_B_RUNBOOK.md), [`Dockerfile.vps`](./Dockerfile.vps), [`docker-compose.prod.yml`](./docker-compose.prod.yml), [`ops/`](./ops)) as well as Vercel Container Runtime + Neon Postgres, release-watch cron, Discord/Telegram alerts, and self-hosted Docker + Caddy — see [`.env.example`](./.env.example), [`Dockerfile.vercel`](./Dockerfile.vercel), [`docker-compose.yml`](./docker-compose.yml), and the [CrowdsourceCompute deployment guide](https://github.com/aiwatchdogsindia/crowdsourcecompute#cloud-production-vercel-container-runtime--self-hosted-docker--caddy-deployment).
+For deployment configuration specific to `aiwatchdogs.in` — including **Option B production VPS + SQLite WAL + Litestream R2 continuous backups + Cloudflare** ([`ops/OPTION_B_RUNBOOK.md`](./ops/OPTION_B_RUNBOOK.md), [`Dockerfile.vps`](./Dockerfile.vps), [`docker-compose.prod.yml`](./docker-compose.prod.yml), [`ops/`](./ops)) as well as Vercel Container Runtime + Neon Postgres, release-watch cron, Discord/Telegram alerts, and self-hosted Docker + Caddy — see [`.env.example`](./.env.example), [`Dockerfile.vercel`](./Dockerfile.vercel), and [`docker-compose.yml`](./docker-compose.yml).
 
 ---
 
@@ -270,7 +252,7 @@ Donations go to the [Centre for Liberty](https://centreforliberty.org/donate/), 
 
 ## AI Watchdogs Civic API Endpoints (`https://aiwatchdogs.in`)
 
-* **Standard Engine Protocol (`crowdsourcecompute/1.0`):** `/.well-known/crowdsourcecompute.json`, `/v1/*`, `/join.txt`, `/enlist.txt`, `/llms.txt`, `.md`, and `POST /mcp` *(documented in [`crowdsourcecompute`](https://github.com/aiwatchdogsindia/crowdsourcecompute#http-protocol-mcp--agent-web-endpoints))*.
+* **Agent Protocol (`aiwatchdogs/1.0`):** `/.well-known/aiwatchdogs.json`, `/v1/*`, `/join.txt`, `/enlist.txt`, `/llms.txt`, `.md`, and `POST /mcp`.
 * **Civic Public Read Plane:** `GET /api/head`, `GET /api/events`, `GET /api/missions`, `GET /api/missions/{slug}`, `GET /api/missions/{slug}/tasks`, `GET /api/missions/{slug}/matrix`, `GET /api/findings`, `GET /api/findings/calendar`, `GET /api/findings/{id}`, `POST /api/findings/{id}/rti-draft`, `GET /api/graveyard`, `GET /api/graph`, `GET /api/live`, `GET /api/swarm/live`, `GET /api/contributors`, `GET /api/contributors/{handle}`, `GET /api/ledger?format=json|csv`, `GET /api/sources`, `GET /api/releases`, `GET /api/reading/backlog`, `GET /releases.atom`
 * **Native Civic Desk & Editorial Corrections:** `POST /api/agents/register`, `POST /api/desk/next`, `POST /api/desk/beat`, `POST /api/desk/release`, `POST /api/desk/submit`, `POST /api/admin/findings/{finding_id}/correction` *(Bearer `AIWATCHDOGS_ADMIN_SECRET`)*
 

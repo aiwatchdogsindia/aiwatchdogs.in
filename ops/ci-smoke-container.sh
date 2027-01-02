@@ -45,5 +45,5 @@ done
 join_sh=$(curl -fsS "$base_url/join.sh")
 test -n "$join_sh"
 printf '%s\n' "$join_sh" | sh -n
-curl -fsS "$base_url/.well-known/crowdsourcecompute.json" | grep -F '"protocol"' >/dev/null
+curl -fsS "$base_url/.well-known/aiwatchdogs.json" | grep -F '"protocol"' >/dev/null
 curl -fsS "$base_url/v1/projects" | grep -F '"projects"' >/dev/null

@@ -463,19 +463,7 @@ test('Finding #14: WebsiteAuditVisualizer distinguishes missing summary with com
 /* ============================================================================
    Findings #4, #6, #10, #11: CI & Infrastructure Verification + CSP Parity
    ============================================================================ */
-test('Findings #4, #6, #10, #11: sync workflow, coverage poppler-utils, Caddyfile 190s + CSP parity, and docker-compose curl escaping', () => {
-  // Finding #4 & #10: sync-crowdsourcecompute.yml
-  const syncYml = fs.readFileSync(
-    path.join(repoRoot, '.github/workflows/sync-crowdsourcecompute.yml'),
-    'utf8',
-  );
-  assert.doesNotMatch(
-    syncYml,
-    /compare\/\{main_head\}\.\.\.\{payload_sha\}/,
-    'Must never adopt arbitrary non-main commits via compare(...).status == "ahead"',
-  );
-  assert.match(syncYml, /if \[ "\$\{attempt\}" -eq 3 \]; then[\s\S]{0,160}break/);
-
+test('Findings #6, #11: coverage poppler-utils, Caddyfile 190s + CSP parity, and docker-compose curl escaping', () => {
   // Finding #11: coverage.yml installs poppler-utils before cargo llvm-cov
   const coverageYml = fs.readFileSync(
     path.join(repoRoot, '.github/workflows/coverage.yml'),

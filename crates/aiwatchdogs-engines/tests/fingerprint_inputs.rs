@@ -126,38 +126,10 @@ fn verifier_digest_includes_the_directory_loader_and_build_snapshot_rules() {
 }
 
 #[test]
-fn method_fingerprints_record_the_locked_protocol_dependency() {
-    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
-    let text = std::fs::read_to_string(lock).unwrap().replace("\r\n", "\n");
-    let mut packages: Vec<String> = Vec::new();
-    for section in text.split("[[package]]").skip(1) {
-        let mut identity: Vec<&str> = Vec::new();
-        let mut is_protocol = false;
-        for raw_line in section.lines() {
-            let line = raw_line.trim();
-            if line.starts_with('[') {
-                break;
-            }
-            if line == r#"name = "crowdsourcecompute""# {
-                is_protocol = true;
-            }
-            if line.starts_with("name = ")
-                || line.starts_with("version = ")
-                || line.starts_with("source = ")
-                || line.starts_with("checksum = ")
-            {
-                identity.push(line);
-            }
-        }
-        if is_protocol && identity.len() >= 2 {
-            packages.push(identity.join("\n"));
-        }
-    }
-    assert!(!packages.is_empty());
-    packages.sort();
-    let expected = hex::encode(Sha256::digest(packages.join("\n\n").as_bytes()));
+fn method_fingerprints_record_the_shared_runtime_sources() {
+    let expected = source_digest("aiwatchdogs-runtime", &["crypto.rs", "quorum.rs"]);
     for code in ["M8", "P1", "UB1", "R1", "W1"] {
         let fp = get_engine_fingerprint(code, &Context::new(), None).unwrap();
-        assert_eq!(fp["crowdsourcecompute_sha256"], expected, "{code}");
+        assert_eq!(fp["runtime_sha256"], expected, "{code}");
     }
 }

@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 
 try:
@@ -29,7 +28,6 @@ COMPOSE_PROD = REPO_ROOT / "docker-compose.prod.yml"
 DOCKERFILE_BASE = REPO_ROOT / "Dockerfile"
 DOCKERFILE_VPS = REPO_ROOT / "Dockerfile.vps"
 DEPLOY_VPS_YML = REPO_ROOT / ".github" / "workflows" / "deploy-vps.yml"
-SYNC_CSC_YML = REPO_ROOT / ".github" / "workflows" / "sync-crowdsourcecompute.yml"
 VERIFY_R2_YML = REPO_ROOT / ".github" / "workflows" / "verify-r2-backup.yml"
 ANNOUNCE_YML = REPO_ROOT / ".github" / "workflows" / "announce-live-prs.yml"
 
@@ -529,49 +527,7 @@ def _workflow_on(wf: dict) -> dict:
 
 
 class TestOpsRemediationInvariants(unittest.TestCase):
-    """Regression tests for OPS-01 through OPS-12 and CHK-02/CHK-03."""
-
-    def test_ops01_chk02_sync_workflow_trust_boundary_and_retry(self) -> None:
-        wf = _load_yaml(SYNC_CSC_YML)
-        prep_steps = wf["jobs"]["prepare-sync"]["steps"]
-        open_steps = wf["jobs"]["open-pr"]["steps"]
-
-        check_run = next(s["run"] for s in prep_steps if s.get("id") == "check")
-        open_run = next(s["run"] for s in open_steps if "Validate allowlisted patch" in s.get("name", ""))
-
-        # Syntax check both bash scripts
-        for label, script in (("prepare-sync.check", check_run), ("open-pr.validate", open_run)):
-            with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as fh:
-                fh.write("#!/usr/bin/env bash\n" + script)
-                tmp_path = Path(fh.name)
-            try:
-                res = subprocess.run(["bash", "-n", str(tmp_path)], capture_output=True, text=True)
-                self.assertEqual(res.returncode, 0, f"{label} failed bash -n: {res.stderr}")
-            finally:
-                tmp_path.unlink(missing_ok=True)
-
-        # CHK-02: Bounded retry/backoff on transient HTTP 5xx/429 and gh api calls
-        self.assertIn("def fetch_bytes_with_retry(", check_run)
-        self.assertIn("TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}", check_run)
-        self.assertIn("install_bytes = fetch_bytes_with_retry(install_url)", check_run)
-        self.assertIn("def _gh_api_exec(", check_run)
-
-        # OPS-01 & REV-O03: Job 2 independently verifies TARGET_REV, rejects downgrades against
-        # checked-out Cargo.toml rev, verifies install.sh SHA-256 & RELEASE_TAG, enforces byte-exact
-        # deterministic edits for Cargo.toml / templates.rs / README.md, and audits Cargo.lock via tomllib.
-        self.assertIn("def fetch_bytes_with_retry(", open_run)
-        self.assertIn("compare/{target_rev}...main", open_run)
-        self.assertIn('if not (event_name == "workflow_dispatch" and input_rev) and pre_cargo_rev != target_rev:', open_run)
-        self.assertIn("compare/{target_rev}...{pre_cargo_rev}", open_run)
-        self.assertIn('if cmp_local.get("status") == "ahead":', open_run)
-        self.assertIn("verified_install_sha256 != expected_install_sha256", open_run)
-        self.assertIn("git/ref/tags/{release_tag}", open_run)
-        self.assertIn("if cargo_toml != expected_cargo_toml:", open_run)
-        self.assertIn("if templates_rs != expected_templates:", open_run)
-        self.assertIn("if readme != expected_readme:", open_run)
-        self.assertIn("import tomllib", open_run)
-        self.assertIn('CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"', open_run)
-        self.assertIn("if post_ws != pre_ws:", open_run)
+    """Regression tests for OPS-02 through OPS-12 and CHK-03."""
 
     def test_ops02_ops03_ops05_deploy_vps_and_r2_workflow_hardening(self) -> None:
         wf = _load_yaml(DEPLOY_VPS_YML)
@@ -962,22 +918,19 @@ class TestOpsRemediationInvariants(unittest.TestCase):
             self.assertIn(f"**`{code}`**", readme)
 
         # Structural non-empty checks on THIRD_PARTY_NOTICES.md (avoid strict 1-to-1 lockfile
-        # equality in PR-gating CI so Dependabot & sync-crowdsourcecompute PRs are not blocked: REV-O01).
+        # equality in PR-gating CI so Dependabot PRs are not blocked: REV-O01).
         tpn = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
         tpn_rust = re.findall(r"^\| `([^`]+)` \| `([^`]+)` \| `[^`]+` \| http", tpn, re.M)
         tpn_npm = re.findall(r"^\| `([^`]+)` \| `([^`]+)` \| `[^`]+` \| (?:dev|runtime)", tpn, re.M)
         self.assertGreater(len(tpn_rust), 100, "THIRD_PARTY_NOTICES.md Rust crate table appears truncated")
         self.assertGreater(len(tpn_npm), 20, "THIRD_PARTY_NOTICES.md npm package table appears truncated")
 
-        # Schema version and README.md crowdsourcecompute version (synced automatically by sync-crowdsourcecompute.yml)
+        # Schema version
         db_rs = (REPO_ROOT / "crates" / "aiwatchdogs-hub" / "src" / "db.rs").read_text(encoding="utf-8")
         latest_schema = int(re.search(r"pub\s+const\s+LATEST_SCHEMA_VERSION\s*:\s*i64\s*=\s*(\d+)\s*;", db_rs).group(1))
-        lock = tomllib.loads((REPO_ROOT / "Cargo.lock").read_text(encoding="utf-8"))
-        csc_ver = next(p["version"] for p in lock["package"] if p["name"] == "crowdsourcecompute")
 
         self.assertIn(f"Schema v{latest_schema}", readme)
         self.assertIn(f"Schema v{latest_schema}", contrib)
-        self.assertIn(f"`crowdsourcecompute` v{csc_ver}", readme)
 
 
 if __name__ == "__main__":

@@ -7,10 +7,10 @@
 
 use aiwatchdogs_hub::db::DbValue;
 use aiwatchdogs_hub::{create_hub, HubConfig};
+use aiwatchdogs_runtime::MIN_CLIENT_VERSION;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
-use crowdsourcecompute::MIN_CLIENT_VERSION;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -70,7 +70,7 @@ async fn post_json(
         .method(Method::POST)
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")
-        .header("x-crowdsourcecompute-version", MIN_CLIENT_VERSION);
+        .header("x-aiwatchdogs-version", MIN_CLIENT_VERSION);
     for &(k, v) in extra_headers {
         b = b.header(k, v);
     }
@@ -860,7 +860,7 @@ async fn hub31_hub34_hub36_hub46_protocol_v1_contracts_and_extractors() {
     // HUB-46: Inactive project on /v1/leaderboard?project=... returns 404 with protocol headers!
     let (st_lb_p, hdr_lb_p, _) = get_json(&app, "/v1/leaderboard?project=proto-paused-46").await;
     assert_eq!(st_lb_p, StatusCode::NOT_FOUND);
-    assert!(hdr_lb_p.contains_key("x-crowdsourcecompute-protocol"));
+    assert!(hdr_lb_p.contains_key("x-aiwatchdogs-protocol"));
 
     // HUB-46: Warm /v1/leaderboard?project=... hits are 100% cache-served (no pre-cache DB lookup).
     let _ = state
@@ -905,13 +905,13 @@ async fn hub31_hub34_hub36_hub46_protocol_v1_contracts_and_extractors() {
             .method(Method::POST)
             .uri("/v1/agents/register")
             .header(header::CONTENT_TYPE, "application/json")
-            .header("x-crowdsourcecompute-version", MIN_CLIENT_VERSION)
+            .header("x-aiwatchdogs-version", MIN_CLIENT_VERSION)
             .body(Body::from("{invalid json"))
             .unwrap(),
     )
     .await;
     assert_eq!(st_bad_json, StatusCode::BAD_REQUEST);
-    assert!(hdr_bad_json.contains_key("x-crowdsourcecompute-protocol"));
+    assert!(hdr_bad_json.contains_key("x-aiwatchdogs-protocol"));
     let bad_val: Value = serde_json::from_slice(&bytes_bad).expect("protocol JSON body");
     assert_eq!(bad_val["error"], json!("invalid_json"));
 
@@ -974,7 +974,7 @@ async fn hub31_hub34_hub36_hub46_protocol_v1_contracts_and_extractors() {
             .method(Method::POST)
             .uri("/v1/desk/claim")
             .header(header::CONTENT_TYPE, "application/json")
-            .header("x-crowdsourcecompute-version", MIN_CLIENT_VERSION)
+            .header("x-aiwatchdogs-version", MIN_CLIENT_VERSION)
             .header("authorization", &auth)
             .body(Body::empty())
             .unwrap(),

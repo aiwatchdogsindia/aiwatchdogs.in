@@ -1,5 +1,5 @@
 //! Thread-safe monotonic single-flight TTL read cache with protected core hot-route partitioning,
-//! backed directly by the shared `crowdsourcecompute::cache::ReadCache` OS primitive.
+//! backed directly by the shared `aiwatchdogs_runtime::cache::ReadCache` OS primitive.
 
 use std::future::Future;
 use std::sync::atomic::AtomicU64;
@@ -88,7 +88,7 @@ pub fn read_cache_ttl_from_env() -> Duration {
 /// Async single-flight TTL / stale-while-revalidate read cache keyed by `(route, params)`.
 #[derive(Clone)]
 pub struct ReadCache {
-    inner: crowdsourcecompute::cache::ReadCache,
+    inner: aiwatchdogs_runtime::cache::ReadCache,
     base_ttl: Duration,
 }
 
@@ -110,7 +110,7 @@ impl ReadCache {
     ) -> Self {
         let resolved_ttl = ttl.unwrap_or_else(read_cache_ttl_from_env);
         Self {
-            inner: crowdsourcecompute::cache::ReadCache::with_config(
+            inner: aiwatchdogs_runtime::cache::ReadCache::with_config(
                 generation,
                 Some(resolved_ttl),
                 max_entries,
@@ -164,7 +164,7 @@ impl ReadCache {
             .await
     }
 
-    /// Stale-while-revalidate lookup backed by `crowdsourcecompute::cache::ReadCache::get_or_compute_swr`.
+    /// Stale-while-revalidate lookup backed by `aiwatchdogs_runtime::cache::ReadCache::get_or_compute_swr`.
     /// Serves fresh hits immediately, returns stale hits in <1ms while triggering a single-flight
     /// background refresh, and coalesces concurrent cold misses.
     pub async fn get_or_compute_swr<F, Fut, E>(
