@@ -787,6 +787,22 @@ export interface VisualOnlyOneBidLead {
 }
 
 export interface VisualOnlyOneBid {
+  evidence_groups?: {
+    tender_count: number;
+    group_count: number;
+    award_count: number;
+    ungrouped_finding_count: number;
+    groups: {
+      id: string;
+      buyer: string;
+      supplier_name_key: string;
+      source_sha256: string;
+      ruleset_version: string | null;
+      award_ids: string[];
+      members: { finding_id: string; task_id: string; tender_id: string; status: string }[];
+    }[];
+    overlapping_awards: { portal: string; buyer: string; award_id: string; group_ids: string[] }[];
+  };
   hook?: string;
   generated_on?: string;
   as_of_date?: string;
