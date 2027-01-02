@@ -9,7 +9,7 @@ body:
 
         **Public record notice:** Reports filed here are public and require a GitHub account. Verified corrections and official replies are appended permanently to the public record.
 
-        **Privacy & Security Notice:** Do **NOT** paste raw personal identifying information (Aadhaar, PAN, bank account numbers, personal phone numbers/emails) into a public issue. For live PII exposure (`[PII-URGENT]`) or security issues, email **security@aiwatchdogs.in** privately per [`SECURITY.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/SECURITY.md).
+        **Privacy & Security Notice:** Do **NOT** paste raw personal identifying information (Aadhaar, PAN, bank account numbers, personal phone numbers/emails) into a public issue. For live PII exposure (`[PII-URGENT]`) or security issues, send a [private report on GitHub](https://github.com/aiwatchdogsindia/aiwatchdogs.in/security/advisories/new) per [`SECURITY.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/SECURITY.md).
 
   - type: input
     id: finding_id
